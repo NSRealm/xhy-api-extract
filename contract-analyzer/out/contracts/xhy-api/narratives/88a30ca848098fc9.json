@@ -1,0 +1,175 @@
+{
+  "summary": "管理端编辑相册接口：按登录租户校验相册归属后更新 zp_album 基础字段，tagId 为空时清空标签；随后按 deletePhotoList 逻辑删除照片，并按 type 分支更新视频号单条照片或批量挂载/排序照片，整体在 @Transactional(rollbackFor=Exception.class) 中执行。接口要求管理端 Bearer 令牌与主体类型校验，shId 由 @RequestShId 注入，并以 @AdminOperateLog(EDIT_ALBUM) 记录审计。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "请求进入控制器后执行",
+      "action": "校验 albumDetail.getId()，为空直接返回 ResponseUtil.badArgument()",
+      "targets": ["ZpAlbumDetail#id"],
+      "outcome": "缺 id 返回 HTTP 200、业务码 443，不进入 service",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L92-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L169 if (shId != null) 时触发",
+      "action": "requireAlbum(albumDetail.getId(),shId) 调用 albumMapper.selectByPrimaryKeyWithTenant(id,shId) 读 zp_album 校验归属，并 albumDetail.setShId(shId) 强制覆盖租户",
+      "targets": ["zp_album", "albumMapper.selectByPrimaryKeyWithTenant(id,shId)"],
+      "outcome": "校验通过后租户被强制覆盖；不存在或已删除抛 ValidateException(相册不存在！)，业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L169-L172",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L626"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "BeanUtils.copyProperties(albumDetail, album) 后调用 albumMapper.updateByPrimaryKeySelective(album) 更新 zp_album 基础字段",
+      "targets": ["zp_album", "albumMapper.updateByPrimaryKeySelective(album)"],
+      "outcome": "zp_album 记录被选择性更新，返回 num 作为后续返回值",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L173-L175"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L176 if (albumDetail.getTagId() == null) 时触发",
+      "action": "调用 albumMapper.clearTagById(album.getId()) 将 zp_album.tag_id 清空",
+      "targets": ["zp_album", "albumMapper.clearTagById(album.getId())"],
+      "outcome": "相册标签被清空，流程继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L176-L177",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/TkAlbumMapper.xml#L30-L32"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L182 if (StringUtils.isNotBlank(deletePhotoList)) 时触发",
+      "action": "解析 deletePhotoList 为 photoIds，调用 albumPhotoService.deleteByIdList → photoMapper.updateByExampleSelective(record,example) 将 zp_album_photo.deleted 置 1",
+      "targets": ["zp_album_photo", "photoMapper.updateByExampleSelective(record,example)"],
+      "outcome": "指定照片被逻辑删除（删除条件在 shId 非空时附加租户）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L182-L189",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L63"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L198 if (albumDetail.getType() != null && albumDetail.getType() == 3) 时触发",
+      "action": "albumPhotoService.getPhotosByAlbumIds(id,type) → photoMapper.selectByExampleLimitOne(example) 读 zp_album_photo 取该相册视频号单条照片",
+      "targets": ["zp_album_photo", "photoMapper.selectByExampleLimitOne(example)"],
+      "outcome": "得到待更新视频号照片 photo（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L198-L199",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L86"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L200 if (photo != null) 时触发",
+      "action": "构造 updatePhoto（thumbImg、addPhotoList、updateTime）并调用 albumPhotoMapper.updateByPrimaryKeySelective(updatePhoto) 更新 zp_album_photo",
+      "targets": ["zp_album_photo", "albumPhotoMapper.updateByPrimaryKeySelective(updatePhoto)"],
+      "outcome": "视频号照片封面与视频地址被更新",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L200-L207"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L218 if (shId != null) 时触发",
+      "action": "addPhotoList 非空且 type≠3 时逐个解析 photoId，调用 albumPhotoMapper.selectByPrimaryKeyWithTenant(photoId,shId) 读 zp_album_photo 校验归属并设置 shId",
+      "targets": ["zp_album_photo", "albumPhotoMapper.selectByPrimaryKeyWithTenant(photoId,shId)"],
+      "outcome": "照片不存在或已删除抛 ValidateException(照片不存在！)，业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L218-L225"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L198 else !(albumDetail.getType() != null && albumDetail.getType() == 3) 时触发",
+      "action": "albumPhotoService.batchUpdateSelective(photos) → photoMapper.batchUpdateSelective(list) 批量更新 zp_album_photo 的 albumId/sortOrder/thumbImg/shId",
+      "targets": ["zp_album_photo", "photoMapper.batchUpdateSelective(list)"],
+      "outcome": "追加照片被挂载到相册并按 addPhotoList 顺序排序",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L208-L228",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L228"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器组装 map(id=albumDetail.getId()) 并返回 ResponseUtil.ok(map)",
+      "targets": ["ResponseUtil.ok(map)"],
+      "outcome": "HTTP 200、业务码 0、data.id 为相册 id",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L99-L103",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_album",
+      "detail": "albumMapper.updateByPrimaryKeySelective(album) 更新基础字段；albumMapper.clearTagById(album.getId()) 在 tagId 为空时清空标签",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L175",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L177"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_album_photo",
+      "detail": "albumPhotoMapper.updateByPrimaryKeySelective(updatePhoto)、photoMapper.updateByExampleSelective(record,example)、photoMapper.batchUpdateSelective(list) 更新 zp_album_photo",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L206",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L63",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L228"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "com.shy.db.service.impl.AlbumServiceImpl#update",
+      "detail": "@Transactional(rollbackFor=Exception.class)：update 内对 zp_album 与 zp_album_photo 的变更处于同一事务，抛异常时整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L166"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "albumDetail.id 为空",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "相册不存在、不属于当前租户或已删除",
+      "result": "返回 HTTP 200、业务码 447，提示「相册不存在！」",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L626-L628"]
+    },
+    {
+      "condition": "追加照片 id 不存在、不属于当前租户或已删除",
+      "result": "返回 HTTP 200、业务码 447，提示「照片不存在！」",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L220-L222"]
+    },
+    {
+      "condition": "处理中任一步抛 ValidateException（相册/照片不存在）",
+      "result": "返回 HTTP 200、业务码 447，@Transactional 回滚本次对 zp_album 与 zp_album_photo 的更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L166",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L628"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（未登录或租户缺失）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "addPhotoList 的 id 使用 Integer.parseInt 解析，非数字输入的异常映射未在 digest 明示",
+    "deletePhotoList 中不存在的 id 使 updateByExampleSelective 影响 0 行且不报错，影响行数未记录",
+    "addPhotoList 为空时在 L194-L196 提前返回 num，此时照片挂载与视频号更新均不执行",
+    "@Transactional 回滚依赖异常传播与数据源配置，事务管理器细节未展开"
+  ]
+}

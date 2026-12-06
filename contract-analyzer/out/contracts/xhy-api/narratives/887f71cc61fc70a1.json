@@ -1,0 +1,222 @@
+{
+  "summary": "兜底同步爱签认证信息（授权回调未到时手动刷新）。管理端令牌与管理员主体校验后，服务层再校验秘书处管理员；读取本地 xhy_official_document_asign_auth 并按「入参>本地>协会名」解析企业名，名称已知且爱签已配置时实时查 identityInfo，可用则把 companyId 与企业名写入 xhy_official_document_asign_auth（行不存在新增、存在则更新），不可用或爱签异常时按本地状态降级返回。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AdminDocumentSealController.authSync 接收 @LoginInfo XhyPrincipal 与可选参数 companyName，调用 documentAsignAuthService.updateAuthSync(principal.getShId(), principal.getUserId(), companyName)",
+      "targets": [
+        "DocumentAsignAuthServiceImpl.updateAuthSync"
+      ],
+      "outcome": "进入兜底同步逻辑",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentSealController.java#L60-L65"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 shId 非空（否则抛 447 协会ID不能为空），并调 assertSecretariatAdmin：读 xhy_admin 判平台超管，否则经 xhy_admin_user_role、xhy_admin_role_routing、xhy_route 判公文菜单授权",
+      "targets": [
+        "DocumentPermissionSupport.assertSecretariatAdmin"
+      ],
+      "outcome": "不满足抛 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L194",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentPermissionSupport.java#L74-L77"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAuthRow 执行 asignAuthMapper.selectByShId(shId) 读 xhy_official_document_asign_auth 取得 existing；resolveCompanyName 依次取入参、existing 企业名、zp_chamber（chamberMapper.selectByPrimaryKey）",
+      "targets": [
+        "xhy_official_document_asign_auth",
+        "zp_chamber"
+      ],
+      "outcome": "得到 lookupName 与本地授权行",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L196-L199",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L270-L286"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L201 if (StringUtils.isBlank(lookupName)) 时触发",
+      "action": "名称未知时调 buildSyncVoFromLocal(shId) 再读授权行，按本地 authed=hasCompany(auth) 且 personId 非空、needReauth=personId 为空返回，不调爱签",
+      "targets": [
+        "AsignAuthSyncVo"
+      ],
+      "outcome": "HTTP 200 返回本地状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L201-L203",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L253-L261"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L204 if (!aiQianProperties.isConfigured() || StringUtils.isBlank(aiQianProperties.getHost())) 时触发",
+      "action": "爱签未配置或 host 为空时同样走 buildSyncVoFromLocal(shId)，按本地授权行给出 authed/needReauth，不写库",
+      "targets": [
+        "AiQianProperties.isConfigured"
+      ],
+      "outcome": "HTTP 200 返回本地降级结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L204-L206"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "前置分支均不成立（名称已知且爱签已配置）时执行",
+      "action": "queryIdentityInfoByName 按名称调爱签 GET identityInfo；isIdentityUsable 要求 authStatus=1 且 authorizedIdentityInfo=1；取 companyId 与回写企业名",
+      "targets": [
+        "AiQianClient.get",
+        "isIdentityUsable"
+      ],
+      "outcome": "得到认证可用性、companyId 与企业名",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L207-L220",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L465-L476"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L224 if (StringUtils.isBlank(companyId) || !Boolean.TRUE.equals(usable)) 时触发",
+      "action": "未匹配到企业或只实名未授权：authed=false、needReauth=false，不落 companyId 直接返回（避免后续建章 102024）",
+      "targets": [
+        "AsignAuthSyncVo"
+      ],
+      "outcome": "HTTP 200 返回未认证结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L224-L228"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L373 if (insert) 时触发",
+      "action": "existing==null 时新建授权行：setShId/setAsignCompanyId 并回填企业名，saveAuth 置 createTime/deleted=false 后 asignAuthMapper.insertSelective(record) 写 xhy_official_document_asign_auth",
+      "targets": [
+        "xhy_official_document_asign_auth"
+      ],
+      "outcome": "新增授权行（personId 待回调补）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L230-L238",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L377"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L373 else !(insert) 成立时触发",
+      "action": "existing!=null 时复用记录，saveAuth 中 asignAuthMapper.updateByPrimaryKeySelective(record) 更新 xhy_official_document_asign_auth 的 companyId/企业名/updateTime",
+      "targets": [
+        "xhy_official_document_asign_auth"
+      ],
+      "outcome": "更新本地授权行",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L379"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "写库分支执行后（无额外分支）",
+      "action": "读取写库后记录的 personId：为空则 needReauth=true、authed=false（回调未到），非空则 authed=true；controller 以 ResponseUtil.ok(vo) 返回",
+      "targets": [
+        "AsignAuthSyncVo"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回 authed/needReauth",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L240-L244",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentSealController.java#L62-L64"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L245 catch (AiQianException e) 时触发",
+      "action": "爱签异常时记 warn 日志并调用 buildSyncVoFromLocal(shId) 按本地状态返回，不抛业务异常",
+      "targets": [
+        "AsignAuthSyncVo"
+      ],
+      "outcome": "HTTP 200 返回本地降级结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L245-L249"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_official_document_asign_auth",
+      "detail": "企业认证可用时 saveAuth：existing 为 null 走 asignAuthMapper.insertSelective(record)（L377），否则走 asignAuthMapper.updateByPrimaryKeySelective(record)（L379）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L377",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L379"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "登录主体未带 shId",
+      "result": "返回 HTTP 200、业务码 447（协会ID不能为空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L194"
+      ]
+    },
+    {
+      "condition": "调用方不是秘书处管理员（无公文菜单授权且非平台超管）",
+      "result": "返回 HTTP 200、业务码 447（无权限）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentPermissionSupport.java#L76"
+      ]
+    },
+    {
+      "condition": "企业名未知（未传 companyName、本地无企业名、协会页取不到名称）",
+      "result": "不调爱签，按本地授权行返回 authed/needReauth（HTTP 200）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L201-L203",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L253-L261"
+      ]
+    },
+    {
+      "condition": "爱签未配置或 host 为空",
+      "result": "不调爱签，按本地状态返回 authed/needReauth（HTTP 200）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L204-L206"
+      ]
+    },
+    {
+      "condition": "爱签查不到该企业或只实名未授权",
+      "result": "authed=false、needReauth=false，不落 companyId（HTTP 200，无业务异常）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L224-L228"
+      ]
+    },
+    {
+      "condition": "企业认证可用但本地 personId 仍为空（授权回调未到）",
+      "result": "authed=false、needReauth=true，前端提示「还没有认证」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L240-L243"
+      ]
+    },
+    {
+      "condition": "爱签调用异常（无响应、返回格式异常、业务码失败或 apiSecret 未配置）",
+      "result": "记 warn 后按本地状态返回，HTTP 200，不抛业务异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L245-L249",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L172"
+      ]
+    },
+    {
+      "condition": "授权行不存在 / 已存在",
+      "result": "分别走 insert 与 update 分支，靠 uk_sh 保证一协会一行",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L369-L379"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "identityInfo 返回字段与 firstInt 候选 key 的覆盖度以爱签线上版本为准。",
+    "AiQianException 经全局异常处理后的最终业务码未在 digest 中给出（responses 仅标注 200）。",
+    "本接口不写 personId（仅授权回调可提供），personId 的唯一来源未在切片中完整确认。",
+    "buildSyncVoFromLocal 会再次查询授权行，读库路由/缓存策略未在切片中体现。"
+  ]
+}

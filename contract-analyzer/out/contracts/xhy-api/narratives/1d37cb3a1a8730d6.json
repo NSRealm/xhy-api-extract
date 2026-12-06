@@ -1,0 +1,146 @@
+{
+  "summary": "管理端轮询签名二维码状态接口（GET /admin/sign/qr/status）。需管理端 Bearer 令牌与 /admin 主体类型校验，并由 @LoginInfo 注入当前协会 shId 与用户 userId，ticket 为必填 query 参数。服务端先校验 ticket 格式，再从 Redis 哈希读取 status、signUrl 与剩余过期秒数，票据不存在时返回 expired，归属不符时抛业务异常；全程只读 Redis，不写库、无事务与远端调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后首先执行）",
+      "action": "校验必填 query 参数 ticket：requireTicketKey 判断非空白且匹配 TICKET_PATTERN，通过后拼成 TICKET_KEY_PREFIX+ticket 的 Redis key",
+      "targets": [
+        "ticket",
+        "Redis 票据 key"
+      ],
+      "outcome": "ticket 缺失由 GlobeExceptionHandler 返回业务码 443；为空或格式不符抛 BizException（二维码已过期，请重新生成）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignQrController.java#L33-L37",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L215-L220",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（ticket 格式校验通过后执行）",
+      "action": "redisUtil.hasKey(key) 判断票据哈希是否存在，hasKey 内部异常时吞掉并返回 false",
+      "targets": [
+        "Redis 票据哈希"
+      ],
+      "outcome": "key 不存在则直接返回 status=expired、signUrl=null、expireSeconds=0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L104-L109",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L68-L82"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L107 if (!redisUtil.hasKey(key)) 不成立（Redis 中票据存在）时触发",
+      "action": "assertTicketOwner 从票据哈希读取 shId 与 userId，与 @LoginInfo 注入的当前主体比对",
+      "targets": [
+        "票据字段 shId",
+        "票据字段 userId"
+      ],
+      "outcome": "shId/userId 为空或与票据不一致时抛 BizException（该二维码不属于当前账号）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L226-L233",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L104-L110"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（票据归属校验通过后执行）",
+      "action": "hgetString 读取哈希 status、signUrl 字段，并用 redisUtil.getExpire(key) 取剩余有效期且负值归零",
+      "targets": [
+        "status 字段",
+        "signUrl 字段",
+        "剩余过期秒数"
+      ],
+      "outcome": "组装 status（空则默认 wait）、signUrl、expireSeconds 的 Map 作为服务层结果",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L111-L114",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L268-L271"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（服务层返回后执行）",
+      "action": "控制器用 ResponseUtil.ok(signQrService.status(...)) 包装成功响应",
+      "targets": [
+        "HTTP 200 响应体"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON，data 含 status/signUrl/expireSeconds",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignQrController.java#L35-L37",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "签名票据 Redis 哈希（TICKET_KEY_PREFIX+ticket）",
+      "detail": "只读访问：hasKey 判存在、hget 读取 shId/userId/status/signUrl、getExpire 取剩余有效期，本接口不写入 Redis",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L104-L114",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L53-L66"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "query 参数 ticket 缺失",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "登录主体/上下文注入缺失（@LoginInfo 抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "ticket 为空白或不匹配 TICKET_PATTERN",
+      "result": "返回 HTTP 200，抛 BizException（二维码已过期，请重新生成）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L216-L217"
+      ]
+    },
+    {
+      "condition": "Redis 中票据不存在或已过期",
+      "result": "返回 HTTP 200、业务码 0，data.status=expired、signUrl=null、expireSeconds=0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L107-L109",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L260-L265"
+      ]
+    },
+    {
+      "condition": "票据哈希中 shId/userId 与当前登录主体不一致或缺失",
+      "result": "返回 HTTP 200，抛 BizException（该二维码不属于当前账号）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L226-L232"
+      ]
+    },
+    {
+      "condition": "ticket 校验通过但 Redis 访问抛异常",
+      "result": "hasKey 捕获异常返回 false，接口表现为票据已过期（业务码 0、status=expired）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L74-L82"
+      ]
+    },
+    {
+      "condition": "票据哈希存在但 status 字段为空",
+      "result": "返回 HTTP 200、业务码 0，status 默认为 wait",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L111-L114"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "SignQrConstants.TICKET_KEY_PREFIX、STATUS_* 常量值及 TICKET_PATTERN 正则内容未在摘要中给出。",
+    "票据由其它接口写入 Redis，本接口只消费，哈希字段完整性无法从本接口静态确认。",
+    "签名状态除 wait/expired 外的取值集合未在摘要中体现。",
+    "ticket 有效期由 Redis TTL 控制，票据不存在时的具体过期原因无法区分。"
+  ]
+}

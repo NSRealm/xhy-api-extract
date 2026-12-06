@@ -44,7 +44,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -157,7 +157,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取单位工商信息（GET /admin/user/companyBusiness），整条路径位于安全链白名单 public_ignore_path，不校验登录态，仅受 @Idempotent(uniqSufIdx={0}) 并发防重与请求签名拦截器约束。先 PageHelper 限 1 页 20 条按 companyName 模糊查本地 xhy_company_business，命中直接返回；未命中则调用外部企业信息查询，组装记录并按信用代码查重后条件批量插入，返回过滤前的查询结果。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @RequestParam String companyName，经 @Idempotent(uniqSufIdx = {0}) 并发防重后调用 companyBusinessQueryService.getCompanyBusiness(companyName) | companyName, @Idempotent | 幂等锁获取后进入业务；相同 companyName 的并发请求由幂等切面互斥 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L99-L103` |
+| 2 | 无条件（前置校验通过后执行） | PageHelper.startPage(1, 20) 后调用 selectCompanyBusinessByName(companyName)，以 ZPExample.andLike(companyName, “%” + companyName + “%”) 查 xhy_company_business | xhy_company_business | 得到最多 20 条本地工商记录；非空时直接返回，不再走外部查询与写库 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L59-L63`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L109-L112` |
+| 3 | 仅在 L61 if (!companyBusiness.isEmpty()) 不成立（本地无匹配记录）时触发 | 调用 CompanyInfoQuery.searchByCompanyName(companyName) 通过 Hutool HttpRequest GET 外部企业信息接口，携带 appKey/timestamp/sign 与短超时 | CompanyInfoQuery.searchByCompanyName, SEARCH_URL | 外部 code=0 时解析 data.items；异常、空响应或 code 非 0 时返回 null | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L64-L67`, `xhy-common/src/main/java/com/shy/common/util/CompanyInfoQuery.java#L33-L64` |
+| 4 | 仅在 L65 if (companyBusinessInfo == null \|\| companyBusinessInfo.isEmpty()) 不成立（取到外部工商信息）时触发 | 把 CompanyBusinessInfo 逐条映射为 XhyCompanyBusiness，主键由 SequenceUtils.getLongSequence() 生成，createTime=now，并复制公司名/信用代码/法人/注册资本等字段 | XhyCompanyBusiness, SequenceUtils.getLongSequence | 得到待落库 businessList 与返回用 result 副本；时钟回拨时 getLongSequence 抛 RuntimeException | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L68-L84`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L105` |
+| 5 | 无条件（前置校验通过后执行） | 抽取非空 creditCode 去重后调用 selectCompanyBusinessByCreditCodes(creditCodes)（example.or().andIn(“creditCode”, creditCodes)）查 xhy_company_business 已存在记录 | xhy_company_business | 得到已存在信用代码集合 existCreditCodes，用于过滤重复落库 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L84-L92`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L115-L121` |
+| 6 | 仅在 L103 if (!businessList.isEmpty()) 成立时触发 | businessList.removeIf 剔除空白信用代码、库中已存在及批内重复信用代码后，调用 companyBusinessMapper.batchInsertSelectiveWithoutGeneratedKeys(businessList) 批量写 xhy_company_business | xhy_company_business, companyBusinessMapper.batchInsertSelectiveWithoutGeneratedKeys | 仅插入过滤后仍非空的工商记录；SQL 异常向上抛出 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L93-L105` |
+| 7 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok(companyBusiness)，返回外部查询得到的过滤前 result 列表 | ResponseUtil.ok, result | HTTP 200、业务码 0，data 为工商信息数组（本地命中时为本地列表） | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L104`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_company_business`：companyBusinessMapper.batchInsertSelectiveWithoutGeneratedKeys(businessList) 批量插入新查询到且经信用代码去重后的工商记录，仅 L103 if (!businessList.isEmpty()) 成立时执行（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L104`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L103`）
+- **transaction** `DataSourceType.WRITE`：@DataSource(DataSourceType.WRITE) 把 getCompanyBusiness 路由到写库数据源；方法未标注 @Transactional，无显式事务回滚边界（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L57`）
+- **other** `CompanyInfoQuery.searchByCompanyName (SEARCH_URL)`：外部企业工商信息 HTTP 查询（Hutool HttpRequest GET，appKey/timestamp/sign 签名、短超时），异常或无结果时返回 null（`xhy-common/src/main/java/com/shy/common/util/CompanyInfoQuery.java#L33-L64`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 companyName → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 兜底）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 本地无匹配记录且外部企业信息接口异常、返回空或 code 非 0 → 返回 HTTP 200、业务码 0，data 为 null，不产生写库（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L64-L67`, `xhy-common/src/main/java/com/shy/common/util/CompanyInfoQuery.java#L50-L57`）
+- 生成雪花序列时系统时钟回拨（nowTime < lastStamp） → 抛出 RuntimeException(“Clock moved backwards. Refusing to generate id”)，请求失败（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104`）
+- 外部返回的工商记录信用代码全部为空或均已存在于库中 → 过滤后 businessList 为空，跳过批量插入，仍返回过滤前的 result 列表（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L93-L106`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- SEARCH_URL、APP_KEY、APP_SECRET 来自外部配置，目标服务地址与取值未在切片中给出。
+- @Idempotent 的幂等键与过期策略由 IdempotentKeyUtil/切面决定，未静态展开。
+- 返回 result 是写库前的副本，调用方可能读到尚未落库或去重后未落库的记录。
+- PageHelper.startPage(1, 20) 固定只取前 20 条，同名单位超过 20 条时结果被截断。
+- 信用代码为空的记录会被跳过落库，但仍出现在返回列表中。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

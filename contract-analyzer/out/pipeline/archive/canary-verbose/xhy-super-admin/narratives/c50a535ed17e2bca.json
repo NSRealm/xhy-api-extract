@@ -1,0 +1,155 @@
+{
+  "summary": "微信开放平台消息通知回调接口（ANY /superAdmin/{appId}/wx_msg_notice），命中安全链 ignore-path 白名单，完全跳过认证与主体校验，仅受全局 IP+URI 频控、请求体缓存等横切约束。接口以 @PathVariable appId 与 signature/timestamp/nonce/encrypt_type/msg_signature 等 @RequestParam 接收微信回调（缺必填参数映射业务码 443），先校验 encrypt_type=aes 且 checkSignature 通过，否则抛 IllegalArgumentException（映射业务码 445），再解密 XML 消息：全网发布测试 appId 走测试用例应答/客服消息分支，其余 appId 交由 WxOpenMessageRouter 路由并加密回复；接口无数据库、Feign、事务与缓存副作用，HTTP 200 返回回复字符串。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入 Spring MVC 业务方法前的安全过滤器链执行）",
+      "action": "安全链白名单放行：/superAdmin/{appId}/wx_msg_notice 命中 SecurityConfig 的 ignore-path 配置，完全跳过认证与主体校验。",
+      "targets": ["安全过滤器链", "public_ignore_path 白名单"],
+      "outcome": "authLevel=public_ignore_path，无需登录态即可进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L291"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 controller 前的过滤器链执行）",
+      "action": "全局横切规则生效：全局 IP+URI 频控与官网关闭开关过滤器对请求计数/限流，RequestBodyFilter 缓存请求体并合并 JSON 参数。",
+      "targets": ["RateLimitConfig 频控过滤器", "RequestBodyFilter"],
+      "outcome": "频控命中时由过滤器直接处理；正常请求继续进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48",
+        "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L20-L21"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（接口被调用后由 Spring MVC 先做参数绑定）",
+      "action": "参数绑定：@PathVariable appId、@RequestParam 必填的 signature/timestamp/nonce/encrypt_type/msg_signature、可选的 openid 以及 @RequestBody(required=false) String requestBody 分别绑定请求路径/查询参数/请求体。",
+      "targets": ["appId", "signature", "timestamp", "nonce", "encrypt_type", "msg_signature", "requestBody"],
+      "outcome": "缺少任一必填 @RequestParam 时参数绑定失败，进入 MissingServletRequestParameterException 处理分支（业务码 443）。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（参数绑定成功后首先执行）",
+      "action": "记录微信请求日志：logger.info 打印 appId、openid、signature、encType、msgSignature、timestamp、nonce、requestBody。",
+      "targets": ["日志输出"],
+      "outcome": "请求参数被写入日志，进入验签。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（每个请求均执行验签与加密类型校验）",
+      "action": "校验 StringUtils.equalsIgnoreCase(\"aes\", encType) 且 wxOpenService.getWxOpenComponentService().checkSignature(timestamp, nonce, signature) 为 true；任一不满足则 throw new IllegalArgumentException(\"非法请求，可能属于伪造的请求！\")。",
+      "targets": ["encrypt_type=aes 校验", "checkSignature 签名校验"],
+      "outcome": "校验通过继续解密；失败抛 IllegalArgumentException，由 GlobeExceptionHandler 映射为 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L70",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（验签通过后执行）",
+      "action": "调用 WxOpenXmlMessage.fromEncryptedMpXml(requestBody, wxOpenService.getWxOpenConfigStorage(), timestamp, nonce, msgSignature) 解密并解析回调 XML 为 WxMpXmlMessage，再记录解密后消息日志。",
+      "targets": ["WxMpXmlMessage", "wxOpenService.getWxOpenConfigStorage()"],
+      "outcome": "得到解密后的微信消息对象 inMessage，进入 appId 分支。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 appId 等于 wxd101a85aa106f53e 或 wx570bc396a51b8ff8（全网发布测试用例）时触发",
+      "action": "按消息类型构造测试应答：msgType=text 且内容为 TESTCOMPONENT_MSG_TYPE_TEXT 时用 wxMpOutXmlMessageToEncryptedXml 生成加密文本回复；内容以 QUERY_AUTH_CODE: 开头时去除前缀拼接 \"_from_api\"，通过 getWxMpServiceByAppid(appId).getKefuService().sendKefuMessage(kefuMessage) 发送客服消息；msgType=event 时发送 event+\"from_callback\" 客服消息。分支内异常仅捕获 WxErrorException 并记录日志。",
+      "targets": ["测试用例 appId", "WxMpKefuService.sendKefuMessage", "加密文本回复"],
+      "outcome": "按测试用例返回加密回复或推送客服消息；WxErrorException 被 catch 记录日志，不影响接口返回。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 appId 不属于全网发布测试用例（else 分支）时触发",
+      "action": "调用 wxOpenService.getWxOpenMessageRouter().route(inMessage, appId) 路由处理消息；返回的 outMessage 非空时通过 WxOpenXmlMessage.wxMpOutXmlMessageToEncryptedXml(outMessage, wxOpenService.getWxOpenConfigStorage()) 加密为 XML 回复字符串。",
+      "targets": ["WxOpenMessageRouter.route", "WxOpenXmlMessage.wxMpOutXmlMessageToEncryptedXml"],
+      "outcome": "路由返回 null 时 out 保持空串；否则 out 为加密后的回复 XML。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（各分支结束后执行）",
+      "action": "controller 返回 out 字符串（可能为空串）。",
+      "targets": ["out", "HTTP 200"],
+      "outcome": "返回 HTTP 200，响应体为加密回复 XML 或空串；digest 记录的返回体类型为 json/application/json。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "other",
+      "target": "微信客服消息 WxMpKefuService.sendKefuMessage",
+      "detail": "全网发布测试用例分支内调用微信客服消息接口推送文本消息（QUERY_AUTH_CODE 测试内容与 event 测试内容），属于对外部微信服务的网络调用",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 @RequestParam（signature、timestamp、nonce、encrypt_type、msg_signature 任一缺失）",
+      "result": "抛 MissingServletRequestParameterException，由 GlobeExceptionHandler 映射为 HTTP 200、业务码 443。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "请求参数绑定/解析失败（如参数类型不匹配）",
+      "result": "由 GlobeExceptionHandler 的参数绑定异常分支处理，返回 HTTP 200、业务码 443。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "encrypt_type 不是 aes（大小写不敏感比较失败），或 checkSignature(timestamp, nonce, signature) 返回 false",
+      "result": "抛 IllegalArgumentException(\"非法请求，可能属于伪造的请求！\")，映射 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L70",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "全网发布测试用例分支中发送客服消息抛出 WxErrorException",
+      "result": "异常被 controller 内 catch 捕获并记录日志，不改变接口返回；仍返回 HTTP 200（out 可能为空串）。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    },
+    {
+      "condition": "非测试用例 appId 且 WxOpenMessageRouter.route 返回 null",
+      "result": "out 保持空字符串，接口返回 HTTP 200、空响应体。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperWxOpenNotifyController.java#L57-L111"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "WxOpenMessageRouter.route 的消息路由与业务处理策略由微信 SDK 实现，不在 digest 静态范围内，其对消息的具体处理/回复无法确认。",
+    "消息解密与 checkSignature 依赖 wxOpenService.getWxOpenConfigStorage() 中的第三方平台配置，配置来源、缺失时的行为以及 XML 解密异常的处理均未被 digest 覆盖。",
+    "controller 签名返回 Object 且未声明 produces，响应类型由框架对返回 String 的处理器决定；digest 的 responses 记录返回为 json/application/json，与实际返回字符串的 mediaType 存在差异，最终响应 Content-Type 无法静态确认。",
+    "全网发布测试用例分支中加密回复/客服消息的具体报文内容依赖微信配置与消息上下文，无法静态确定。"
+  ]
+}

@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（15 处） |
 
@@ -83,7 +83,52 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端在线课堂「新增学时」写接口：先按课时 id 查课时并补分类名、浏览统计与用户观看进度，再按报名学员 tuId 校验登录与课时归属，写互动记录后累计会员学时并发事件，学时达标后异步加积分。接口标注 @Idempotent，受请求签名、全局 IP+URI 频控与会员端匿名准入约束。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 onlineClassroomService.getDetail(id,userId)：onlineClassroomMapper.selectByPrimaryKey(id) 查 zp_online_classroom，为空抛 ValidateException「未找到视频信息！」。 | zp_online_classroom | 得到课时详情；课时不存在返回业务码 447 | `xhy-api/src/main/java/com/shy/wx/controller/WxOnlineClassroomController.java#L49-L55`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L302-L306` |
+| 2 | 仅在 L309 if (onlineClassroom.getCategorySn() != null && onlineClassroom.getCourseId() == 0) 成立时触发 | 调用 infoClient.getByCategorySns(onlineClassroom.getShId(), Collections.singletonList(categorySn), 0, 2) 查询分类并回填 categoryName。 | InfoClient.getByCategorySns, zp_online_classroom | 课时 categoryName 被回填，未命中分类时为 null | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L309-L312` |
+| 3 | 仅在 L317 if (userId != null && userId > 0) 成立时触发 | 以入参 courseId 或课时自身 courseId 为进度课程，调用 articleInteractiveMapper.selectByExampleLimitOne 查该用户观看记录，回填 duration 与 hoursAdd。 | zp_article_interactive | 课时详情带当前用户观看进度；匿名调用跳过该查询 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L317-L329`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L168` |
+| 4 | 无条件（前置校验通过后执行） | 进入 trainingService.addClassHours(tuId,detail,1)：signUpUserMapper.selectByPrimaryKey(tuId) 读 xhy_sign_up_user，查 zp_login 与 xhy_sign_up_info，并 courseMapper.selectByPrimaryKey(courseId) 读课程配置。 | xhy_sign_up_user, zp_training_course | 校验学员/报名状态并解析 shId、memberId 与报名课程 id | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L740-L774`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L61` |
+| 5 | 仅在 L775 if (trainingSignUp && course != null) 成立时触发 | 调用 courseContentResolver.resolve(course)（内部 courseMapper.selectByExampleLimitOne 读 zp_training_course）解析内容源课程；课时课程与内容源课程不一致抛「课时不属于当前课程！」。 | zp_training_course | 得到内容源课程 id 供学时归属校验；不一致返回业务码 447 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L775-L781`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L40-L64` |
+| 6 | 仅在 L129 if (exist != null) 成立时触发 | 调用 articleInteractiveMapper.updateByPrimaryKeySelective(record) 更新已存在的 zp_article_interactive；记录 hoursAdd 已为 true 时抛「请勿重复添加学时！」。 | zp_article_interactive | 互动记录被更新为 hoursAdd=true；重复上报返回业务码 447 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L131-L136` |
+| 7 | 仅在 L129 else !(exist != null) 成立时触发 | 调用 articleInteractiveMapper.insertSelective(record) 插入 zp_article_interactive（type=7、articleId=课时 id、hoursAdd=true、courseId=报名课程）。 | zp_article_interactive | 新增一条课时互动记录 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L139` |
+| 8 | 仅在 L796 if (courseId != null && courseId > 0 && Objects.equals(courseId,onlineClassroom.getCourseId())) 成立时触发 | 调用 classHourMapper.attachLegacyOnlineClassHours(shId,userId,courseId,sourceIds) 回填 xhy_member_class_hour 存量行的 course_id。 | xhy_member_class_hour | 存量学时的 course_id 被归位到课时所属课程 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L503`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L796-L799` |
+| 9 | 仅在 L793 if (videoHours != null && videoHours > 0) 成立时触发 | 调用 grantFromVideo：redisUtil.tryLock 后 classHourMapper.countBySource 查重、classHourMapper.insertSelective(record) 写 xhy_member_class_hour 并发布 TrainingStudentChangedEvent.classHour。 | xhy_member_class_hour, TrainingStudentChangedEvent.classHour | 新增一条视频学时记录并触发学员统计刷新 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L444`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L476` |
+| 10 | 仅在 L817 if (classHours >= totalHours) 成立时触发 | courseMapper.getPartakeHours 汇总已获学时并与 getTotalHoursByCourseId 总学时比较，达标后调用 userPointAutoGrantService.addUserPoint（@Async 异步发放）。 | xhy_member_class_hour, xhy_point | 达到课程总学时则异步发放在线课堂积分，否则跳过 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L812-L820` |
+| 11 | 仅在 L104 if (score != 0) 成立时触发 | addUserPoint 内部调用 pointMapper.insertSelective(record) 写 xhy_point 发放积分；score 为 0 时不写库。 | xhy_point | 新增一条在线课堂积分记录 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L104-L106` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_article_interactive`：articleInteractiveMapper.updateByPrimaryKeySelective(record)（exist != null）或 articleInteractiveMapper.insertSelective(record)（exist == null）写课时互动记录（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L136`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L139`）
+- **db_write** `xhy_member_class_hour`：classHourMapper.attachLegacyOnlineClassHours 回填存量 course_id，classHourMapper.insertSelective(record) 累计视频学时（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L503`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L476`）
+- **db_write** `xhy_point`：pointMapper.insertSelective(record) 发放达标积分（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106`）
+- **outbound_feign** `InfoClient.getByCategorySns (/info/server/category/getByCategorySns)`：课时 categorySn 非空且 courseId==0 时调用 xhy-info-service 查询分类名（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L310`）
+- **transaction** `@Transactional TrainingServiceImpl.addClassHours / MemberClassHourServiceImpl.grantFromVideo`：rollbackFor=Exception.class 事务，异常整笔回滚（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L731`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L430`）
+- **event** `TrainingStudentChangedEvent`：grantFromVideo 内发布 TrainingStudentChangedEvent.classHour 事件（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L478`）
+- **redis** `grantFromVideo 学时发放锁`：redisUtil.tryLock 抢占锁，完成后 redisUtil.del 释放（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L439`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L485`）
+
+### 5.3 边界条件与异常分支
+
+- 报名学员 tuId 不存在或已删除 → 返回 HTTP 200、业务码 447，提示「未找到学员培训信息！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L742`）
+- 课时 id 查不到 zp_online_classroom 记录 → 返回 HTTP 200、业务码 447，提示「未找到视频信息！」（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L306`）
+- 课时已删除或课时 shId 与报名学员 shId 不一致 → 返回 HTTP 200、业务码 447，提示「未找到有效课时信息！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L756`）
+- term=1 且按学员 userId 查不到登录记录 → 抛出 AuthorityExpiredException（登录态失效，HTTP 200）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L760`）
+- 课时所属课程与报名课程解析出的内容源课程不一致 → 返回 HTTP 200、业务码 447，提示「课时不属于当前课程！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L779`）
+- 同一学员对同一课时重复上报学时（已存在记录且 hoursAdd=true） → 返回 HTTP 200、业务码 447，提示「请勿重复添加学时！」（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L131`）
+- 缺少必填 query 参数 id 或 tuId，或参数类型转换失败 → 返回 HTTP 200、业务码 443（缺参）或 445（类型错误），由 GlobeExceptionHandler 统一返回（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- addInteractive 内部存在性查询（branch L124 if openId 非空）源码切片被截断，查重口径未完全展开。
+- grantFromVideo 与 UserPointAutoGrantServiceImpl 切片被截断，@Async 异步积分发放时序不可静态判定。
+- InfoClient.getByCategorySns 返回内容由 xhy-info-service 决定，本服务无法判定。
+- 积分规则与评分配置阈值（xhy_point_rule_new、xhy_global_score_config）由运营配置决定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

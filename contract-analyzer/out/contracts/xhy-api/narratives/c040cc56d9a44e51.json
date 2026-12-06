@@ -1,0 +1,201 @@
+{
+  "summary": "GET /minaAdmin/signUp/exportSignUpUser 由管理端按报名事项导出报名人员名单：管理端 Bearer 会话与 /minaAdmin 主体校验、请求签名、全局 IP+URI 频控生效，shId 必填，suId 为空或报名配置不存在时直接返回 456。控制器按 signUpInfo.type 分流：1 走活动导出（组装列配置与签到/票种/订单支付发票数据）、2 走培训导出、其它走考试导出，三路均用 ExcelUtils.writeExcel 生成 xlsx 并经 cosClientUtils.uploadFile 上传 COS。接口无写库与跨服务 Feign，副作用为生成上传 xlsx 文件及少量 Redis 只读访问。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L148 if (suId == null) 成立时触发",
+      "action": "控制器判断 suId 为空，直接 ResponseUtil.fail(456, 请先选择需要导出的报名事项！)",
+      "targets": ["HTTP 响应体"],
+      "outcome": "HTTP 200、业务码 456，不查库直接返回",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L147-L150"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 signUpInfoService.getSignUpInfoById(suId) → signUpInfoMapper.selectByPrimaryKey(id) 读取报名配置 xhy_sign_up_info；为空返回 456 未找到导出事项的报名配置！",
+      "targets": ["xhy_sign_up_info"],
+      "outcome": "得到 signUpInfo（含 type/subjectId/formId）；为空返回 HTTP 200、业务码 456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L151-L154",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L62"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L156 if (signUpInfo.getType() == 1) 成立时触发",
+      "action": "活动分支：组装 SignUpSearchBo（shId、activityId=subjectId、registrationStatus=1、needAttachments=false、suId）并调用 activityUserService.activityUserListForExport(searchBo,null,true)",
+      "targets": ["xhy_activity"],
+      "outcome": "进入活动报名人员导出逻辑（throwException=true）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L156-L163",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1027-L1032"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L156 if (signUpInfo.getType() == 1) 成立时触发",
+      "action": "getList 按 searchBo 可选条件（管理员/议程/渠道来源）拼查询后调用 signUpUserMapper.getActivityUserList(searchBo) 读 xhy_sign_up_user、xhy_user、xhy_member 报名行",
+      "targets": ["xhy_sign_up_user", "xhy_user", "xhy_member"],
+      "outcome": "得到报名人员列表；为空且 throwException=true 时抛 447「暂无数据！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1032-L1036",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L407"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L784 if (CollUtil.isNotEmpty(searchBo.getSearchCondition())) 成立时触发",
+      "action": "自定义报名条件筛选：answerMapper.getByConditions(formId,userId,conditions,result) 读 xhy_form_answer，并配合 fieldMapper 解析条件字段",
+      "targets": ["xhy_form_answer", "xhy_form_field"],
+      "outcome": "按表单答案过滤报名人员；无答案命中时列表为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4351",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L42-48"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1111 if (hasTicketType) 成立时触发",
+      "action": "有票种时调用 signUpRequestService.getOrderExportInfoByRequestIds(shId,requestIds) 补订单/支付/发票列，读 xhy_sign_up_request、zp_pay_notify、zp_invoice_record、xhy_ship_address",
+      "targets": ["xhy_sign_up_request", "zp_pay_notify", "zp_invoice_record"],
+      "outcome": "导出数据追加订单/支付/开票信息列；无票种活动不查这些表",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1053-L1057",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1180-L1252"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L164 if (signUpInfo.getType() == 2) 成立时触发",
+      "action": "培训分支：trainingService.exportUsers(signUpInfo.getSubjectId())，读 zp_training_course、getTrainingUsers 报名人、getPartakeHours 课程学时，人员为空抛 447",
+      "targets": ["zp_training_course", "xhy_sign_up_user", "xhy_member_class_hour"],
+      "outcome": "生成培训报名 xlsx；无报名人员返回 200/447「暂无报名人员，无法导出！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L164-L165",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L878-L890"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L164 else !(signUpInfo.getType() == 2) 成立时触发",
+      "action": "考试分支：examinationService.exportUsers(subjectId)，读 zp_examination、xhy_form_answer 题目与答案，人员/题目为空抛 447",
+      "targets": ["zp_examination", "xhy_form_answer"],
+      "outcome": "生成考试报名 xlsx；无人员或无题目返回 200/447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L166-L167",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1406-L1416"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 ExcelUtils.writeExcel(data,sheetName,headers,null) 生成 xlsx 字节，再 cosClientUtils.uploadFile(bytes,shId,title,CosFilePathEnum.EXCEL,FileSuffixEnum.XLSX) 上传 COS",
+      "targets": ["xlsx 导出文件", "COS 对象存储"],
+      "outcome": "返回 COS 文件 url；上传异常时返回空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1453-L1454",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器用 ResponseUtil.ok(path) 包装导出文件地址返回",
+      "targets": ["HTTP 响应体"],
+      "outcome": "HTTP 200、业务码 0、data 为导出文件 url",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L169-L170",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS xlsx 报名人员导出文件",
+      "detail": "三个导出分支均调用 ExcelUtils.writeExcel 生成 xlsx 字节，再经 cosClientUtils.uploadFile 上传 COS，对象名形如 shy/{shId}/<EXCEL>/<uuid>.xlsx",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1453-L1454",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 表单选项计数键 FIELD_OPTION_COUNT",
+      "detail": "导出取表单字段时 FormFieldReadSupport 经 RedisUtil.get 读取 counterEnable 字段的选项计数，属只读缓存访问",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "suId 查询参数为空",
+      "result": "HTTP 200、业务码 456、提示「请先选择需要导出的报名事项！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L148-L150"
+      ]
+    },
+    {
+      "condition": "suId 对应的报名配置不存在（signUpInfo == null）",
+      "result": "HTTP 200、业务码 456、提示「未找到导出事项的报名配置！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L151-L153"
+      ]
+    },
+    {
+      "condition": "活动导出时报名人员列表为空（throwException=true）",
+      "result": "HTTP 200、业务码 447、提示「暂无数据！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1034-L1036"
+      ]
+    },
+    {
+      "condition": "活动导出再次按 suId 取报名配置为空",
+      "result": "HTTP 200、业务码 447、提示「报名信息不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1046-L1048"
+      ]
+    },
+    {
+      "condition": "培训导出时报名人员为空",
+      "result": "HTTP 200、业务码 447、提示「暂无报名人员，无法导出！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L881-L882"
+      ]
+    },
+    {
+      "condition": "培训或考试导出时题目列表为空",
+      "result": "HTTP 200、业务码 447、提示「没有题目，无法导出！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L889-L890",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1415-L1416"
+      ]
+    },
+    {
+      "condition": "考试导出时报名人员为空",
+      "result": "HTTP 200、业务码 447、提示「暂无报名人员，无法导出！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1409-L1410"
+      ]
+    },
+    {
+      "condition": "缺少 shId 等必填参数，或参数类型转换/绑定失败",
+      "result": "HTTP 200、业务码 443（缺参）或 445（类型不匹配），由 GlobeExceptionHandler 统一映射",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getList 源码被截断，管理员/议程/渠道/表单条件拼接与分页细节未完全展开。",
+    "培训导出 TrainingServiceImpl.exportUsers 源码被截断，仅确认人员/题目为空抛 447。",
+    "hasTicketType 相关的订单/支付/发票列字段与合并列规则未在 digest 中展开。",
+    "Redis 选项计数读取仅用于字段选项展示，键值与回退逻辑未展开。",
+    "COS 上传失败时 uploadFile 返回空串，前端能否使用未静态判定。",
+    "signUpInfo.type 取 1/2 之外的异常值走考试导出，其业务正确性未静态判定。"
+  ]
+}

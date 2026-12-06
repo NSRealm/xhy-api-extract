@@ -1,0 +1,183 @@
+{
+  "summary": "管理端 POST /admin/chamber/saveChamberDiscount 保存协会折扣配置：以 tokenShId 覆写 body.shId，按 discount/offerDiscount 键把 coupon_config 合并写回 xhy_global_config，再按折扣类型开关决定更新或插入 zp_chamber_discount。方法整体 @Transactional，需管理端 Bearer 与签名校验，并清理 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Bearer 管理端认证与签名校验通过后，@RequestBody 绑定 ZpChamberDiscount，控制器执行 chamberDiscount.setShId(tokenShId) 覆写为当前租户",
+      "targets": ["chamberDiscount.shId", "tenant.shId"],
+      "outcome": "入参 shId 被登录租户覆盖，防止越权写他人配置",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L156-L157",
+        "xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional(rollbackFor=Exception.class) 的 chamberService.saveChamberDiscount(chamberDiscount)，读取 couponConfig 并判断是否含 discount/offerDiscount 键；为空或不含键时直接结束",
+      "targets": ["transaction"],
+      "outcome": "不满足条件时无任何写库与缓存副作用，控制器返回成功",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L361-L366"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L366 if (couponConfig.containsKey(\"discount\") || couponConfig.containsKey(\"offerDiscount\")) 成立时触发",
+      "action": "读取 xhy_global_config：chamberConfigService.getGlobalConfig(shId) → globalConfigMapper.selectByPrimaryKey(shId)，解析既有 coupon_config 并按键合并入参",
+      "targets": ["xhy_global_config"],
+      "outcome": "得到合并后的 coupon 配置 JSON",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L368-L372"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L366 if (couponConfig.containsKey(\"discount\") || couponConfig.containsKey(\"offerDiscount\")) 成立时触发",
+      "action": "构造 globalConfig(id=shId, couponConfig=merged) 调用 chamberConfigService.updateGlobalConfig(globalConfig)；入口先按 updateArrearsDays 校验允许欠费天数（越界抛 ValidateException）再置 updateTime",
+      "targets": ["xhy_global_config"],
+      "outcome": "进入全局配置更新流程，可能抛业务异常 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L374-L377",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L187-L191"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L192 if (updateArrearsDays) 成立时触发",
+      "action": "globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig,Collections.singletonList(\"memberFeeArrearsDays\")) 强制写入允许欠费时长",
+      "targets": ["xhy_global_config"],
+      "outcome": "欠费时长字段被强制落库（含置空场景）",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L194"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L192 else !(updateArrearsDays) 成立时触发",
+      "action": "globalConfigMapper.updateByPrimaryKeySelective(globalConfig) 常规更新 xhy_global_config（跳过 null 字段）",
+      "targets": ["xhy_global_config"],
+      "outcome": "合并后的 coupon_config 落库",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L197"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L201 if (StrUtil.isNotBlank(globalConfig.getBranchColumnConfig()) || globalConfig.getApplyTypeConfig() != null) 或 L205 if (globalConfig.getArticleNewFlag() != null) 成立时触发",
+      "action": "redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + globalConfig.getId() + \":\") 按前缀清理导航缓存；articleNewFlag 非空时 redisUtil.del(Constants.ARTICLE_NEW_FLAG + id)",
+      "targets": ["Redis PC_WEB_NAVIGATION", "Redis ARTICLE_NEW_FLAG"],
+      "outcome": "相关配置缓存被清除",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L203",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L206"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L366 if (couponConfig.containsKey(\"discount\") || couponConfig.containsKey(\"offerDiscount\")) 成立时触发",
+      "action": "计算 type（null 时默认会员等级折扣）与 openSwitch（任职折扣看 offerDiscount，否则看 discount），getChamberDiscountByType → chamberDiscountMapper.selectByExampleLimitOne(example) 按 shId+type+deleted=false 取该类型唯一配置；openSwitch 为真时 fillDefaultDiscount 把空折扣补为 10 折",
+      "targets": ["zp_chamber_discount"],
+      "outcome": "得到既有折扣行（可能为 null）并完成空值兜底",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L380-L388",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L421"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L390 if (dbChamberDiscount != null) 成立时触发",
+      "action": "复用既有行 id 并 setType((short) type)、setUpdateTime(new Date()) 后执行 chamberDiscountMapper.updateByPrimaryKeySelective(chamberDiscount) 更新 zp_chamber_discount",
+      "targets": ["zp_chamber_discount"],
+      "outcome": "折扣配置按主键选择性更新，控制器返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L390-L394",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L159"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L390 else !(dbChamberDiscount != null) 成立时触发",
+      "action": "setType((short) type)、setDeleted(false)、setUpdateTime/createTime(new Date()) 后执行 chamberDiscountMapper.insertSelective(chamberDiscount) 新增 zp_chamber_discount",
+      "targets": ["zp_chamber_discount"],
+      "outcome": "新增该类型折扣配置行，控制器返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L395-L400",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L159"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_discount",
+      "detail": "chamberDiscountMapper.updateByPrimaryKeySelective(chamberDiscount)（仅在 L390 if (dbChamberDiscount != null)）或 chamberDiscountMapper.insertSelective(chamberDiscount)（仅在 L390 else !(dbChamberDiscount != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L394",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L400"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_global_config",
+      "detail": "globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig,Collections.singletonList(\"memberFeeArrearsDays\"))（仅在 L192 if (updateArrearsDays)）或 globalConfigMapper.updateByPrimaryKeySelective(globalConfig)（仅在 L192 else !(updateArrearsDays)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L194",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L197"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ChamberServiceImpl.saveChamberDiscount",
+      "detail": "@Transactional(rollbackFor = Exception.class) 包裹 coupon_config 与折扣表写库",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L361"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis PC_WEB_NAVIGATION / ARTICLE_NEW_FLAG",
+      "detail": "redisUtil.batchDel(Constants.PC_WEB_NAVIGATION+id+\":\") 与 redisUtil.del(Constants.ARTICLE_NEW_FLAG+id) 清理配置缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L203",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L206"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberFeeArrearsDays 传入 <0 或 >3650 的整数（updateArrearsDays 为真）",
+      "result": "返回 HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L210-L215",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "body 中 couponConfig 为 null",
+      "result": "无任何写库，返回 HTTP 200、业务码 0（空成功）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L363-L366",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    },
+    {
+      "condition": "couponConfig 同时不含 discount 与 offerDiscount 键",
+      "result": "不写 xhy_global_config 与折扣表，返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L366-L403"]
+    },
+    {
+      "condition": "openSwitch 为 false（对应折扣开关未打开）",
+      "result": "coupon_config 已写回但 zp_chamber_discount 不写，返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L382-L386"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "DISCOUNT_TYPE_MEMBER / DISCOUNT_TYPE_OFFER 的具体常量值由类常量定义，digest 未给出数值",
+    "couponConfig 布尔取值由前端传入，缺键或非布尔时按 false 处理，digest 未展开 getBoolean 细节",
+    "事务回滚覆盖 DB 写库，Redis 缓存删除不随事务回滚",
+    "TenantBodyShIdAdvice 对 ZpChamberDiscount 的覆写是否要求继承 TenantShIdBody 未在 digest 展开"
+  ]
+}

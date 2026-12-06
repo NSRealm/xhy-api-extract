@@ -1,0 +1,187 @@
+{
+  "summary": "会员端删除从业机构仪器设备接口：POST /mina/practitioner/equipment/remove，先校验当前会员为单位管理员，再按 shId 与 ids 批量软删除仪器设备。鉴权为 /mina/** 会员端匿名准入/Bearer 令牌，@RequestUser 注入用户 id，并受全局 IP+URI 频控与请求签名横切约束。数据流为读 xhy_user/xhy_member_user/xhy_member 判定单位管理员、读 xhy_practitioner_equipment 确认待删设备存在，最后在事务内执行 batchUpdateSelective 将 deleted 置 true；无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "接收 shId、ids、companyId 与 @RequestUser 注入的 userId，先调用 assertCompanyAdmin(userId, shId, companyId)，再调用 practitionerEquipmentService.remove(shId, ids) 并返回成功响应",
+      "targets": [
+        "WxPractitionerController#removeEquipment"
+      ],
+      "outcome": "权限校验通过后进入删除流程；否则在后续步骤抛 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L366-L373"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（权限校验前置执行）",
+      "action": "checkIsCompanyAdmin 经 userQueryService.getById 读 xhy_user，再调 getMemberInfoByUserId(userId, 2) 读 xhy_member_user 与 xhy_member 取单位会员公司 id",
+      "targets": [
+        "xhy_user",
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "用户不存在返回 null；否则得到单位会员公司 id 列表，或回退查询 xhy_company.admin_id",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（权限校验前置执行）",
+      "action": "比对管理员公司对象的 shId 与 id 是否等于请求的 shId、companyId，任一不等则抛 ValidateException「无权限操作该单位」",
+      "targets": [
+        "XhyCompany"
+      ],
+      "outcome": "校验通过继续；否则 HTTP 200、业务码 447「无权限操作该单位」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L321-L327",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L397-L416"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（进入事务方法后执行）",
+      "action": "remove 方法以 @Transactional(rollbackFor=Exception.class) 开启事务，并校验 shId 与 ids 非空，为空时 AssertUtils.error「参数不能为空」",
+      "targets": [
+        "PractitionerEquipmentServiceImpl#remove"
+      ],
+      "outcome": "校验通过继续；否则 HTTP 200、业务码 447「参数不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L103-L106"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（参数校验通过后执行）",
+      "action": "equipmentMapper.selectByExample 读 xhy_practitioner_equipment，条件为 shId、ids 包含匹配、deleted=false，确认待删设备；结果为空抛 ValidateException",
+      "targets": [
+        "xhy_practitioner_equipment"
+      ],
+      "outcome": "得到待删除设备列表；为空时 HTTP 200、业务码 447「仪器设备不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L108-L111"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（待删设备确认后执行）",
+      "action": "将命中设备逐条组装为更新对象：setId、setDeleted(true)、setUpdateTime(now)，形成 updateList，暂不落库",
+      "targets": [
+        "xhy_practitioner_equipment"
+      ],
+      "outcome": "得到与命中设备一一对应的软删除更新对象列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L113-L120"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（更新对象组装完成后执行）",
+      "action": "equipmentMapper.batchUpdateSelective(updateList) 批量写库，将 xhy_practitioner_equipment 对应记录 deleted 置 true、updateTime 置当前时间",
+      "targets": [
+        "xhy_practitioner_equipment"
+      ],
+      "outcome": "事务内完成批量软删除；任一步异常由 rollbackFor=Exception.class 整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L121",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L104"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（删除成功后执行）",
+      "action": "控制器 ResponseUtil.ok() 返回空成功响应",
+      "targets": [
+        "WxPractitionerController#removeEquipment"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L371-L372",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_equipment",
+      "detail": "equipmentMapper.batchUpdateSelective(updateList) 批量更新 deleted=true、updateTime=now，实现仪器设备软删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L121"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "PractitionerEquipmentServiceImpl.remove",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务内完成查询与批量软删除，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L104"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "用户不是单位管理员，或管理员公司 shId/id 与请求不一致（L323 判断）",
+      "result": "HTTP 200、业务码 447，返回「无权限操作该单位」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L323-L325",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 shId、ids 或 companyId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "请求参数类型转换失败（如 ids 元素非长整型）",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入失败（无可用登录态，NoAuthorityException）",
+      "result": "HTTP 200、业务码 426（上下文注入缺失统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "service 层 shId 为空或 ids 为空集合（L106 断言）",
+      "result": "HTTP 200、业务码 447，返回「参数不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L106"
+      ]
+    },
+    {
+      "condition": "ids 中没有该协会下未删除的仪器设备（L111 断言）",
+      "result": "HTTP 200、业务码 447，返回「仪器设备不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L110-L111"
+      ]
+    },
+    {
+      "condition": "批量更新执行过程中抛出异常（事务 rollbackFor=Exception.class）",
+      "result": "整笔事务回滚，不产生部分软删除记录；异常按全局映射返回错误 JSON",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L104",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L121"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "batchUpdateSelective 的底层 SQL 与单次批量更新上限未在切片中展示。",
+    "assertCompanyAdmin 依赖的 checkIsCompanyAdmin 及 xhy_company 查询实现被截断。",
+    "ids 为空串等参数绑定异常由全局绑定器处理，具体业务码未静态确认。",
+    "事务回滚范围按 Spring 默认 @Transactional 语义推断，未展示自定义传播与隔离级别。"
+  ]
+}

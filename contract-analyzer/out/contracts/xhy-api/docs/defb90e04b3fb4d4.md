@@ -54,7 +54,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -85,7 +85,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：官网 PC 端电子会刊列表接口，公开白名单路径（SecurityConfig 忽略认证），仍受全局限流与请求签名约束，@DomainMapping/@RequestUser 注入站点与登录用户。按 shId 分页查询 zp_periodical（仅已发布且发布时间不晚于当前），校验 tagId 属于该租户会刊分类，再回填标签名与等级名称后返回 list/count。若租户角色表为空，会触发 zp_role 批量初始化写入。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（入口必执行） | 解析请求：shIdMapping 由 @DomainMapping、userId 由 @RequestUser(false) 注入，page/size 默认 1/10，调用 getWxPeriodicalList(shId,page,size,userId,tagId,"")。 | PcHomeController#periodical, periodicalService.getWxPeriodicalList | 进入会刊列表查询流程。 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcHomeController.java#L151-L156` |
+| 2 | 无条件（前置校验通过后执行） | getPeriodicalList 构造 ZPExample（shId、deleted=0、publishStatus=1、publishTime<=now，tagId 可选），PageHelper.startPage(page,size) 后 periodicalMapper.selectByExample 查 zp_periodical。 | zp_periodical, periodicalMapper.selectByExample | 得到分页后的会刊列表。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L68-L88` |
+| 3 | 无条件（前置校验通过后执行） | classificationService.getListByType(shId,PERIODICAL,null) 查 xhy_classification，得到本租户会刊分类 id 列表，用于 tagId 校验与标签名映射。 | xhy_classification, classificationService.getListByType | 得到分类 id 列表 tagIdList。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L59` |
+| 4 | 仅在 L84 if (tagId != null && !tagIdList.contains(tagId)) 成立时触发 | 抛出 ValidateException("该分类不存在")，中止列表查询与后续回填。 | ValidateException, tagId | HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L84-L85`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84` |
+| 5 | 仅在 L53 if (null == list \|\| list.isEmpty()) 成立时触发 | getWxPeriodicalList 直接返回 null，跳过标签名与权限回填。 | getWxPeriodicalList | HTTP 200、业务码 0，data 为 null。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L52-L55` |
+| 6 | 无条件（前置校验通过后执行） | setTagName 再次查 xhy_classification 组成 id→tagName 映射并回填每个会刊的 tagName。 | setTagName, xhy_classification | 列表元素带上标签名称。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L56`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L188-L197` |
+| 7 | 无条件（前置校验通过后执行） | setPermission 调 roleService.getList(shId) 查 zp_role（按 role_code 排序），取 roleCode<4 组成权限名称映射。 | zp_role, roleService.getList | 得到等级名称映射 roleMap。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L209-L214` |
+| 8 | 仅在 L36 if (roleList == null \|\| roleList.isEmpty()) 成立时触发 | 取 shId=0 的角色复制为本租户并置 id=null，roleMapper.batchInsertSelective(list) 写入 zp_role，随后重新读取本租户角色。 | zp_role, roleMapper.batchInsertSelective | 本租户角色初始化完成，继续回填权限名称。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L36-L44` |
+| 9 | 无条件（前置校验通过后执行） | resourcePath/pdfImg 置空，组装 map{list,count=PageInfo.of(list).getTotal()}，ResponseUtil.ok(map) 返回。 | ResponseUtil.ok, PageInfo | HTTP 200、业务码 0，返回 list 与 count。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L58-L65` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_role`：roleService.getList 中本租户角色为空时，取 shId=0 角色复制并 roleMapper.batchInsertSelective(list) 写入 zp_role（L43）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L43`）
+
+### 5.3 边界条件与异常分支
+
+- tagId 不在该租户会刊分类列表中 → HTTP 200、业务码 447（ValidateException：该分类不存在）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L84-L85`）
+- page/size 无法转换为 Integer → HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 上下文注入缺失（@DomainMapping/@RequestUser 解析失败抛 NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 按条件查询不到任何会刊 → HTTP 200、业务码 0，data 为 null（未返回空 list 结构）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L52-L55`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- count 取 PageInfo.of(list).getTotal()，PageHelper 的分页 count 语句由插件生成，静态未展开
+- getWxPeriodicalList 返回 null 时 controller 仍 ResponseUtil.ok(null)，前端可观测结构未定义
+- RoleLevelEnum 与 roleCode<4 的等级语义未在切片中给出
+- classificationService.getListByType(shId,type,null) 的 isShow 过滤为 null，是否包含隐藏分类未确认
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

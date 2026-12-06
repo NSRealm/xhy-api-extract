@@ -44,8 +44,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -346,7 +346,48 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端供求详情接口，鉴权为 /mina/** 匿名准入叠加 Bearer 令牌与开发环境内网直连身份注入，并受签名防重放拦截。流程读取 zp_supply_demand 主记录，缺失、已删除或未上线时抛 ValidateException（业务码 447）；命中后自增浏览计数、按需生成并上传微信小程序码回写、更新展示数，按需补标签文案与发布人会员类型，最后清空 phone 返回详情。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | controller 调用 wxSupplyDemandService.findById(id,true)，在 @DataSource(WRITE) 下执行 supplyDemandMapper.selectByPrimaryKey(id) 读取 zp_supply_demand | zp_supply_demand | 返回供求主记录，记录不存在时为 null | `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L78`, `xhy-api/src/main/java/com/shy/wx/controller/WxSupplyDemandController.java#L49-L50` |
+| 2 | 仅在 L79 if (supplyDemand == null \|\| supplyDemand.getDeleted() \|\| !supplyDemand.getOnline()) 成立时触发 | 抛出 ValidateException("供求已下线!") | 响应体 | HTTP 200、业务码 447，提示 供求已下线!，不返回详情 | `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L80`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84` |
+| 3 | 无条件（主记录存在且校验通过后执行） | 计算 viewCount 加 1；若 viewDisplay 为 null 或小于 0，则将其置为自增后的 viewCount | viewCount, viewDisplay | 内存态计数更新，尚未落库 | `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L83-L86` |
+| 4 | 无条件（主记录校验通过后执行，generateQrCode 在 id/shId 为空或 qrCode 非空时提前返回） | chamberReadSpi.getById(shId) 执行 tkChamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber | zp_chamber | 得到协会 appid/secret；协会不存在时返回 null | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L219`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28` |
+| 5 | 无条件（主记录校验通过后执行） | WxQrCodeUtil.getWxaCodeUnLimit 先 getAccessToken（redisUtil.get 缓存未命中则请求微信 stable_token 并 redisUtil.set 缓存 7000 秒）再 getQrCodeUnLimit，最后 COSClientUtils.uploadFile 上传 JPG 得到地址 | Redis MINA_TOKEN 缓存, 微信小程序码接口, COS 小程序码文件 | 得到小程序码 URL；accessToken 为空时返回空串 | `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L208-L216`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52-L78` |
+| 6 | 无条件（主记录校验通过后执行） | 回填 qrCode 与 updateTime，构造仅含 id/qrCode/updateTime 的 ZpSupplyDemand 后执行 supplyDemandMapper.updateByPrimaryKeySelective(update)，写入 zp_supply_demand | zp_supply_demand | 二维码列落库，方法无返回值 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L229` |
+| 7 | 无条件（主记录校验通过后执行） | viewDisplay 再自增 1 后 updateById(supplyDemand)，执行 supplyDemandMapper.updateByPrimaryKeySelective(supplyDemand) 更新 zp_supply_demand | zp_supply_demand, viewDisplay | viewCount、viewDisplay、qrCode 等非空字段选择性落库 | `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L173`, `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L90-L91` |
+| 8 | 仅在 L93 if (needCustomerSetting) 成立时触发 | getText 执行 demandTagMapper.getBySupplyDemandIdWithTagName 读取 zp_supply_demand_tag（XML 联表 xhy_classification），再 classificationMapper.selectByExample 读取 xhy_classification，取首个 btnText/unfoldText 回填，异常被 catch 忽略 | zp_supply_demand_tag, xhy_classification | 补 btnText/unfoldText；标签为空时文案为 null | `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L93-L109`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L58` |
+| 9 | 无条件（主记录校验通过后执行） | setMemberType 在 userId 非空时经 getByIdWithMemberInfo 读取 xhy_user、xhy_member_user 与 xhy_member（并补充 xhy_member_offer、zp_chamber_branch、zp_job 查询），memberId 大于 0 时回填 memberType | xhy_user, xhy_member, zp_job | 设置发布人 memberType；会员信息缺失时保持未设置 | `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L124-L134`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127` |
+| 10 | 无条件（findById 正常返回后执行） | controller 将返回对象的 phone 置为 null 后返回 ResponseUtil.ok(supplyDemand) | phone, 响应体 | HTTP 200、业务码 0，返回供求详情且电话已脱敏 | `xhy-api/src/main/java/com/shy/wx/controller/WxSupplyDemandController.java#L50-L52`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_supply_demand`：SupplyDemandServiceImpl.generateQrCode 的 supplyDemandMapper.updateByPrimaryKeySelective(update) 回写 qrCode/updateTime，以及 WxSupplyDemandService.updateById 的 supplyDemandMapper.updateByPrimaryKeySelective(supplyDemand) 回写 viewCount/viewDisplay 等（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L229`, `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L173`）
+- **redis** `Redis MINA_TOKEN + appId`：redisUtil.get 读取微信 access_token 缓存，未命中则 redisUtil.set(...,7000) 写入 7000 秒缓存（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78`）
+- **file** `COS 小程序码图片`：COSClientUtils.uploadFile(bytes, shId, CosFilePathEnum.QR_CODE, FileSuffixEnum.JPG) 上传小程序码并返回访问 URL（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L215`）
+- **other** `微信小程序服务端接口`：restTemplate.postForEntity 调用 https://api.weixin.qq.com/cgi-bin/stable_token 获取令牌、调用 /wxa/getwxacodeunlimit 生成小程序码（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L65`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L155`）
+
+### 5.3 边界条件与异常分支
+
+- 供求记录不存在、已删除或未上线（L79 条件成立） → HTTP 200、业务码 447，提示 供求已下线!（`xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L79-L80`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- id 无法转换为 Long（类型转换失败） → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 全局映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- needCustomerSetting 分支内 getText 抛异常 → 异常被 catch 忽略，btnText/unfoldText 保持 null，接口仍返回详情与业务码 0（`xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L96-L111`）
+- 协会记录不存在，chamberReadSpi.getById 返回 null → generateQrCode 未做空值校验，chamber.getAppid() 可能抛 NullPointerException 并由全局异常兜底（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L219-L220`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L29-L30`）
+- 微信 accessToken 获取失败（appId 为空或接口返回空 token） → getWxaCodeUnLimit 返回空串，qrCode 以空串回写，详情中二维码缺失（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L209-L212`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L55`）
+- 供求记录 qrCode 已非空（L214 条件成立） → 跳过小程序码生成与 COS 上传，不写 qrCode 列（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L214-L216`）
+- 供求的发布人 userId 为 null → setMemberType 直接返回，不查会员信息、不设置 memberType（`xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L125-L128`）
+- 发布人无有效会员信息（memberId 为 null 或不大于 0） → memberType 保持未设置，接口仍返回详情与业务码 0（`xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L130-L134`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- setMemberInfos 的具体会员、职位、分所查询条件在切片中被截断，仅知读取 xhy_member_user、xhy_member、xhy_member_offer、zp_chamber_branch、zp_job。
+- sourceSlices 仅保留 24/34 个方法，下层会员与商会查询的实现细节未完整展示。
+- 微信令牌或小程序码生成在非空串失败分支下的降级行为未静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

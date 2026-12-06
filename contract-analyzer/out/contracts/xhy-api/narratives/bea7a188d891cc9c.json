@@ -1,0 +1,104 @@
+{
+  "summary": "查询通用阶段任务引擎的「在途活动未同步数量」（仅总会）：@RequestParam bizType 必填、configOwnerId 选填，@LoginInfo 主体取登录 shId，在校验租户一致、bizType 非空与总会身份后统计 state=1 的在途实例数。再读取当前配置阶段/任务与实例未来阶段快照在内存比对（StageSyncComparer），产出 inflightCount 与 inconsistentCount；纯只读接口，无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "控制器接收 @RequestParam Integer bizType（必填）、Long configOwnerId（选填）与 @LoginInfo XhyPrincipal，调用 stageInstanceService.getInflightDiff(principal.getShId(), bizType, configOwnerId)。",
+      "targets": ["HTTP 查询参数"],
+      "outcome": "进入 getInflightDiff 只读统计方法",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminStageController.java#L80-L88"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（方法入口执行）",
+      "action": "currentPrincipal 取登录主体（缺失 426），AssertUtils.notNull 校验 shId、bizType 非空（447），assertSameShId 校验登录租户与 shId 一致（426）。",
+      "targets": ["登录主体", "shId", "bizType"],
+      "outcome": "主体缺失返回 426，参数为空返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L829-L832"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（参数校验通过后执行）",
+      "action": "调用 permissionChecker.assertHq(principal)，非总会身份抛 NoAuthorityException。",
+      "targets": ["总会身份"],
+      "outcome": "非总会返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L87-L93"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（权限校验通过后执行）",
+      "action": "stageQuery.getInflightInstancesByBizType 内 instanceMapper.selectByExample(example) 查本租户该 bizType+configOwnerId（null 按 0）下 deleted=false、state=1 的实例，置 vo.inflightCount；为空直接返回。",
+      "targets": ["xhy_stage_instance"],
+      "outcome": "得到 inflightCount，实例为空时提前返回零值 VO",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L136-L143"]
+    },
+    {
+      "order": 5,
+      "condition": "在途实例列表非空时执行",
+      "action": "getStagesByBizType 内 stageMapper.selectByExample(example) 查配置阶段（sort asc），getTasksByStageIds 内 stageTaskMapper.selectByExample(example) 批量查配置任务。",
+      "targets": ["xhy_stage", "xhy_stage_task"],
+      "outcome": "得到配置阶段列表与按阶段分组的任务映射",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L90", "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L116"]
+    },
+    {
+      "order": 6,
+      "condition": "在途实例列表非空时执行",
+      "action": "分批查询各实例未来阶段快照、这些阶段的任务快照与已提交的实例任务 id，并按实例分组，避免逐实例查库。",
+      "targets": ["实例阶段快照", "实例任务快照"],
+      "outcome": "得到逐实例内存比对所需快照数据",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L849-L859"]
+    },
+    {
+      "order": 7,
+      "condition": "在途实例列表非空时执行",
+      "action": "逐实例调用 StageSyncComparer.compare 比对配置与快照，plan.hasChange() 时 inconsistentCount++，写入 vo 后返回 ResponseUtil.ok(vo)。",
+      "targets": ["StageInflightDiffVo"],
+      "outcome": "返回 HTTP 200、业务码 0 与 {inflightCount, inconsistentCount}",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L861-L871", "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/util/StageSyncComparer.java#L254-L257"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 bizType",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "bizType 或 configOwnerId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "shId 或 bizType 为 null（L830/L832 AssertUtils.notNull）",
+      "result": "返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L830", "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L832"]
+    },
+    {
+      "condition": "登录主体缺失或会话失效（L51 principal 为空）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L52"]
+    },
+    {
+      "condition": "登录 shId 与请求 shId 不一致（L100）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L102"]
+    },
+    {
+      "condition": "非总会身份查询在途统计（L88 if (!isHq(principal))）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L92"]
+    },
+    {
+      "condition": "同步比对时补充材料对应的配置任务已被移除（L177 if (!configTaskIds.contains(entry.getKey()))）",
+      "result": "返回 HTTP 200、业务码 447，提示“同步异常：补充材料不参与同步移除”",
+      "evidence": ["xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/util/StageSyncComparer.java#L386"]
+    }
+  ],
+  "uncertainties": [
+    "StageSyncComparer.compare 源码（L59-L183）在上下文包中已截断，“未来阶段/任务与当前配置不一致”的完整判定细节无法确认。",
+    "未来阶段快照、阶段任务快照与已提交任务的分批查询未列入 staticFacts.tablesRead，其物理表名未确认。",
+    "configOwnerId 传空白串时由非 String 参数解析器转 null 后按 0 处理，具体解析器行为未在切片中展开。"
+  ]
+}

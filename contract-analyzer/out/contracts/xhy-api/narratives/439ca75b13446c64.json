@@ -1,0 +1,122 @@
+{
+  "summary": "POST /server/exception/addExceptionLog 是公开白名单接口（SecurityConfig 跳过认证），用于记录异常日志。请求体 XhyExceptionLog 无 id 时由 SequenceUtils 生成雪花 id 作为 traceId，再在同步块内与最近 N 条异常缓存比对：命中则复用旧 traceId 跳过入库，未命中才 insertSelective 写入 xhy_exception_log，写库异常被 catch 吞掉。最终返回 traceId。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestBody XhyExceptionLog，调用 exceptionLogService.saveExceptionLog(exceptionLog) 并返回其返回值",
+      "targets": ["ExceptionServer.saveExceptionLog", "XhyExceptionLog"],
+      "outcome": "进入异常日志保存服务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/ExceptionServer.java#L30-L40",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L72 if (exceptionLog.getId() == null) 成立时触发",
+      "action": "调用 SequenceUtils.getLongSequence() 生成 id 写回 exceptionLog.id，并作为 newTraceId",
+      "targets": ["SequenceUtils.getLongSequence", "exceptionLog.id"],
+      "outcome": "得到本次异常的新 traceId；时钟回拨时抛 RuntimeException",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L70-L92",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkAndUpdateExceptionCache：在同步块内遍历 exceptionCacheList，按 ExceptionCache.equals（exceptionType、message 前 5 行 hash、requestUri）比对最近异常，未命中则加入缓存并淘汰最旧记录",
+      "targets": ["XhyExceptionLogServiceImpl.checkAndUpdateExceptionCache", "exceptionCacheList"],
+      "outcome": "返回 traceId：命中返回旧 traceId，未命中返回 newTraceId",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L100-L133",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L59-L66"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L79 if (traceId.equals(newTraceId)) 成立时触发",
+      "action": "exceptionLogMapper.insertSelective(exceptionLog) 写入 xhy_exception_log；写库异常被 try-catch 捕获仅记录 error 日志",
+      "targets": ["xhy_exception_log", "exceptionLogMapper.insertSelective"],
+      "outcome": "异常日志落库；写库失败不向上抛",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L82"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L79 if (traceId.equals(newTraceId)) 不成立时触发",
+      "action": "记录 info 日志说明异常与最近 N 条相同、复用旧 traceId，跳过数据库保存",
+      "targets": ["XhyExceptionLogServiceImpl.saveExceptionLog"],
+      "outcome": "本次不写 xhy_exception_log",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L86-L90"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回最终 traceId（Long）作为响应体",
+      "targets": ["traceId"],
+      "outcome": "HTTP 200、application/json 数字",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L91"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_exception_log",
+      "detail": "exceptionLogMapper.insertSelective(exceptionLog) 新增异常日志；仅在缓存未命中（traceId 等于 newTraceId）时执行，异常被 catch 吞掉",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L82"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "exceptionCacheList（最近异常摘要进程内缓存）",
+      "detail": "同步块维护最近 MAX_CACHE_SIZE 条异常摘要（exceptionType+messageHash+requestUri），超出容量移除最旧记录，用于相同异常去重",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L112-L132"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "异常与最近 N 条缓存中的某条相同（ExceptionCache.equals 命中）",
+      "result": "跳过入库，HTTP 200 返回旧缓存中的 traceId",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L114-L118"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 生成 id 时发生时钟回拨（L102 if (nowTime < lastStamp)）",
+      "result": "抛出 java.lang.RuntimeException(\"Clock moved backwards. Refusing to generate id\")，经全局异常处理返回 HTTP 200 错误响应",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "exceptionLogMapper.insertSelective 写库抛异常",
+      "result": "catch 后仅记录 error 日志，不向上抛，HTTP 200 仍返回已生成的 traceId",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L70-L92"
+      ]
+    },
+    {
+      "condition": "请求未携带 id（exceptionLog.getId() 为 null）",
+      "result": "由 SequenceUtils.getLongSequence 生成雪花 id 作为新 traceId，保证返回值为非空 Long",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L72-L75"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "MAX_CACHE_SIZE 具体取值及 exceptionCacheList 为实例字段还是静态字段未在 digest 中给出。",
+    "SequenceUtils 时钟回拨 RuntimeException 对应的业务码未在 digest 明确（仅给出 status=200）。",
+    "异常日志的 shId、createTime 等字段是否在保存前补齐未在切片中体现。",
+    "多实例部署时该去重缓存为进程内实现，跨实例无法共享去重结果（据源码结构推断）。"
+  ]
+}

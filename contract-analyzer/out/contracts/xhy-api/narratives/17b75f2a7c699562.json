@@ -1,0 +1,219 @@
+{
+  "summary": "会员端按目标用户查询可见手机号的鉴权接口。路由位于 /mina/** 会员端，采用 Bearer 令牌或开发环境内网免登准入，并受请求签名与慢 SQL 监控横切约束。核心流程为读取目标用户及其会员信息，公开手机号直接返回，否则校验登录记录、名片交换记录、双方角色与通讯录资源读取范围后决定返回手机号还是抛 447 业务异常；本接口只读，无写库与 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "MemberUserService.getByIdWithMemberInfo(targetId) 经 userMapper.selectByPrimaryKey 读 xhy_user，再 setMemberInfos 读 xhy_member_user 关联表、xhy_member、xhy_member_offer，并补 zp_chamber_branch 与 zp_job 的 jobName",
+      "targets": [
+        "xhy_user",
+        "xhy_member",
+        "xhy_member_offer"
+      ],
+      "outcome": "得到目标用户的手机号、mobilePrivate 标记及会员任职信息；用户不存在时返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L61-L91"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅当 user.getMobilePrivate() == 1（手机号公开）时触发",
+      "action": "直接 return user.getMobile()，跳过登录与权限校验",
+      "targets": [
+        "XhyUser#mobile"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为明文手机号",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L684-L687"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loginService.getByOpenId(shId, openId) 经 loginMapper.selectByExampleLimitOne(example) 读 zp_login（wxOpenId、deleted=0、可选 shId）",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "得到登录记录；login 为 null 或 userId 为 0 时抛 ValidateException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L97"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "bizCardService.getCardHolderByUserIdAndTargetId(login.getUserId(), targetId) 经 bizCardHolderMapper.selectByExampleLimitOne 读 xhy_biz_card_holder（userId、targetId、deleted=0）",
+      "targets": [
+        "xhy_biz_card_holder"
+      ],
+      "outcome": "存在交换名片记录时直接 return user.getMobile()",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L143-L149",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L693-L697"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅当 user.getMobilePrivate() == 3 时触发",
+      "action": "throw new ValidateException(\"无法查看手机号！\")，不做后续角色判定",
+      "targets": [
+        "WxMyInfoService#getMobileWithAuth"
+      ],
+      "outcome": "HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L699-L700"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L46 if (memberId == null) 成立时触发",
+      "action": "memberRoleService.getRoleCode 中 memberId 为 null 时走 memberUserService.getMemberIdByUserId：memberQueryService.getByUserId 读 xhy_member，未命中再 memberUserMapper.getMemberInfoByUserId 读 xhy_member_user 与 xhy_member，取首个会员 ID",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "得到登录人的 memberId；全部未命中时返回 0L",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L44-L48",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L956-L964"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getRoleCode 继续：memberOfferQueryService.getByUserId 读 xhy_member_offer，jobService.findByIds 读 zp_job，memberRoleService.getRoleByMemberId 经 memberMapper.getRoleByMemberId 读 xhy_member/zp_role",
+      "targets": [
+        "xhy_member_offer",
+        "zp_job",
+        "zp_role"
+      ],
+      "outcome": "得到登录人 selfRoleCode（会员角色与任职最低角色取小）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L49-L62",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L33-L42"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L706 if (Objects.equals(selfRoleCode,RoleLevelEnum.GUEST.getRoleCode())) 成立时触发",
+      "action": "按 EmployeeResourceEnum.ADDRESS_BOOK_ACCESS 资源取单位员工角色：先 userService.getById 读 xhy_user，再查 xhy_company_employee_permission，命中权限时读单位 xhy_member 与 zp_role",
+      "targets": [
+        "xhy_company_employee_permission",
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "selfRoleCode 被替换为单位员工在该资源上的角色码",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyCompanyEmployeePermissionServiceImpl.java#L86-L94",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyCompanyEmployeePermissionServiceImpl.java#L49"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberRoleService.getRoleCode(user.getShId(), null, targetId) 读目标会员角色 code（memberId 为空走 memberUserMapper.getMemberInfoByUserId 分支）",
+      "targets": [
+        "xhy_member_user",
+        "zp_role"
+      ],
+      "outcome": "得到被查看会员的 role，用于比对读取范围",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L714-L715",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L125-L132"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getRoleResource(shId, selfRoleCode) 经 roleResourceMapper.selectByExample 读 zp_role_resource，筛 resourceId=1 的条目并判断 readRange 是否包含目标角色",
+      "targets": [
+        "zp_role_resource"
+      ],
+      "outcome": "readRange 包含目标角色时 mobile 置为明文手机号；不包含时抛 ValidateException 447；无该资源项时 mobile 为 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L171-L176",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L720-L730"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 ResponseUtil.ok(mobile) 返回手机号（可能为 null）",
+      "targets": [
+        "WxMyInfoController#getMobileWithAuth"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为手机号字符串或 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L465-L470"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 shId、openId 或 targetId",
+      "result": "HTTP 200、业务码 443，由 GlobeExceptionHandler 映射 MissingServletRequestParameterException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 或 targetId 参数类型转换失败",
+      "result": "HTTP 200、业务码 445，由 GlobeExceptionHandler 映射 MethodArgumentTypeMismatchException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "targetId 对应的用户不存在（L680 if (user == null)）",
+      "result": "HTTP 200、业务码 447，异常信息「参数不合法！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L680-L682"
+      ]
+    },
+    {
+      "condition": "openId 无登录记录或登录记录 userId 为 0（L690 if (login == null || login.getUserId() == 0)）",
+      "result": "HTTP 200、业务码 447，异常信息「无查看权限！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L689-L692"
+      ]
+    },
+    {
+      "condition": "目标用户 mobilePrivate == 3 且双方无交换名片记录（L699 if (user.getMobilePrivate() == 3)）",
+      "result": "HTTP 200、业务码 447，异常信息「无法查看手机号！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L699-L700"
+      ]
+    },
+    {
+      "condition": "登录人角色仍为访客及以上（L711 if (selfRoleCode >= RoleLevelEnum.GUEST.getRoleCode())）",
+      "result": "HTTP 200、业务码 447，异常信息「无查看权限！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L711-L713"
+      ]
+    },
+    {
+      "condition": "resourceId=1 权限项的 readRange 不包含目标会员角色（L723 else 分支）",
+      "result": "HTTP 200、业务码 447，异常信息「无权限查看！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L722-L728"
+      ]
+    },
+    {
+      "condition": "登录人角色在 zp_role_resource 中无 resourceId=1 的权限项",
+      "result": "stream 无命中，mobile 保持 null，HTTP 200、业务码 0 返回 data=null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L720-L730"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "handlerSummary 标注为获取脱敏手机号，但源码直接返回 user.getMobile()，脱敏是否由序列化层完成无法从切片确认。",
+    "hasEmployeeResourceAuth 实现被预算截断，单位员工资源权限的继承判定细节未知。",
+    "memberRoleService.getRoleCode 中 memberId 为 0 时返回 offerRole 的分支依赖被截断方法，口径无法完全确认。",
+    "请求签名与 /mina/** 匿名准入由全局拦截器决定，本接口切片未展开其放行顺序。"
+  ]
+}

@@ -1,0 +1,160 @@
+{
+  "summary": "会员端获取剩余可考试次数（GET /mina/wx/examination/remainExamTimes），signUserId/examinationId 必填、examType 默认 1，服务层 @DataSource(DataType.READ) 只读库。鉴权 mina_bearer_or_legacy（匿名准入/Bearer 会话/内网免登）并受请求签名约束。流程：读 zp_examination 校验存在、按需读 xhy_exercise，汇总 xhy_examination_resit 补考次数，统计 zp_examination_result 已交卷次数（xhy_sign_up_user 报名过期则归零），按额度计算剩余次数返回；无写库、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器绑定 signUserId/examinationId/examType(默认 1) 后调用 examinationService.remainExamTimes(signUserId,examinationId,examType)",
+      "targets": [
+        "examinationService.remainExamTimes"
+      ],
+      "outcome": "进入服务层；缺参或类型错误由全局异常返回业务码 443/445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxExaminationController.java#L121-L123"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExaminationById 调 examinationMapper.selectByPrimaryKey(examinationId) 读 zp_examination，为空抛「未找到考试信息！」并回填练习信息",
+      "targets": [
+        "zp_examination",
+        "examinationMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到考试实体；不存在返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L259-L268"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L116 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发",
+      "action": "setExerciseInfo 校验 exerciseId 有效后调 getExercise，经 exerciseMapper.selectByPrimaryKey(exerciseId) 读 xhy_exercise，回填 openExercise/questionnaireIds/paperIds",
+      "targets": [
+        "xhy_exercise",
+        "exerciseMapper.selectByPrimaryKey"
+      ],
+      "outcome": "补全练习相关字段；exerciseId 为空或 <=0 时跳过该读取",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L114-L122",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L100"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getRemainFormalTimes 用 examinationResitMapper.selectByExample 读 xhy_examination_resit（signUserId、deleted=0、effective=true）并累加 resitTimes",
+      "targets": [
+        "xhy_examination_resit",
+        "examinationResitMapper.selectByExample"
+      ],
+      "outcome": "得到已购补考次数（无记录时为 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1369-L1374"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExaminationCountByUserId 用 examinationResultMapper.selectByExample 读 zp_examination_result（commited=1、examinationType 匹配、deleted=0）统计已交卷次数",
+      "targets": [
+        "zp_examination_result",
+        "examinationResultMapper.selectByExample"
+      ],
+      "outcome": "得到已考次数 usedTimes（无记录为 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3704-L3709"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3710 if (CollUtil.isEmpty(results)) 不成立时触发",
+      "action": "signUpUserService.getById 经 signUpUserMapper.selectByPrimaryKey 读 xhy_sign_up_user，isSignUpExpired 为真则 usedTimes 归零",
+      "targets": [
+        "xhy_sign_up_user",
+        "signUpUserMapper.selectByPrimaryKey"
+      ],
+      "outcome": "报名已过期时历史已交卷记录不占用次数（按 0 次已用计）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3710-L3717",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L82-L85"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（课程次数计算阶段）",
+      "action": "resolveRemainExamTimes 计算：limit<0 返回 Integer.MAX_VALUE；examType==0 用 simulationLimit，否则 formalLimit+resitTimes-usedTimes，控制器 ResponseUtil.ok 返回",
+      "targets": [
+        "ZpExamination.formalLimit",
+        "ZpExamination.simulationLimit"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的剩余次数（limit=-1 时为 Integer.MAX_VALUE）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1376-L1390",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxExaminationController.java#L122-L123"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "other",
+      "target": "DataSourceType.READ 只读数据源",
+      "detail": "@DataSource(DataSourceType.READ) 将本接口查询路由到只读库；无写库、Feign、事件、缓存副作用",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3084"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 signUserId/examinationId，或参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 443（缺参）或 445（类型/绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "L262 if (examination == null) / L3087 examination 为空，考试不存在",
+      "result": "返回 HTTP 200、业务码 447「未找到考试信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L263",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3087"
+      ]
+    },
+    {
+      "condition": "报名记录已过有效期（L3714 isSignUpExpired 为真）",
+      "result": "已交卷次数按 0 计，返回 HTTP 200、业务码 0 的剩余次数",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3713-L3716"
+      ]
+    },
+    {
+      "condition": "考试配置的 formalLimit/simulationLimit 为 -1（不限次）",
+      "result": "返回 HTTP 200、业务码 0，剩余次数为 Integer.MAX_VALUE",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1385-L1390"
+      ]
+    },
+    {
+      "condition": "无 effective=true 的补考记录（xhy_examination_resit 查询为空）",
+      "result": "resitTimes 按 0 计，剩余次数=正式额度-已考次数",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1373-L1374"
+      ]
+    },
+    {
+      "condition": "examType 传 0（模拟考试）",
+      "result": "忽略补考次数，仅按 simulationLimit-usedTimes 计算，返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1376-L1377"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "XhySignUpUser.expired() 判定细节未展示，仅知过期后已考次数归零。",
+    "resolveRemainExamTimes 返回负数时前端展示与使用方式未确认。",
+    "@DataSource 对应的只读数据源由外部配置决定，未静态确认。",
+    "补考次数的业务语义由字段与注释推断，未完全确认。"
+  ]
+}

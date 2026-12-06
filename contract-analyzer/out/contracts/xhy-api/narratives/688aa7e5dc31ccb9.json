@@ -1,0 +1,144 @@
+{
+  "summary": "绑定会员身份：POST /mms/user/bindingMember 要求 Bearer 令牌并加 @Idempotent 防重；按 shId/userId/memberId 参数，在 memberId>0 时读取会员取得 companyId，随后重写 Redis 会话中的 XhyPrincipal（userId/memberId/companyId）并回存令牌。接口不访问数据库、不发起 Feign，副作用仅为覆盖 Redis 登录会话。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "参数绑定：@RequestParam 必填 shId、userId，memberId 默认 0；@Idempotent 幂等锁拦截并发重复提交。",
+      "targets": [
+        "MmsUserController.bindingMember",
+        "Idempotent"
+      ],
+      "outcome": "参数缺失返回 443，类型转换/校验失败返回 445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L75-L82"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L1229 if (memberId != null && memberId > 0) 成立时触发",
+      "action": "调用 getMemberById(memberId) 读取会员，取 member.getCompanyId() 作为 companyId。",
+      "targets": [
+        "MemberServiceImpl.updatePrincipal",
+        "xhy_member"
+      ],
+      "outcome": "companyId 取会员所属单位；memberId 为 0 时 companyId 保持 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L1226-L1234"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "tokenUtils.updatePrincipal：从 RequestContextUtil 取 HttpServletRequest，AssertUtils.error(request == null, 未获取到请求信息！)，再 getTokenKey(request, true) 解析 Bearer 令牌。",
+      "targets": [
+        "TokenUtils.updatePrincipal"
+      ],
+      "outcome": "取到 tokenKey；无请求上下文抛 ValidateException(447)，无 token 抛 AuthorityExpiredException(401)。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L88-L92",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L132-L138"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "从 Redis 读 Authentication 与 AccessToken，取出 XhyPrincipal 并设置 userId/memberId/companyId。",
+      "targets": [
+        "Redis token store",
+        "XhyPrincipal"
+      ],
+      "outcome": "authentication 为空抛 AuthorityExpiredException(401)；否则得到待更新的 principal。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L93-L104"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisTokenStore.storeAccessToken(accessToken, tokenExpireTime) 回写更新后的会话令牌。",
+      "targets": [
+        "Redis token store"
+      ],
+      "outcome": "同一 token 的登录主体被覆盖为新的 userId/memberId/companyId。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L105"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ResponseUtil.ok() 统一成功响应。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0、data 为空。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L81",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis AccessToken（Bearer tokenKey）",
+      "detail": "redisTokenStore.storeAccessToken(accessToken, tokenExpireTime) 覆盖写入 XhyPrincipal 的 userId/memberId/companyId",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L105"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 userId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/userId/memberId 非数字导致类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "无请求上下文（RequestContextUtil.getRequest() 返回 null）",
+      "result": "返回 HTTP 200、业务码 447（ValidateException 未获取到请求信息！）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L88-L90"
+      ]
+    },
+    {
+      "condition": "Redis 中未找到该 token 的 Authentication",
+      "result": "返回 HTTP 200、业务码 401（AuthorityExpiredException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L93-L97"
+      ]
+    },
+    {
+      "condition": "未携带 Bearer token（mustExist=true）",
+      "result": "返回 HTTP 200、业务码 401（AuthorityExpiredException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L132-L138"
+      ]
+    },
+    {
+      "condition": "命中 @Idempotent 幂等键的并发重复请求",
+      "result": "幂等锁仅放行首个请求，其余请求被拒绝（具体响应由切面决定）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "shId 入参在 MemberServiceImpl.updatePrincipal 中未参与业务逻辑（仅作绑定参数与幂等键来源），实际用途需结合前端与幂等键规则确认。",
+    "redisTokenStore.storeAccessToken 的会话存储结构与 tokenExpireTime 配置项未在闭包内展开。",
+    "@Idempotent 的幂等键生成与拒绝响应来自 IdempotentAspect/IdempotentKeyUtil，切片未展开具体报文。",
+    "memberId 缺省为 0 时 companyId 被写为 0，是否承载解绑语义在静态代码中未显式说明。"
+  ]
+}

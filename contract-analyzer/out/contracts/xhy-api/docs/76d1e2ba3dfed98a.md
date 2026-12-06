@@ -43,8 +43,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -77,7 +77,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：产品库表单配置读取接口（单位端提交页用）。请求须携带必填查询参数 shId，并通过 Bearer 令牌认证、开发环境内网直连鉴权与请求签名校验。控制器经 ProductLibMmsService#getFormId 转发 FormServiceImpl#getProductFormId，最终执行 formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config 并返回其 productForm 字段；只读，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收必填查询参数 shId，经 Bearer 令牌与请求签名校验后进入 MmsProductLibController#formConfig，调用 productLibMmsService.getFormId(shId) | MmsProductLibController#formConfig | 进入服务层查询产品库表单 id | `xhy-api/src/main/java/com/shy/mms/controller/MmsProductLibController.java#L34-L38` |
+| 2 | 无条件（前置校验通过后执行） | ProductLibMmsService#getFormId 调用 formService.getProductFormId(shId)，FormServiceImpl#getGlobalFormConfig 再转调 FormQueryServiceImpl | ProductLibMmsService#getFormId, FormServiceImpl#getProductFormId | 转入全局表单配置查询 | `xhy-api/src/main/java/com/shy/mms/service/ProductLibMmsService.java#L34-L39`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1580-L1584` |
+| 3 | 无条件（前置校验通过后执行） | 执行 formConfigMapper.selectByPrimaryKey(shId) 查询 xhy_global_form_config，读取该协会的全局表单配置 | xhy_global_form_config | 得到全局表单配置对象或 null | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38` |
+| 4 | 仅在全局表单配置 formConfig != null 时触发 | 取配置对象的 productForm 字段作为产品库表单 id，配置为空则返回 null（formConfig == null ? null : formConfig.getProductForm()） | XhyGlobalFormConfig#productForm | 返回 HTTP 200、业务码 0，data 为产品库表单 id（Long）或 null | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L256-L260`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 传入空白串或非数字导致类型转换失败 → 返回 HTTP 200、业务码 445（参数类型/绑定失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- xhy_global_form_config 中不存在该 shId 的配置记录 → 返回 HTTP 200、业务码 0，data 为 null（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L256-L260`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- Bearer 令牌失效与签名防重放校验的拒绝码未在 digest 中给出，仅能从全局安全与拦截器证据确认存在。
+- shId 是否须与登录用户所属协会一致由网关或过滤器完成，digest 未给出结论。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -215,7 +215,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端评分详情接口：GET /admin/skillExam/score/detail，按必填 scoreId 与 @RequestShId 注入的租户 shId 查询 xhy_skill_exam_score 评分行，再读取 xhy_skill_exam_paper、xhy_form_page、xhy_form_field、xhy_form_answer、xhy_global_form_config 回填页码、字段名与表单答案，并读取 Redis 选项计数。入口需管理端 Bearer 令牌认证、主体类型校验与请求签名校验；只读、无写库、无跨服务调用，校验失败按 443/445/426/447 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端鉴权、签名拦截通过后 @RequestShId 注入租户 shId；控制器 scoreDetail 接收 scoreId、shId 并调用 skillExamService.getScoreDetail(scoreId, shId)。 | /admin/skillExam/score/detail, skillExamService.getScoreDetail | 进入业务层读取评分详情；认证/签名失败在进入控制器前被拦截。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSkillExamController.java#L228-L232`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 以 id=scoreId、shId、deleted=false 构造条件，执行 skillExamScoreMapper.selectByExampleLimitOne(example) 查询 xhy_skill_exam_score，并用 AssertUtils.error 校验评分记录存在。 | xhy_skill_exam_score, skillExamScoreMapper.selectByExampleLimitOne | 记录不存在时抛 ValidateException，返回 HTTP 200、业务码 447（评分记录不存在！）。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2368-L2372` |
+| 3 | 仅在 pageIds 非空（CollUtil.isEmpty(pageIds) 为 false）时触发 | fillScoreFieldDisplay 调用 formService.getPageByIds，执行 pageMapper.selectByExample(example) 读取 xhy_form_page 并构建 pageId→page 映射。 | xhy_form_page, pageMapper.selectByExample | 得到页码映射，用于回填评分行 pageName。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2413-L2418`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2809-L2814` |
+| 4 | 仅在 L2422 if (CollUtil.isNotEmpty(fieldIds)) 成立时触发 | 逐个 paperId 调用 getPaperDetail 执行 skillExamPaperMapper.selectByExampleLimitOne 读取 xhy_skill_exam_paper，再经 getFields 执行 fieldMapper.selectByExample 读取 xhy_form_field 并按 fieldIds 过滤。 | xhy_skill_exam_paper, xhy_form_field | 考卷不存在时抛 447（未找到考卷！）；否则得到 fieldId→field 映射用于回填 fieldName。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2426-L2430`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94` |
+| 5 | 无条件（前置校验通过后执行） | 主流程再次调用 getPaperDetail(score.getPaperId(), shId)，执行 skillExamPaperMapper.selectByExampleLimitOne(example) 读取 xhy_skill_exam_paper 并校验考卷存在。 | xhy_skill_exam_paper, skillExamPaperMapper.selectByExampleLimitOne | 考卷不存在时抛 447（未找到考卷！）；存在则继续读取表单答案。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2374`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L386-L393` |
+| 6 | 无条件（前置校验通过后执行） | getFieldsWithAnswer 先经 getFields 执行 fieldMapper.selectByExample 读取 xhy_form_field，再由 getAnsByRecordId 读 xhy_global_form_config（selectByPrimaryKey）与 xhy_form_answer（selectByExample，idx asc、id asc 排序）。 | xhy_form_field, xhy_global_form_config, xhy_form_answer | 按 examUserId 得到 pageId→多份字段答案映射，供表单答案回填。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2752-L2767`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1219-L1230` |
+| 7 | 仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发 | fillOptionCounter 调用 redisUtil.get(Constants.FIELD_OPTION_COUNT + 字段ID + 冒号 + 选项ID) 读取 Redis 选项计数并回填选项 c 值，异常静默吞掉。 | Redis FIELD_OPTION_COUNT 选项计数键, redisUtil.get | 选项计数回填；缓存读取失败不影响主流程。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L56`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L146` |
+| 8 | 仅在答案映射非空且包含该评分行 pageId（fields.containsKey(score.getPageId())）时触发 | 把 fields.get(score.getPageId()) 通过 setFormAnswers 回填到评分对象。 | XhySkillExamScore.formAnswers | 评分对象携带该页表单答案，供前端按页展示。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2378-L2380` |
+| 9 | 无条件（前置校验通过后执行） | 控制器用 ResponseUtil.ok(score) 包装评分详情返回。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 的 JSON 评分详情。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSkillExamController.java#L230-L231`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `Redis FIELD_OPTION_COUNT 选项计数键`：fillOptionCounter 对 counterEnable 且有 option 的字段调用 redisUtil.get 读取计数值（只读，不写缓存）。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 scoreId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- scoreId 类型转换失败（非数字） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（未携带有效管理端登录态） → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 按 scoreId+shId 未查到评分记录（score == null） → 返回 HTTP 200、业务码 447，消息「评分记录不存在！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2372`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 评分行关联的考卷不存在（paper == null） → 返回 HTTP 200、业务码 447，消息「未找到考卷！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L391`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getFieldsWithAnswer 内部页答案组装（getPageAnswers/ansToFieldList）被预算截断，多份答案顺序语义仅据方法签名推断。
+- RedisUtil.get 的底层连接与反序列化细节未在切片中展示，计数缺失时选项 c 值为 null。
+- 评分行与页/字段的匹配依赖 pageId、fieldId 内存映射，脏数据降级行为未展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

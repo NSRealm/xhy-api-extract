@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.open.thirdPlatform.controller.OpenActivityController#certAward(com.shy.open.thirdPlatform.dto.CertAwardDto,java.lang.String,java.lang.String)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-open-api/src/main/java/com/shy/open/thirdPlatform/controller/OpenActivityController.java#L112-L173` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：289） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：292） |
 
 ## 2. 安全与横切策略链
 
@@ -58,7 +58,7 @@
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）或参数绑定/@Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（77 处） |
 
@@ -228,7 +228,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/289 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/292 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

@@ -43,8 +43,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -194,7 +194,7 @@
 ### 5.3 边界条件与异常分支
 
 - 缺少必填查询参数 shId → 静态契约表明由 MissingServletRequestParameterException 交 GlobeExceptionHandler 处理，返回 HTTP 200、业务码 443。（`xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperPayMchController.java#L30`）
-- shId 为空白串或参数类型转换/绑定失败 → 非 String 类型 @RequestParam 空白串转 null 解析器会将空白串转为 null；若发生 TypeMismatch/BindException，静态契约表明由 GlobeExceptionHandler 返回 HTTP 200、业务码 445。（`xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperPayMchController.java#L30`）
+- shId 为空白串或参数类型转换/绑定失败 → 非 String 类型 @RequestParam 空白串转 null 解析器会将空白串转为 null；若发生 MethodArgumentTypeMismatchException，静态契约表明由 GlobeExceptionHandler 返回 HTTP 200、业务码 445。（`xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperPayMchController.java#L30`）
 
 ### 5.4 静态不可判定 / 待核实项
 

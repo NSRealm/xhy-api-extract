@@ -1,0 +1,218 @@
+{
+  "summary": "会员端 GET /mina/practitioner/getRegistrationByUserId，从业登记详情（含处理中申请状态），个人注册登记时调用。/mina/** 匿名准入叠加签名校验与全局 IP+URI 频控；@RequestUser 注入 userId，practitionerType 必填、shId 可选。服务先按 userId+类型反查从业记录与最近登记，组装 PractitionerFormDto（无记录时给空壳），再按 shId 或 detail.shId 定租户，查 xhy_practitioner_apply 处理中申请回填 pendingApply；全程只读，无写库、无事务、无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后即执行）",
+      "action": "接收 GET 请求：@RequestUser 注入 userId，绑定必填 query 参数 practitionerType、可选 shId。",
+      "targets": [
+        "userId",
+        "practitionerType",
+        "shId"
+      ],
+      "outcome": "参数绑定成功进入业务逻辑；缺失或类型错误由全局异常处理映射为 443/445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L284-L287",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入业务方法后执行）",
+      "action": "getRegisterPageDetail 先 AssertUtils.error(practitionerTypeId == null, 从业类型不能为空) 做类型必填校验。",
+      "targets": [
+        "practitionerType"
+      ],
+      "outcome": "practitionerType 为空时返回 HTTP 200、业务码 447；否则继续查询。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L303-L304"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getRegistrationDetailBySubjectIdAndType(userId,practitionerType) 先 findActiveBySubjectAndType 经 actorTypeRefMapper.selectByExampleLimitOne(example) 查 xhy_actor_type_ref，再 practitionerMapper.selectByPrimaryKey(ref.getId()) 取 xhy_practitioner。",
+      "targets": [
+        "xhy_actor_type_ref",
+        "xhy_practitioner"
+      ],
+      "outcome": "关联行缺失或从业记录已软删时返回 null；否则得到从业记录继续取最近登记。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L384-L390",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L65-L69"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在从业记录存在（非 null）时触发",
+      "action": "getLastRegistration(practitioner.getId()) 调 registrationMapper.selectByExampleLimitOne(example)，按 practitionerId、deleted=0、registration_time desc,id desc 取 xhy_practitioner_registration。",
+      "targets": [
+        "xhy_practitioner_registration"
+      ],
+      "outcome": "返回最近登记记录或 null，决定走登记详情还是主体详情分支。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L367-L371"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L408 if (lastRegistration == null) 成立时触发",
+      "action": "practitionerDetail 组装主体详情：practitionerMapper.selectByPrimaryKey、refOf、getTypeInfo、getGlobalFormConfig 及表单字段/答案查询，并读选项计数缓存。",
+      "targets": [
+        "xhy_practitioner",
+        "xhy_actor_type_ref",
+        "xhy_global_form_config"
+      ],
+      "outcome": "返回仅含主体详情的 PractitionerFormDto（含类型、证书、表单答案与待审标记）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L408-L409",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L119-L133"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L135 if (includePendingAnswers && Objects.equals(practitionerType.getSubjectType(),2) && Objects.equals(pract...) 成立时触发",
+      "action": "loadPendingPractitionerAnswers 经 answerMapper.selectByExample(example) 读 xhy_form_answer 待审答案，覆盖 formAnswers 并置 pendingFormAnswers=true。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案替换为处理中申请答案，响应标记 pendingFormAnswers=true。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L135-L143",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L48-L51"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅当 L408 if (lastRegistration == null) 不成立（存在最近登记）时触发",
+      "action": "getRegistrationDetail(lastRegistration.getId())：registrationMapper.selectByPrimaryKey(regId) 读 xhy_practitioner_registration，缺失抛登记信息不存在；补单位名与登记类型名并挂表单答案。",
+      "targets": [
+        "xhy_practitioner_registration",
+        "xhy_global_form_config",
+        "xhy_form_answer"
+      ],
+      "outcome": "返回带 registration 详情与表单答案的 PractitionerFormDto；登记记录缺失时抛 ValidateException。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L183-L192",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L44-L55"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅当 getRegistrationDetailBySubjectIdAndType 返回 null（无从业记录）时触发",
+      "action": "构造空壳 PractitionerFormDto 并 setShId(shId)、setSubjectId(userId)、setTypeId(practitionerTypeId)，承载类型与处理中申请状态。",
+      "targets": [
+        "PractitionerFormDto"
+      ],
+      "outcome": "新用户首次办理也能拿到含类型信息的 detail，供端侧判断可提交状态。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L309-L314"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 tenantId != null 时触发（tenantId 为 null 时直接返回 detail，不查处理中申请）",
+      "action": "tenantId 取 shId 或 detail.getShId()；非空时 practitionerApplyMapper.getPendingApply(tenantId,userId,practitionerTypeId) 读 xhy_practitioner_apply，命中则回填 pendingApply。",
+      "targets": [
+        "xhy_practitioner_apply"
+      ],
+      "outcome": "有处理中申请时 detail.pendingApply 携带申请 id、类型、状态等概要；无申请则保持为空。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L315-L323",
+        "xhy-biz/xhy-biz-practitioner/src/main/resources/com/shy/db/dao/XhyPractitionerApplyMapper.xml#L46-56"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（流程完成后执行）",
+      "action": "controller 用 ResponseUtil.ok(registrationDetail) 包装结果返回。",
+      "targets": [
+        "ResponseUtil"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为 PractitionerFormDto。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L289-L291",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 选项计数缓存（Constants.FIELD_OPTION_COUNT）",
+      "detail": "表单字段装配时 FormFieldReadSupport 对启用计数且有选项的字段按字段/选项 ID 读取选项计数缓存；本接口无写库、无跨服务调用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142-L144"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 practitionerType",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "query 参数类型转换失败（如 practitionerType 非数字）",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "practitionerTypeId 为 null（如空白串被解析为 null）",
+      "result": "返回 HTTP 200、业务码 447，提示从业类型不能为空。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L304"
+      ]
+    },
+    {
+      "condition": "会员端身份上下文注入缺失（@RequestUser 解析失败等）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 经 GlobeExceptionHandler 映射）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "有最近登记 id 但登记记录查不到",
+      "result": "返回 HTTP 200、业务码 447，提示登记信息不存在。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L183-L184"
+      ]
+    },
+    {
+      "condition": "无登记记录分支中从业记录或从业类型数据缺失",
+      "result": "返回 HTTP 200、业务码 447，分别提示该从业人员不存在/从业类型不存在。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L119-L125"
+      ]
+    },
+    {
+      "condition": "shId 与 detail.getShId() 均为 null（拿不到租户）",
+      "result": "返回 HTTP 200、业务码 0，detail 不带 pendingApply，跳过处理中申请查询。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L315-L319"
+      ]
+    },
+    {
+      "condition": "无从业记录（首次办理）",
+      "result": "返回 HTTP 200、业务码 0，返回仅含 shId/subjectId/typeId 的空壳 detail 及可能存在的 pendingApply。",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L309-L314"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getRegistrationTypeName、getPractitionerFormAnswers、loadPendingPractitionerAnswerRecords 等被截断方法的实现细节未展开。",
+    "getTypeInfo、getPendingApply 及表单答案查询的动态 SQL 细节需以 Mapper XML 为准。",
+    "shId 与 detail.shId 的取值优先级已由源码给出，但租户不匹配时的兜底语义未体现。",
+    "Redis 选项计数缓存不可用时的降级逻辑未在静态事实中体现。",
+    "PendingPractitionerApplyBo 的字段口径仅见切片，端侧展示规则未展开。"
+  ]
+}

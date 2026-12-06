@@ -1,0 +1,147 @@
+{
+  "summary": "管理端任职审核接口（POST /admin/memberOffer/audit）：管理员 Bearer 令牌鉴权，叠加 @Idempotent 防重、签名校验与 @AdminOperateLog 审计，主流程 @Transactional。按 shId 读 xhy_member_apply 并收口机构，按 auditStatus 走忽略、流程审批或通过/拒绝，写 xhy_member_apply、zp_pay_notify、任职/编号表并发布审核通知事件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "前置鉴权与参数绑定通过后执行",
+      "action": "校验 applyId 非空；memberApplyMapper.selectByPrimaryKeyWithTenant(applyId,shId) 读 xhy_member_apply（空抛 447）；assertApplyBranch 收口机构。",
+      "targets": ["xhy_member_apply"],
+      "outcome": "缺失/跨租户返回 447，分会越权返回 426。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L191-L199"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L200 if (auditStatus == 3) 成立时触发",
+      "action": "ignore：memberApplyMapper.selectByPrimaryKey 后 updateApply 以 memberApplyMapper.updateByPrimaryKeySelective(updateItem) 置忽略并返回；否则 applyJob 为空抛 447。",
+      "targets": ["xhy_member_apply"],
+      "outcome": "忽略请求直接结束；其余继续。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L725"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L209 if (memberApply.getProcessId() != null) 成立时触发",
+      "action": "processMapper.selectByPrimaryKey 读 xhy_process；applicationService.audit 以 processLogMapper.insertSelective 写 xhy_process_log、processMapper.updateByPrimaryKeySelective/updateByExampleSelective 更新 xhy_process、answerMapper 写 xhy_form_answer；L693 分支下 updateApply 回写 xhy_member_apply。",
+      "targets": ["xhy_process_log", "xhy_process", "xhy_form_answer"],
+      "outcome": "流程日志/节点/表单落库；回调 nodes 非空时 Feign DeclareClient.getRecordById。",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L725"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 auditStatus 为 1 且无流程时触发",
+      "action": "jobMapper.selectByPrimaryKey 读 zp_job（空抛 447）；approveMemberApply 或 addMemberOffer，再 updateApply 以 updateByPrimaryKeySelective 回写 xhy_member_apply。",
+      "targets": ["zp_job", "xhy_member_apply"],
+      "outcome": "申请置通过并发布 CHAMBER_JOIN_ACCEPT 通知事件。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L275"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L151 if (skipElection) 等任职生成分支成立时触发",
+      "action": "addFromApply 以 candidateMapper.updateByPrimaryKeySelective/insertSelective 写 xhy_member_offer_candidate；addOfferSimple 以 memberOfferMapper.updateSortByAdd/insertSelective 写 xhy_member_offer，并编号写 xhy_no_rule、xhy_no_job_level_config。",
+      "targets": ["xhy_member_offer_candidate", "xhy_member_offer", "xhy_no_rule"],
+      "outcome": "候选人、任职与编号规则落库。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L328"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 auditStatus 为 2（拒绝）时触发（退款为 L183 else 分支）",
+      "action": "refuse 按租户重查申请；payId>0 且 payStatus==1 时 payNotifyMapper.updateByPrimaryKeySelective 写 zp_pay_notify，再 updateApply 写 xhy_member_apply。",
+      "targets": ["zp_pay_notify", "xhy_member_apply"],
+      "outcome": "订单待退款、申请拒绝并发布 JOIN_REFUSE 通知事件。",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_apply",
+      "detail": "updateByPrimaryKeySelective 更新审核状态",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L725"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "updateByPrimaryKeySelective 标记待退款",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective 写审批日志",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer_candidate",
+      "detail": "candidateMapper 写任职候选人",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L328"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.insertSelective 写任职",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L720"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper 批量保存表单答案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper 更新流程节点状态",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "noRuleMapper.incrCurrentValue 更新编号规则",
+      "evidence": ["xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper 更新编号配置",
+      "evidence": ["xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "流程回调查询申报记录",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"]
+    },
+    {
+      "kind": "event",
+      "target": "MemberApplyAuditNotifyEvent",
+      "detail": "通过/拒绝后异步通知",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L225"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "applyId 为空",
+      "result": "HTTP 200、业务码 447“applyId不能为空！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L193"]
+    },
+    {
+      "condition": "按 shId 查不到申请",
+      "result": "HTTP 200、业务码 447“申请不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L197"]
+    },
+    {
+      "condition": "分会管理员审核非本机构申请",
+      "result": "HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"]
+    },
+    {
+      "condition": "流程不存在、已结束或节点不匹配",
+      "result": "HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L523"]
+    }
+  ],
+  "uncertainties": [
+    "skipElection 由上游动态决定，无法静态确认是否跳过选举而写入 xhy_member_offer。",
+    "流程管线 NodeHandler 按 operateUserType 动态分发，节点行为依赖运行时配置。"
+  ]
+}

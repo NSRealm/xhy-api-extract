@@ -1,0 +1,188 @@
+{
+  "summary": "管理端批量生成证书二维码接口（POST /admin/cert/batchGenCertQrCode），admin 主体鉴权 + 请求签名 + @RequestShId 租户注入。先以 Redis 互斥锁 batchGenCertQrCode:<shId> 防重（占用则返回 456），抢锁后异步分页扫描待生成二维码的 zp_member_cert，逐条调用微信小程序接口生成小程序码并上传 COS，再批量回写 qr_code。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（接口入口即执行）",
+      "action": "redisUtil.tryLock(\"batchGenCertQrCode:\" + shId, 3600_000) 以 setIfAbsent 抢占租户级互斥锁",
+      "targets": ["redis: batchGenCertQrCode:<shId>"],
+      "outcome": "抢锁失败返回 HTTP 200、业务码 456“系统处理中，请稍后查看！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L271-L272",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L280"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L272 if (redisUtil.tryLock(redisKey,3600_000)) 成立时触发",
+      "action": "certService.batchGenCertQrCode(certId,shId,redisKey) 提交 @Async(\"heavyTaskExecutor\") 异步任务，controller 随后 finally 中 redisUtil.del(redisKey) 并返回 ok",
+      "targets": ["heavyTaskExecutor", "redis: batchGenCertQrCode:<shId>"],
+      "outcome": "返回 HTTP 200、业务码 0；锁在异步任务实际处理结束前即被释放",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L273-L278",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L210-L213"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L272 if (redisUtil.tryLock(redisKey,3600_000)) 成立时触发（异步线程内）",
+      "action": "memberCertMapper.selectCountByExample 统计 shId+certId+qrCode=''+auditStatus=1+deleted=0 的 zp_member_cert 记录数，按每页 limit=1000 计算页数",
+      "targets": ["zp_member_cert"],
+      "outcome": "得到待生成二维码记录总数与分页页数",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2039-L2045"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L272 if (redisUtil.tryLock(redisKey,3600_000)) 成立时触发（异步线程内）",
+      "action": "chamberReadSpi.getById(shId) 读取 zp_chamber 取小程序 appid/secret，chamber 为 null 时直接 return",
+      "targets": ["zp_chamber"],
+      "outcome": "chamber 为 null 时任务结束，不更新任何会员证",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2046-L2049",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L272 if (redisUtil.tryLock(redisKey,3600_000)) 成立时触发（异步线程内）",
+      "action": "按 id asc limit 1000 分页执行 memberCertMapper.selectByExample，并以 id > lastId 推进游标，结果为空则 break",
+      "targets": ["zp_member_cert"],
+      "outcome": "逐页取出一批待生成二维码的会员证",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2050-L2057"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L272 if (redisUtil.tryLock(redisKey,3600_000)) 成立时触发（异步线程内）",
+      "action": "逐条 genQrCode 调 wxQrCodeUtil.getWxaCodeUnLimit：Redis 取或调微信 stable_token 获取 access_token，再调 getwxacodeunlimit 生成小程序码并上传 COS，回填 qrCode/updateTime",
+      "targets": ["微信小程序 API", "COS"],
+      "outcome": "生成小程序码 URL 写入内存对象，微信 access_token 缓存 7000 秒",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1300-L1303",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L208-L215"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L272 if (redisUtil.tryLock(redisKey,3600_000)) 成立时触发",
+      "action": "memberCertMapper.batchUpdateSelective(memberCerts) 批量回写 zp_member_cert 的 qr_code 与 update_time，并推进 lastId 到本页最后一条",
+      "targets": ["zp_member_cert"],
+      "outcome": "每页更新后游标推进，直至页数耗尽或查询为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2062-L2063"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.batchUpdateSelective(memberCerts) 分页批量回写 qr_code、update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2063"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "batchGenCertQrCode:<shId> / MINA_TOKEN<appId>",
+      "detail": "redisUtil.tryLock 抢锁、del 释放锁；WxQrCodeUtil 读取并缓存微信 access_token（7000 秒）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L272",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L276",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "微信小程序 API",
+      "detail": "restTemplate 调用 https://api.weixin.qq.com/cgi-bin/stable_token 获取 token，再调用 /wxa/getwxacodeunlimit 生成小程序码",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L155"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 小程序码文件",
+      "detail": "cosClientUtils.uploadFile 将小程序码 JPG 上传至 shy/<shId>/二维码路径并返回 CDN 地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L286-L290"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "heavyTaskExecutor",
+      "detail": "batchGenCertQrCode 通过 @Async(\"heavyTaskExecutor\") 异步执行，controller 不等待处理结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L210",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2037"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一 shId 已有任务持有 Redis 锁（tryLock 返回 false）",
+      "result": "返回 HTTP 200、业务码 456“系统处理中，请稍后查看！”，不提交异步任务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L272",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L280"
+      ]
+    },
+    {
+      "condition": "异步任务中 shId 对应租户不存在（chamber == null）",
+      "result": "任务直接 return，不查询也不更新会员证",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2046-L2049"
+      ]
+    },
+    {
+      "condition": "待生成二维码记录数为 0",
+      "result": "page=0，循环不执行，无任何更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2043-L2047"
+      ]
+    },
+    {
+      "condition": "微信 appId 为空或 access_token 获取失败",
+      "result": "genQrCode 返回空字符串，记录的 qr_code 仍被批量更新为空值，下次仍需重试",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L48-L50",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 certId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "certId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（无登录租户身份）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "controller 在异步任务返回后立即 del 锁，锁生命周期不覆盖实际处理，理论上可并发重复触发。",
+    "微信接口与 COS 上传异常未显式捕获，异步线程内失败处理与重试策略未在闭包内体现。",
+    "分页循环复用同一 example 并逐次 andGreaterThan 叠加条件，实际 SQL 拼接细节未完全展开。",
+    "certId 未与 zp_cert 模板表做存在性校验，无效 certId 的行为仅由 shId 等条件约束。",
+    "heavyTaskExecutor 线程池参数与队列策略由配置决定，未展开。"
+  ]
+}

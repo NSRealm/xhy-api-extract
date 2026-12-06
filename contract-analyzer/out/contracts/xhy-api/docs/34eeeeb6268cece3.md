@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -328,7 +328,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端查询考试详情：GET /admin/examination/detail，admin_required 接口，需 Bearer 令牌、管理端主体校验、请求签名，并由 @RequestShId 注入当前租户 shId。服务按 id+shId 读取 zp_examination（不存在返回业务码 447），再按 exerciseId 回填 xhy_exercise 练习配置、读取 zp_examination_setting 的正式与模拟配置后返回详情；接口只读，无写库、无事务、无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 接收 GET 请求的 @RequestShId Integer shId 与 @RequestParam Long id，调用 examinationService.getDetail(id, shId) | AdminExaminationController#detail | 进入服务层只读查询流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExaminationController.java#L67-L70` |
+| 2 | 无条件（前置校验通过后执行） | 执行 examinationMapper.selectByPrimaryKeyWithTenant(id, shId) 按 id + 租户读取 zp_examination，未命中抛 ValidateException("考试不存在！") | zp_examination | 未命中返回 HTTP 200、业务码 447；命中则继续回填配置 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3263-L3266` |
+| 3 | 仅在 L116 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发 | exerciseService.setExerciseInfo 执行 exerciseMapper.selectByPrimaryKey(exerciseId) 读取 xhy_exercise，回填 openOn/questionnaireIds/sourceType/paperIds | xhy_exercise | 练习开关、题库与试卷配置回填到考试详情 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L114-L121` |
+| 4 | 无条件（前置校验通过后执行） | getExaminationSetting(id,1) 与 getExaminationSetting(id,0) 分别执行 examinationSettingMapper.selectByExample 读取 zp_examination_setting，按 sort_order,id 排序回填 formalSettings/simulationSettings | zp_examination_setting | 正式考试与模拟考试配置回填到详情对象 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3269-L3272`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L270-L274` |
+| 5 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok(examination)，考试详情对象随统一响应体输出 | ResponseUtil.ok | HTTP 200、业务码 0，body 为考试详情 JSON | `xhy-api/src/main/java/com/shy/admin/controller/AdminExaminationController.java#L71`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- id 与当前租户组合在 zp_examination 中查不到考试 → 返回 HTTP 200、业务码 447，提示“考试不存在！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3266`）
+- 缺少必填查询参数 id → 返回 HTTP 200、业务码 443，缺少必填请求参数（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 参数类型转换失败或为非数字空白串 → 返回 HTTP 200、业务码 445，参数转换/绑定失败（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 无法从登录上下文取到租户，抛出 NoAuthorityException → 返回 HTTP 200、业务码 426，上下文注入缺失（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的 Mapper SQL 未在 digest 中展示，租户过滤的具体写法无法确认。
+- getExaminationSetting 的 Mapper XML 未展示，examinationType 与排序条件仅由方法调用推断。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

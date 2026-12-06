@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminMemberApplyController#batchResendPayNotice(java.lang.Integer,java.util.List,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyController.java#L102-L110` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：47） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：48） |
 
 ## 2. 安全与横切策略链
 
@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（10 处） |
 
@@ -83,7 +83,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端批量重发入会缴费通知接口（POST /admin/apply_user/batchResendPayNotice），要求管理端 Bearer 认证、请求签名与 @Idempotent 防重，经 @RequestShId/@RequestUser 注入租户和操作人。先校验参数与管理员协会/分会权限，再批量读取 xhy_member_apply 及 xhy_process、xhy_process_node，确认均为会费缴纳节点待缴费后逐条 sendApplyAuditToUser，经 @Async 的 SubscribeTemplateService.push 写 xhy_user_message 站内消息。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AssertUtils.error 校验 shId 非空、applyIds 非空，否则抛出 ValidateException。 | applyIds | 参数校验通过后继续；缺失时返回 447。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyController.java#L102-L110`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L262-L263` |
+| 2 | 无条件（前置校验通过后执行） | adminService.getByUserId(userId) 经 adminMapper.selectByExampleLimitOne(example) 读 xhy_admin，校验管理员存在且所属协会与 shId 一致，否则报无操作权限。 | xhy_admin | 管理员与协会校验通过；不匹配返回 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L265-L268`, `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L70` |
+| 3 | 无条件（前置校验通过后执行） | 按 shId、applyType=11、deleted=0 与去重后的 applyIds 调用 memberApplyMapper.selectByExample(applyExample) 批量读 xhy_member_apply，校验记录数一致；adminBranch>0 时再校验申请归属机构。 | xhy_member_apply | 记录齐全且机构授权通过；记录缺失或跨机构操作返回 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L270-L285` |
+| 4 | 无条件（前置校验通过后执行） | 收集 processId 后 processService.findByIds 经 processMapper.selectByExample 读 xhy_process，processTemplateService.getNodeByIds 经 processNodeMapper.selectByExample 读 xhy_process_node，并逐条校验流程归属、审核中状态与会费缴纳节点。 | xhy_process, xhy_process_node | 全部满足会费缴纳待缴费条件后进入发送；流程/节点不合法返回 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L287-L318`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L96-L104` |
+| 5 | 无条件（前置校验通过后执行） | 遍历 memberApplies 调用 memberApplyNotifyService.sendApplyAuditToUser(apply, SmsTemplateEnum.MEMBER_APPLY_PAY.getType(), null)：缴费通知优先发给 opUser，否则查会员联系人后逐人通知。 | MemberApplyNotifyServiceImpl.sendApplyAuditToUser | 每条申请触发一次会员缴费通知推送。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L320-L323`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyNotifyServiceImpl.java#L40-L70` |
+| 6 | 仅在 L151 if (messageType != null) 时触发 | SubscribeTemplateService.push（@Async）经 userService.getById 读 xhy_user 后调用 userMessageMapper.insertSelective(message) 写 xhy_user_message 站内消息，并推送公众号模板/短链。 | xhy_user_message | 异步写入站内消息；通知用户不存在时记录日志并返回失败，不影响接口成功响应。 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_user_message`：userMessageMapper.insertSelective(message) 写站内消息（messageType 非空，在 @Async push 内执行）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164`）
+- **other** `SubscribeTemplateServiceImpl.push (@Async)`：会员缴费通知经 @Async 异步推送，读取 xhy_user 后按模板发送公众号/站内消息（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L91`）
+- **cache** `Constants.MINA_TOKEN 公众号 token / 短链缓存`：公众号 token 与短链等 Redis 缓存经 redisUtil.get/set 读写（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52-L78`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 applyIds → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- applyIds 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 上下文注入缺失（@RequestShId/@RequestUser 解析不到身份） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- shId 为空 → 返回 HTTP 200、业务码 447，提示“商会id不能为空”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L262`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- applyIds 为空列表 → 返回 HTTP 200、业务码 447，提示“请选择要通知的申请记录”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L263`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 当前用户非管理员、管理员所属协会与 shId 不一致，或分会管理员选择跨机构申请 → 返回 HTTP 200、业务码 447，提示“无操作权限”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L265-L268`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L280-L284`）
+- 部分申请记录不存在或不属于当前协会/非入会申请 → 返回 HTTP 200、业务码 447，提示“部分申请记录不存在，请刷新后重试”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L276-L277`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 申请无关联流程、流程不存在、节点缺失、流程非审核中或当前节点非会费缴纳节点 → 返回 HTTP 200、业务码 447，提示“仅支持会费缴纳节点待缴费状态的申请记录”或“部分申请流程不存在，请刷新后重试”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L287-L299`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L311-L317`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- SubscribeTemplateServiceImpl.push(XhyUser,...) 切片被截断，站内消息落库前的模板与渠道选择细节无法完全静态确认。
+- 通知链路深层读取 zp_login、zp_subscribe_template、zp_wx_mp_authorize 等，实际路径随公众号/模板配置变化。
+- @Async 推送是否送达依赖邮件/短信/公众号等外部服务，静态不可判定。
+- Redis token/短链缓存的触发条件依赖运行配置，无法静态确认命中路径。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -131,7 +168,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/47 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/48 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 
@@ -147,6 +184,7 @@
 - `[L4 service]` `com.shy.db.service.impl.ProcessInstanceServiceImpl#findByIds(java.lang.Integer,java.util.List)` → `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L66-L69`
 - `[L4 service]` `com.shy.db.service.impl.CompanyServiceImpl#findById(java.lang.Long,boolean)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L28-L31`（条件：`L48 if (apply.getMemberType() == 2)`）
 - `[L4 service]` `com.shy.db.service.impl.MemberApplyNotifyServiceImpl#notice(java.lang.Integer,com.shy.common.enums.SystemMessageTypeEnum,java.lang.String,java.lang.Long,java.lang.Long)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyNotifyServiceImpl.java#L98-L107`（条件：`L44 if (!pass)`）
+- `[L4 service]` `com.shy.db.service.impl.MemberApplyNotifyServiceImpl#notice(java.lang.Integer,com.shy.common.enums.SystemMessageTypeEnum,java.lang.String,java.lang.Long,java.lang.Long)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyNotifyServiceImpl.java#L98-L107`（条件：`L60 if (type.equals(SmsTemplateEnum.MEMBER_APPLY_PAY.getType()) && apply.getOpUser() > 0)`）
 - `[L4 service]` `com.shy.db.service.impl.MemberUserServiceImpl#getByMemberIdAndUserType(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L793-L807`
 - `[L5 service]` `com.shy.db.service.impl.UserQueryServiceImpl#getById(java.lang.Long)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47`
 - `[L5 component]` `com.shy.db.service.support.ProcessInstanceSupport#findByIds(java.lang.Integer,java.util.List)` → `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L96-L104`
@@ -158,4 +196,3 @@
 - `[L8 service]` `com.shy.db.thirdparty.spi.WxOpenReadSpiImpl#getMpAppIdByShId(java.lang.Integer,int)` → `xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L39-L52`（条件：`L44 if (!pass)`）
 - `[L8 service]` `com.shy.db.member.spi.LoginReadSpiImpl#getByUserId(java.lang.Long)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/LoginReadSpiImpl.java#L32-L35`（条件：`L44 if (!pass)`）
 - `[L8 service]` `com.shy.db.thirdparty.spi.WxOpenReadSpiImpl#getMpOpenIdByUnionId(java.lang.String,java.lang.String)` → `xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L54-L65`（条件：`L122 if (CommonUtil.isNotBlank(mpAppId) && CommonUtil.isNotBlank(openId) && CommonUtil.isNotBlank(login.getUn...)`）
-- `[L8 service]` `com.shy.db.thirdparty.spi.WxOpenReadSpiImpl#getMpTemplateId(java.lang.String,java.lang.String)` → `xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L82-L101`（条件：`L122 if (CommonUtil.isNotBlank(mpAppId) && CommonUtil.isNotBlank(openId) && CommonUtil.isNotBlank(login.getUn...)`）

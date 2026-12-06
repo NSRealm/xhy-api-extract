@@ -1,0 +1,158 @@
+{
+  "summary": "MmsUserController 的批量会费试算接口，GET /mms/getJobMemberships 接收 memberIds 列表，供 mms 单位管理员为员工代缴前计算总应缴会费。请求需 Bearer 令牌认证，并受开发环境内网免登、请求签名防重放等横切规则约束。服务层分批查询 xhy_member 与 zp_job、按租户缓存 xhy_global_config，逐会员计算会费（含员工折扣与套餐价取小）后 reduce 汇总为一个 BigDecimal 返回；全程只读，无写库、无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "MmsUserController#getJobMemberships 接收必填 @RequestParam memberIds，调用 memberService.getTotalFeeByMemberIds(memberIds) 并转发同名服务方法",
+      "targets": [
+        "/mms/getJobMemberships",
+        "memberService.getTotalFeeByMemberIds"
+      ],
+      "outcome": "进入批量会费汇总流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L130-L134",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L120-L123"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberQueryService.getByIds 用 BatchExecutor 按 2000 个一批，执行 memberMapper.selectByExample(example)（id in + deleted=0）查 xhy_member",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "得到参与计算的会员列表（内部去重合并）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L49-L58"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "汇总 member.jobId 后 memberJobQueryService.getByIds -> jobMapper.selectByExample(example)（id in + deleted=0）查 zp_job 构建 jobMap",
+      "targets": [
+        "zp_job"
+      ],
+      "outcome": "得到 jobId->TKJob 映射，jobIds 为空时返回空 Map",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberJobQueryServiceImpl.java#L24-L30",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L840-L849"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L100 if (shId != null && !chamberSettingMap.containsKey(shId)) 成立时触发",
+      "action": "按会员 shId 首次出现时调用 globalConfigMapper.selectByPrimaryKey(shId) 查 xhy_global_config，并缓存进 chamberSettingMap",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "得到各租户 chamberSetting，避免重复查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "逐会员调用 getMembershipPayFeeByMember(member, jobMap.get(jobId), 1, false, chamberSetting)，其中 getMembershipFeeByMemberId 按自定义费/V2 配置取基准会费",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "得到单个会员应缴会费（BigDecimal）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L160-L167",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L116-L136"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L127 if (member.getMemberType() == 1) 成立时触发",
+      "action": "userQueryService.getById 执行 userMapper.selectByPrimaryKey(userId) 读 xhy_user，getEmployeeFeeDiscountByUser 结合 getPermissionConfig 查 xhy_company_employee_permission 计算员工折扣并乘到 jobFee",
+      "targets": [
+        "xhy_user",
+        "xhy_company_employee_permission"
+      ],
+      "outcome": "得到员工折扣系数；异常时返回 BigDecimal.ZERO 会费",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1087-L1094"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1055 if (hasEmployeeFeeDiscount(authPermission)) 成立时触发",
+      "action": "命中员工折扣权限时 getMemberInfoByUserId 查 xhy_member_user 与 xhy_member 补充会员信息，memberMapper.selectByExample 取折扣会员记录",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "员工折扣所需的会员数据就绪",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1080",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L18-28",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L131"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "calculateMembershipPayFee(job, baseFee, payYear, memberApply, excludeMemberFeePrice, chamberSetting) 按 feeType 与套餐配置计价（套餐价与折后价取 min），再 reduce(BigDecimal.ZERO, add) 汇总后 ResponseUtil.ok 返回",
+      "targets": [
+        "/mms/getJobMemberships"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为总应缴金额 BigDecimal",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L241-L278",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L92-L108"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 memberIds",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "memberIds 元素类型转换失败（如含非数字）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "calculateMembershipPayFee 收到 payYear<=0（L245 if (years <= 0)）",
+      "result": "抛出 ValidateException，返回 HTTP 200、业务码 447，提示缴费年数必须大于0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L246"
+      ]
+    },
+    {
+      "condition": "memberIds 为空列表",
+      "result": "会员与职级结果均为空，reduce 初值 BigDecimal.ZERO，返回 HTTP 200、业务码 0，金额为 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberJobQueryServiceImpl.java#L24-L30",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L92-L108"
+      ]
+    },
+    {
+      "condition": "会员类型为 1 且员工折扣/用户信息查询抛异常",
+      "result": "getMembershipFeeByMemberId 捕获异常后返回 BigDecimal.ZERO，该会员会费按 0 计入总额",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L116-L136"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getEmployeeFeeDiscountByUser 等下层方法源码被预算截断，员工折扣的实际计算规则与权限字段取值无法静态确认",
+    "会员对应 jobId 在 zp_job 缺失（jobMap.get 为 null）时 jobFee 取值与是否空指针未在切片中体现",
+    "memberIds 为空或含不存在 id 时 BatchExecutor 与 stream 汇总的最终行为依赖下层实现",
+    "接口未见 shId 参数与会员归属的显式校验，是否由上层鉴权保证代缴范围未知"
+  ]
+}

@@ -1,0 +1,233 @@
+{
+  "summary": "管理端保存表单答案接口：MinaAdminFormController#saveAnswers 以请求体接收 XhyFormAnswer，交由 FormServiceImpl#saveAnswers(answers,true) 在 @Transactional 中先做 recordId/shId/formId/answers 非空与字段唯一性校验，再读取已有答案、回填字段、递归保存子表单，并按页对 xhy_form_answer 新增/更新/软删除，同时维护 Redis 选项计数；updateUserInfo 为真时读取 xhy_user 并发布用户信息同步事件。接口需管理端 Bearer 会话与 /minaAdmin 主体类型校验，并受全局频控和请求签名约束。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@RequestBody 绑定 XhyFormAnswer 并调用 formService.saveAnswers(answers, true)",
+      "targets": [
+        "XhyFormAnswer",
+        "FormServiceImpl.saveAnswers"
+      ],
+      "outcome": "请求体反序列化后进入 service 事务方法",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminFormController.java#L96-L101"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error 依次校验 recordId、shId、formId、answers 非空，任一为空抛 ValidateException",
+      "targets": [
+        "XhyFormAnswer.recordId",
+        "XhyFormAnswer.shId",
+        "XhyFormAnswer.formId"
+      ],
+      "outcome": "校验失败返回业务码 447，整个保存流程不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L3238 if (formAnswers.getUserId() != null && formAnswers.getUserId() > 0) 成立时触发",
+      "action": "checkUniqueField 先用 fieldMapper.selectByExample 读 xhy_form_field 取 checkUnique 字段，再 getByConditions 读 xhy_form_answer 比对是否重复提交",
+      "targets": [
+        "xhy_form_field",
+        "xhy_form_answer",
+        "FormServiceImpl.checkUniqueField"
+      ],
+      "outcome": "存在重复答案时抛 447（您已提交，请勿重复提交）；无唯一字段时直接放行",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3238-L3241",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4344-L4352"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAnsByRecordId 读 xhy_global_form_config 换算 poolForm，再按 shId/formId/recordId 读 xhy_form_answer（idx asc,id asc），并读 xhy_form_field 回填答案字段",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "得到页 id 到已存在答案列表的映射，供后续按页更新/新增判断",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1218-L1229",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L33-L39"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "fillAnswerFields 按字段 id 回填字段信息并剔除未知字段；dealSubFormAnswer 对子表单答案递归调用 saveAnswers(e, false)",
+      "targets": [
+        "FormServiceImpl.fillAnswerFields",
+        "FormServiceImpl.dealSubFormAnswer"
+      ],
+      "outcome": "答案与字段元数据对齐；子表单答案以 refForm 为 formId 独立走同一保存逻辑",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3266-L3285",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3287-L3299"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "doUpdatePageAns 先 dealOptionCounter 维护 Redis 选项计数，再 answerMapper.updateByExampleSelective 软删除多余答案、answerMapper.batchUpdateSelective 更新已有答案",
+      "targets": [
+        "xhy_form_answer",
+        "answerMapper.batchUpdateSelective(updateList)"
+      ],
+      "outcome": "页内答案按 idx 对齐更新，缺失行被标记删除；计数不足时抛 447 回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3546-L3549",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564-L3572"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "doAddPageAns / batchInsertAnswer 对无历史答案的页调用 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量插入 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "answerMapper.batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "新页答案批量落库；插入后与更新列表合并用于后续逻辑",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3301-L3310",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3451-L3457"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L3260 if (updateUserInfo) 成立时触发",
+      "action": "updateUserInfoByAnswers 读 xhy_user（userMapper.selectByPrimaryKey）同步用户字段答案，并 SpringUtil.publishEvent 发布 UserPersonInfoSyncEvent",
+      "targets": [
+        "xhy_user",
+        "UserPersonInfoSyncEvent"
+      ],
+      "outcome": "用户信息同步事件进入监听器处理；同步校验失败抛 447（new ValidateException(message)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3260-L3263",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ResponseUtil.ok() 统一响应体",
+      "targets": [
+        "ResponseUtil.ok()"
+      ],
+      "outcome": "HTTP 200，业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminFormController.java#L99-L100",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys 新增、answerMapper.batchUpdateSelective 与 answerMapper.updateByExampleSelective 更新/软删除 xhy_form_answer 记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹整次保存，含子表单递归与用户同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "updateUserInfo=true 时 SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 发布用户信息同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT 选项计数键",
+      "detail": "dealOptionCounter 通过 redisUtil.get 读取余量并在 diff != 0 时 redisUtil.incr 增减计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295-L1296",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1304-L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "answers.recordId 为空",
+      "result": "返回 HTTP 200、业务码 447（recordId不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232"
+      ]
+    },
+    {
+      "condition": "answers.shId 为空",
+      "result": "返回 HTTP 200、业务码 447（shId不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3233"
+      ]
+    },
+    {
+      "condition": "answers.formId 为空",
+      "result": "返回 HTTP 200、业务码 447（formId不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3234"
+      ]
+    },
+    {
+      "condition": "answers.answers 答案列表为空",
+      "result": "返回 HTTP 200、业务码 447（表单答案不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3235"
+      ]
+    },
+    {
+      "condition": "userId>0 且表单唯一字段的已有答案与本次提交重复",
+      "result": "返回 HTTP 200、业务码 447（您已提交，请勿重复提交）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3239-L3240"
+      ]
+    },
+    {
+      "condition": "选项计数扣减后为负（diff<0 且 Redis 计数不足）",
+      "result": "返回 HTTP 200、业务码 447（选项：xxx，数量已满！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296"
+      ]
+    },
+    {
+      "condition": "updateUserInfo 同步用户字段时 FunctionUtils 校验失败",
+      "result": "返回 HTTP 200、业务码 447（new ValidateException(message)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3260-L3263",
+        "xhy-common/src/main/java/com/shy/common/util/FunctionUtils.java#L20"
+      ]
+    },
+    {
+      "condition": "雪花 id 生成时系统时钟回拨",
+      "result": "抛出 RuntimeException（Clock moved backwards），由全局异常处理器兜底返回 HTTP 200 异常响应",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "updateUserInfoByAnswers 方法体已截断，具体更新哪些用户字段与校验细节未完全展开",
+    "getByConditions 的 XML 为 foreach/if/trim 动态 SQL，实际过滤列依赖运行期 conditions",
+    "Redis 选项计数不在数据库事务内，事务回滚时计数不回滚，最终一致性未说明",
+    "递归子表单保存共用父级事务，嵌套深度与循环引用防护未见限制"
+  ]
+}

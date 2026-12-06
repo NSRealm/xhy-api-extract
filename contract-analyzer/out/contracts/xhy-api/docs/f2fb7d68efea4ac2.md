@@ -277,7 +277,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：数据看板表单统计结果查询（POST /admin/dashboard/formStat）。路径命中安全链白名单（public_ignore_path）从而跳过认证与主体校验，但仍经请求体缓存过滤器处理，且由 TenantShIdInterceptor 校验 body 中 shId 与令牌租户一致。流程为先按租户校验统计报表归属，再读取统计配置、组装筛选条件、执行答案主统计与联合统计并计算环比/增量，最后补齐字段与区域数据；全程只读 xhy_form_stat、xhy_form_answer、xhy_form_field，无写库与 Feign，仅读取 Redis 选项计数缓存。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（控制器入口即执行） | assertFormStatTenant(reqVo.getFormStatId(), reqVo.getShId()) 先调 formStatMapper.selectByPrimaryKeyWithTenant(id,shId) 按租户校验统计报表归属，id 为空或查不到即抛错 | xhy_form_stat | 校验通过继续统计；失败抛 ValidateException（HTTP 200、业务码 447，未找到统计报表！） | `xhy-api/src/main/java/com/shy/admin/controller/AdminDashboardController.java#L132-L138`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L355-L358` |
+| 2 | 无条件（租户归属校验通过后执行） | formStatDashboard 内 getFormStatById(formStatId) 调 formStatMapper.selectByPrimaryKey(formStatId) 读取统计配置，随后 AssertUtils.error(formStat==null,...) 校验 | xhy_form_stat | 读到则继续；为空抛 ValidateException（447，获取表单统计配置失败！） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6606-L6626`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4666-L4669` |
+| 3 | 仅在 L6830 if (CollUtil.isNotEmpty(searchVos)) 成立时触发 | buildFormStatSearchBo 遍历 searchVos，逐项 getFieldById(fieldId) 调 fieldMapper.selectByPrimaryKey(fieldId)，按字段类型组装关键字/选项/区域/时间范围条件 | xhy_form_field, FormStatSearchBo | 字段存在则生成 SearchFieldVo；为空抛 447（查询字段信息为空！请检查参数） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6820-L6871`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3468-L3471` |
+| 4 | 无条件（组装统计参数后执行） | getFormStat(searchBo) 再调 formStatMapper.selectByPrimaryKeyWithTenant(searchBo.getFormStatId(),searchBo.getShId()) 复核报表，为空则抛 ValidateException（未找到统计报表！） | xhy_form_stat | 复核通过后合并传参条件与 formStat.getSearchFields()；为空抛 ValidateException（447） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4528-L4534` |
+| 5 | 仅在 L4542 if (CollUtil.isNotEmpty(searchConditions)) 成立时触发 | setStaticFieldId(searchConditions) 内 getFieldByIds 调 fieldMapper.selectByExample(example) 读取字段静态属性，补齐 staticFieldId/canVague/select/paramType | xhy_form_field | 筛选条件被补上静态字段 ID 与模糊、选项标记 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4354-L4370`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1480-L1488` |
+| 6 | 无条件（筛选条件收窄完成后执行） | answerMapper.getFormStat(searchBo.getShId(),formStat,searchConditions) 执行表单答案主统计，返回 List<Map<String,Object>> 统计行 | xhy_form_answer | 得到按统计配置分组/聚合的主结果行 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4545`, `xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L143-L191` |
+| 7 | 无条件（主统计结果生成后执行） | mergeUnionStat 调 answerMapper.getUnionStat(shId,formId,groupFields,cfg.getFieldIds(),aggFunc,resultField,searchConditions) 执行联合统计并按分组键 merge 进主结果 | xhy_form_answer | 联合统计列并入主统计行，主 SQL 结果不受影响 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4548`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4638` |
+| 8 | 仅在 L4550 if(CollUtil.isNotEmpty(list) && CollUtil.isNotEmpty(formStat.getSecondStatConfig())) 成立时触发 | 按 sortConfig 首个 orderBy 判断倒序/正序，遍历 secondStatConfig 计算 qoq 环比或 incr 增量并写回结果 Map（BigDecimal 保留 2 位） | 统计结果 Map | 每行补充环比/增量字段，最后一行或第一行按方向跳算 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4550-L4597` |
+| 9 | 无条件（统计行生成后执行） | formId 非空时 getFields(shId,formId,true) 经 FormQueryServiceImpl 调 fieldMapper.selectByExample(example) 读字段，dealRegion 处理区域数据，返回 FormStatRespVo | xhy_form_field, FormStatRespVo | HTTP 200、业务码 0，data 为 FormStatRespVo(formStat,formStatList,fields) | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6620-L6625`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98` |
+
+### 5.2 副作用汇总
+
+- **redis** `Redis 键 Constants.FIELD_OPTION_COUNT + formId:fieldId`：getFields 读取字段时 FormFieldReadSupport.fillOptionCounter 调 redisUtil.get 读取选项计数缓存（只读）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L41-L56`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146`）
+
+### 5.3 边界条件与异常分支
+
+- reqVo.formStatId 为空或按 shId 查不到统计报表 → HTTP 200、业务码 447，消息“未找到统计报表！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L357`）
+- formStatDashboard 读取统计配置为空 → HTTP 200、业务码 447，消息“获取表单统计配置失败！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6614`）
+- searchVos 中 fieldId 对应的表单字段不存在（branch L6830） → HTTP 200、业务码 447，消息“查询字段信息为空！请检查参数”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6836`）
+- getFormStat 中按租户复核统计报表为空 → 抛 ValidateException，由全局异常处理器映射 HTTP 200、业务码 447（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4532`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 请求体缺失或 JSON 解析/参数绑定失败 → 由 GlobeExceptionHandler 统一映射为 HTTP 200 的 JSON 错误响应（业务码 447 分支）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- dealRegion、mergeUnionStat 与 FormFieldReadSupport 的源码被预算截断，区域名称匹配与联合统计 merge 细节无法静态确认。
+- XhyFormAnswerMapper 的 getFormStat/getUnionStat 为 foreach/if/trim 动态 SQL，实际筛选字段取决于统计配置 searchFields。
+- Redis 选项计数缓存的键构造与失效策略未在闭包中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,184 @@
+{
+  "summary": "管理端删除协会秘书处部门（POST /admin/secretariatDept/{id}/delete），需 Bearer 管理端主体并经签名校验等横切规则，shId 取自 @LoginInfo 登录主体。服务层在事务外依次校验部门存在、流程节点引用（xhy_process_node 计数）与项目申报引用（Feign 调 xhy-declare），全部通过后在编程式短事务内软删 xhy_secretariat_dept 并级联软删 xhy_secretariat_dept_member；任一引用校验不可用或命中均拒绝删除。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L318 if (deptId == null) 成立时触发",
+      "action": "deptId 为空时抛 ValidateException(\"部门不存在或已删除\")",
+      "targets": ["getDeptOrThrow"],
+      "outcome": "HTTP 200、业务码 447，不执行后续校验与写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L319",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L314-L328"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 secretariatDeptMapper.selectByExampleLimitOne(example) 按 shId+id+deleted=false 查询部门",
+      "targets": ["xhy_secretariat_dept"],
+      "outcome": "返回本协会未删除的部门实体或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L323"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L324 if (dept == null) 成立时触发",
+      "action": "部门不存在或已删除时抛 ValidateException(\"部门不存在或已删除\")",
+      "targets": ["getDeptOrThrow"],
+      "outcome": "HTTP 200、业务码 447，中止删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L325"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "流程引用校验：SPI 未注入或 processNodeMapper.countNodeByOperateUser(shId,operateUserType,operateUserId)>0 时抛 447",
+      "targets": ["xhy_process_node", "ProcessNodeRefReadSpiImpl"],
+      "outcome": "无流程节点引用则继续，被引用或校验不可用时抛「部门已被流程节点使用，不能删除」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/spi/process/ProcessNodeRefReadSpiImpl.java#L24-L30",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessNodeMapper.xml#L65-72"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "项目申报引用校验：调用 DeclareClient.countDeclareByManageDept，客户端缺失、调用异常、count 为 null 或 >0 均抛 447",
+      "targets": ["DeclareClient", "xhy-declare"],
+      "outcome": "count==0 才继续；否则抛 447 拒绝删除（>0 时提示引用条数）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L430",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L445"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "在短事务内调用 secretariatDeptMapper.updateByExampleSelective(deptUpdate,buildDeptExampleById(shId,deptId)) 软删部门",
+      "targets": ["xhy_secretariat_dept"],
+      "outcome": "部门行 deleted 置 true、updateTime 刷新；与下一步成员软删同处 transactionTemplate.executeWithoutResult 短事务，保证原子",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L183"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "同事务内调用 secretariatDeptMemberMapper.updateByExampleSelective(memberUpdate,buildMemberExampleByDept(shId,deptId)) 级联软删成员",
+      "targets": ["xhy_secretariat_dept_member"],
+      "outcome": "该部门全部成员行 deleted 置 true、updateTime 刷新，单条 update 不循环",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L188"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ResponseUtil.ok() 统一成功响应（无 data）",
+      "targets": ["ResponseUtil"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSecretariatDeptController.java#L72-L77",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_secretariat_dept",
+      "detail": "secretariatDeptMapper.updateByExampleSelective(deptUpdate,buildDeptExampleById(shId,deptId)) 将部门置 deleted=true 并刷新 updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L183"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_secretariat_dept_member",
+      "detail": "secretariatDeptMemberMapper.updateByExampleSelective(memberUpdate,buildMemberExampleByDept(shId,deptId)) 级联软删该部门全部成员",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L188"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.countDeclareByManageDept (/admin/declaration/server/countByManageDept)",
+      "detail": "调用 xhy-declare 统计该部门在项目申报管理部门中的引用数；客户端缺失、调用异常、count 为 null 或 >0 均抛 447 拒绝删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L430"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "deptId 为空（L318）或按 shId+id+deleted=false 查无该部门（L324）",
+      "result": "HTTP 200、业务码 447（部门不存在或已删除）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L319",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L325"
+      ]
+    },
+    {
+      "condition": "流程引用校验服务不可用：ProcessNodeRefReadSpi 未注入",
+      "result": "HTTP 200、业务码 447（流程引用校验不可用，暂不能删除部门）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L407"
+      ]
+    },
+    {
+      "condition": "部门被流程节点选为操作人（existsNodeUsingOperateUser 返回 true）",
+      "result": "HTTP 200、业务码 447（部门已被流程节点使用，不能删除）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L412",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/spi/process/ProcessNodeRefReadSpiImpl.java#L24-L30"
+      ]
+    },
+    {
+      "condition": "项目申报引用校验客户端未注入（declareClient == null）",
+      "result": "HTTP 200、业务码 447（项目申报引用校验不可用，暂不能删除部门）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L426"
+      ]
+    },
+    {
+      "condition": "DeclareClient 调用抛异常，或返回 count 为 null（响应体异常/空体）",
+      "result": "HTTP 200、业务码 447（项目申报引用校验失败，暂不能删除部门）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L434",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L441"
+      ]
+    },
+    {
+      "condition": "部门仍被 count>0 个项目申报作为管理部门使用",
+      "result": "HTTP 200、业务码 447（该部门已被 N 个项目申报使用，请先调整这些申报的管理部门后再删除）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L445"
+      ]
+    },
+    {
+      "condition": "路径参数 id 缺失或非数字（绑定/类型转换失败）",
+      "result": "HTTP 200、业务码 443（缺少必填参数）或 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "登录上下文注入缺失（@LoginInfo 抛 NoAuthorityException）",
+      "result": "HTTP 200、业务码 426（GlobeExceptionHandler 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "DeclareClient.countDeclareByManageDept 的远端返回体与业务码包装未在 digest 展开，仅按 Long 计数使用。",
+    "编程式 transactionTemplate 短事务未收录在 digest 的 transactions 小节，回滚范围以源码切片 L177-L189 为准。",
+    "流程引用仅按操作人类型 DEPT 统计 xhy_process_node，是否还有其它引用来源 digest 未给出。"
+  ]
+}

@@ -1,0 +1,320 @@
+{
+  "summary": "管理端恢复退会会员接口，POST /admin/user/recoverMember，需管理端 Bearer 认证与 @AdminOperateLog 操作审计，shId 由 @RequestShId 注入。先按退费单状态预检（已退费成功或退款中直接返回业务码 -1），再在 @Transactional 内校验退会记录与会员主体唯一性，随后恢复 xhy_member、逻辑删除 zp_user_depart，并补偿 xhy_form_answer、zp_member_session、xhy_member_user、zp_member_guide、zp_member_industry，最后清理 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "入口经管理端 Bearer 令牌与主体类型校验并触发 @AdminOperateLog(PROMOTE_MEMBER) 审计；recoverMember(@OperateLogParam @RequestParam Integer departId,@RequestShId Integer shId) 先调用 memberDepartRefundService.getRecoverDisabledReason(shId,departId)",
+      "targets": [
+        "/admin/user/recoverMember",
+        "AdminMemberController#recoverMember"
+      ],
+      "outcome": "取得租户 shId 与退会记录 departId，进入恢复前预检",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L469-L473"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getRecoverDisabledReason 读取退会记录、已通过申请与支付单，遍历退费状态；退费成功提示“该会员已退费成功，不能恢复会员！”，退款中提示“该会员订单退款中，不能恢复会员！”，原因非空时控制器 ResponseUtil.fail(-1,原因) 提前返回",
+      "targets": [
+        "xhy_member_apply",
+        "zp_pay_notify",
+        "zp_user_depart"
+      ],
+      "outcome": "有退款限制时返回 HTTP 200、业务码 -1 并终止，不进入恢复流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartRefundServiceImpl.java#L69-L79",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L473-L476"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（事务内前置校验）",
+      "action": "@Transactional(rollbackFor=Exception.class) 的 recoverMember 内先 departOrchestrationHandler.getDepartDetail 查 zp_user_depart，为空或 shId 不符抛 447“非法请求！”；再 memberQueryService.getMemberById 查 xhy_member，为空抛 447“数据恢复失败，未找到退会时的会员记录！”",
+      "targets": [
+        "zp_user_depart",
+        "xhy_member",
+        "MemberWriteServiceImpl#recoverMember"
+      ],
+      "outcome": "退会记录与会员记录均存在才继续，否则事务回滚并返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L661-L671"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L743 if (member.getMemberType() == MemberTypeEnum.PERSONAL.getMemberType()) 成立时触发",
+      "action": "个人会员走 checkMemberSubjectExist：memberMapper.getExistPersonalMemberByUserId(member.getShId(),userId,member.getBranchId()) 查询 xhy_member，命中则读取 xhy_user 手机号并抛 447“该手机号{}已是会员！”",
+      "targets": [
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "手机号已存在有效个人会员时中断恢复，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L743-L748"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L743 else !(member.getMemberType() == MemberTypeEnum.PERSONAL.getMemberType()) 成立时触发",
+      "action": "单位会员按 shId、branchId、companyId、deleted=false 且 id 不等构造条件，调用 memberMapper.selectByExampleLimitOne 查询 xhy_member，命中则抛 447“该单位已是会员！”",
+      "targets": [
+        "xhy_member",
+        "memberMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "单位主体已存在有效会员时中断恢复，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L750-L757"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "当该会员在会员池表单中尚无答案（memberAns == null）时执行",
+      "action": "ensureMemberFormOnRecover 读取 xhy_global_form_config 与 xhy_form_answer，无答案时组装 memberPool 表单答案并 answerMapper.insertSelective(formAnswer) 写入 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_global_form_config",
+        "xhy_form_answer"
+      ],
+      "outcome": "补齐会员池表单答案记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartOrchestrationSupport.java#L139-L155",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2479"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L161 if (session != null) 成立时触发",
+      "action": "removeSessionMemberOnRecover 读取 zp_chamber_session_setting 当前届次，存在时调用 memberSessionMapper.updateByExampleSelective(zpMemberSession,example) 对 zp_member_session 做逻辑删除",
+      "targets": [
+        "zp_member_session",
+        "zp_chamber_session_setting"
+      ],
+      "outcome": "当前届次中该会员的届次成员记录被移出",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartOrchestrationSupport.java#L158-L163",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L241"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 member.updateTime、deleted=false、hasSync=false（userId 缺失时从退会记录补齐），调用 memberMapper.updateByPrimaryKeySelective(member) 更新 xhy_member",
+      "targets": [
+        "xhy_member",
+        "memberMapper.updateByPrimaryKeySelective(member)"
+      ],
+      "outcome": "会员记录恢复为有效状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L677-L684"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "markDepartRecordDeleted 将 depart.deleted 置 1 后调用 userDepartMapper.updateByPrimaryKeySelective(departUser) 更新 zp_user_depart",
+      "targets": [
+        "zp_user_depart",
+        "userDepartMapper.updateByPrimaryKeySelective(departUser)"
+      ],
+      "outcome": "原退会记录被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartOrchestrationSupport.java#L166-L170",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L80"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L331 if (memberGuide != null) 成立时触发",
+      "action": "recoverByMemberId 先 memberGuideMapper.updateSortForAdd(shId,memberGuide.getSortOrder(),memberGuide.getBranchId()) 让位，再 memberGuideMapper.updateByPrimaryKeySelective(memberGuide) 更新 zp_member_guide，并 RedisUtil.batchDel 清会员指引缓存",
+      "targets": [
+        "zp_member_guide",
+        "RedisUtil.batchDel"
+      ],
+      "outcome": "会员指引记录恢复并刷新排序与缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L333",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L336"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "recoverMemberUser 校验 userIds 非空后 memberUserMapper.selectByExample 查询 xhy_member_user，命中则统一置 deleted=false 并 memberUserMapper.batchUpdateSelective(memberUsers) 更新 xhy_member_user",
+      "targets": [
+        "xhy_member_user",
+        "memberUserMapper.batchUpdateSelective(memberUsers)"
+      ],
+      "outcome": "会员与用户的关联记录恢复有效",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1082-L1094"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "recoverUserIndustry 调用 memberIndustryMapper.updateByExampleSelective(record,example) 更新 zp_member_industry；clearMemberCountCache 调 RedisUtil.del 清会员数缓存，控制器 ResponseUtil.ok() 返回 HTTP 200、业务码 0",
+      "targets": [
+        "zp_member_industry",
+        "RedisUtil.del",
+        "/admin/user/recoverMember"
+      ],
+      "outcome": "行业记录恢复、缓存清理并返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L190",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.updateByPrimaryKeySelective(member) 恢复 xhy_member 的 deleted/updateTime/hasSync/userId 等字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L684"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_user",
+      "detail": "memberUserMapper.batchUpdateSelective(memberUsers) 将 xhy_member_user 关联记录 deleted 置为 false",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1094"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.insertSelective(formAnswer) 向 xhy_form_answer 补齐会员池表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2479"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_session",
+      "detail": "memberSessionMapper.updateByExampleSelective(zpMemberSession,example) 逻辑删除 zp_member_session 中当前届次的会员记录（仅 session 非空时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L241"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_user_depart",
+      "detail": "userDepartMapper.updateByPrimaryKeySelective(departUser) 将 zp_user_depart 退会记录 deleted 置 1",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L80"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_guide",
+      "detail": "memberGuideMapper.updateSortForAdd(shId,sortOrder,branchId) 让位后 memberGuideMapper.updateByPrimaryKeySelective(memberGuide) 恢复 zp_member_guide（仅 memberGuide 非空时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L333",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L334"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.updateByExampleSelective(record,example) 恢复 zp_member_industry 行业记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L190"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberWriteServiceImpl.recoverMember",
+      "detail": "@Transactional(rollbackFor=Exception.class) 保证恢复过程中的多表写入同事务提交或回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L660"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.PC_MEMBER_GUIDE / Constants.MEMBER_COUNT",
+      "detail": "recoverMemberGuide 调用 RedisUtil.batchDel(PC_MEMBER_GUIDE+shId) 清会员指引缓存，收尾调用 RedisUtil.del(MEMBER_COUNT+shId) 清会员数缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L336",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 departId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 处理）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "departId 类型转换或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录态缺失导致 @RequestShId 上下文注入失败",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "shId/departId 为空，或退会记录不存在、租户不符、已删除",
+      "result": "返回 HTTP 200、业务码 447，提示“参数错误！”或“未找到退会记录！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartRefundServiceImpl.java#L174",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartRefundServiceImpl.java#L176"
+      ]
+    },
+    {
+      "condition": "退费单已退费成功或处于待退款/退款中",
+      "result": "返回 HTTP 200、业务码 -1，data 为禁用原因文案，恢复流程不执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartRefundServiceImpl.java#L71-L79",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L475"
+      ]
+    },
+    {
+      "condition": "事务内退会记录为空或 shId 与租户不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“非法请求！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L663-L664"
+      ]
+    },
+    {
+      "condition": "退会记录对应的会员记录不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“数据恢复失败，未找到退会时的会员记录！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L669-L670"
+      ]
+    },
+    {
+      "condition": "主体重复：个人会员手机号已是会员、单位主体已是会员，或退会记录 userIds 为空",
+      "result": "返回 HTTP 200、业务码 447，分别提示“该手机号{}已是会员！”、“该单位已是会员！”、“重新入会失败，未找到人员信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L748",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L756",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1084"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "digest 仅保留 24/50 个核心方法切片，getRecoverDisabledReason 下层查询细节未完全展开",
+    "zp_member_session 逻辑删除的 SQL 条件未展示，仅知删除入口为 deleteMemberByLogical",
+    "formConfig 为 null 时 ensureMemberFormOnRecover 会 NPE，未在 responses 中映射",
+    "Redis 缓存 key 前缀依赖 Constants 常量取值，digest 未给出具体值",
+    "recoverMember 事务仅覆盖 MemberWriteServiceImpl，控制器预检不在事务内",
+    "xhy_membership_payment、zp_chamber_session_setting 等读表用途因切片截断无法完全确认"
+  ]
+}

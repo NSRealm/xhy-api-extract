@@ -1,0 +1,192 @@
+{
+  "summary": "管理端议事表决加票接口（POST /admin/vote/incrTicket），admin_required 主体并受请求签名、内网免登与 @RequestShId 租户注入约束。方法带 @Transactional：先 requireVote 按 id+租户读取 zp_vote，调用 voteUserMapper.statVote 聚合 zp_vote_user 票数，校验票数不为负且加票总数不超过应表决人数，再把 pass/reject/drop 三类增量写回 zp_vote，最后重算并返回 StatVoteVo。主要副作用为 zp_vote 更新与事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 requireVote(voteId,shId)：id 为空抛 ValidateException；否则按租户 voteMapper.selectByPrimaryKeyWithTenant(id,shId)（shId 为空回退 selectByPrimaryKey）读取 zp_vote，不存在或已删除抛“表决不存在！”",
+      "targets": [
+        "zp_vote"
+      ],
+      "outcome": "取得 ZpVote，否则抛业务异常（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L131-L141"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 voteUserMapper.statVote(shId,voteId) 按 zp_vote_user 记名投票聚合通过/反对/弃权票数，得到 StatVoteVo",
+      "targets": [
+        "zp_vote_user"
+      ],
+      "outcome": "返回当前票数统计",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1564",
+        "xhy-biz/xhy-biz-election/src/main/resources/com/shy/db/dao/ZpVoteUserMapper.xml#L22-31"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "validTicketNum 校验：passCount/rejectCount/dropCount 分别加增量后任一小于 0 时抛 ValidateException（投票数不能小于0！）",
+      "targets": [
+        "zp_vote_user"
+      ],
+      "outcome": "抛业务异常（447）或继续校验人数上限",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1576-L1580"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 groupMapper.selectByPrimaryKey(vote.getGroupId()) 读取 xhy_vote_group 分组配置",
+      "targets": [
+        "xhy_vote_group"
+      ],
+      "outcome": "得到分组，供 getVoteLimit 计算应表决人数",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1582"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1965 if (group.getOrgId() != null && group.getOrgId() > 0) 或 L1981 if (group != null && group.getOrgId() != null && group.getOrgId() > 0) 成立时触发",
+      "action": "getVoteLimit 计算人数上限：voteStyle=2 时 processTemplateService.findByGroupId 读 xhy_process_group_user 去重计数；否则读 zp_organization、zp_organization_job 后按 jobType 读 xhy_member 或 xhy_member_offer",
+      "targets": [
+        "xhy_process_group_user",
+        "zp_organization",
+        "zp_organization_job"
+      ],
+      "outcome": "得到 voteLimit（-1 表示不限制）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L316-L322",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L94-L99"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1585 判定 passTicketIncr+rejectTicketIncr+dropTicketIncr+statVoteVo.getRealCount() 超过 voteLimit（voteLimit 非空且不为 -1）时触发",
+      "action": "加票总数与实际票数之和超过 voteLimit 时抛 ValidateException（超出应表决人数！）",
+      "targets": [
+        "xhy_vote_group"
+      ],
+      "outcome": "抛业务异常（447）或继续加票",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1585-L1588"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "把三个增量设置到 vote 后调用 voteMapper.updateByPrimaryKeySelective(vote) 更新 zp_vote 增量字段",
+      "targets": [
+        "zp_vote"
+      ],
+      "outcome": "zp_vote 增量字段落库（事务内）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1568-L1571"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 statVote(shId,voteId) 重读 zp_vote、zp_vote_user、xhy_vote_group 并叠加增量，返回 StatVoteVo 由 ResponseUtil.ok 输出",
+      "targets": [
+        "zp_vote_user",
+        "zp_vote",
+        "xhy_vote_group"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为加票后的统计",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1573",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1024-L1044"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_vote",
+      "detail": "voteMapper.updateByPrimaryKeySelective(vote) 选择性更新 zp_vote 的 pass/reject/drop 增量字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1571"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "VoteServiceImpl.incrTicket",
+      "detail": "方法级 @Transactional(rollbackFor=Exception.class)，统计校验与 zp_vote 写库处于同一事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1560"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "voteId 为空（L132 if (id == null)）",
+      "result": "返回 HTTP 200、业务码 447，抛出 ValidateException“表决不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L132-L133"
+      ]
+    },
+    {
+      "condition": "表决不存在或已删除（含跨租户查不到）",
+      "result": "返回 HTTP 200、业务码 447，抛出 ValidateException“表决不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L137-L138"
+      ]
+    },
+    {
+      "condition": "某类票数加增量后小于 0",
+      "result": "返回 HTTP 200、业务码 447，抛出 ValidateException“投票数不能小于0！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1577-L1579"
+      ]
+    },
+    {
+      "condition": "加票总数加实际票数超过应表决人数",
+      "result": "返回 HTTP 200、业务码 447，抛出 ValidateException“超出应表决人数！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1585-L1587"
+      ]
+    },
+    {
+      "condition": "getVoteLimit 中组织架构为空或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，AssertUtils.error 抛出“组织架构不存在！请检查提交数据”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1984-L1986"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 voteId（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId/@LoginInfo 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "statVote 统计 SQL 无记录时 StatVoteVo 是否为 null 未在摘要说明，存在空指针风险",
+    "voteLimit=-1 表示不限制的具体取值规则依赖运行期分组配置，无法静态验证",
+    "voteStyle=2 时 orgId 实为流程投票人分组主键，历史数据兼容逻辑无法静态判定"
+  ]
+}

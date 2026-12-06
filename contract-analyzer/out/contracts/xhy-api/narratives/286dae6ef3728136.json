@@ -1,0 +1,267 @@
+{
+  "summary": "会员端提交投稿接口（POST /mina/wx/worksCommission/commit）。控制器带 @Idempotent 幂等锁，服务层 @Transactional(rollbackFor=Exception.class)。先校验投稿活动类型、起止时间与名额上限，再生成序列 id 写入 xhy_works_commission，随后 saveAnswers 校验并写入或更新 xhy_form_answer（含选项计数 Redis 与用户信息同步事件），最后写入 xhy_user_attend 行为记录。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 @Idempotent 防重后调用 worksCommissionService.commit(worksCommission)，成功后返回 ResponseUtil.ok()",
+      "targets": [
+        "幂等锁"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxWorksCommissionController.java#L67-L72"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "questionnaireService.getQuestionnaireDetail → questionnaireMapper.selectByPrimaryKey(id) 查 zp_questionnaire；为空或类型非 SUBMISSION_WORKS、已过结束时间、未到开始时间分别抛 ValidateException",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "HTTP 200、业务码 447（未找到投稿活动信息/已结束/尚未开始）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L275-L283",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L246-L249"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L285 if (questionnaire.getCommitLimit() > 0) 成立时触发",
+      "action": "getCommitCount：worksCommissionMapper.selectCountByExample(example) 统计该问卷已投稿数，commitCount >= commitLimit 时抛 ValidateException",
+      "targets": [
+        "xhy_works_commission"
+      ],
+      "outcome": "名额已满返回 HTTP 200、业务码 447“当前投稿名额已满，无法提交”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L285-L290",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L317-L321"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "拆分 works 统计 worksCount、设置创建与更新时间、SequenceUtils.getLongSequence() 生成 id，worksCommissionMapper.insertSelective(worksCommission) 写入 xhy_works_commission",
+      "targets": [
+        "xhy_works_commission"
+      ],
+      "outcome": "投稿主记录落库；时钟回拨时 SequenceUtils 抛 RuntimeException",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L292-L298",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 XhyFormAnswer（recordId=投稿 id、formId=问卷表单）并 formService.saveAnswers(answers,true)；recordId/shId/formId/answers 为空抛 ValidateException",
+      "targets": [
+        "XhyFormAnswer",
+        "FormServiceImpl#saveAnswers"
+      ],
+      "outcome": "HTTP 200、业务码 447（xx不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L300-L310",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3238 if (formAnswers.getUserId() != null && formAnswers.getUserId() > 0) 成立时触发",
+      "action": "checkUniqueField：getCheckUniqueFields 用 fieldMapper.selectByExample 查 xhy_form_field 唯一字段；conditions 非空时 answerMapper.getByConditions 查 xhy_form_answer 判重，重复抛 ValidateException",
+      "targets": [
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "重复提交返回 HTTP 200、业务码 447“您已提交，请勿重复提交”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3238-L3240",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L238-L242"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAnsByRecordId 用 answerMapper.selectByExample 查已存 xhy_form_answer（idx asc,id asc），fillAnswerFields 用 fieldMapper.selectByExample 查 xhy_form_field，并处理子表单答案",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "得到已存答案分组与字段映射，供按页更新或新增",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3243-L3249",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "doUpdatePageAns 更新已有页答案：answerMapper.updateByExampleSelective(answer,example)、answerMapper.batchUpdateSelective(updateList) 写 xhy_form_answer，并调整选项计数 Redis",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "已有页的表单答案被更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L3254 else !(exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "doAddPageAns 新增页答案：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量写入 xhy_form_answer，并调整选项计数 Redis",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "缺失页的表单答案批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3260 if (updateUserInfo) 成立时触发",
+      "action": "updateUserInfoByAnswers 同步用户字段答案，并 SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 发布用户信息同步事件",
+      "targets": [
+        "xhy_user",
+        "UserPersonInfoSyncEvent"
+      ],
+      "outcome": "用户信息更新与同步事件发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3260-L3262",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userAttendWriteSpi.addPublishedAttend → userAttendMapper.insertSelective(attend) 写入 xhy_user_attend；内部异常被 try/catch 吞掉仅记日志",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "行为记录写入；失败不影响主流程，接口仍返回业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L110-L117",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L283"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_works_commission",
+      "detail": "worksCommissionMapper.insertSelective(worksCommission) 插入投稿主记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L298"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys 批量新增、answerMapper.batchUpdateSelective / updateByExampleSelective 更新表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.insertSelective(attend) 新增投稿行为记录，异常被 catch 仅记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L283"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "WorksCommissionServiceImpl.commit / FormServiceImpl.saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖投稿写入与答案保存，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L273",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 发布用户信息同步事件（updateUserInfo 时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT",
+      "detail": "选项计数缓存：redisUtil.get(key) 校验余量、redisUtil.incr(key,diff) 增减计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "投稿活动不存在或类型不是 SUBMISSION_WORKS 时",
+      "result": "HTTP 200、业务码 447，提示“未找到投稿活动信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L277"
+      ]
+    },
+    {
+      "condition": "活动已过结束时间时",
+      "result": "HTTP 200、业务码 447，提示“投稿活动已结束！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L280"
+      ]
+    },
+    {
+      "condition": "活动尚未到开始时间时",
+      "result": "HTTP 200、业务码 447，提示“投稿活动尚未开始！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L283"
+      ]
+    },
+    {
+      "condition": "投稿名额已满（commitLimit > 0 且已投稿数 >= 上限）时",
+      "result": "HTTP 200、业务码 447，提示“当前投稿名额已满，无法提交”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L287-L288"
+      ]
+    },
+    {
+      "condition": "表单答案的 recordId/shId/formId/answers 为空时",
+      "result": "HTTP 200、业务码 447，提示对应字段“不能为空！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"
+      ]
+    },
+    {
+      "condition": "userId 大于 0 且命中唯一字段的重复提交时",
+      "result": "HTTP 200、业务码 447，提示“您已提交，请勿重复提交”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3238-L3240"
+      ]
+    },
+    {
+      "condition": "选项计数不足（diff < 0 且 Redis 计数 + diff < 0）时",
+      "result": "HTTP 200、业务码 447，提示“选项：xx，数量已满！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 检测到系统时钟回拨时",
+      "result": "抛出 RuntimeException，提交失败（由全局异常处理返回 HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "doAddPageAns/doUpdatePageAns/updateUserInfoByAnswers 等下层方法源码被切片截断，按页写入与选项计数细节未完全展开。",
+    "选项计数依赖 Redis 中 Constants.FIELD_OPTION_COUNT 键的既有值，Redis 不可用时的降级行为未在切片中体现。",
+    "addPublishedAttend 内部异常被 catch 吞掉，xhy_user_attend 去重规则由未展开的 doAddPublishedAttend 决定。",
+    "幂等锁与 @Validated 参数校验失败的具体业务码未在响应清单中单列，依赖全局异常处理。"
+  ]
+}

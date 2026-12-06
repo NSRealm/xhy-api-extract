@@ -99,7 +99,47 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端保存发文接口（POST /admin/document/save），需管理端 Bearer 登录并经 @LoginInfo 注入 XhyPrincipal。先校验 dto、标题/落款长度、正文与附件地址、文号归一化与长度、模板归属；再按 dto.id 分支：为空时 documentMapper.insertSelective 新建草稿写入 xhy_official_document，非空时读行校验本人/状态后 updateByExampleSelective 更新；全程 @Transactional，文号唯一键冲突转 BizException，无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AdminDocumentController.save 取 XhyPrincipal 的 shId/userId，调用 documentService.saveDocument(shId,userId,dto)，把返回的 id 与归一化后的 dto.getDocNo() 放入 result 用 ResponseUtil.ok 返回 | XhyPrincipal, DocumentSaveDto | 成功返回 HTTP 200、业务码 0，data 含 {id, docNo} | `xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentController.java#L72-L81` |
+| 2 | 无条件（前置校验通过后执行） | saveDocument 用 AssertUtils.error 依次校验 dto 非空、标题非空且不超过 200 字、落款机关不超过 100 字 | DocumentSaveDto.title, DocumentSaveDto.signOrg | 任一项不满足抛 ValidateException，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L158-L162` |
+| 3 | 无条件（前置校验通过后执行） | documentAttachmentSupport.assertContentUrl(shId,userId,contentUrl) 校验正文非空、可信存储域名、路径含 /shy/{shId}/content/{userId}/ 且以 .txt 结尾 | contentUrl | 正文为空抛 447“正文不能为空”，地址不可信/不合规抛 447 或 BizException“正文地址非法” | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentAttachmentSupport.java#L36-L46`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentAttachmentSupport.java#L97-L106` |
+| 4 | 无条件（前置校验通过后执行） | normalizeDocNo 去掉全角空格并把全角字母数字转半角，再断言长度不超过 MAX_DOC_NO_LENGTH 且不含 #del 墓碑标记，随后把归一化文号回填 dto | DocumentSaveDto.docNo | 超长抛 447“发文字号过长”，含 #del 抛 447“发文字号不能包含 #del” | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L165-L167`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L816-L833` |
+| 5 | 无条件（前置校验通过后执行） | joinAttachmentUrls 拆分逗号串，逐条 trustedPath 校验可信域名并断言路径含 /shy/{shId}/attachment/{userId}/，再校验附件个数与拼接总长，返回可入库串 | DocumentSaveDto.attachmentUrls | 个数/地址/总长不合规抛 447（附件不能超过上限、附件地址非法、附件过多） | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentAttachmentSupport.java#L48-L75`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L168` |
+| 6 | 无条件（前置校验通过后执行） | resolveTemplateIdForSave 对 templateId 大于 0 的入参调 loadTemplate（templateMapper.selectOneByExample 读 xhy_official_document_template，本协会且未删）校验归属 | xhy_official_document_template | 模板查不到抛 447“模板不存在”；未传 templateId 时返回 null 继续 | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L835-L842`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L545-L554` |
+| 7 | 仅在 L175 if (dto.getId() == null \|\| dto.getId() <= 0) 时触发 | insertDocument 组装草稿记录（status=DRAFT、processId=0、pdfUrl/sealPdfUrl 置空）后调 documentMapper.insertSelective(record) 插入 xhy_official_document | xhy_official_document | 返回新记录 id 作为 data.id；发文字号唯一键冲突由外层 catch 转 BizException | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L608-L631`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L175-L176` |
+| 8 | 仅在 dto.getId() 非空且大于 0（L175 if 的 else 分支）时触发 | loadDocumentRow 用 documentMapper.selectOneByExample 按 id+shId+deleted=false 读 xhy_official_document，断言本人拟稿，且状态为草稿或驳回重填 ISSUING | xhy_official_document | 非本人抛 447“只能编辑自己拟的公文”，状态不符抛 447“公文状态已变更，请刷新后重试” | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L641-L645`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L521-L535` |
+| 9 | 仅在 L646 if (resubmit) 时触发 | getProcessUser 经 ProcessApplicationService.getCurOperateUserInfo 读 xhy_process/xhy_process_node/xhy_process_log 解析当前节点，断言仍在 start 节点且文号与已提交值一致 | xhy_process, xhy_process_node, xhy_process_log | 非 start 节点抛 447“当前流程不在开始节点，暂不能修改”，改文号抛 447“发文字号提交后不可修改” | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L646-L652`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L51` |
+| 10 | 仅在 dto.getId() 非空且大于 0（L175 if 的 else 分支）时触发 | 组装 update（标题/正文/落款/成文日期/附件，草稿才写 docNo，templateId 非空才写）后 documentMapper.updateByExampleSelective(update,example) 更新 xhy_official_document，example 带原 status 守卫 | xhy_official_document | rows==0 抛 447“公文状态已变更，请刷新后重试”；成功返回 dto.id，唯一键冲突转 447“该发文字号已存在，请修改” | `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L654-L675`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L180-L184` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_official_document`：新建分支 documentMapper.insertSelective(record) 插入草稿；编辑分支 documentMapper.updateByExampleSelective(update,example) 更新标题/正文/附件等并带旧 status 守卫（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L629`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L674`）
+- **transaction** `DocumentServiceImpl#saveDocument`：@Transactional(rollbackFor=Exception.class) 覆盖保存主流程，插入/更新及唯一键冲突回滚在同一事务（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L156`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 dto 为空或标题为空 → 返回 HTTP 200、业务码 447（“参数错误”/“标题不能为空”）（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L158-L159`）
+- 标题超过 200 字或落款机关超过 100 字 → 返回 HTTP 200、业务码 447（公文标题不能超过200字/落款机关不能超过100字）（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L160-L162`）
+- 正文地址为空、非可信存储域名、路径不符本协会本用户 content 目录或非 .txt → 返回 HTTP 200、业务码 447（“正文不能为空”/“正文地址非法”）（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentAttachmentSupport.java#L41`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentAttachmentSupport.java#L44`）
+- 发文字号长度超限或包含 #del 墓碑标记 → 返回 HTTP 200、业务码 447（“发文字号过长”/“发文字号不能包含 #del”）（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L166-L167`）
+- 附件数量超限、附件地址不可信或拼接后超长 → 返回 HTTP 200、业务码 447（附件不能超过上限/附件地址非法/附件过多）（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentAttachmentSupport.java#L59`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentAttachmentSupport.java#L73`）
+- 入参 templateId 大于 0 但不属于本协会或已删除 → 返回 HTTP 200、业务码 447“模板不存在”（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L840`）
+- 编辑分支：非本人拟稿、状态非草稿且非驳回重填、驳回重填不在 start 节点、提交后改文号或并发更新 0 行 → 返回 HTTP 200、业务码 447（只能编辑自己拟的公文/公文状态已变更，请刷新后重试/当前流程不在开始节点/发文字号提交后不可修改）（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L642-L651`, `xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L675`）
+- 发文字号与数据库 uk_sh_docno 唯一键冲突（DataIntegrityViolationException） → 抛 BizException，返回 HTTP 200、业务码 447“该发文字号已存在，请修改”（`xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L180-L184`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 文号长度、附件个数/总长等常量阈值未在切片给出具体数值，超限判定以常量定义为准
+- loadTemplate 仅按 id+shId+deleted 校验模板，模板内容字段细节未展开
+- 驳回重填时 getProcessUser 内部流程引擎解析切片被截断，nodeType=start 判定细节不确定
+- DataIntegrityViolationException 依赖数据库唯一键 uk_sh_docno，索引定义未在切片中
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

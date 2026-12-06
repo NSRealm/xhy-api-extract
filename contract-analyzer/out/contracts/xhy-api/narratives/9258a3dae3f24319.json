@@ -1,0 +1,284 @@
+{
+  "summary": "批量转会/批量修改任职接口，管理端 POST，@RequestShId 注入租户 shId，并受 Bearer 令牌、管理主体、请求签名与 @Idempotent 幂等锁等全局横切约束。offerIds 非空时先按 shId 批量修改 xhy_member_offer 并同步 xhy_form_answer；否则校验会员后按 transferType 走批量换分支机构（更新并重排 xhy_member、批量 upsert 表单答案）或批量新增任职（写会员、关联、专委会、标签、登录、表单答案等多表）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AdminMemberController 接收 branchId、memberIds、jobIds、transferType、offerIds 与 @RequestShId 注入的 shId，经 @Idempotent 幂等切面后调用 memberService.batchTransferMember。",
+      "targets": [
+        "/admin/user/batchTransferMember"
+      ],
+      "outcome": "进入 MemberTransferServiceImpl#batchTransferMember 事务方法处理并返回 ResponseUtil.ok(map)。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L396-L407"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L63 if (CollUtil.isNotEmpty(offerIds)) 成立时触发",
+      "action": "查询 shId 下 offerIds 对应任职记录，并读取分支机构映射（zp_chamber_branch/zp_chamber）与职务列表（zp_job）用于校验。",
+      "targets": [
+        "xhy_member_offer",
+        "zp_chamber_branch",
+        "zp_job"
+      ],
+      "outcome": "任职记录为空抛 ValidateException（业务码 447，任职信息有误）；分支机构或职务不存在同样抛 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L63-L67",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L90-L104"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L63 if (CollUtil.isNotEmpty(offerIds)) 成立时触发",
+      "action": "更新任职记录 branchId/jobId/updateTime 后 memberOfferWriteService.batchUpdate → memberOfferMapper.batchUpdateSelective(updateOffers) 批量写 xhy_member_offer。",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "选中任职记录被批量更新为新的分支机构与职务。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferWriteServiceImpl.java#L39"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L126 if (!formAnswers.isEmpty()) 成立时触发",
+      "action": "按 xhy_global_form_config 会员池表单取记录答案，覆盖 BRANCH_ID/JOB_ID 字段后 formService.batchUpdateAnswer → answerMapper.batchUpdateSelective(updateList) 写 xhy_form_answer。",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_global_form_config"
+      ],
+      "outcome": "表单答案同步为新分支机构/职务，返回带 offerIds 的结果 map。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "offerIds 为空时校验 memberIds 非空，调用 memberQueryService.getByIds 批量读取 xhy_member，并按 memberType 拆分个人会员与企业会员。",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "memberIds 为空或会员记录为空抛 ValidateException（447，会员信息有误）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L69-L77"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "个人会员查重：getByMemberIds 读 xhy_member_user/xhy_user 校验 userId 重复，getExistPersonalMemberByUserIds 读 xhy_member 判断同分支机构任职是否已存在。",
+      "targets": [
+        "xhy_member_user",
+        "xhy_user",
+        "xhy_member"
+      ],
+      "outcome": "重复所属或已存在同分支机构同职务时抛 ValidateException（447）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L281-L307"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "企业会员查重：memberQueryService.getByCompanyIds 读 xhy_member 判断同分支机构企业会员是否已存在，并取企业名称用于提示。",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "企业会员已存在时抛 ValidateException（447，已存在！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L311-L324"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L80 if (transferType == 2) 成立时触发",
+      "action": "批量换分支机构：setMemberJob 后 memberWriteService.batchUpdateSelective 写 xhy_member，再 dealMemberSort 读取会员并 batchUpdateSelective 重排更新 xhy_member。",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "会员分支机构、职务与排序被更新，返回带 memberIds 的结果 map。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L245-L254",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRowWriteSupport.java#L52"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L80 if (transferType == 2) 成立时触发",
+      "action": "读取会员池表单答案，覆盖 BRANCH_ID/JOB_ID 字段后 formService.batchUpsertAnswer 在事务内批量写 xhy_form_answer。",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_global_form_config"
+      ],
+      "outcome": "表单答案与新的分支机构/职务保持一致。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L255-L270"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L80 if (transferType == 2) 不成立时触发",
+      "action": "doBatchAddBranchJob 批量新增会员及任职：批量插入 xhy_member、xhy_member_user、zp_member_committee，并写 zp_login、xhy_tag_subject、zp_member_committee_log 与表单答案。",
+      "targets": [
+        "xhy_member",
+        "xhy_member_user",
+        "zp_member_committee"
+      ],
+      "outcome": "会员与任职新增完成，返回带 memberIds 的结果 map。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L85-L86",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L492"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.batchUpdateSelective(updateOffers) 批量更新任职记录的分支机构/职务/更新时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferWriteServiceImpl.java#L39"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchUpdateSelective(updateList) 与 batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 同步表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.batchInsertSelectiveWithoutGeneratedKeys(addMembers) 新增会员及 batchUpdateSelective 批量更新/重排会员",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L270",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L492"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_user",
+      "detail": "memberUserMapper.batchInsertSelectiveWithoutGeneratedKeys(memberUsers) 写会员-用户关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L624"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_committee",
+      "detail": "memberCommitteeMapper.batchInsertSelectiveWithoutGeneratedKeys(addList) 写专委会任职",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L254"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_committee_log",
+      "detail": "memberCommitteeLogMapper.batchInsertSelectiveWithoutGeneratedKeys(logs) 写专委会关注/任职日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_tag_subject",
+      "detail": "subjectMapper.batchInsertSelectiveWithoutGeneratedKeys(tags) 写标签主体",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L299"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.batchUpdateSelective(loginList) 更新登录记录的会员绑定",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberTransferServiceImpl#batchTransferMember",
+      "detail": "@Transactional(rollbackFor=Exception.class) 大事务包裹，任一校验/写入失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L58"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MEMBER_COUNT 缓存键",
+      "detail": "redisUtil.del(Constants.MEMBER_COUNT + shId) 删除会员数量缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "offerIds 对应的任职记录为空（offerList 为 null 或空）",
+      "result": "返回 HTTP 200、业务码 447，提示“任职信息有误！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L93"
+      ]
+    },
+    {
+      "condition": "branchId 在分支机构映射中不存在（branchName 为 null）",
+      "result": "返回 HTTP 200、业务码 447，提示“分支机构不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L98"
+      ]
+    },
+    {
+      "condition": "jobIds 对应职务列表为空",
+      "result": "返回 HTTP 200、业务码 447，提示“职务信息有误！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L102"
+      ]
+    },
+    {
+      "condition": "offerIds 为空且 memberIds 为空或按 id 查不到会员",
+      "result": "返回 HTTP 200、业务码 447，提示“会员信息有误！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L70",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L74"
+      ]
+    },
+    {
+      "condition": "所选个人会员关联的 userId 出现重复",
+      "result": "返回 HTTP 200、业务码 447，提示重复所属会员的用户名",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L291"
+      ]
+    },
+    {
+      "condition": "所选个人会员在同分支机构已存在同职务任职",
+      "result": "返回 HTTP 200、业务码 447，提示“职务 用户名 已存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L307"
+      ]
+    },
+    {
+      "condition": "所选企业会员在同分支机构已存在任职",
+      "result": "返回 HTTP 200、业务码 447，提示“职务 企业名 已存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberTransferServiceImpl.java#L324"
+      ]
+    },
+    {
+      "condition": "缺少必填 @RequestParam（branchId/jobIds/transferType）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "doBatchAddBranchJob 等下层方法源码在 digest 中被截断，其内部各表写入的精确先后与触发条件无法静态确认。",
+    "xhy_form_answer 批量插入/更新的具体 SQL 未在切片展开，冲突更新语义依赖 Mapper XML。",
+    "SequenceUtils 时钟回拨会抛 RuntimeException，但触发场景与频率无法静态判定。",
+    "标签、专委会日志等写操作由 transferType 与会员类型的具体组合触发，调用链未完整展开。"
+  ]
+}

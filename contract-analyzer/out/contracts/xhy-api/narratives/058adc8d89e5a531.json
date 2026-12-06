@@ -1,0 +1,163 @@
+{
+  "summary": "公开白名单接口（SecurityConfig 忽略路径，跳过认证与主体校验），受全局 IP+URI 频控与 MyBatis 慢 SQL 日志约束，无 Feign 调用。以 Redis 锁防并发，按 corpId 查 zp_wechat_work，取通讯录 token 与客户联系成员列表后递归分页拉取客户详情，逐条写 zp_wechat_work_user，再调 syncMapping 写 zp_wechat_work_mapping 并回填映射。成功业务码 0，企业不存在或企业微信报错返回 -1。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器即执行）",
+      "action": "执行 redisUtil.tryLock(\"syncExternalUsers:\"+corpId, 60*60*1000)（Redis setIfAbsent）抢占同步锁",
+      "targets": ["Redis syncExternalUsers:{corpId}"],
+      "outcome": "抢锁失败时跳过全部同步逻辑，直接返回 ResponseUtil.ok()（HTTP 200、业务码 0）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L173-L174", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L174 if (redisUtil.tryLock(key,60 * 60 * 1000)) 成立时触发",
+      "action": "调用 wechatWorkService.findByCorpId(corpId)：zpWechatWorkMapper.selectByExampleLimitOne(example) 读取 zp_wechat_work（corpId 匹配且 deleted=false）",
+      "targets": ["zp_wechat_work"],
+      "outcome": "企业为 null 时返回 HTTP 200、业务码 -1（没有找到对应的企业）",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L77-L82", "xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L175-L176"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L176 if (wechatWork != null) 成立时触发",
+      "action": "调用 getContactToken(contactSecret, corpId)：先查 REDIS_KEY_CONTACT_TOKEN 缓存，未命中则 GET /cgi-bin/gettoken 并回写缓存",
+      "targets": ["企业微信 gettoken", "Redis REDIS_KEY_CONTACT_TOKEN"],
+      "outcome": "返回通讯录 access_token（失败为空串）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L69-L86"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L176 if (wechatWork != null) 成立时触发",
+      "action": "getFollowUserList(accessToken)：GET /cgi-bin/externalcontact/get_follow_user_list 取 follow_user；解析 errmsg != ok 时 ResponseUtil.fail(-1, errmsg)",
+      "targets": ["企业微信 get_follow_user_list"],
+      "outcome": "errmsg 非 ok 返回 HTTP 200、业务码 -1 与企业微信错误信息；ok 才继续",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L250-L253", "xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L178-L180"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L180 if (\"ok\".equals(resObj.getString(\"errmsg\"))) 成立时触发",
+      "action": "findLastAddTime(shId) 经 zpWechatWorkUserMapper.findLastAddTime 取上次同步时间，再 batchGetContactList 递归分页拉取客户详情",
+      "targets": ["zp_wechat_work_user", "企业微信 batch/get_by_user"],
+      "outcome": "汇总 rsList（遇到 createtime<=lastSyncTime 停止递归）",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L113-L116", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L264-L293"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L186 if (rsList.size() > 0) 成立时触发",
+      "action": "循环构建 ZpWechatWorkUser 并逐条 zpWechatWorkUserMapper.insertSelective(wechatWorkUser) 写入 zp_wechat_work_user（先按 external_userid 查 zp_wechat_work_mapping 回填 openId）",
+      "targets": ["zp_wechat_work_user", "zp_wechat_work_mapping"],
+      "outcome": "每条客户写一行 zp_wechat_work_user；id 由 SequenceUtils.getLongSequence 生成，时钟回拨抛 RuntimeException",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L94-L97", "xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L186-L217"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L180 if (\"ok\".equals(resObj.getString(\"errmsg\"))) 成立时触发",
+      "action": "调用 wechatWorkService.syncMapping(shId)：先 findByShId 执行 zpWechatWorkMapper.selectByExampleLimitOne(example) 查 zp_wechat_work",
+      "targets": ["zp_wechat_work"],
+      "outcome": "企业为 null 时直接返回，不写任何表；否则继续映射同步",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L280-L284", "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L349-L354"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L283 if (zpWechatWork != null) 成立时触发",
+      "action": "执行 zpWechatWorkMappingMapper.findNoMapping(shId) 读取 zp_login 与 zp_wechat_work_mapping 中无映射关系的记录",
+      "targets": ["zp_wechat_work_mapping", "zp_login"],
+      "outcome": "返回待映射列表（可能为空，为空则不做插入）",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L285", "xhy-biz/xhy-biz-thirdparty/src/main/resources/com/shy/db/dao/ZpWechatWorkMappingMapper.xml#L24-35"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L302 if (CommonUtil.isNotBlank(externalUserId) || CommonUtil.isNotBlank(pendingId)) 成立时触发",
+      "action": "构建 ZpWechatWorkMapping（SequenceUtils.getLongSequence 生成 id）并 insertWechatWorkMapping → zpWechatWorkMappingMapper.insertSelective(mapping) 写 zp_wechat_work_mapping",
+      "targets": ["zp_wechat_work_mapping"],
+      "outcome": "插入 1 行；插入异常被 try/catch 捕获仅记日志，循环继续",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L341", "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L319-L331"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L321 if (count > 0 && CommonUtil.isNotBlank(externalUserId)) 成立时触发",
+      "action": "zpWechatWorkUserMapper.updateByExampleSelective(wechatWorkUser,example) 按 shId+externalWxUserId 回填 zp_wechat_work_user.externalOpenId",
+      "targets": ["zp_wechat_work_user"],
+      "outcome": "更新匹配行的 externalOpenId 字段",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L327"]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（同步流程执行完成后执行）",
+      "action": "返回 ResponseUtil.ok()",
+      "targets": ["WechatWorkController#syncExternalUsers"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L227-L228", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_wechat_work_user",
+      "detail": "zpWechatWorkUserMapper.insertSelective(wechatWorkUser) 批量新增外部客户；成功后 zpWechatWorkUserMapper.updateByExampleSelective(wechatWorkUser,example) 回填 externalOpenId",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L96", "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L327"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_wechat_work_mapping",
+      "detail": "zpWechatWorkMappingMapper.insertSelective(mapping) 写入 unionid/openid 与 external_userid/pending_id 映射",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L341"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis syncExternalUsers:{corpId}、REDIS_KEY_CONTACT_TOKEN+corpId",
+      "detail": "redisUtil.tryLock 写 1 小时互斥锁（setIfAbsent）；通讯录 access_token 读缓存、未命中回写",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L69-L86"]
+    },
+    {
+      "kind": "other",
+      "target": "企业微信开放平台 HTTP API",
+      "detail": "GET /cgi-bin/gettoken、/cgi-bin/externalcontact/get_follow_user_list；POST /cgi-bin/externalcontact/batch/get_by_user、/cgi-bin/externalcontact/unionid_to_external_userid、/cgi-bin/idconvert/unionid_to_external_userid、/cgi-bin/service/get_corp_token、/cgi-bin/service/get_suite_token",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L69-L86", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L264-L293"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未抢到 Redis 锁（同一 corpId 正在同步）",
+      "result": "跳过同步逻辑，直接返回 HTTP 200、业务码 0，不返回错误",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L173-L174", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L641"]
+    },
+    {
+      "condition": "corpId 无对应有效企业（wechatWork == null）",
+      "result": "返回 HTTP 200、业务码 -1，message 为“没有找到对应的企业”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L175-L176", "xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L224-L226"]
+    },
+    {
+      "condition": "企业微信 get_follow_user_list 返回 errmsg != ok",
+      "result": "返回 HTTP 200、业务码 -1，message 为企业微信 errmsg",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L179-L180", "xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L221-L222"]
+    },
+    {
+      "condition": "拉取到的 rsList 为空（无新增客户）",
+      "result": "跳过 zp_wechat_work_user 插入循环，仍继续 syncMapping 并返回业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L186-L220"]
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence 检测到时钟回拨（L102 if (nowTime < lastStamp)）",
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，异常响应映射未在 digest 明确",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104"]
+    },
+    {
+      "condition": "syncMapping 中 insertWechatWorkMapping 抛异常",
+      "result": "被 try/catch 捕获并记录“插入wechatWorkMapping失败”日志后继续循环，接口仍返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L319-L331"]
+    },
+    {
+      "condition": "正常执行完成",
+      "result": "ResponseUtil.ok 返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "uncertainties": [
+    "corpId 为空时 findByCorpId 的 andEqualTo(\"corpId\", null) 实际 SQL 行为未静态判定。",
+    "syncMapping 中 unionidToExternalUserid/idConvert 的下层实现与异常处理被截断（源码切片仅保留 24/26 个核心方法）。",
+    "batchGetContactList 递归分页在企业微信限流或网络异常时的行为未静态判定。",
+    "Redis 锁未显式释放，仅依赖 1 小时过期，长时间同步的中断恢复行为未在接口内体现。",
+    "企业微信返回非 JSON 时 JSON.parseObject 的行为未在 digest 中给出。"
+  ]
+}

@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.wx.controller.WxFormV2Controller#saveAnswers(java.util.List,java.lang.Long,java.lang.Long,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormV2Controller.java#L212-L218` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：65） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：66） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 ## 2. 安全与横切策略链
@@ -121,8 +121,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（5 处） |
 
@@ -148,7 +148,50 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：Mina 会员端 POST /mina/wx/form_new/savePageAnswer 保存整页表单答案：@Idempotent 并发防重，/mina/** 匿名准入、Bearer 令牌与开发环境内网直连租户身份注入由安全配置和过滤器完成。服务层 saveAnswer 带 @Transactional(rollbackFor=Exception.class)，先断言 recordId/formId/pageAnswers，再读 xhy_form、xhy_form_field、xhy_form_page、xhy_global_form_config、xhy_form_answer，按页分新增/更新批量写 xhy_form_answer，并用 Redis 选项计数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 会员端准入与 @Idempotent 并发防重后，WxFormV2Controller#saveAnswers 接收 pageAnswers/formId/recordId，经 @RequestUser 注入 userId，组装 FormBo 调用 formService.saveAnswer。 | WxFormV2Controller#saveAnswers, IdempotentAspect, FormBo(pageAnswers,formId,recordId,userId) | 进入 FormServiceImpl.saveAnswer 处理 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormV2Controller.java#L212-L218`, `xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64` |
+| 2 | 无条件（前置校验通过后执行） | AssertUtils.error 依次校验 recordId、formId、pageAnswers 非空，任一为空抛 ValidateException。 | recordId, formId, pageAnswers | 通过后继续；失败返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3044-L3046` |
+| 3 | 无条件（前置校验通过后执行） | 读取表单定义：getForm 调 formMapper.selectByPrimaryKey(formId) 查 xhy_form，getFields 查 xhy_form_field，getPageList 调 pageMapper.selectByExample(example) 按 sort_order 查 xhy_form_page，并建立字段/页 Map。 | xhy_form, xhy_form_field, xhy_form_page | 得到表单实体、字段列表与页列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3047-L3053`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L326` |
+| 4 | 无条件（前置校验通过后执行） | 遍历 pageAnswers 填充页面 flag/score 配置，并按 multiAble/multiLimit 计算多份上限，pageMultiNum > multiLimit 抛 ValidateException；再按字段定义回填字段属性并丢弃已删除字段。 | pageMultiNum, multiLimit, fieldMap | 超限返回 HTTP 200、业务码 447；否则得到清洗后的 answerFields | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3057-L3084`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3068-L3069` |
+| 5 | 无条件（前置校验通过后执行） | getAnsByRecordId 先 getGlobalFormConfig → formConfigMapper.selectByPrimaryKey(shId) 查 xhy_global_form_config 取池表单，再 answerMapper.selectByExample(example) 按 shId/池表单/recordId 查 xhy_form_answer 并按 pageId 分组。 | xhy_global_form_config, xhy_form_answer, existing answer map | 得到该 recordId 下已存在的页答案分组 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3086-L3087`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227` |
+| 6 | 无条件（前置校验通过后执行） | dealSubFormAnswer 对 SUB_FORM 类型字段的 subFieldAnswers 组装 FormBo 并逐条递归调用 saveAnswer（子表单 formId），递归内重复同样的读写流程。 | FormFieldTypeEnum.SUB_FORM, saveAnswer | 子表单答案递归保存；子表单字段为空时直接返回 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3088-L3091`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3217-L3226` |
+| 7 | 仅在 L3094 if (exist.containsKey(pageBo.getId())) 成立时触发 | doUpdatePageAns 先 dealOptionCounter：redisUtil.get(Constants.FIELD_OPTION_COUNT+...) 读选项计数，diff != 0 时 redisUtil.incr 回写，并按需查询 xhy_form_field/xhy_form_answer 补充数据。 | RedisUtil.get/incr, FIELD_OPTION_COUNT, xhy_form_answer | 选项计数更新，答案按已有/新增/删除分类 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3125-L3131`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1305` |
+| 8 | 仅在 L3094 if (exist.containsKey(pageBo.getId())) 成立时触发 | batchInsertAnswer/batchUpdateAnswer/batchDeleteAnswer 批量写 xhy_form_answer：answerMapper.batchInsertSelectiveWithoutGeneratedKeys 插入、answerMapper.batchUpdateSelective 更新、answerMapper.updateByExampleSelective 软删。 | xhy_form_answer, answerMapper | 新增/更新/删除答案落库，页分数汇总到 formBo | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572` |
+| 9 | 仅在 L3094 else !(exist.containsKey(pageBo.getId())) 成立时触发 | doAddPageAns 为新页面构造答案、clampPageScore 汇总页分数，dealOptionCounter 增量更新 Redis 计数，再 batchInsertAnswer → answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 写 xhy_form_answer。 | xhy_form_answer, RedisUtil.incr, pageBo.score | 新页答案批量插入，formBo 累计分数 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3103-L3123`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456` |
+| 10 | 无条件（前置校验通过后执行） | 全部页处理完成后控制器返回 ResponseUtil.ok()，不携带数据体。 | ResponseUtil.ok | HTTP 200、业务码 0 的 JSON 成功响应 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormV2Controller.java#L216-L218` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)（L3456）、answerMapper.batchUpdateSelective(updateList)（L3572）、answerMapper.updateByExampleSelective(answer,example)（L3564），均受 L3094 if (exist.containsKey(pageBo.getId())) 控制（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564`）
+- **redis** `FIELD_OPTION_COUNT`：redisUtil.get/incr 读写选项计数，键为 Constants.FIELD_OPTION_COUNT + 字段ID + ':' + 选项ID；diff != 0 时 incr（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+- **transaction** `FormServiceImpl.saveAnswer`：@Transactional(rollbackFor=Exception.class) 包裹表单答案保存全过程（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3042`）
+
+### 5.3 边界条件与异常分支
+
+- recordId 为空 → HTTP 200、业务码 447，提示 recordId不能为空！（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3044`）
+- formId 为空或 pageAnswers 为空 → HTTP 200、业务码 447，提示 formId不能为空！/表单答案不能为空！（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3045-L3046`）
+- 某页提交份数 pageMultiNum 超过 multiLimit（multiAble=false 时上限 1） → HTTP 200、业务码 447，提示超过【页名】表单页多份数量限制（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3068-L3069`）
+- 选项计数已满（现有计数 + diff < 0） → HTTP 200、业务码 447，提示选项数量已满（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296`）
+- 缺少必填 Query 参数 formId/recordId，或参数类型/绑定失败 → HTTP 200、业务码 443（缺参）或 445（类型转换/绑定失败），由 GlobeExceptionHandler 统一封装（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestUser 上下文注入失败（无法取得当前登录用户） → HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 统计字段触发统计公式解析失败（多余字符/括号未闭合/数字格式错误/无法解析因子） → HTTP 200、业务异常 BizException（统计计算公式…），具体业务码由 GlobeExceptionHandler 映射（`xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L178-L179`, `xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L309-L310`）
+- SequenceUtils 生成 ID 时检测到时钟回拨（nowTime < lastStamp） → HTTP 200、系统异常 RuntimeException: Clock moved backwards. Refusing to generate id（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- dealOptionCounter/dealAns 源码切片被截断（L4307、L3179），选项计数与答案字段处理细节无法静态确认。
+- recalcStatisticsFields/applyStatistics 等统计计算实现被截断，页分数与统计字段最终取值不确定。
+- Redis 选项计数在数据库事务回滚时不会回滚，事务与缓存一致性行为未静态确认。
+- 子表单递归 saveAnswer 的深度限制、事务传播与循环引用处理未在切片中体现。
+- 多份数量限制的阈值语义依赖页配置数据，仅按源码默认分支推断。
+- SequenceUtils 生成 ID 依赖 appId/时间戳初始化，多节点唯一性未静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -189,7 +232,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/65 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/66 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 
@@ -207,6 +250,7 @@
 - `[L3 component]` `com.shy.db.service.support.FormFieldReadSupport#getFormAllFields(java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L30-L39`
 - `[L3 service]` `com.shy.db.service.impl.FormServiceImpl#dealOptionCounter(java.util.Map,java.util.List,java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4307-L4321`（条件：`L3094 if (exist.containsKey(pageBo.getId()))`）
 - `[L3 service]` `com.shy.db.service.impl.FormServiceImpl#dealAns(com.shy.common.bo.PageFieldBo,com.shy.db.entity.XhyFormAnswer,java.util.Map,com.shy.common.bo.FormBo)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3179-L3215`（条件：`L3145 if (existMap.containsKey(pageFieldBo.getId()))`）
+- `[L3 service]` `com.shy.db.service.impl.FormServiceImpl#dealAns(com.shy.common.bo.PageFieldBo,com.shy.db.entity.XhyFormAnswer,java.util.Map,com.shy.common.bo.FormBo)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3179-L3215`（条件：`L3145 else !(existMap.containsKey(pageFieldBo.getId()))`）
 - `[L3 service]` `com.shy.db.service.impl.FormServiceImpl#batchInsertAnswer(java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3451-L3457`（条件：`L3094 if (exist.containsKey(pageBo.getId()))`）
 - `[L3 service]` `com.shy.db.service.impl.FormServiceImpl#batchUpdateAnswer(java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3567-L3573`（条件：`L3094 if (exist.containsKey(pageBo.getId()))`）
 - `[L3 service]` `com.shy.db.service.impl.FormServiceImpl#batchDeleteAnswer(java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3555-L3565`（条件：`L3094 if (exist.containsKey(pageBo.getId()))`）
@@ -216,4 +260,3 @@
 - `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#dealOptionCounter(com.shy.db.entity.XhyFormField,java.util.List,java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1282-L1309`（条件：`L3094 if (exist.containsKey(pageBo.getId()))`）
 - `[L4 other]` `com.shy.common.util.SequenceUtils#getLongSequence()` → `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125`（条件：`L3145 if (existMap.containsKey(pageFieldBo.getId()))`）
 - `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#recalcStatisticsFields(java.util.List,java.util.List,java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4808-L4821`（条件：`L3145 if (existMap.containsKey(pageFieldBo.getId()))`）
-- `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#resetAnswerMapKey(com.shy.db.entity.XhyFormAnswer,com.shy.db.entity.XhyFormAnswer,java.util.Map)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3753-L3755`（条件：`L3145 if (existMap.containsKey(pageFieldBo.getId()))`）

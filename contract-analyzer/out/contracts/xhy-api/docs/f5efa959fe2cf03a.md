@@ -118,6 +118,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（27 处） |
 
@@ -143,7 +144,57 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 POST /admin/training/course/update 编辑培训课程：/admin 需 Bearer 令牌与管理端主体校验，请求体经 @Validated(Update.class) 校验并受签名横切约束。Controller 用登录主体覆盖 shId 后调用 TrainingServiceImpl.updateCourse（@Transactional）：先主键读 zp_training_course 校验归属，再选择性更新主表、学时年度与结束时间，随后更新报名配置 xhy_sign_up_info/xhy_sign_up_user、积分 xhy_point_relation、上课时间 xhy_user_attend，最后生成报名二维码 zp_activity_wxacode。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器时执行） | updateCourse 接收 @Validated(Update.class) @RequestBody ZpTrainingCourse 与 @LoginInfo 主体，并以 principal.getShId() 覆盖请求体 shId | POST /admin/training/course/update, ZpTrainingCourse | 绑定与分组校验通过后调用 Service，shId 以登录主体为准 | `xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L185-L193` |
+| 2 | 无条件（进入 updateCourse 后执行） | courseMapper.selectByPrimaryKey(course.getId()) 读取 zp_training_course；dbCourse 为空或 shId 与登录协会不一致时抛 447 | zp_training_course | 校验通过继续清洗字段，否则 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L295`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L296-L298` |
+| 3 | 无条件（原课程校验通过后执行） | 置空 shId/contentSourceId，deleted=true 时 AssertUtils.error("删除课程请使用删除接口")，validateTrainingTypeAndYear 校验培训类型与学时年度 | ZpTrainingCourse | 校验失败抛 HTTP 200、业务码 447，通过则进入主表更新 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L311`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L395-L400` |
+| 4 | 无条件（前置校验通过后执行） | courseMapper.updateByPrimaryKeySelective(course) 更新 zp_training_course（含 updateTime；isPackage=true 时随后直接 return） | zp_training_course | 主表更新完成；打包课程跳过后续配置直接返回成功 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L317`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L324-L326` |
+| 5 | 仅在 L320 if (course.getTrainingType() != null) 成立时触发 | courseMapper.updateClassHourYearById(dbCourse.getId(),dbCourse.getShId(),course.getClassHourYear()) 显式更新 zp_training_course 学时年度 | zp_training_course | 学时年度允许被清空回通用学时 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L321`, `xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpTrainingCourseMapper.xml#L43-L45` |
+| 6 | 仅在 L328 if (course.getEndTime() == null) 成立时触发 | updateCourseEndTime → courseMapper.updateCourseEndTimeById(course.getId(),course.getEndTime(),course.getExaminationId()) 更新 zp_training_course | zp_training_course | 结束时间与关联考试落库 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L388`, `xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpTrainingCourseMapper.xml#L39-L41` |
+| 7 | 仅在 L336 if (course.getSignUpInfo() != null) 成立时触发 | getListBySubjectIds → signUpInfoMapper.selectByExample 读 xhy_sign_up_info（type=2），数量不为 1 抛 447「未找到课程报名配置」 | xhy_sign_up_info | 确认当前课程唯一报名配置后继续 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L147`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L342` |
+| 8 | 仅在 L336 if (course.getSignUpInfo() != null) 成立时触发 | signUpInfoService.updateById 内 updateByPrimaryKeySelective 更新 xhy_sign_up_info，updateTime 以 updateByPrimaryKey 更新报名时段 | xhy_sign_up_info | 报名主键/租户/主题/标题/证书等字段更新完成 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L309`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L433` |
+| 9 | 仅在 L304 if (!Objects.equals(signUpInfo.getValidDays(),original.getValidDays())) 成立时触发 | signUpInfoMapper.updateSignUserExpireTime(signUpInfo.getId(),signUpInfo.getValidDays()) 批量更新 xhy_sign_up_user 报名有效期 | xhy_sign_up_user | 已报名学员有效期按新配置重算 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L305`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpInfoMapper.xml#L60-L75` |
+| 10 | 仅在 L607 if (relation == null) 或 L613 if (!relation.getPointRuleId().equals(pointRuleId)) 成立时触发 | userPointService.addPointRelation 维护 xhy_point_relation：relation 为空时 pointRelationMapper.insertSelective(relation)，规则不同时 updateByPrimaryKeySelective(relation) | xhy_point_relation | 课程在线课堂积分规则与报名配置保持一致 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L615` |
+| 11 | 仅在 L378 if(!Objects.equals(course.getPublishTime(), dbCourse.getPublishTime()) \|\| !Objects.equals(course.getEndTime(), dbCourse.getEndTime())) 成立时触发 | userAttendWriteService.updateTime → userAttendMapper.updateTime(shId,subjectType,subjectId,startTime,endTime) 同步 xhy_user_attend 上课时段，异常仅记录日志 | xhy_user_attend | 报名记录上课时间与课程发布/结束时间同步 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L122` |
+| 12 | 仅在 L151 if (wxCode.getId() == null) 成立时触发插入，或 L151 else !(wxCode.getId() == null) 成立时触发更新 | wxacodeService.genCode 生成报名二维码：codeMapper.insertSelective(wxCode) 或 codeMapper.updateByPrimaryKeySelective(wxCode) 写 zp_activity_wxacode | zp_activity_wxacode | 二维码记录就绪后接口返回 HTTP 200、业务码 0 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_training_course`：courseMapper.updateByPrimaryKeySelective/updateClassHourYearById/updateCourseEndTimeById 更新课程主表、学时年度与结束时间（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L317`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L321`）
+- **db_write** `xhy_sign_up_info`：signUpInfoService.updateById 内 updateByPrimaryKeySelective/setNullField/clearRegPayTime 及 updateTime 的 updateByPrimaryKey 更新报名配置（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L309`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L433`）
+- **db_write** `xhy_sign_up_user`：有效期变化时 signUpInfoMapper.updateSignUserExpireTime 批量更新已报名学员过期时间（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L305`）
+- **db_write** `xhy_point_relation`：userPointService.addPointRelation 通过 insertSelective/updateByPrimaryKeySelective/clearPointRelation 维护课程积分规则关联（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L615`）
+- **db_write** `xhy_user_attend`：userAttendMapper.updateTime 按课程发布/结束时间同步报名记录上课时段（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L122`）
+- **db_write** `zp_activity_wxacode`：codeMapper.insertSelective/updateByPrimaryKeySelective 生成或更新课程报名二维码记录（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86`）
+- **transaction** `TrainingServiceImpl.updateCourse`：@Transactional(rollbackFor=Exception.class) 覆盖课程编辑主流程；SignUpInfoServiceImpl.updateById 另有独立事务（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L293`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L218`）
+- **redis** `MINA_TOKEN 微信令牌缓存`：二维码内容为空时 WxQrCodeUtil 通过 RedisUtil 读写 MINA_TOKEN+appId 的微信令牌缓存（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78`）
+
+### 5.3 边界条件与异常分支
+
+- 课程 id 对应记录不存在（L296 校验） → HTTP 200、业务码 447，提示「未找到课程！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L296`）
+- 课程不属于当前登录协会（L298 校验） → HTTP 200、业务码 447，提示「未找到课程！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L298`）
+- 请求体 deleted=true（L311 校验） → HTTP 200、业务码 447，提示「删除课程请使用删除接口」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L311`）
+- trainingType 非 1/2（L395 校验） → HTTP 200、业务码 447，提示「培训类型不正确」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L395`）
+- 继续教育类型未传 classHourYear（L397-L398 校验） → HTTP 200、业务码 447，提示「继续教育请选择学时年度」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L397-L398`）
+- classHourYear 非空且小于 2000（L400 校验） → HTTP 200、业务码 447，提示「学时年度不正确」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L400`）
+- 报名配置数量不等于 1（signUpInfo 非空分支，L342 校验） → HTTP 200、业务码 447，提示「未找到课程报名配置」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L342`）
+- 自动发证条件非 0~2，或选 2 但未关联考试（L404-L408 校验） → HTTP 200、业务码 447，提示「培训自动发证条件不正确」或「未关联考试时不能选择考试通过后发证」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L404-L408`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- doUpdateById（L233-L322）源码被截断，xhy_sign_up_info 各子分支写入的先后与条件无法完全确认
+- genCode（L103-L158）源码被截断，二维码查询与微信接口调用细节无法静态确认
+- userAttendMapper.updateTime 的 XML（L55-L61）未展示，SET 的具体字段无法确认
+- updateById 的 @Transactional 与主事务的嵌套传播行为需按实际事务配置确认
+- 二维码生成抛 BizException("打卡二维码生成失败，请稍后重试") 无业务码，最终映射未列入响应表
+- 打包课程写完主表即 return，不再更新报名配置、积分与二维码，是否符合预期需确认
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

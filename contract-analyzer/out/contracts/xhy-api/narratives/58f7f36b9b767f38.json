@@ -1,0 +1,115 @@
+{
+  "summary": "会员端联络人列表接口：/mina/** 匿名准入并经 Bearer/开发内网免登与请求签名校验，@RequestUser 注入 userId 后先查 zp_login 校验登录会员与 memberId 一致，不一致抛 NoAuthorityException（426）；再按会员读取 xhy_member_user、xhy_user 联系人，并按 xhy_global_form_config 配置读取 xhy_form_page、xhy_form_field、xhy_form_answer 组装 UserFormDto 列表返回。只读接口，无写库与 Feign，仅读取字段选项计数的 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行参数绑定与身份注入）",
+      "action": "绑定查询参数 shId、memberId，并由 @RequestUser 解析器从 auth.user 注入当前登录用户 userId",
+      "targets": ["shId", "memberId", "userId"],
+      "outcome": "参数就绪；缺失必填参数映射为 443，类型转换失败映射为 445",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L403-L405"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定成功后执行）",
+      "action": "checkAuth 调用 loginService.getByUserId(userId)，由 LoginQuerySupport 按 userId 且 deleted=0 查询 zp_login（limit 1）",
+      "targets": ["zp_login"],
+      "outcome": "得到登录记录 ZpLogin，用于会员归属校验",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L396-L398", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L36-L42"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L398 if (login == null || !login.getMemberId().equals(memberId)) 成立时触发",
+      "action": "checkAuth 抛出 NoAuthorityException，拒绝访问他人会员的联络人",
+      "targets": ["GlobeExceptionHandler", "ResponseUtil"],
+      "outcome": "返回 HTTP 200、业务码 426（无访问权限！）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L398-L399", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（会员归属校验通过后执行）",
+      "action": "memberUserService.getByMemberIdAndUserType(memberId, 3) 经 memberUserMapper.getContactUsers 读取 xhy_member_user 与 xhy_user 联系人",
+      "targets": ["xhy_member_user", "xhy_user"],
+      "outcome": "得到联系人用户列表 userList，为空时不查表单直接返回空数组",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L343-L347", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L806"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L345 if (userList.isEmpty()) 成立时触发",
+      "action": "返回 new ArrayList<>(0)，跳过全局表单配置与表单答案查询",
+      "targets": ["ResponseUtil"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为空数组",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L344-L347"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（联系人列表非空后执行）",
+      "action": "formService.getGlobalFormConfig(shId) 读 xhy_global_form_config，formService.getBizFormAnswers 再读 xhy_form_page、xhy_form_field、xhy_form_answer 构建页面答案",
+      "targets": ["xhy_global_form_config", "xhy_form_page", "xhy_form_answer"],
+      "outcome": "得到按 pageFlag 过滤后的表单页答案列表 formPageBoList",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5226-L5232", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L38"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L5297 if (page.getFlag().equals(SubjectEnum.CONTACT_FIELD_FORM.getSubjectType())) 成立时触发",
+      "action": "调用 getAnsByRecordIds 读 xhy_form_answer，逐联系人构建 PageFieldBo；无答案时 getPageFields 仅返回字段定义",
+      "targets": ["xhy_form_answer"],
+      "outcome": "得到每个联系人的页面字段答案集合",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5297-L5309"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（表单页答案构建完成后执行）",
+      "action": "把 pageFieldAnswers 按 recordId 归集为 Map，过滤无答案联系人并组装 UserFormDto（userId、contactTagId、formAnswers）",
+      "targets": ["UserFormDto"],
+      "outcome": "ResponseUtil.ok 返回 HTTP 200、业务码 0 的联系人数组",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L361-L369", "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L408-L409"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT:<fieldId>:<answerId>",
+      "detail": "字段选项计数缓存读取：FormFieldReadSupport#fillOptionCounter 在 counterEnable 且 option 非空时调用 redisUtil.get，RedisUtil 内部走 opsForValue 并解绑连接",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 shId 或 memberId",
+      "result": "返回 HTTP 200、业务码 443（参数不对）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "shId/memberId 无法转换为 Integer/Long",
+      "result": "返回 HTTP 200、业务码 445（参数值不对）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "zp_login 无该 userId 记录，或登录记录的 memberId 与请求 memberId 不一致",
+      "result": "返回 HTTP 200、业务码 426（无访问权限！）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L398-L399"]
+    },
+    {
+      "condition": "全局表单配置 companyMemberForm 为空，导致 getBizFormAnswers 的 formId 为 null",
+      "result": "返回 HTTP 200、业务码 447（表单id不能为空！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227"]
+    },
+    {
+      "condition": "会员名下没有联系人（userList 为空）",
+      "result": "返回 HTTP 200、业务码 0，data 为空数组",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L345-L347"]
+    },
+    {
+      "condition": "联系人无表单答案或不存在 CONTACT_FIELD_FORM 页面",
+      "result": "返回 HTTP 200、业务码 0，对应页面仅有字段定义、无答案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5299-L5309"]
+    }
+  ],
+  "uncertainties": [
+    "memberUserMapper.getContactUsers/getDelegateUser 的 XML 动态条件与关联字段未在 digest 展开，仅按 operation 与表名记录。",
+    "FormServiceImpl L361 对 formPageBoList 直接 get(0) 未判空，空列表时的实际异常映射未在 digest 给出。",
+    "buildPageFieldAnswer 中个人/企业/会员资料池分支源码被预算截断，本接口是否触达未完全确认。",
+    "字段选项计数 Redis 读取失败时的降级行为未在 digest 中给出。"
+  ]
+}

@@ -1,0 +1,227 @@
+{
+  "summary": "管理端生成/补齐活动小程序码：校验参数与协会信息后，先查 zp_activity_wxacode 已有记录并按需补齐活动、报名、签退、打卡四类码，再插入或更新该表并返回记录。接口需管理端 Bearer 令牌（/admin 主体校验，开发环境内网免登并按 shId 注入租户），activityId 必填、checkIn 默认 false、shId 由 @RequestShId 注入；出码经 Redis 缓存微信 access_token 并调用微信小程序码接口、上传 COS。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后执行）",
+      "action": "控制器注入 @RequestShId 租户 shId，读取必填 activityId 与默认 false 的 checkIn，以 WX_CODE_ACTIVITY 调用 activityWxacodeService.genCode(shId,type,Long.valueOf(activityId),Boolean.TRUE.equals(checkIn))",
+      "targets": [
+        "AdminCheckUtilController#getWxaCodePreserve",
+        "activityWxacodeService.genCode"
+      ],
+      "outcome": "进入 genCode；服务返回后包装 ResponseUtil.ok(code) 返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCheckUtilController.java#L29-L33"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "genCode 首行 AssertUtils.error 校验 shId/type/subjectId 非空，任一为空抛 ValidateException「生成二维码参数不能为空」",
+      "targets": [
+        "ActivityWxacodeServiceImpl#genCode"
+      ],
+      "outcome": "校验通过继续；否则返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L106"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "selectByTypeAndSubjectId 以 shId+type+subjectId+deleted=0 构造 ZPExample，调用 codeMapper.selectByExampleLimitOne(example) 查询 zp_activity_wxacode 已有二维码记录",
+      "targets": [
+        "zp_activity_wxacode",
+        "codeMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "返回已有记录或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L63"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "计算 checkInRequired=includeCheckInCode||isActivityCheckInRequired，后者经 SPI activitySignUpReadSpi.getSignUpInfo → activityMapper.selectByPrimaryKey(activityId) 只读 xhy_activity 的 checkIn",
+      "targets": [
+        "xhy_activity",
+        "ActivitySignUpReadSpiImpl#getSignUpInfo"
+      ],
+      "outcome": "得到是否需要打卡码的布尔值",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L38",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L110"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L112 if (wxCode != null && !wxCode.needGenCode(checkInRequired)) 成立时触发",
+      "action": "已有记录且 needGenCode 为 false（所需码已生成）时直接返回该记录，跳过协会查询、出码与写库",
+      "targets": [
+        "ActivityWxacodeServiceImpl#genCode"
+      ],
+      "outcome": "提前返回 HTTP 200、业务码 0，无写库与外部调用",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L112-L113"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberService.findById(shId) → chamberMapper.selectByPrimaryKey(shId) 查询 zp_chamber，chamber 为 null 时 AssertUtils.error 抛 447「未找到协会信息」",
+      "targets": [
+        "zp_chamber",
+        "chamberMapper.selectByPrimaryKey"
+      ],
+      "outcome": "取得 appid/secret 等出码参数；协会不存在返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L112",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L117"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L128 if (WxCodeTypeEnum.WX_CODE_ACTIVITY.getKey() == type) 成立时触发",
+      "action": "buildActivityCode 对缺失的活动码、报名码、签退码及 checkInRequired 时的打卡码调用 wxQrCodeUtil.getWxaCode（微信接口生成、COS 上传、Redis 缓存 token）",
+      "targets": [
+        "WxQrCodeUtil#getWxaCode",
+        "wxCode 四类码字段"
+      ],
+      "outcome": "回填活动/报名/签退/打卡码 URL；access_token 为空时返回空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L232-L257",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L191-L199"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L147 if (includeCheckInCode && StringUtils.isBlank(wxCode.getCheckInCode())) 成立时触发",
+      "action": "调用方显式要求补打卡码但 checkInCode 仍为空时抛 BizException「打卡二维码生成失败，请稍后重试」，不写库",
+      "targets": [
+        "ActivityWxacodeServiceImpl#genCode"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L147-L148",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L151 if (wxCode.getId() == null) 成立时触发",
+      "action": "insert(wxCode) → codeMapper.insertSelective(wxCode) 新增记录，写入 zp_activity_wxacode",
+      "targets": [
+        "zp_activity_wxacode",
+        "codeMapper.insertSelective"
+      ],
+      "outcome": "新增一条二维码记录（含 shId/subjectId/type/四类码）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L151 else !(wxCode.getId() == null) 成立时触发",
+      "action": "记录已有主键时先 setUpdateTime 再 update(wxCode) → codeMapper.updateByPrimaryKeySelective(wxCode) 更新 zp_activity_wxacode",
+      "targets": [
+        "zp_activity_wxacode",
+        "codeMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "覆盖更新已有码记录字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_activity_wxacode",
+      "detail": "插入或更新活动二维码记录：codeMapper.insertSelective(wxCode)（L151 id 为空分支）与 codeMapper.updateByPrimaryKeySelective(wxCode)（L151 else 分支）均操作 zp_activity_wxacode",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "出码前经 redisUtil.get / redisUtil.set 读取并缓存微信 access_token（7000 秒），键前缀 Constants.MINA_TOKEN",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "微信小程序码接口与 COS",
+      "detail": "调用 wxQrCodeUtil.getQrCode 请求 https://api.weixin.qq.com/wxa/getwxacode 生成小程序码，再经 cosClientUtils.uploadFile 上传 COS 得到图片地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L138",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L199"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId、type、subjectId 任一为 null（@RequestShId 未注入或 activityId 缺失）",
+      "result": "返回 HTTP 200、业务码 447，提示「生成二维码参数不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L106",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "协会信息缺失（chamberService.findById(shId) 返回 null）",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到协会信息」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L117"
+      ]
+    },
+    {
+      "condition": "checkIn=true 显式要求补打卡码，但微信 token/微信接口/COS 失败导致 checkInCode 仍为空",
+      "result": "返回 HTTP 200、业务码 447（BizException：打卡二维码生成失败，请稍后重试），且不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L147-L148",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 activityId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "activityId/checkIn 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（未登录或无租户上下文）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "已有记录的全部必需码均已生成（needGenCode 为 false）且未显式要求补码",
+      "result": "返回 HTTP 200、业务码 0，直接返回已有记录，不写库、不调微信",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L112-L114"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "needGenCode 的实现未在 digest 中展开，无法确认其判定哪些码为必需。",
+    "getAccessToken 源码被截断，Redis token 键实际取值与过期策略细节未完全确认。",
+    "COSClientUtils.uploadFile 实现被截断，码字段最终存储的地址格式无法静态确认。",
+    "GlobeExceptionHandler 对 BizException 的业务码映射未在 digest 展开，按 responses 表推断为 447。"
+  ]
+}

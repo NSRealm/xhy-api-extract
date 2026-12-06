@@ -1,0 +1,267 @@
+{
+  "summary": "管理端撤回发文接口（POST /admin/document/cancel），需 Bearer 认证、/admin 主体类型与请求签名校验，@LoginInfo 注入租户 shId 与 userId。服务层在 @Transactional(rollbackFor=Exception.class)+@DataSource(WRITE) 下先按 id+shId+deleted=false 取公文并校验本人拟稿、状态为签发中、已提交流程、当前环节可撤回，再经流程引擎条件落库 xhy_process（并发保护）并发布 ProcessCancelledEvent，最后兜底复核并把 xhy_official_document 状态写回草稿。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（认证与签名校验通过后执行）",
+      "action": "调用 loadDocumentRow 取公文：AssertUtils.error(id==null,\"公文不存在\")，documentMapper.selectOneByExample 按 id+shId+deleted=false 查询 xhy_official_document，他人草稿视为不存在并抛 447",
+      "targets": [
+        "loadDocumentRow",
+        "xhy_official_document"
+      ],
+      "outcome": "取得本人可见的公文行；否则抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L521-L535"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（公文行取得后执行）",
+      "action": "校验 applyUser 与当前 userId 一致：AssertUtils.error(!Objects.equals(document.getApplyUser(),userId),\"只能撤回自己拟的公文\")",
+      "targets": [
+        "AssertUtils.error"
+      ],
+      "outcome": "非本人拟稿抛 447「只能撤回自己拟的公文」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L240"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（本人归属校验通过后执行）",
+      "action": "校验状态必须为 STATUS_ISSUING 且 processId>0：AssertUtils.error(...\"仅「签发中」可撤回\")、AssertUtils.error(...\"公文尚未提交，无法撤回\")",
+      "targets": [
+        "AssertUtils.error",
+        "XhyOfficialDocument.STATUS_ISSUING"
+      ],
+      "outcome": "状态非签发中或流程未提交分别抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L241-L243"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（状态与提交校验通过后执行）",
+      "action": "调用 getProcessUser(shId,processId) -> processApplicationService.getCurOperateUserInfo -> ProcessOperateUserServiceImpl.getCurOperateUserInfo，读取 xhy_process、xhy_process_node、xhy_process_log 计算当前环节处理人",
+      "targets": [
+        "getCurOperateUserInfo",
+        "xhy_process",
+        "xhy_process_log"
+      ],
+      "outcome": "得到 ProcessUserBo（含 canRevoke、当前节点信息）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L537-L543",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L42-L51"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（当前环节处理人取得后执行）",
+      "action": "校验 canRevoke 为 true：AssertUtils.error(processUserBo==null || !Boolean.TRUE.equals(processUserBo.getCanRevoke()),\"流程已被他人处理，请刷新后重试\")",
+      "targets": [
+        "ProcessUserBo.canRevoke"
+      ],
+      "outcome": "canRevoke 为 false 或 processUserBo 为空抛 447「流程已被他人处理，请刷新后重试」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L244-L247"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（撤回前置校验全部通过后执行）",
+      "action": "调用 processApplicationService.cancel(processId) 进入 ProcessPipelineEngine.cancel：findProcessById 读 xhy_process，requireAuditing 断言流程仍处于审核中，否则抛 447「流程已结束，无法取消！」",
+      "targets": [
+        "ProcessApplicationService.cancel",
+        "ProcessPipelineEngine.cancel",
+        "xhy_process"
+      ],
+      "outcome": "流程仍为审核中才继续，否则 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L97-L102",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L30-L35"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L73 if (expectedNodeId == null) 成立时触发",
+      "action": "expectedNodeId 为 null 时退化为 processMapper.updateByPrimaryKeySelective(process) 按主键更新 xhy_process",
+      "targets": [
+        "xhy_process",
+        "updateByPrimaryKeySelective"
+      ],
+      "outcome": "按主键写入流程取消状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L73-L76"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（流程读取与审核中校验通过后执行）",
+      "action": "调用 processInstanceSupport.transitProcess(process,process.getNodeId())，processMapper.updateByExampleSelective(update,example) 以 id+shId+nodeId+审核中+deleted=false 为条件更新 xhy_process，影响行数为 0 抛 447「流程已被他人处理，请刷新后重试！」",
+      "targets": [
+        "xhy_process",
+        "updateByExampleSelective"
+      ],
+      "outcome": "流程状态落库为 CANCEL；并发失败抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L87-L93",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L106-L107"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（transitProcess 成功后执行）",
+      "action": "eventPublisher.publishEvent(new ProcessCancelledEvent(this,process.getId(),process.getSubjectId(),process.getShId(),process.getProcessType(),process.getApplyUser())) 发布流程取消事件",
+      "targets": [
+        "ProcessCancelledEvent",
+        "ApplicationEventPublisher.publishEvent"
+      ],
+      "outcome": "流程取消事件在事务内发布，供业务回调消费",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L110-L112"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（流程取消返回后执行）",
+      "action": "兜底复核：documentMapper.selectByPrimaryKey(document.getId()) 重新读取 xhy_official_document 最新状态，判断回调是否已把状态改回草稿",
+      "targets": [
+        "xhy_official_document",
+        "selectByPrimaryKey"
+      ],
+      "outcome": "得到 latest 行（回调正常时已为草稿状态）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L250-L251"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L252 if (latest != null && Objects.equals(latest.getStatus(),XhyOfficialDocument.STATUS_ISSUING)) 成立时触发",
+      "action": "记录 warn 日志后执行 documentMapper.updateCancelled(shId,document.getId(),userId) 将 xhy_official_document 状态写回草稿",
+      "targets": [
+        "xhy_official_document",
+        "updateCancelled"
+      ],
+      "outcome": "兜底把仍为签发中的公文改回草稿，避免回调缺失导致状态不一致",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L252-L254"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（撤回业务处理完成后执行）",
+      "action": "通过 ResponseUtil.ok() 返回空成功响应",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentController.java#L93-L94",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_official_document",
+      "detail": "documentMapper.updateCancelled(shId,document.getId(),userId) 在 L252 分支成立时兜底写回草稿状态；主回调路径由流程取消事件监听处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L254",
+        "xhy-biz/xhy-biz-document/src/main/resources/com/shy/db/dao/XhyOfficialDocumentMapper.xml#L186-L196"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "流程取消落库：transitProcess 走 processMapper.updateByExampleSelective(update,example)（带并发保护），expectedNodeId 为 null 时退化为 processMapper.updateByPrimaryKeySelective(process)",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ProcessCancelledEvent",
+      "detail": "ProcessPipelineEngine.cancel 内 eventPublisher.publishEvent(new ProcessCancelledEvent(...)) 发布流程取消事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L110-L112"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional rollbackFor=Exception.class",
+      "detail": "DocumentServiceImpl.cancelDocument 标注 @Transactional(rollbackFor=Exception.class) 与 @DataSource(WRITE)；ProcessApplicationService.cancel、ProcessPipelineEngine.cancel 各自开启事务，校验或并发失败整笔回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L236-L237",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L97"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "id 请求参数为空（L523 AssertUtils.error(id==null)）",
+      "result": "返回 HTTP 200、业务码 447「公文不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L523"
+      ]
+    },
+    {
+      "condition": "公文不存在、已软删、跨租户或为他人草稿（L533）",
+      "result": "返回 HTTP 200、业务码 447「公文不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L533"
+      ]
+    },
+    {
+      "condition": "当前登录人不是该公文拟稿人（L240）",
+      "result": "返回 HTTP 200、业务码 447「只能撤回自己拟的公文」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L240"
+      ]
+    },
+    {
+      "condition": "公文状态不是「签发中」（L241）",
+      "result": "返回 HTTP 200、业务码 447「仅「签发中」可撤回」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L241"
+      ]
+    },
+    {
+      "condition": "公文未提交流程（processId 为空或 <=0，L243）",
+      "result": "返回 HTTP 200、业务码 447「公文尚未提交，无法撤回」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L243"
+      ]
+    },
+    {
+      "condition": "当前环节已被他人处理或 canRevoke 不为 true（L246）",
+      "result": "返回 HTTP 200、业务码 447「流程已被他人处理，请刷新后重试」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentServiceImpl.java#L246"
+      ]
+    },
+    {
+      "condition": "流程已结束（非审核中）或并发被他人推进导致条件更新影响行数为 0",
+      "result": "返回 HTTP 200、业务码 447「流程已结束，无法取消！」或「流程已被他人处理，请刷新后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L33",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L107"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 id、id 类型转换失败或 @LoginInfo 上下文注入缺失",
+      "result": "返回 HTTP 200，业务码分别为 443（缺参）/ 445（类型错误）/ 426（上下文缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "transitProcess 实际走 updateByExampleSelective 还是 updateByPrimaryKeySelective 取决于运行时 nodeId 是否为空，digest 未给出确定值。",
+    "onCancelled 业务回调的注册与执行位置未在切片中展开，仅由注释说明其与流程取消同事务。",
+    "ProcessPipelineEngine 等类切片被截断（保留 24/46 个方法），取消流程的其余监听副作用可能未完全展示。"
+  ]
+}

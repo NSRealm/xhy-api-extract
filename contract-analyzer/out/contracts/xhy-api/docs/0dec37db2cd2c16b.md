@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminPractitionerController#auditRegistration(java.lang.Long,java.lang.Integer,java.lang.String,java.lang.Integer)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPractitionerController.java#L280-L288` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：64） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：65） |
 
 ## 2. 安全与横切策略链
 
@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（11 处） |
 
@@ -83,7 +83,52 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：审核登记记录接口：管理端 POST /admin/practitioner/auditRegistration，@Idempotent 幂等锁、Bearer 令牌与管理端主体校验，@RequestShId 注入租户。先校验审核状态并读取登记、从业记录与类型归属；审核通过时校验重复登记、生成登记编号（写 xhy_no_rule、xhy_no_job_level_config、xhy_form_answer），随后回写 xhy_practitioner_registration；拒绝时异步写 xhy_user_message。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 校验 auditStatus：if (Math.abs(auditStatus) != 1) throw new ValidateException(“审核状态不合法！”)；registrationId 为必填参数，@Idempotent 防并发重复审核 | auditStatus, registrationId | 不合法时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L221-L222` |
+| 2 | 无条件（前置校验通过后执行） | registrationMapper.selectByPrimaryKey(registrationId)（shId 非空时 selectByPrimaryKeyWithTenant）读 xhy_practitioner_registration；为空抛“未找到登记记录！”，auditStatus != 0 抛“该记录已有审核结果！” | xhy_practitioner_registration | 记录缺失或已审核时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L224-L231` |
+| 3 | 无条件（前置校验通过后执行） | practitionerMapper.selectByPrimaryKey/selectByPrimaryKeyWithTenant 读 xhy_practitioner；actorTypeRefService.getById 读 xhy_actor_type_ref 取类型归属 | xhy_practitioner, xhy_actor_type_ref | 从业信息缺失抛“未找到从业信息！”（HTTP 200、业务码 447）；否则得到 practitionerTypeId | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L233-L242`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L42` |
+| 4 | 仅在 L243 if (auditStatus == 1) 成立时触发 | getEffectiveRegistration 经 registrationMapper.selectByExampleLimitOne 查有效登记（status=1、audit_status=1），非空时 companyService.findById 并抛“审核失败，人员已登记于单位：{}” | xhy_practitioner_registration, xhy_company | 已存在有效登记时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L100`, `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L245-L247` |
+| 5 | 仅在 L249 if (StringUtils.isBlank(registration.getRegistrationNo())) 成立时触发 | incRegistrationNo→xhyNoService.getNoRuleList/genNo 读 xhy_no_rule 并按递增规则写 xhy_no_rule、xhy_no_job_level_config；practitionerTypeService.getTypeInfo 读类型配置 | xhy_no_rule, xhy_no_job_level_config, xhy_actor_type | 生成登记编号；无递增规则时抛“请先设置可递增的编号规则！”（HTTP 200、业务码 447） | `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L470`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57` |
+| 6 | 仅在 L249 if (StringUtils.isBlank(registration.getRegistrationNo())) 成立时触发 | formService.upsertStaticFieldAnswer→answerMapper.upsertSingleFieldAnswer 更新 xhy_form_answer 的登记编号静态字段 | xhy_form_answer | 登记号回填到登记表单答案 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070` |
+| 7 | 无条件（前置校验通过后执行） | registration.setAuditStatus/updateTime 后 registrationMapper.updateByPrimaryKeySelective(registration) 写 xhy_practitioner_registration | xhy_practitioner_registration | 事务提交并返回 ResponseUtil.ok()（HTTP 200、业务码 0） | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L258-L260` |
+| 8 | 仅在 auditStatus == -1 且 actorTypeRef != null 时触发 | sendMsgAfterRefuse 构造审核拒绝模板参数并 subscribeTemplateService.push（@Async）；SubscribeTemplateServiceImpl 经 userMessageMapper.insertSelective 写 xhy_user_message | xhy_user_message | 异步发送审核拒绝通知，不影响主事务返回 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L265-L274`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_practitioner_registration`：registrationMapper.updateByPrimaryKeySelective(registration)：回写 auditStatus、updateTime（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L260`）
+- **db_write** `xhy_form_answer`：answerMapper.upsertSingleFieldAnswer(shId,formId,recordId,...) 写登记编号静态字段答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070`）
+- **db_write** `xhy_no_rule`：certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 更新编号片段；noRuleMapper.incrCurrentValue 推进游标（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57`）
+- **db_write** `xhy_no_job_level_config`：noJobLevelConfigMapper.incrJobLevelCurrentValue/incrBranchCurrentValue/insertSelective 维护职级/分支机构计数（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97`）
+- **db_write** `xhy_user_message`：userMessageMapper.insertSelective(message) 写入审核拒绝订阅消息（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164`）
+- **transaction** `PractitionerRegistrationServiceImpl#auditRegistration`：@Transactional(rollbackFor=Exception.class) 主事务；编号分配使用 REQUIRES_NEW 独立短事务（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L219`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52`）
+- **redis** `MINA_TOKEN:{appId}`：WxQrCodeUtil 通过 redisUtil.get/set(7000) 缓存微信 token（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78`）
+- **other** `SubscribeTemplateServiceImpl.push (@Async)`：审核拒绝订阅模板消息异步推送（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85-L88`）
+
+### 5.3 边界条件与异常分支
+
+- auditStatus 绝对值不等于 1 → 返回 HTTP 200、业务码 447（审核状态不合法！）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L221-L222`）
+- registrationId 对应登记记录不存在或不属于当前租户 → 返回 HTTP 200、业务码 447（未找到登记记录！）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L224-L228`）
+- 登记记录已有审核结果（auditStatus != 0） → 返回 HTTP 200、业务码 447（该记录已有审核结果！）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L230-L231`）
+- 登记关联的从业信息不存在 → 返回 HTTP 200、业务码 447（未找到从业信息！）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L233-L237`）
+- 审核通过但人员已有有效登记记录 → 返回 HTTP 200、业务码 447（审核失败，人员已登记于单位：{单位名}）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L243-L247`）
+- 登记编号为空且没有可递增的编号规则 → 返回 HTTP 200、业务码 447（请先设置可递增的编号规则！）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L114-L115`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340`）
+- 缺少必填请求参数 registrationId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（registrationId 非数字、auditStatus 非整数） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @Idempotent 幂等锁的键生成与冲突返回在 IdempotentAspect 中实现，digest 未展开，重复请求返回码无法静态确定。
+- auditStatus 传空时 Math.abs 拆箱抛 NullPointerException，其全局异常映射（445/447）静态不可判定。
+- 编号分配与 noRule 策略（XhyNoRuleAllocator、NoRuleFactory）源码被截断，多表写库的精确顺序以 digest 静态事实为准。
+- 审核拒绝异步推送的模板选择与微信 token 细节未在 digest 中展开。
+- 动态 SQL（selectByExample、批量 update）具体语句未给出，表与操作以 staticFacts.dbOps 为准。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -146,7 +191,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/64 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/65 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 
@@ -166,6 +211,7 @@
 - `[L4 service]` `com.shy.db.service.CompanyQueryService#findById(java.lang.Long,boolean)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/CompanyQueryService.java#L24-L24`（条件：`L245 if (effectiveRegistration != null)`）
 - `[L4 service]` `com.shy.db.service.impl.XhyNoServiceImpl#getNoRuleList(java.lang.Integer,java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L451-L471`（条件：`L249 if (StringUtils.isBlank(registration.getRegistrationNo()))`）
 - `[L4 service]` `com.shy.db.service.impl.XhyNoServiceImpl#genNo(com.shy.db.bo.XhyNoGenerateBo)` → `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L332-L360`（条件：`L249 if (StringUtils.isBlank(registration.getRegistrationNo()))`）
+- `[L4 service]` `com.shy.db.service.impl.PractitionerTypeServiceImpl#getTypeInfo(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L89-L99`（条件：`L249 if (StringUtils.isBlank(registration.getRegistrationNo()))`）
 - `[L4 service]` `com.shy.db.service.impl.PractitionerTypeServiceImpl#loadActorType(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L310-L321`（条件：`L94 if (shId != null)`）
 - `[L4 service]` `com.shy.db.service.impl.SubscribeTemplateServiceImpl#push(java.lang.Integer,java.lang.Long,java.lang.Long,com.shy.common.enums.SystemMessageTypeEnum,com.shy.db.notice.VarReplaceBo,com.shy.db.enums.ReceiptSendTypeEnum)` → `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L84-L88`
 - `[L5 service]` `com.shy.db.service.impl.XhyNoServiceImpl#allocateIncrFragments(com.shy.db.bo.XhyNoGenerateBo)` → `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L382-L431`（条件：`L346 if (noBo.isAtomicAllocate())`）
@@ -173,4 +219,3 @@
 - `[L5 component]` `com.shy.db.noRuleStrategy.NoRuleFactory#getByType(java.lang.Integer,java.lang.Integer)` → `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/noRuleStrategy/NoRuleFactory.java#L36-L41`（条件：`L249 if (StringUtils.isBlank(registration.getRegistrationNo()))`）
 - `[L5 service]` `com.shy.db.service.impl.XhyNoServiceImpl#updateNoRuleCurValue(com.shy.db.bo.XhyNoGenerateBo)` → `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L433-L449`（条件：`L355 if (noBo.isUpdateIncr())`）
 - `[L5 service]` `com.shy.db.service.impl.ActorTypeServiceImpl#getById(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeServiceImpl.java#L82-L90`（条件：`L94 if (shId != null)`）
-- `[L5 service]` `com.shy.db.service.impl.SubscribeTemplateServiceImpl#push(java.lang.Integer,java.lang.Long,java.lang.Long,com.shy.common.enums.SystemMessageTypeEnum,com.shy.db.notice.VarReplaceBo,com.shy.db.enums.ReceiptSendTypeEnum,com.shy.common.enums.SmsSendSourceEnum)` → `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L90-L102`

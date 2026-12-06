@@ -1,0 +1,257 @@
+{
+  "summary": "/mina/wx/committeeFollow/unfollow（WxCommitteeFollowController#unfollow，POST）为当前登录会籍取消关注指定专委会。接口在 /mina/** 匿名准入上按 mina_bearer_or_legacy 认证，@RequestUser 强制注入 userId，并受 @Idempotent 防重、请求体缓存与签名校验约束。核心事务流程：解析本人会籍并校验会员有效 -> 读 zp_member_committee 当前关注 -> 未关注时仅按原名单回写会员表单答案（幂等成功）-> 已关注时差量更新关注行、批量写关注/取关日志 zp_member_committee_log，并把新名单 upsert 到 xhy_form_answer；无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "unfollow 解析 shId、branchId、myMemberId 与强制注入的 userId，调用 userAttendService.getSelfMemberId(shId,userId,myMemberId) 解析本人会籍",
+      "targets": [
+        "userAttendService.getSelfMemberId",
+        "zp_login"
+      ],
+      "outcome": "得到 memberId；shId/userId 缺失或非本人会籍时抛业务异常",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCommitteeFollowController.java#L43-L53",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L232-L252"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（会籍解析通过后执行）",
+      "action": "requireActiveMember 经 memberQueryService.getById(memberId) -> memberMapper.selectByPrimaryKey(memberId) 读取 xhy_member，校验存在、未删除且 shId 一致",
+      "targets": [
+        "xhy_member",
+        "memberMapper.selectByPrimaryKey"
+      ],
+      "outcome": "不满足时抛业务异常 447「会员信息不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L480-L485",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L114-L117"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（会员校验通过后执行）",
+      "action": "校验 branchId 非空且大于 0，否则抛业务异常「请选择专委会」",
+      "targets": [
+        "branchId"
+      ],
+      "outcome": "失败返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L373"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（参数校验通过后执行）",
+      "action": "listActiveBranchIds 用 memberCommitteeMapper.selectByExample(example) 读 zp_member_committee 中 deleted=0 的关注，按 create_time asc 去重得到 current",
+      "targets": [
+        "zp_member_committee",
+        "memberCommitteeMapper.selectByExample"
+      ],
+      "outcome": "得到当前有效关注 branchId 列表 current",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L522-L533"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L375 if (!current.contains(branchId)) 成立时触发",
+      "action": "saveCommitteeAnswers 调 chamberBranchMapper.selectByExample(example) 读 zp_chamber_branch 名称，再 formService.upsertSingleFieldAnswerByRecordIds 写 xhy_form_answer（answerMapper.upsertSingleFieldAnswerByRecordIds）",
+      "targets": [
+        "xhy_form_answer",
+        "zp_chamber_branch",
+        "answerMapper.upsertSingleFieldAnswerByRecordIds"
+      ],
+      "outcome": "按原名单回写 committees 表单答案后直接返回成功（无答案行更新 0 行）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3655",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L332"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L375 if (!current.contains(branchId)) 不成立时触发",
+      "action": "计算 target=current 去掉 branchId，并调用 updateMemberCommittees(shId,memberId,target) 在 @Transactional(rollbackFor=Exception.class) 内差量同步",
+      "targets": [
+        "updateMemberCommittees"
+      ],
+      "outcome": "进入关注行删除/新增与变更日志写入流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L379-L380",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L83-L86"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L375 if (!current.contains(branchId)) 不成立时触发（进入 updateMemberCommittees 后）",
+      "action": "getActiveCommitteeIds 经 memberCommitteeMapper.selectByExample(example) 读 zp_member_committee 现有名单并计算 toAdd/toRemove 差量",
+      "targets": [
+        "zp_member_committee",
+        "memberCommitteeMapper.selectByExample"
+      ],
+      "outcome": "得到新增/删除差量，无变化则不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L296-L304"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L109 if (!toRemove.isEmpty()) 成立时触发",
+      "action": "memberCommitteeMapper.updateByExampleSelective(remove, removeExample) 批量更新 zp_member_committee 待删除关注行",
+      "targets": [
+        "zp_member_committee",
+        "memberCommitteeMapper.updateByExampleSelective"
+      ],
+      "outcome": "删除被取消关注的专委会记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L116"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L118 if (!toAdd.isEmpty()) 成立时触发",
+      "action": "memberCommitteeMapper.batchInsertSelectiveWithoutGeneratedKeys(addList) 批量插入 zp_member_committee",
+      "targets": [
+        "zp_member_committee",
+        "memberCommitteeMapper.batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "写入新增关注行（本接口通常无新增）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L130"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（updateMemberCommittees 差量计算完成后执行）",
+      "action": "memberCommitteeLogMapper.batchInsertSelectiveWithoutGeneratedKeys(logs) 批量写入 zp_member_committee_log 关注/取关日志",
+      "targets": [
+        "zp_member_committee_log",
+        "memberCommitteeLogMapper.batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "每条真实变化写一条日志，无变化不写",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L375 if (!current.contains(branchId)) 不成立时触发（updateMemberCommittees 完成后）",
+      "action": "saveCommitteeAnswers 再次回写 xhy_form_answer：读 zp_chamber_branch 名称后 formService.upsertSingleFieldAnswerByRecordIds 提交更新后的 committees 名单",
+      "targets": [
+        "xhy_form_answer",
+        "zp_chamber_branch"
+      ],
+      "outcome": "表单答案与最新关注名单一致，事务提交后返回 ResponseUtil.ok()",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L381",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3655"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_committee",
+      "detail": "memberCommitteeMapper.updateByExampleSelective(remove,removeExample) 与 batchInsertSelectiveWithoutGeneratedKeys(addList) 差量更新关注行",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L116",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L130"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_committee_log",
+      "detail": "memberCommitteeLogMapper.batchInsertSelectiveWithoutGeneratedKeys(logs) 批量写入关注/取关变更日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.upsertSingleFieldAnswerByRecordIds 将最新 committees 名单 upsert 到会员表单答案（XML foreach 动态 SQL）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3655",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L26-33"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "zp_member_committee / zp_member_committee_log / xhy_form_answer",
+      "detail": "updateUnfollowCommittee 与 updateMemberCommittees 均标注 @Transactional(rollbackFor=Exception.class)，任一步异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L370",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L83"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 branchId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId、branchId 或 myMemberId 参数类型无法转换",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录上下文缺失（@RequestUser 无法注入 userId）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "shId 为空或 userId 为空（未登录会员）",
+      "result": "返回 HTTP 200、业务码 447（shId/userId 不能为空）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L234-L235"
+      ]
+    },
+    {
+      "condition": "无可解析会籍（memberId 为空或 <=0）",
+      "result": "返回 HTTP 200、业务码 447（请先登录会员）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L239"
+      ]
+    },
+    {
+      "condition": "branchId 为空或 <=0",
+      "result": "返回 HTTP 200、业务码 447（请选择专委会）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L373"
+      ]
+    },
+    {
+      "condition": "会员不存在、已删除或 shId 不匹配",
+      "result": "返回 HTTP 200、业务码 447（会员信息不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L482-L483"
+      ]
+    },
+    {
+      "condition": "myMemberId 指向他人会员且当前用户不属于该会员；或该专委会本就未关注",
+      "result": "前者 HTTP 200、业务码 447（无权查看该会员动态）；后者不报错，按当前名单回写表单答案后返回成功（幂等）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L250",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L375-L378"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@Idempotent 的键生成与重复请求拦截响应由 IdempotentAspect/IdempotentKeyUtil 决定，未在 digest 中展开。",
+    "updateMemberCommittees 差量/日志生成实现（MemberCommitteeServiceImpl#L88-L137）被截断，按静态事实与注释推断。",
+    "upsertSingleFieldAnswerByRecordIds 的 XML foreach 动态 SQL（XhyFormAnswerMapper.xml#L26-33）细节未展开；无答案行时仅更新 0 行。",
+    "表单配置缺失时 subjectPoolForm 的取值与 formId 语义未在 digest 中展开。"
+  ]
+}

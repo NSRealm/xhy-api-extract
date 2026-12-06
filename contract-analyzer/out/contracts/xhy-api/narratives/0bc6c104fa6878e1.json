@@ -1,0 +1,115 @@
+{
+  "summary": "管理端会员列表查询：POST /admin/user/memberList 接收 @Validated MemberSearchBo 与 @LoginInfo XhyPrincipal（响应经 @DesensitizationData 脱敏），经管理端令牌与主体校验后调用 memberService.searchMembers。服务层先 buildSearchFilter 做可见范围与行业/标签/表单/从业类型/证书预查询（任一无命中返回空），再分页查询 xhy_member 并回填表单答案、标签、未读标记；只读无写库、Feign 与事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 POST /admin/user/memberList，@Validated MemberSearchBo 请求体 + @LoginInfo XhyPrincipal，调用 memberService.searchMembers(bo, userId, adminBranch, adminLevel)。",
+      "targets": ["/admin/user/memberList", "memberService.searchMembers"],
+      "outcome": "进入会员列表查询流程。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L107-L113"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务层后执行）",
+      "action": "buildSearchFilter 经 adminMapper.selectByExampleLimitOne(example) 读 xhy_admin、globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，按管理员分会/区域修正 branchId、currentAdmin。",
+      "targets": ["xhy_admin", "xhy_global_config"],
+      "outcome": "得到管理员可见范围等公共查询条件。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L168-L312"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L212 if (CollUtil.isNotEmpty(memberSearchBo.getIndustryIds())) 成立时触发",
+      "action": "memberIndustryMapper.selectByExample(example) 读 zp_member_industry 取 companyIds；结果为空则置 filter.empty=true，直接返回空列表。",
+      "targets": ["zp_member_industry", "filter.companyIds"],
+      "outcome": "行业条件无命中时提前终止查询。",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L265-L271"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L220 if (CollUtil.isNotEmpty(memberSearchBo.getTagIds())) 成立时触发",
+      "action": "subjectMapper.selectByExample(example) 读 xhy_tag_subject 取 memberIds；结果为空则置 filter.empty=true 并返回空列表。",
+      "targets": ["xhy_tag_subject", "filter.memberIds"],
+      "outcome": "标签条件无命中时提前终止查询。",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L302-L309"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L228 if (CollUtil.isNotEmpty(memberSearchBo.getSearchCondition())) 成立时触发",
+      "action": "formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config、fieldMapper.selectByExample 读 xhy_form_field 映射 formId，按表单分组 searchRecord→answerMapper.getByConditions 读 xhy_form_answer 求记录 id。",
+      "targets": ["xhy_global_form_config", "xhy_form_field", "xhy_form_answer"],
+      "outcome": "按会员池/单位池/用户池归集 memberIds、companyIds、userIds。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2525-L2532"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L272 if (memberSearchBo.getPractitionerTypeId() != null) 成立时触发",
+      "action": "practitionerMapper.getApprovedSubjectIds(shId,typeId,subjectType) 读 xhy_practitioner、xhy_actor_type_ref、xhy_actor_type 取已审核主体 id 并求交集；为空则置 filter.empty=true。",
+      "targets": ["xhy_practitioner", "xhy_actor_type_ref", "xhy_actor_type"],
+      "outcome": "得到从业类型过滤后的主体范围。",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L77-L80"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L299 if (memberSearchBo.getHasCert() != null) 成立时触发",
+      "action": "getDefaultCert 经 certMapper.selectByPrimaryKey、certPageMapper/certPageContentMapper.selectByExample 读 zp_cert、zp_cert_page、zp_cert_page_content 得到 certId。",
+      "targets": ["zp_cert", "zp_cert_page", "zp_cert_page_content"],
+      "outcome": "得到证书过滤用 certId。",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L267-L315"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（filter 组装完成后执行）",
+      "action": "若 filter.empty 直接返回空列表；否则在 page、size 均非空时 PageHelper.startPage 后调 memberMapper.getMembersByCondition(...) 读 xhy_member、xhy_member_offer、zp_job 等表（动态 SQL）。",
+      "targets": ["xhy_member", "xhy_member_offer", "zp_job"],
+      "outcome": "得到当前页会员列表。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L128-L155"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L150 if (fillAnswers) 成立时触发",
+      "action": "fillMemberListFieldAnswers：memberUserMapper.getContactUsersByMemberIds 等读 xhy_member_user/xhy_user，fieldMapper/pageMapper/answerMapper 读 xhy_form_field、xhy_form_page、xhy_form_answer 回填表单答案。",
+      "targets": ["xhy_member_user", "xhy_form_field", "xhy_form_answer"],
+      "outcome": "列表项带上动态表单字段答案。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormServiceImpl.java#L153-L233"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（列表查询返回后执行）",
+      "action": "fillMemberTags 读 xhy_tag/xhy_tag_subject 回填标签；列表非空（L796）时 getModifyUnRead 读 zp_user_modify_log 回填 modifyRead；封装 list/count 后 ResponseUtil.ok。",
+      "targets": ["xhy_tag", "xhy_tag_subject", "zp_user_modify_log"],
+      "outcome": "返回 {list, count}，HTTP 200、业务码 0。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L97-L110"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 键前缀 FIELD_OPTION_COUNT",
+      "detail": "回填列表表单字段答案时按 fieldId:optionId 读取选项计数缓存（只读），异常被静默吞掉。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "hasCert 条件命中但未配置会员证书模板（certId 为 null）",
+      "result": "返回 HTTP 200、业务码 447，消息「请先前往证书管理模块设置会员证书模板！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L303"]
+    },
+    {
+      "condition": "表单搜索条件无命中（getByConditions 返回空且 throwException=true）",
+      "result": "抛出 ValidateException「暂无数据！」，被 buildSearchFilter 捕获并置 filter.empty，最终返回 HTTP 200、业务码 0 的空列表",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2529"]
+    },
+    {
+      "condition": "行业/标签/从业类型等预查询无命中",
+      "result": "filter.empty=true，接口直接返回 HTTP 200、业务码 0 的空列表，不查询会员大表",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L128-L155"]
+    }
+  ],
+  "uncertainties": [
+    "getMembersByCondition 动态 SQL（XhyMemberMapper.xml#L179-244）使用 choose/foreach，过滤口径随入参变化。",
+    "count 由 PageInfo.of(memberList).getTotal() 得出，依赖 PageHelper 分页拦截是否生效。",
+    "@DesensitizationData 的具体脱敏字段规则由全局拦截器实现，未在 digest 中展开。"
+  ]
+}

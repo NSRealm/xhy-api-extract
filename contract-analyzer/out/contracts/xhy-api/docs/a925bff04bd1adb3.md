@@ -73,7 +73,22 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端查询电子税务局可选地区的接口（GET /admin/invoiceAgency/taxBureauRegions），无显式入参，要求 admin 鉴权（Bearer 令牌 + 管理端主体类型，开发环境内网直连免登并按 shId 注入租户）。控制器直接调用 invoiceAgencyService.taxBureauRegions()，由 TaxBureauRegionEnum.getAllNames() 返回枚举中的地区名称列表，经 ResponseUtil.ok 包装返回 HTTP 200、业务码 0；不访问数据库、无写操作。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET 请求，经 admin 鉴权（Bearer 令牌、管理端主体类型，开发环境内网直连免登）后进入 taxBureauRegions() | AdminInvoiceAgencyController#taxBureauRegions | 进入控制器方法 | `xhy-api/src/main/java/com/shy/admin/controller/AdminInvoiceAgencyController.java#L137-L141`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 调用 invoiceAgencyService.taxBureauRegions()，由 TaxBureauRegionEnum.getAllNames() 返回静态枚举地区名称列表 | TaxBureauRegionEnum.getAllNames | 返回地区名称 List<String>；无 DB/Feign/缓存操作 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L426-L429` |
+| 3 | 无条件（前置校验通过后执行） | controller 调用 ResponseUtil.ok(list) 包装成功响应 | ResponseUtil.ok | HTTP 200、业务码 0，body 为电子税务局可选地区名称列表 | `xhy-api/src/main/java/com/shy/admin/controller/AdminInvoiceAgencyController.java#L140`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.4 静态不可判定 / 待核实项
+
+- TaxBureauRegionEnum.getAllNames 的具体枚举项与排序未在切片中展示。
+- 请求签名校验（SignValidInterceptor）失败时的响应码未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

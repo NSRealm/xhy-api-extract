@@ -119,6 +119,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（9 处） |
 
@@ -144,7 +145,45 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /admin/user/getUserListForExport 导出会员列表：管理端 Bearer 鉴权+管理员主体校验+请求签名与操作审计；解析登录主体后以 MEMBER_EXPORT 提交导出任务，按导出上限加锁校验未完成任务并写入 xhy_export_task，非定时任务触发 taskHandler.beginDealTask，最终返回成功响应。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | controller 绑定 @Validated 请求体 MemberSearchBo 与 @LoginInfo XhyPrincipal，写入 currentAdminBranch/currentAdminLevel，并触发 @AdminOperateLog(EXPORT_USER_LIST) 审计。 | MemberSearchBo, XhyPrincipal, AdminOperateEnum.EXPORT_USER_LIST | 完成参数绑定与管理端主体/审计横切，进入导出任务提交逻辑。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L531-L537`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | exportTaskService.addTask(...,request) 调 tokenUtils.getPrincipal 从 Redis 解析 Bearer 主体；authentication 为空抛 AuthorityExpiredException，随后以 principal.userId 重载 addTask。 | TokenUtils.getPrincipal, XhyPrincipal | 会话有效时取得 userId；无认证信息时抛出登录过期异常。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L104-L108`, `xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62` |
+| 3 | 仅在 L112 if (TaskTypeEnum.ALL_DATA_BACKUP.getType().equals(taskType)) 成立时触发 | 全量备份分支：AssertUtils 校验 userId，Redis 锁 ALL_DATA_BACKUP_SUBMIT:{userId} tryLock，查 xhy_export_task 未完成任务，失败均抛 447。 | xhy_export_task, Redis 锁 ALL_DATA_BACKUP_SUBMIT:{userId} | 校验通过后进入 insertTask；userId 空、锁占用或已有未完成任务返回业务码 447。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L112-L127` |
+| 4 | 仅在 L135 if (TaskTypeEnum.MEMBER_PROFILE_BATCH_EXPORT.getType().equals(taskType)) 成立时触发 | 会员信息表批量导出分支：校验 userId，tryLock MEMBER_PROFILE_BATCH_SUBMIT:{userId}，查 xhy_export_task 未完成任务，finally 删锁。 | xhy_export_task, Redis 锁 MEMBER_PROFILE_BATCH_SUBMIT:{userId} | 校验通过后进入 insertTask；锁失败或已有未完成任务返回业务码 447。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L135-L150` |
+| 5 | 无条件（前置校验通过后执行） | exportTaskLimitSpi.getLimitByUserId(userId)：selectByExampleLimitOne 读 xhy_admin 取 exportTaskLimit（null/<1 按 1），无管理员记录返回 null，同时回填用户信息。 | xhy_admin, xhy_user | 得到个人导出上限；无管理员记录时 limit 为 null。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/spi/export/ExportTaskLimitSpiImpl.java#L19-L27`, `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L76` |
+| 6 | 仅在 L154 else !(limit == null) 成立时触发 | tryLock EXPORT_TASK_SUBMIT:{userId}；hasSameUnfinishedTask 与 countUnfinished 查 xhy_export_task，重复或超上限抛 447，finally 删锁。 | xhy_export_task, Redis 锁 EXPORT_TASK_SUBMIT:{userId} | 通过并发与上限校验后进入 insertTask；否则返回业务码 447。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L154-L168` |
+| 7 | 仅在 L112 if (TaskTypeEnum.ALL_DATA_BACKUP.getType().equals(taskType)) 成立时触发（insertTask 由各分支共用，其余分支校验通过后同样调用） | insertTask 生成 SequenceUtils 序列 ID 后 taskMapper.insertSelective(task) 写入 xhy_export_task，任务状态置 WAIT_DEAL。 | xhy_export_task, XhyExportTask | 新增一条导出任务记录（taskType=MEMBER_EXPORT）。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L209-L219`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L112` |
+| 8 | 无条件（前置校验通过并已完成插入后执行） | TaskTypeEnum.getByType(taskType) 判断非定时调度类后调 taskHandler.beginDealTask() 触发异步导出处理，controller 返回 ResponseUtil.ok()。 | taskHandler.beginDealTask, ResponseUtil.ok | HTTP 200、业务码 0，data 为空。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L171-L176` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_export_task`：insertTask -> taskMapper.insertSelective(task) 向 xhy_export_task 插入一条导出任务（status=WAIT_DEAL，type=MEMBER_EXPORT）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L218`）
+- **redis** `Redis 锁 ALL_DATA_BACKUP_SUBMIT:{userId} / MEMBER_PROFILE_BATCH_SUBMIT:{userId} / EXPORT_TASK_SUBMIT:{userId}`：提交前 tryLock/getLock 防并发重复提交，finally unlock 或 del 释放锁键（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L115-L116`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L159-L167`）
+
+### 5.3 边界条件与异常分支
+
+- Bearer token 缺失或 Redis 会话认证信息不存在（getPrincipal 中 authentication == null） → 抛出 AuthorityExpiredException，HTTP 200，业务码 401（登录过期，客户端重登后重放）（`xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L58-L60`, `xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L124-L137`）
+- 全量备份分支（L112）操作人 userId 为空 → HTTP 200、业务码 447（全量导出操作人）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L113`）
+- 全量备份分支提交锁已被占用 → HTTP 200、业务码 447（全量导出任务正在提交，请稍后再试）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L115-L116`）
+- 全量备份分支已存在未完成的全量导出任务 → HTTP 200、业务码 447（您已有一条未完成的全量导出任务，请等待任务结束后再试）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L118-L123`）
+- 会员信息表批量导出分支（L135）操作人缺失、提交锁占用或已有未完成任务 → HTTP 200、业务码 447（对应提示语：导出操作人/正在提交/已有一条未完成任务）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L136-L145`）
+- limit != null 且提交锁占用、相同任务未完成或未完成数达到上限（L154） → HTTP 200、业务码 447（您有导出任务正在处理中，请耐心等待）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L159-L164`）
+- @LoginInfo/@RequestShId 等上下文注入缺失（NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 本路由固定传 TaskTypeEnum.MEMBER_EXPORT，L112/L135 分支按静态事实列出，运行时不会进入。
+- taskHandler.beginDealTask 的异步导出执行、文件生成与下载链路未在 digest 中展开。
+- exportTaskLimitSpi 额度来自 xhy_admin.export_task_limit，缺省与配置细节依赖后台数据。
+- SequenceUtils 序列 ID 生成细节被截断，未验证并发唯一性。
+- 全量备份/会员信息表批量导出的定时任务领取与处理逻辑未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

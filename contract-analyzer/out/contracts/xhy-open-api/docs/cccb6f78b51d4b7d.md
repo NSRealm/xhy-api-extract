@@ -61,7 +61,7 @@
 | `return` | 200 | `-1` | `application/json` | `json` |  |
 | `return` | 200 | `-1` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）或参数绑定/@Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（22 处） |
 
 **主返回体线格式（JSON Schema）**：

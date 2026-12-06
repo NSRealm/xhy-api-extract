@@ -72,6 +72,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -97,7 +98,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端宴会资源更新接口，admin_required：需 Bearer 会话、管理端主体类型校验与 @RequestShId 租户注入，并经请求体缓存与签名校验。控制器先按主键+租户读取 zp_activity_resource 校验归属，activityId 非空时再校验 xhy_activity 归属，最后以 activityResourceMapper.updateByPrimaryKeySelective 更新 zp_activity_resource 并返回 ok。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | requireResource 调用 activityResourceService.getResourceById(resourceId, shId)，即 activityResourceMapper.selectByPrimaryKeyWithTenant 读取 zp_activity_resource；为 null 抛 ValidateException「资源不存在！」 | zp_activity_resource | 按租户校验资源存在则继续，否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L611-L618`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L50-L52` |
+| 2 | 仅在 L53 if (resource.getActivityId() != null) 成立时触发 | requireActivity 调用 activityService.getByIdAndShId(activityId, shId)，即 activityMapper.selectByPrimaryKeyWithTenant 读取 xhy_activity；为 null 抛 ValidateException「活动不存在！」 | xhy_activity | 活动属于当前租户则继续，否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L887-L893`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L281-L285` |
+| 3 | 无条件（前置校验通过后执行） | 控制器覆盖 resource.setShId(shId) 后调用 activityResourceService.updateResource(resource)：刷新 updateTime 并 activityResourceMapper.updateByPrimaryKeySelective(resource) 更新 zp_activity_resource | zp_activity_resource | 更新成功后 return ResponseUtil.ok()，返回 HTTP 200、业务码 0 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L585-L589`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L56-L58` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_activity_resource`：activityResourceMapper.updateByPrimaryKeySelective(resource) 按非空字段更新 zp_activity_resource，并先刷新 updateTime（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L588`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L587`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 resourceId 对应资源不存在或不属于当前租户（getResourceById 返回 null） → 返回 HTTP 200、业务码 447，ValidateException「资源不存在！」（`xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L259-L260`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 请求体 activityId 非空但活动不存在或不属于当前租户 → 返回 HTTP 200、业务码 447，ValidateException「活动不存在！」（`xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L282-L283`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- @RequestShId 租户上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @Validated(Valid.Update.class) 分组校验失败的具体异常与业务码未在 digest 的 responses 中给出。
+- selective 更新仅覆盖请求体非空字段，digest 未列出 ZpActivityResource 的全部可更新字段。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

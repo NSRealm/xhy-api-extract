@@ -1,0 +1,129 @@
+{
+  "summary": "批量更新会员缴费截止日期接口，管理端 POST，@RequestShId 注入租户 shId，并受 Bearer 令牌、管理主体、请求签名与 @Idempotent 幂等锁等全局横切约束。事务内先按 shId+memberIds 校验命中会员，再批量更新 xhy_member 的 payedTo/hasSync/updateTime，并按全局表单配置把缴至日期 upsert 到 xhy_form_answer；无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AdminMemberController 接收 @RequestShId 注入的 shId 及 memberIds、payedTo，经 @Idempotent 幂等切面后调用 memberService.batchUpdatePayedTo。",
+      "targets": [
+        "/admin/user/batchUpdatePayedTo"
+      ],
+      "outcome": "进入 MemberFeeServiceImpl#batchUpdatePayedTo 事务方法；参数缺失映射 443、类型错误映射 445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L522-L529"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberIds 为空直接返回；否则按 id + shId 下推条件查询 xhy_member，命中记录为空同样直接返回，避免跨协会误更新。",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "无命中会员时不产生任何写库；命中时得到 scopedMembers 与其 id 列表。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L833-L845"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 payedTo、hasSync=false、updateTime 的更新对象，调用 memberMapper.updateByExampleSelective(member,example) 批量写 xhy_member。",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "本协会命中会员的缴费截止日期被批量更新。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L846-L850"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "upsertSingleFieldAnswerByRecordIds：先读 xhy_global_form_config 取会员字段表单 formId，再 answerMapper.upsertSingleFieldAnswerByRecordIds 写 xhy_form_answer（仅 scopedMemberIds）。",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_answer"
+      ],
+      "outcome": "缴至日期（yyyy-MM-dd）写入会员表单答案，接口返回 ok()。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3650-L3655"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.updateByExampleSelective(member,example) 批量更新 payedTo、hasSync、updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L850"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.upsertSingleFieldAnswerByRecordIds(shId,formId,recordIds,fieldPool.getId(),answersJson) 更新缴至日期字段答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3655"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberFeeServiceImpl#batchUpdatePayedTo",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹会员更新与表单答案写入，失败一起回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L831"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 @RequestParam（memberIds/payedTo）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "payedTo 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestShId 解析失败）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "memberIds 为空集合",
+      "result": "直接返回 HTTP 200、业务码 0，不做任何更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L833-L835"
+      ]
+    },
+    {
+      "condition": "memberIds 均不属于当前 shId（跨协会 id）",
+      "result": "查询结果为空后直接返回 HTTP 200、业务码 0，不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L840-L843"
+      ]
+    },
+    {
+      "condition": "并发重复提交相同请求（@Idempotent）",
+      "result": "重复请求被幂等锁拦截，不执行后续事务（响应体由幂等切面决定）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "payedTo 的日期格式解析依赖全局参数转换配置，digest 未展示具体格式约束。",
+    "xhy_form_answer 的 upsert SQL 在 Mapper XML 中实现，冲突更新语义未在切片展开。",
+    "幂等锁重复请求的具体响应码由 IdempotentAspect 决定，digest 未给出业务码。"
+  ]
+}

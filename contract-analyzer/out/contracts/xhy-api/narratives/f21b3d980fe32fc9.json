@@ -1,0 +1,277 @@
+{
+  "summary": "支付异步回调入口，ANY /mina/wx/pay/pay-notify，属 SecurityConfig 忽略路径白名单，完全跳过认证与主体校验。控制器先限制报文大小，经解析链识别渠道参数后校验支付成功标志与核心参数，再用 Redis 防重锁与金额一致性校验定位订单，更新 zp_pay_notify 支付状态、写 xhy_pay_log 流水并触发各订单类型后置处理。副作用含两表写库、Redis 锁与退款标记、PayNotifyEvent 事件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接口在白名单内完全跳过认证；先比较 request.getContentLengthLong() 与 MAX_NOTIFY_BODY_BYTES，超限记错误日志并直接返回 WxPayNotifyResponse.fail(\"回调报文过大\")。",
+      "targets": [
+        "/mina/wx/pay/pay-notify",
+        "MAX_NOTIFY_BODY_BYTES"
+      ],
+      "outcome": "报文过大时直接返回失败应答，不解析报文",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L179-L185",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payNotifyRequestParserChain.parse 逐个渠道解析器解析请求，取第一个非空 PayNotifyRequestBo 并写入 PayNotifyEvent.rawBody；全部失败返回 fail(\"回调失败，未获取到参数！\")。",
+      "targets": [
+        "PayNotifyRequestParserChain",
+        "PayNotifyRequestBo"
+      ],
+      "outcome": "解析成功得到请求 BO；失败返回失败应答且 resultStatus=-1",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L188-L198",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayNotifyRequestParserChain.java#L47-L64"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "把 outTradeNo/transactionId/trueTotalFee/payType 写入 PayNotifyEvent；paySuccess 为 false 时返回 requestBo.getFailMsg()；再校验三个核心参数非空，缺失同样返回 failMsg。",
+      "targets": [
+        "PayNotifyEvent",
+        "PayNotifyRequestBo"
+      ],
+      "outcome": "resultStatus 置 -2/-3，返回渠道失败应答，不再处理订单",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L200-L218"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 \"payNotify:\"+transactionId 为键调用 redisUtil.tryLock(redisKey, 5*60*1000) 做毫秒级重复回调防重；未抢到锁时 resultStatus 置 0 并按重复回调返回成功应答。",
+      "targets": [
+        "Redis payNotify:{transactionId}"
+      ],
+      "outcome": "抢到锁进入订单处理；未抢到视为重复回调",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L219-L221",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L223 if (requestBo.getNotifyId() != null) 成立时触发",
+      "action": "按 notifyId 查询订单：payNotifyService.getById → payNotifyMapper.selectByPrimaryKey(notifyId) 读取 zp_pay_notify。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "返回支付通知单或 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L222-L224",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L223 else !(requestBo.getNotifyId() != null) 成立时触发",
+      "action": "按 outTradeNo 查询订单：payNotifyService.getByTradeNo → payNotifyMapper.selectByExampleLimitOne(example)（outTradeNo=值且 deleted=0）读取 zp_pay_notify。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "返回支付通知单或 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L225-L227",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1736-L1741"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 payNotify == null 或 payNotify.getPayStatus() == 1 成立时触发",
+      "action": "订单不存在时 resultStatus=-4 并返回 failMsg；订单已支付时 resultStatus=0 并返回 requestBo.getSuccessMsg() 结束本次回调。",
+      "targets": [
+        "TkPayNotify"
+      ],
+      "outcome": "提前应答渠道，不再更新订单或写流水",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L228-L243"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkNotifyFee 做金额一致性校验：payAccountId 为空或商户 type 非 1/2 时跳过；否则 payMchService.getById → payMchMapper.selectByPrimaryKey 读 zp_pay_mch，订单 totalFee 为空告警放行，不一致返回 failMsg。",
+      "targets": [
+        "zp_pay_mch",
+        "TkPayNotify.totalFee"
+      ],
+      "outcome": "金额一致继续；不一致 resultStatus=-6 返回失败应答",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L245-L251",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L294-L314"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L221 if (redisUtil.tryLock(redisKey,5 * 60 * 1000)) 成立时触发",
+      "action": "设置 totalFee/transactionId/outTradeNo/payStatus=1/payTime 后调用 payNotifyService.updateById → payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "支付通知单被置为已支付并回填渠道流水信息",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L255-L262",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L221 if (redisUtil.tryLock(redisKey,5 * 60 * 1000)) 成立时触发",
+      "action": "调用 payNotifyService.createPayLog(shId, notifyId, totalFee, null, 1, 1) → payLogMapper.insertSelective(payLog) 写支付流水表 xhy_pay_log。",
+      "targets": [
+        "xhy_pay_log"
+      ],
+      "outcome": "新增一条 status=1、type=1 的支付流水",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L263-L264",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2012-L2039"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L221 if (redisUtil.tryLock(redisKey,5 * 60 * 1000)) 成立时触发",
+      "action": "按 orderType 取处理器执行 payHandler.handlerAfterNotify(payNotify)（@Transactional 业务后置处理）；异常时 resultStatus=-5 并 throw new PayBizException(requestBo.getFailMsg(), e)。",
+      "targets": [
+        "AbstractPayHandler.handlerAfterNotify"
+      ],
+      "outcome": "订单业务后置逻辑执行；失败抛 PayBizException 并返回失败应答",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L266-L272",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L99-L103"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "finally 中 redisUtil.del(redisKey) 释放防重锁、回填 event.costMs 并 eventPublisher.publishEvent(PayNotifyEvent)；正常路径返回 requestBo.getSuccessMsg()。",
+      "targets": [
+        "Redis payNotify:{transactionId}",
+        "PayNotifyEvent"
+      ],
+      "outcome": "锁释放、事件发布，向渠道返回渠道成功应答文本",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L273-L286",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyService.updateById 内 payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新支付状态（仅 L221 抢到 Redis 锁时执行）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L221-L221"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_pay_log",
+      "detail": "payNotifyService.createPayLog 内 payLogMapper.insertSelective(payLog) 插入支付流水（仅 L221 抢到 Redis 锁时执行）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2012-L2039"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "AbstractPayHandler.handlerAfterNotify",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹各订单类型支付成功后的业务处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L102-L103"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis payNotify:{transactionId} 锁 / REFUND_KEY:{subjectId} 标记",
+      "detail": "redisUtil.tryLock 加 5 分钟防重锁、finally 中 del 释放；createPayLog 在 status==0&&type==2 时 hasKey/set 写退款标记",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L221-L221",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2017-L2023"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "PayNotifyEvent",
+      "detail": "finally 中 eventPublisher.publishEvent(event) 发布支付回调事件（含 resultStatus/errorMsg/costMs）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L283-L285"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求报文长度超过 MAX_NOTIFY_BODY_BYTES",
+      "result": "返回 HTTP 200，响应体为回调报文过大失败应答，不解析也不处理订单",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L181-L185"
+      ]
+    },
+    {
+      "condition": "解析链所有解析器均无法解析回调参数",
+      "result": "返回 HTTP 200 失败应答「回调失败，未获取到参数！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L193-L198"
+      ]
+    },
+    {
+      "condition": "渠道回调未成功（requestBo.paySuccess 为 false）或核心参数 outTradeNo/transactionId/trueTotalFee 缺失",
+      "result": "返回 HTTP 200，响应体为 requestBo.getFailMsg()，event.resultStatus 为 -2/-3",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L206-L218"
+      ]
+    },
+    {
+      "condition": "按 notifyId 或 outTradeNo 未找到对应支付通知单",
+      "result": "返回 HTTP 200，响应体为 requestBo.getFailMsg()，event.resultStatus=-4",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L228-L232"
+      ]
+    },
+    {
+      "condition": "回调金额与订单应付金额不一致（微信商户且订单有应付金额）",
+      "result": "返回 HTTP 200，响应体为 requestBo.getFailMsg()，event.resultStatus=-6",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L247-L251",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L308-L311"
+      ]
+    },
+    {
+      "condition": "Redis 防重锁已被其它回调占用（tryLock 返回 false）",
+      "result": "返回 HTTP 200，响应体为渠道成功应答，event.resultStatus=0（重复回调）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L276-L279"
+      ]
+    },
+    {
+      "condition": "订单业务后置处理抛异常",
+      "result": "返回 HTTP 200，响应体为失败应答，抛出 PayBizException；校验类异常映射业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L269-L272",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "createPayLog 在退款场景发现 REFUND_KEY 已存在",
+      "result": "抛 ValidateException「当前用户已经提交退款申请，请勿重复提交」，映射 HTTP 200 业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2017-L2018",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "各渠道回调解析器的验签/解密细节在切片中被截断，无法确认具体校验强度",
+    "handlerAfterNotify 为抽象方法，各订单类型的支付成功业务未展开",
+    "MAX_NOTIFY_BODY_BYTES 常量具体数值未在切片中给出",
+    "redisUtil.tryLock 在 Redis 异常时返回 false，可能与重复回调难以区分",
+    "渠道 successMsg/failMsg 文本由解析器生成，具体返回格式未展开",
+    "event 中 refund 相关分支的状态判定细节未完全展开"
+  ]
+}

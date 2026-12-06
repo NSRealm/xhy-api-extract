@@ -1,0 +1,176 @@
+{
+  "summary": "官网会员名录列表查询接口，POST /pcWeb/member/getMemberList；命中安全链白名单，跳过认证与主体校验，@DomainMapping 注入 mappingShId，请求体经缓存过滤器后反序列化为 PcMemberSearchBo，仅受全局 IP+URI 频控、请求签名校验与慢 SQL 日志约束。先校验 memberType∈{1,2}，再按动态表单搜索条件、标签、地区、行业筛选，分页联表查询会员名录并回填表单答案与对外职务，返回 {list,total}（regionCode=0 时返回省份地图统计），仅读取数据与 Redis 选项计数缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（安全链白名单放行后执行）",
+      "action": "白名单跳过认证，请求体经 RequestBodyFilter 缓存合并后反序列化为 PcMemberSearchBo，@DomainMapping 注入 mappingShId 调用 getMemberListForPc",
+      "targets": ["PcMemberController.getMemberList", "SecurityConfig.ignorePath", "PcMemberSearchBo"],
+      "outcome": "请求进入会员名录查询服务方法",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberController.java#L44-L48"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 searchBo.getMemberType() 必须为 1 或 2，否则 throw new BizException(\"参数错误\")",
+      "targets": ["PcMemberSearchBo.memberType", "MemberSearchServiceImpl.getMemberListForPc"],
+      "outcome": "非法 memberType 返回 HTTP 200、业务码 447；合法则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L599"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getGlobalFormConfig 经 formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config，得到会员池/单位池等表单配置",
+      "targets": ["xhy_global_form_config", "FormQueryServiceImpl.getGlobalFormConfig"],
+      "outcome": "得到 formConfig 供后续搜索条件与字段映射使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L607 if (CollUtil.isNotEmpty(searchBo.getSearchCondition())) 时触发",
+      "action": "formService.getFieldByIds 经 fieldMapper.selectByExample 读取 xhy_form_field，按字段回填每个搜索条件的 formId",
+      "targets": ["xhy_form_field", "FormServiceImpl.getFieldByIds"],
+      "outcome": "得到带 formId 的搜索条件列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1487"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L607 if (CollUtil.isNotEmpty(searchBo.getSearchCondition())) 时触发",
+      "action": "按 formId 分组调 formService.searchRecord→answerMapper.getByConditions 读取 xhy_form_answer，求交得会员/单位/用户 ID；无命中抛 ValidateException(\"暂无数据！\")",
+      "targets": ["xhy_form_answer", "FormServiceImpl.searchRecord", "ValidateException"],
+      "outcome": "得到 formId 维度命中的 memberIds/companyIds/userIds",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4351",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2529"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L656 if (searchBo.getMemberTagGroupId() != null) 时触发",
+      "action": "tagService.listTagsByGroupId 经 tagMapper.selectByExample 读取 xhy_tag，按 shId+groupId 取分组下标签 ID",
+      "targets": ["xhy_tag", "TagServiceImpl.listTagsByGroupId"],
+      "outcome": "得到分组内标签 ID 列表；为空则返回空名录结果",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L495"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L663 if (filterTagIds != null) 时触发",
+      "action": "tagService.getSubjectIdsByTagIds 经 subjectMapper.selectByExample 读取 xhy_tag_subject，与表单条件 memberIds 求交，空则返回空列表结果",
+      "targets": ["xhy_tag_subject", "TagServiceImpl.getSubjectIdsByTagIds"],
+      "outcome": "得到标签命中的会员 ID 交集",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L308"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getGlobalConfig 经 globalConfigMapper.selectByPrimaryKey 读 xhy_global_config；filterNotDisplayMember 经 jobMapper.selectByExample 读 zp_job 取不展示职务 ID",
+      "targets": ["xhy_global_config", "zp_job", "JobServiceImpl.filterNotDisplayMember"],
+      "outcome": "得到 independentBranch 与 notShownJobIds 查询参数",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L848"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "isHideOweFee 读 xhy_phone_list_config 后 PageHelper.startPage，memberMapper.getMemberListForPc 联表读 xhy_member/xhy_company/xhy_user/zp_job 等 6 表",
+      "targets": ["xhy_member", "xhy_phone_list_config", "MemberSearchServiceImpl.getMemberListForPc"],
+      "outcome": "得到当前页会员名录条目（含区分页参数）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L680",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1487-1559"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L685 if (\"0\".equals(searchBo.getRegionCode())) 不成立时触发（普通名录分支）",
+      "action": "dealExternalJobName 后 fillMemberListFieldAnswers/filterNotShowFieldAndCoverAnswer 回填动态表单答案与对外职务，返回 Map{list,total}",
+      "targets": ["MemberListItem.answerItems", "DynamicFieldShowServiceImpl.filterNotShowFieldAndCoverAnswer"],
+      "outcome": "返回 HTTP 200、业务码 0，data 含 list 与 total",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L596-L701",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L74"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L685 if (\"0\".equals(searchBo.getRegionCode())) 成立时触发",
+      "action": "regionMapData 按 RegionCache.PROVINCE_MAP 统计各省会员数并组装 RegionStatVo 列表返回",
+      "targets": ["RegionCache.PROVINCE_MAP", "RegionStatVo"],
+      "outcome": "返回 HTTP 200、业务码 0，data 的 list 为省份统计、total 为省份数",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L711-L730"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "RedisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + \":\" + answerId)",
+      "detail": "回填表单字段选项计数时读取 Redis 计数缓存，仅读取、无写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberType 为空或不在 {1,2} 中（L598）",
+      "result": "抛 BizException（参数错误），返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L599",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "动态表单搜索条件在 answers 中无匹配（L2528 if (throwException && formAnswers.isEmpty())）",
+      "result": "抛 ValidateException（暂无数据！），返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2529",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "标签分组下无标签、或标签未命中任何会员",
+      "result": "直接返回空名录结果 {list: [], total: 0}，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L596-L701"
+      ]
+    },
+    {
+      "condition": "@DomainMapping 无法从请求域名解析出协会/站点（上下文注入缺失，抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "regionCode 传 \"0\"（地图展示）",
+      "result": "返回 HTTP 200、业务码 0，data 为省份维度统计列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L711-L730"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "memberIds/companyIds/userIds 与表单答案的交集计算依赖 searchRecord/getByConditions 动态 SQL，明细以 Mapper 为准。",
+    "fillMemberListFieldAnswers/filterNotShowFieldAndCoverAnswer/dealExternalJobNameForm 源码被截断，具体过滤与排序未完全展开。",
+    "PcMemberSearchBo 的字段全集未在 digest 中给出，part 参数语义依据控制器与源码推断。",
+    "Redis 选项计数缓存的键结构与失效策略未静态确认。"
+  ]
+}

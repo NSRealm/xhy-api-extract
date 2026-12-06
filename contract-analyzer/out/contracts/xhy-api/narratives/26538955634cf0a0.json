@@ -1,0 +1,102 @@
+{
+  "summary": "管理端查询指定协会的后台详情聚合（协会信息、按钮权限、路由菜单、发票与支付商户状态、常用菜单及包名）（GET /admin/chamber/detail）。需管理端 Bearer 令牌、admin 主体与请求签名，@RequestShId/@LoginInfo 注入租户与登录主体；先按 userId 查 xhy_admin 校验管理员（失败返回业务码 456），再查 zp_chamber 与租户配置，并按平台/超管或角色分支查 xhy_admin_role_routing、xhy_admin_user_role、xhy_route 等表拼装结果。全程只读，无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "通过 @RequestShId 注入 targetShId、@LoginInfo 注入 XhyPrincipal，取 principal.getUserId() 调 adminService.getByUserId(userId) 查 xhy_admin，再按 userId 补查 xhy_user 用户名/手机号",
+      "targets": ["xhy_admin", "xhy_user"],
+      "outcome": "得到填充用户信息的 XhyAdmin，或 null",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L58-L61", "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L70"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 admin == null 时触发",
+      "action": "ResponseUtil.fail(456, 「无访问权限！」) 提前返回",
+      "targets": ["ResponseUtil.fail"],
+      "outcome": "HTTP 200、业务码 456，后续聚合逻辑不执行",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L62-L64"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调 chamberService.getDetail(targetShId)：chamberMapper.selectByPrimaryKey 查 zp_chamber，非空且未删除时再查 xhy_mina_style_config 与 xhy_global_config 组装 ChamberInfo",
+      "targets": ["zp_chamber", "xhy_mina_style_config", "xhy_global_config"],
+      "outcome": "得到 ChamberInfo；协会不存在或 deleted=1 时抛 ValidateException（业务码 447）",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L91", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L93-L98"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L139 else !(userId == 0L) 成立时触发",
+      "action": "非超管按角色聚合：getEffectiveButtonPermission 经 getAdminUserRoles 查 xhy_admin_user_role 取角色，再查 xhy_admin_role 汇总按钮权限，并查 xhy_admin_role_routing 得 routeId",
+      "targets": ["xhy_admin_user_role", "xhy_admin_role", "xhy_admin_role_routing"],
+      "outcome": "得到角色按钮权限与 routeId 集合；无角色时为空白名单",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L74"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L139 if (userId == 0L) 成立时触发",
+      "action": "平台/超管路径（L75 判 platformAdmin 或 isAdmin==3）以 userId=0L 调 getRoutersByUserId，getAdminRoleRoutes(shId) 查 xhy_admin_role_routing 得全部 routeId",
+      "targets": ["xhy_admin_role_routing"],
+      "outcome": "得到该协会去重后的全部 routeId 列表",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleRouteServiceImpl.java#L233"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L75 else !(platformAdmin || admin.getIsAdmin() == 3) 成立时触发",
+      "action": "非 platformAdmin/超管时以 admin.getIsAdmin()>2 ? 0L : userId 调 getRoutersByUserId(targetShId, userId, branchId)，getRouterByIds 查 xhy_route 补全路由详情",
+      "targets": ["xhy_route"],
+      "outcome": "得到按角色过滤的 XhyRoute 列表 routers",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleRouteServiceImpl.java#L254"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "eleInvoiceService.getByShId 查 xhy_ele_invoice_info、payMchService.getByShId 查 zp_pay_mch 设置 allowPay/autoInvoice/taxId；getEffectiveMenus 查 xhy_global_config 与 xhy_route 生成 commonMenus，getPackageNames 查 xhy_route_package",
+      "targets": ["xhy_ele_invoice_info", "zp_pay_mch", "xhy_route_package"],
+      "outcome": "填充支付/发票标记、常用菜单与 packageNames",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L57", "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L109"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminRoleService.getRoleRoutes(routers) 查 xhy_route 组装一级/二级菜单写入 path，随后 ResponseUtil.ok(result) 返回聚合 Map",
+      "targets": ["xhy_route", "ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 含 chamber/buttonPermission/path/commonMenus/packageNames 等",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L99"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "按 userId 查不到管理端账号（admin == null）",
+      "result": "返回 HTTP 200、业务码 456「无访问权限！」，不再执行后续查询",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L62-L64"]
+    },
+    {
+      "condition": "协会不存在或已删除（L93 if (null == chamber || chamber.getDeleted() == 1)）",
+      "result": "抛 ValidateException「未找到社团信息！」，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L93-L95"]
+    },
+    {
+      "condition": "常用菜单配置缺失（config == null 或 getCommonMenuRouteIds() == null）",
+      "result": "抛 BizException(445, 「常用菜单配置异常，请联系管理员核对」)，返回 HTTP 200、业务码 445",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L110-L111"]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestShId / @LoginInfo 解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "平台账号、超级管理员或技术支持登录",
+      "result": "按钮权限直接返回全量清单，路由以 userId=0L 走超管分支，不受角色限制",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/XhyAdminRoleServiceImpl.java#L225-L227"]
+    }
+  ],
+  "uncertainties": [
+    "部分 service 切片被截断（24/31），getAdminRoleRoutes/getRouterByIds 等实现细节与 SQL 过滤条件未完整展示。",
+    "常用菜单 selectedIds/sourceCatalog 私有方法未展示，过滤规则仅能依据调用点与静态事实推断。",
+    "返回内容依赖 xhy_route、xhy_admin_role_routing 等表的运行期数据，具体路由与权限集合无法静态确定。"
+  ]
+}

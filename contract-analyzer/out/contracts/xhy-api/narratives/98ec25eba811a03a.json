@@ -1,0 +1,206 @@
+{
+  "summary": "管理端导出每日答题地区排行（GET /admin/dailyAnswer/exportRegionRank）。需 Bearer 令牌认证、管理端主体校验与请求签名校验，shId 由 @RequestShId 注入；按考试 rankRegion 推算统计地区区间，聚合 zp_examination_result 关联 xhy_user、zp_region_district 得到各地区参与人数、得分、准确率与新增人数，生成 Excel 上传 COS 并返回地址。全程只读库无写库，无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（通过认证与参数绑定后执行）",
+      "action": "GET 请求绑定 @RequestParam 必填 examinationId、@RequestShId 注入 shId、可选 startTime/endTime；经 Bearer 认证、管理端主体校验与请求签名校验后调用 dailyAnswerService.exportRegionRank(shId, examinationId, startTime, endTime)",
+      "targets": [
+        "/admin/dailyAnswer/exportRegionRank"
+      ],
+      "outcome": "进入导出服务；缺少 examinationId 返回 443，参数类型错误返回 445，shId 注入失败返回 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDailyAnswerController.java#L124-L131",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 regionRank 后执行）",
+      "action": "调用 getExaminationById(examinationId) → examinationMapper.selectByPrimaryKey 读取 zp_examination（不存在抛 ValidateException(\"未找到考试信息！\")），校验 rankRegion 非空且为 100 的倍数，否则抛 ValidateException(\"地区排名设置错误\")；rankRegion 为空直接返回 null",
+      "targets": [
+        "zp_examination"
+      ],
+      "outcome": "得到考试配置与 rankRegion；考试不存在或配置错误返回 HTTP 200、业务码 447，rankRegion 为空时上层按无数据返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3345-L3353",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L259-L264"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L116 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发",
+      "action": "getExaminationById 内部调用 exerciseService.setExerciseInfo(examination) → getExercise 执行 exerciseMapper.selectByPrimaryKey(exerciseId) 读取 xhy_exercise，回填 openExercise、questionnaireIds、sourceType、paperIds",
+      "targets": [
+        "xhy_exercise"
+      ],
+      "outcome": "考试对象补齐练习配置（openOn、题库、来源、试卷 id）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L114-L123",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L98-L101"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（地区排名配置校验通过后执行）",
+      "action": "按 rankRegion 推算 end 与 isProvince（省 10000 取 +9999、否则 +99），用 beginOfDay/endOfDay 规范化起止（仅有起始时截止取当天末），调用 examinationResultMapper.regionRank(shId, examinationId, rankRegion, end, isProvince, queryStart, queryEnd)，XML 动态 if 关联查询 zp_examination_result、xhy_user、zp_region_district",
+      "targets": [
+        "zp_examination_result",
+        "xhy_user",
+        "zp_region_district"
+      ],
+      "outcome": "得到各地区参与人数、得分等排行数据；查询结果为空时返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3362-L3372",
+        "xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L204-247"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（地区排行数据非空后执行）",
+      "action": "逐条计算 precision = score*100/(partakeNum*fullCredit)（保留 1 位 HALF_UP），用 RegionCache.getFullRegionName(userRegion) 取地区全名并按 isProvince 取省或市层级名称，回填 regionName、dailyNum、dailyScore、dailyUser",
+      "targets": [
+        "DailyAnswerRegionRankVo"
+      ],
+      "outcome": "排行记录补齐准确率、地区名称与每日答题派生字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3373-L3384",
+        "xhy-common/src/main/java/com/shy/common/util/RegionCache.java#L41-L59"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3386 if (queryStart != null && queryEnd != null) 成立时触发",
+      "action": "调用 examinationResultMapper.getIncreaseUser(shId, examinationId, queryStart, queryEnd, isProvince, examination.getRankRegion(), end) 读取 zp_examination_result、xhy_user、zp_region_district（XML 动态 if），按 userRegion 映射 increaseUser 新增人数",
+      "targets": [
+        "zp_examination_result",
+        "xhy_user",
+        "zp_region_district"
+      ],
+      "outcome": "填充各地区新增人数；区间不完整时走 else 分支，新增人数直接等于 accountUser",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3385-L3394",
+        "xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L268-297"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L252 if (CollUtil.isEmpty(regionRank)) 成立时触发",
+      "action": "地区排行结果为空（含 regionRank 返回 null）时抛出 new ValidateException(\"暂无数据可导出！\")",
+      "targets": [
+        "DailyAnswerServiceImpl.exportRegionRank"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，不生成导出文件",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L251-L254"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（地区排行数据非空后执行）",
+      "action": "将排行映射为 DailyAnswerRegionRankExportVo（空值置 0 或 \"0\"），再调用 getExaminationById(examinationId) → examinationMapper.selectByPrimaryKey 读取 zp_examination 取标题，调用 ExcelUtils.writeExcel(exportList, \"地区排行\", null, DailyAnswerRegionRankExportVo.class) 生成 xlsx 字节",
+      "targets": [
+        "zp_examination",
+        "Excel 工作表 地区排行"
+      ],
+      "outcome": "得到 Excel 字节；考试不存在返回 447，表头配置为空返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L256-L269",
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L96-L98"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（Excel 字节生成后执行）",
+      "action": "调用 cosClientUtils.uploadFile(bytes, shId, title + \"-地区排行\", CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX)：拼出 shy/{shId}{path}{title}-地区排行-{timestamp}.xlsx 后 putObject 上传 COS，返回 CDN 地址",
+      "targets": [
+        "COS 对象 shy/{shId}/.../title-地区排行-{timestamp}.xlsx"
+      ],
+      "outcome": "Controller 通过 ResponseUtil.ok(path) 返回 HTTP 200、业务码 0 与文件地址；COS 异常时返回空字符串地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L269-L270",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "腾讯云 COS 对象 shy/{shId}{CosFilePathEnum.EXCEL 路径}{title}-地区排行-{timestamp}.xlsx",
+      "detail": "Excel 字节经 COSClientUtils.uploadFile 生成对象名后 putObject 上传 COS，返回 CDN 地址；CosClientException 仅记录 error 日志并返回空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 examinationId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "查询参数类型转换或绑定失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestShId 无法解析当前租户）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "examinationId 对应考试不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到考试信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L262-L263"
+      ]
+    },
+    {
+      "condition": "考试 rankRegion 为空或设置值不是 100 的整数倍（且非空时）",
+      "result": "rankRegion 为空时上层返回 HTTP 200、业务码 447“暂无数据可导出！”；非 100 倍数时返回 HTTP 200、业务码 447“地区排名设置错误”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3351-L3352",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3348-L3349"
+      ]
+    },
+    {
+      "condition": "地区排行查询结果为空",
+      "result": "返回 HTTP 200、业务码 447，提示“暂无数据可导出！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L252-L253"
+      ]
+    },
+    {
+      "condition": "needHead 为 true 且 headers 与 clazz 均为空（本接口传 VO 类，不触发）",
+      "result": "返回 HTTP 200、业务码 447，提示“excel表头数据不能为空！”",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114"
+      ]
+    },
+    {
+      "condition": "COS 上传抛出 CosClientException",
+      "result": "仅记录 error 日志并返回空字符串，接口仍返回 HTTP 200、业务码 0，data 为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L286-L295"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ZpExaminationResultMapper.regionRank 的 XML 动态 if 条件与分组/过滤规则未完全展开，具体 SQL 语义仅能确认涉及三张表。",
+    "getIncreaseUser 的 XML（L268-297）动态条件细节与外连接方式无法从切片完全确认。",
+    "RegionCache 依赖启动时加载的地区字典缓存，其数据来源与刷新策略未在切片中体现。",
+    "partakeNum 或 fullCredit 为 0 时 precision 除零行为（BigDecimal.divide）未在 digest 的异常分支中体现。",
+    "COS bucket、cdnAddress 等配置与上传重试策略来自外部配置与 COS SDK，静态分析不可见。"
+  ]
+}

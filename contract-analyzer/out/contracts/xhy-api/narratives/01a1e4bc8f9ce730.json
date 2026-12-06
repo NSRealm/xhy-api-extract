@@ -1,0 +1,197 @@
+{
+  "summary": "导出会费逾期记录接口（GET）：管理端 Bearer 认证与管理员主体校验后由 @RequestShId 注入租户。读取 xhy_global_config 与管理员数据范围，按 expireTime/keyword/expired/jobId/memberIds 等条件动态联查会员逾期列表并补全管理员、跟进与岗位信息；无记录返回 447，否则生成“会费预警”Excel 上传 COS 并返回文件 URL；仅读库，无写库与 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端鉴权通过后，控制器 exportMemberFeeExpireRecord 绑定 @RequestShId 注入的 shId 及可选的 expireTime/adminId/keyword/expired/jobId/memberIds，转调 memberService.exportMemberFeeExpireRecord",
+      "targets": [
+        "AdminMemberController",
+        "shId"
+      ],
+      "outcome": "进入导出服务；鉴权或参数绑定失败返回 426/445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L765-L778",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getMemberExpireList 先从 Redis 会话 tokenUtils.getPrincipal 取登录主体，getGlobalConfig 经 globalConfigMapper.selectByPrimaryKey 读取 xhy_global_config，getAdminRegion 读取管理员 xhy_admin 计算数据范围 regionCode",
+      "targets": [
+        "xhy_global_config",
+        "xhy_admin"
+      ],
+      "outcome": "得到 branchId、regionCode 与全局配置 chamberSetting",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L44-L64",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L52 if (chamberSetting.getJustLookFollow() && principal.getIsAdmin() == 1) 成立时触发",
+      "action": "仅关注模式下将查询条件 adminId 强制改为当前登录用户 principal.getUserId()，忽略入参 adminId",
+      "targets": [
+        "adminId"
+      ],
+      "outcome": "后续查询仅统计当前管理员跟进的会员",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L44-L64"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "wrapKeyword 将 keyword 包装为 %keyword%，resolveExpireTime 按 expired 归一化 expireTime：即将到期且未传时默认取一个月后",
+      "targets": [
+        "keyword",
+        "expireTime"
+      ],
+      "outcome": "得到最终查询条件，逾期与即将到期语义不同",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L95-L100",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L102-L112"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberMapper.getExpiredMembers(shId,branchId,expireTime,keyword,expired,adminId,null,regionCode,jobId) 以一条动态 SQL 联查 xhy_member、xhy_company、xhy_user、zp_job 得到逾期列表",
+      "targets": [
+        "xhy_member",
+        "xhy_company",
+        "xhy_user"
+      ],
+      "outcome": "返回 MemberExpireInfo 列表；无匹配时为空列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L57",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L687-750"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L533 if (!CollectionUtils.isEmpty(personalMemberIds)) 成立时触发；仅在 L548 if (!CollectionUtils.isEmpty(companyIds)) 成立时触发",
+      "action": "enrichExpireList 依次 setAdminName（读取 xhy_user 补全管理员名）、setFollowTime（memberFollowUpMapper.getBySubjectIds 读取 zp_member_follow_up）、disposeJobName 补全岗位名",
+      "targets": [
+        "zp_member_follow_up",
+        "xhy_user",
+        "zp_job"
+      ],
+      "outcome": "列表补齐 adminName、跟进时间与岗位名",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L74-L79",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L569"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L55 if (!users.isEmpty()) 成立时触发",
+      "action": "disposeJobName 链路经 memberUserMapper.getMemberInfoByUserIds/getContactUsersByMemberIds/getDelegateUserByMemberIds 与 memberOfferMapper.selectByExample 读取 xhy_member_user、xhy_member_offer、xhy_member、zp_chamber_branch、zp_job",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member_offer",
+        "xhy_member"
+      ],
+      "outcome": "补全联系人、会员与岗位信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L51"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberIds 非空时按传入会员 ID 过滤结果；过滤后列表为空则抛 ValidateException(\"要导出的记录为空！\")",
+      "targets": [
+        "memberIds",
+        "MemberExportServiceImpl"
+      ],
+      "outcome": "记录为空返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L44-L64",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExportServiceImpl.java#L259"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 payedTo 与当前时间差生成今日逾期/逾期N天/N天后到期/正常状态，ExcelUtils.writeExcel 生成“会费预警”xlsx，cosClientUtils.uploadFile 上传 COS 并返回 URL",
+      "targets": [
+        "ExcelUtils",
+        "COSClientUtils",
+        "MemShipFeeExpireRecordListForExport"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为导出文件 URL",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExportServiceImpl.java#L252-L295",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS shy/{shId}{EXCEL} 目录下的会费预警 xlsx",
+      "detail": "cosClientUtils.uploadFile(bytes, shId, CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX) 以 UUID 文件名上传导出文件到 COS 并返回访问地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "查询结果 members 为空",
+      "result": "返回 HTTP 200、业务码 447，提示“要导出的记录为空！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExportServiceImpl.java#L259"
+      ]
+    },
+    {
+      "condition": "传入 memberIds 后按会员 ID 过滤导致列表为空",
+      "result": "返回 HTTP 200、业务码 447，提示“要导出的记录为空！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L44-L64",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExportServiceImpl.java#L259"
+      ]
+    },
+    {
+      "condition": "请求未携带 token 或 Redis 会话认证信息已失效",
+      "result": "抛 AuthorityExpiredException，digest responses 将其归入 HTTP 200、业务码 426 的上下文注入缺失分支",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "expireTime/adminId/expired/jobId 等查询参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "写 Excel 时表头参数同时缺失（needHead && headers == null && clazz == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“excel表头数据不能为空！”",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L114"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getExpiredMembers 的 XML 动态 if 条件与联查列被截断，未展开具体过滤字段。",
+    "AuthorityExpiredException 在 responses 中归入 426，但 TokenUtils 注释提及 errno 401，实际映射以全局异常处理器为准。",
+    "setFollowTime、disposeJobName、getAdminRegion 下级调用与 ExcelUtils 重载被截断，内部细节未展示。",
+    "expired 为 true 且 expireTime 为空表示全部逾期，该语义依赖 XML 查询条件。"
+  ]
+}

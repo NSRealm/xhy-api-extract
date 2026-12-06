@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -84,7 +84,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除相册接口，需管理员 Bearer 令牌、/admin 主体类型校验、请求签名与防重放校验，并由 @RequestShId 注入当前租户 shId。@Transactional(rollbackFor=Exception.class) 方法内先按 id+shId 查询 zp_album 校验相册存在且未删除（否则抛 ValidateException，业务码 447），再逻辑删除 zp_album 并批量将 zp_album_photo.deleted 置 1，最后发布 AlbumDeleteEvent 并返回删除条数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求到达控制器即执行） | 接收路径参数 id 与 @RequestShId 注入的 shId，调用 albumService.deleteLogic(id, shId)，并由 @AdminOperateLog(DELETE_ALBUM) 记录管理端审计日志。 | AdminAlbumController#delete, albumService.deleteLogic, AdminOperateEnum.DELETE_ALBUM | 进入删除逻辑，等待 service 返回条数 | `xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L69-L74` |
+| 2 | 无条件（前置校验通过后执行） | 调用 albumMapper.selectByPrimaryKeyWithTenant(id, shId) 查询 zp_album，按 id 与当前租户 shId 定位相册，避免跨协会删除。 | zp_album, albumMapper.selectByPrimaryKeyWithTenant | 得到相册记录 exist 或 null | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L108` |
+| 3 | 仅在 L109 if (exist == null \|\| Objects.equals(exist.getDeleted(), 1)) 成立时触发 | 校验 zp_album 记录：exist 为空或 deleted 已为 1 时抛出 ValidateException（“相册不存在！”）。 | zp_album | 事务回滚，HTTP 200、业务码 447 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L110` |
+| 4 | 无条件（前置校验通过后执行） | 写 zp_album：albumMapper.updateByPrimaryKeySelective(album) 将 id 对应记录 deleted 置 1，实现逻辑删除。 | zp_album, albumMapper.updateByPrimaryKeySelective | zp_album 相册被逻辑删除 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L115` |
+| 5 | 无条件（前置校验通过后执行） | 写 zp_album_photo：按 albumId=id 且 shId 构造 example，执行 albumPhotoMapper.updateByExampleSelective(photo, example) 将相册下照片 deleted 置 1。 | zp_album_photo, albumPhotoMapper.updateByExampleSelective | 相册下照片批量逻辑删除 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L121` |
+| 6 | 无条件（前置校验通过后执行） | 通过 applicationContext.publishEvent(new AlbumDeleteEvent(shId, id)) 发布相册删除事件，携带租户与相册 id 供监听器后续处理。 | AlbumDeleteEvent | 事件发布完成，监听器实现未在 digest 中展开 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L123` |
+| 7 | 无条件（前置校验通过后执行） | service 固定返回 1，控制器通过 ResponseUtil.ok(num) 输出响应。 | ResponseUtil.ok | HTTP 200、业务码 0，data=1 | `xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L72-L73` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_album`：albumMapper.updateByPrimaryKeySelective(album) 将相册 deleted 置 1（逻辑删除）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L115`）
+- **db_write** `zp_album_photo`：albumPhotoMapper.updateByExampleSelective(photo, example) 按 albumId+shId 批量将照片 deleted 置 1（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L121`）
+- **transaction** `AlbumServiceImpl.deleteLogic`：@Transactional(rollbackFor = Exception.class) 事务边界，两处更新异常时回滚（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L105`）
+- **event** `AlbumDeleteEvent`：applicationContext.publishEvent(new AlbumDeleteEvent(shId, id))（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L123`）
+
+### 5.3 边界条件与异常分支
+
+- 相册不存在或 deleted 已为 1 → HTTP 200、业务码 447，提示“相册不存在！”（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L109-L110`）
+- 路径参数 id 缺失或类型非整数 → HTTP 200、业务码 443（缺参）或 445（类型不匹配），由 GlobeExceptionHandler 统一映射（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 上下文注入失败（未登录或无租户信息） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- AlbumDeleteEvent 监听器实现未在 digest 中展开，事件下游副作用（缓存/文件清理等）无法静态确认。
+- selectByPrimaryKeyWithTenant 的 SQL 与 shId 为空时的查询语义未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

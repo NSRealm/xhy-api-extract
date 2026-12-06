@@ -1,0 +1,201 @@
+{
+  "summary": "POST /pcWeb/cert/searchByCondition 为官网证书查询入口：以域名映射租户 mappingShId、请求体动态查询条件、证书模板 id（subjectId）与分页参数，先按 xhy_field_search_condition 规则校验条件，再读取证书模板、表单答案与会员证书，返回 list/total。路径在 SecurityConfig 白名单内免鉴权（public_ignore_path），受全局 IP+URI 频控、@DomainMapping 租户注入、签名校验与响应脱敏横切约束；纯只读，无写库与 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "解析 @DomainMapping 注入的 mappingShId、@RequestBody List<SearchFieldVo> conditions 与 @RequestParam subjectId/page/size，调用 certService.searchCertByConditionReturnFields 且 canAllEmpty=false",
+      "targets": [
+        "PcCertController.searchByCondition",
+        "certService.searchCertByConditionReturnFields"
+      ],
+      "outcome": "进入证书查询链路；方法标注 @DesensitizationData",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcCertController.java#L81-L88",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L814 else !(canAllEmpty) 成立时触发",
+      "action": "canAllEmpty=false：fieldSearchService.checkKeyWord 读取查询规则表 xhy_field_search_condition（getConditionsWithFieldName），校验条件非空、存在于规则表、必填项有值且至少一项有效，最后移除空条件",
+      "targets": [
+        "xhy_field_search_condition",
+        "FieldSearchServiceImpl.checkKeyWord"
+      ],
+      "outcome": "校验不通过抛 ValidateException，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L114-L154",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L41"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（条件校验通过后执行）",
+      "action": "certMapper.selectByPrimaryKey(subjectId.intValue()) 读取表 zp_cert，证书为空或 shId 不属于当前协会时抛 ValidateException",
+      "targets": [
+        "zp_cert",
+        "certMapper.selectByPrimaryKey"
+      ],
+      "outcome": "命中则继续；否则返回 HTTP 200、业务码 447「未找到证书信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L822",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L825"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L829 if (!canAllEmpty && !Boolean.TRUE.equals(cert.getSearchShow())) 成立时触发",
+      "action": "校验证书模板未开启查询（searchShow 非 true），抛 ValidateException 拦截查询",
+      "targets": [
+        "zp_cert.searchShow"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447「该证书暂不支持查询」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L830"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（证书校验通过后执行）",
+      "action": "formService.getByConditions(shId, cert.getFormId(), conditions) 查询表单答案表 xhy_form_answer，答案为空时直接返回空 HashMap",
+      "targets": [
+        "xhy_form_answer",
+        "formService.getByConditions"
+      ],
+      "outcome": "无匹配答案时返回 HTTP 200、业务码 0 的空对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4351",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L809-L893"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（存在表单答案时执行）",
+      "action": "getShowFieldIds 经 certMapper.selectByPrimaryKeyWithTenant 再读 zp_cert，并从 xhy_dynamic_field_show 取 location=2 展示字段；getFieldListByIds 读 xhy_form_field 定位证件号字段",
+      "targets": [
+        "xhy_dynamic_field_show",
+        "xhy_form_field",
+        "zp_cert"
+      ],
+      "outcome": "得到展示字段 id 列表与证件号字段对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L807-L812",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3674"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（展示字段确定后执行）",
+      "action": "getHiddenMemberCert(shId,subjectId) 调 chamberConfigReadSpi.getGlobalConfig 读 xhy_global_config，配置为空抛异常；未开启欠费展示且为默认证书时读 xhy_member 的过期证书",
+      "targets": [
+        "xhy_global_config",
+        "xhy_member"
+      ],
+      "outcome": "得到需隐藏的过期会员证书 id 集合；配置缺失返回 HTTP 200、业务码 447「未找到配置信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L619-L633",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberConfigReadSpiImpl.java#L22"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（隐藏集合确定后执行）",
+      "action": "PageHelper.startPage(page,size) 后 memberCertService.getMemberCertsByIds 按答案 recordId 读 zp_member_cert，过滤 deleted=0/shId/awardStatus=1/invalid=0/online=1/auditStatus=1 并排除隐藏 id",
+      "targets": [
+        "zp_member_cert",
+        "memberCertMapper.selectByExample"
+      ],
+      "outcome": "得到分页后的会员证书列表及 total",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L154-L171",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L809-L893"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（会员证书列表生成后执行）",
+      "action": "showCertFields 再经 selectByPrimaryKeyWithTenant 读 zp_cert 与 xhy_dynamic_field_show 得到列表字段配置，合并多页答案、补二维码答案，证件号用 coverIdCard、needCover 字段用 coverByPropertyOrText 脱敏后返回 list/total",
+      "targets": [
+        "xhy_dynamic_field_show",
+        "ZpMemberCert.fieldAnswers",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，body 为 {list,total}",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L800-L805",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L809-L893"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 subjectId/page/size",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "subjectId/page/size 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@DomainMapping 解析不到租户等导致 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "conditions 为空（canAllEmpty=false）",
+      "result": "返回 HTTP 200、业务码 447「请输入查询条件！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L117"
+      ]
+    },
+    {
+      "condition": "提交条件 fieldId 不在 xhy_field_search_condition 规则表中",
+      "result": "返回 HTTP 200、业务码 447「不存在的搜索条件！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L125"
+      ]
+    },
+    {
+      "condition": "必填查询条件未填写，或所有条件均为非必填且无一项有效值",
+      "result": "返回 HTTP 200、业务码 447（「…为必填项！」或「必须存在一项有效的搜索条件！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L129",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L148"
+      ]
+    },
+    {
+      "condition": "zp_cert 按 subjectId 查不到证书，或证书 shId 不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到证书信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L825"
+      ]
+    },
+    {
+      "condition": "证书模板未开启查询（searchShow 非 true）",
+      "result": "返回 HTTP 200、业务码 447「该证书暂不支持查询」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L830"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "XhyFormAnswerMapper/XhyFieldSearchConditionMapper 的动态 foreach/if SQL 组合逻辑未完全展开",
+    "isCoverableParamType 与 MobileCoverUtil 打码方法被截断，脱敏范围无法逐字段确认",
+    "xhy_global_config 配置取值决定隐藏证书与欠费展示逻辑，运行期值无法静态判定",
+    "全局频控、官网关闭、签名校验拦截器的开关依赖外部配置，静态闭包未完整覆盖",
+    "showCertFields 的虚拟字段（二维码）装配细节在切片之外，无法确认完整返回结构"
+  ]
+}

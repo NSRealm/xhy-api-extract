@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -83,7 +83,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端「绑定流程模板」接口：POST /admin/process/form/bindProcessTemplate，接收 id、templateId 与 @RequestShId 注入的登录租户 shId。属 admin 主体认证接口，Bearer 令牌、请求签名与内网免登等横切规则生效。服务层先按 id+shId 读取 xhy_oa_template 校验表单归属、再校验流程模板存在，最后 templateMapper.updateByPrimaryKeySelective 把 processTemplateId 更新到 xhy_oa_template；无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器并完成参数绑定后执行） | AdminOaController 接收 @RequestParam id、templateId 与 @RequestShId shId，调用 oaApplyService.bindProcessTemplate(id, templateId, shId) | POST /admin/process/form/bindProcessTemplate | 进入服务层；缺少必填参数或类型不符在参数绑定阶段即失败 | `xhy-api/src/main/java/com/shy/admin/controller/AdminOaController.java#L98-L106`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92` |
+| 2 | 无条件（绑定流程模板入口处执行） | requireTemplate 调用 templateMapper.selectByPrimaryKeyWithTenant(id, shId) 读取 xhy_oa_template，校验表单属于当前租户且未删除 | xhy_oa_template | 校验通过返回表单记录；记录为空或 deleted=true 时抛 ValidateException（业务码 447） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L93-L100`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L97` |
+| 3 | 无条件（表单归属校验通过后执行） | processTemplateService.getById(templateId, shId) 读取流程模板：shId 非空走 processTemplateMapper.selectByPrimaryKeyWithTenant，否则走 selectByPrimaryKey，目标表 xhy_process_template | xhy_process_template | 返回流程模板对象或 null | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L748-L758`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L753` |
+| 4 | 无条件（流程模板读取完成后执行） | 断言模板存在：AssertUtils.error(processTemplateService.getById(templateId, shId) == null, "流程模板不存在！") | xhy_process_template | 模板不存在时抛 ValidateException，业务码 447；存在则继续绑定 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L164` |
+| 5 | 无条件（前置校验通过后执行） | 构造仅含 id 与 processTemplateId 的 XhyOaTemplate，调用 templateMapper.updateByPrimaryKeySelective(oaTemplate) 更新 xhy_oa_template | xhy_oa_template | xhy_oa_template 对应记录的 process_template_id 更新为 templateId | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L152-L158`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L157` |
+| 6 | 无条件（绑定写库完成后执行） | 控制器 return ResponseUtil.ok() 包装空 data 返回 | 响应体 | 返回 HTTP 200、业务码 0，data 为空 | `xhy-api/src/main/java/com/shy/admin/controller/AdminOaController.java#L105`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_oa_template`：templateMapper.updateByPrimaryKeySelective(oaTemplate)（L157）按主键选择性更新表单记录，写入 process_template_id 完成流程模板绑定（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L157`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id 或 templateId → 返回 HTTP 200、业务码 443（缺少必填请求参数，GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id/templateId 传入非数字等类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- id 对应表单不存在、已逻辑删除或不属于当前租户（requireTemplate 断言失败） → 返回 HTTP 200、业务码 447，提示“表单不存在！”（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L98`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- shId 非空且 templateId 对应流程模板不存在（getById 内 L754 分支） → 返回 HTTP 200、业务码 447，提示“流程模板不存在！”（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L755`）
+- getById 返回 null 时被控制器服务层的 AssertUtils.error 拦截 → 返回 HTTP 200、业务码 447，提示“流程模板不存在！”（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L164`）
+- @RequestShId 注入失败（上下文缺失，NoAuthorityException） → 返回 HTTP 200、业务码 426（上下文注入缺失映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 的 XML/SQL 未在切片中，无法确认是否额外拼接 shId 条件。
+- shId 为空时 getById 走 selectByPrimaryKey 不限租户，该分支是否可达取决于 @RequestShId 注入策略。
+- 绑定写库与流程模板读取之间无事务；并发或写库失败后的补偿行为未静态判定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

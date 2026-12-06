@@ -1,0 +1,279 @@
+{
+  "summary": "会员端关联证书与手机号接口（POST /mina/wx/cert/associateCertMobile）：按 shId+id 读取 zp_member_cert，凭 mobile/username 查用户（命中复用，未命中则新建 xhy_user 并初始化密码与用户池答卷），最后把 userId 回写证书。写 zp_member_cert、xhy_user、xhy_form_answer 三表，新建用户路径由 @Transactional 包裹；会员端 /mina/** 匿名准入+签名校验，请求体走缓存过滤器。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收必填 shId、id 与可选 mobile、username，调用 certService.associateCertMobile 并返回 ResponseUtil.ok()",
+      "targets": [
+        "certService.associateCertMobile",
+        "ResponseUtil.ok()"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L234-L239"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 ZPExample（shId、id、deleted=0）后调用 memberCertMapper.selectByExampleLimitOne(certExample) 读取 zp_member_cert",
+      "targets": [
+        "zp_member_cert",
+        "memberCertMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "得到待关联的会员证书记录，未命中为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1921-L1923"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberUserSpi.resolveUserIdForCertMobile 内 getOneByMobile 调用 userMapper.selectByExampleLimitOne(example) 读 xhy_user（mobile 空白直接返回 null）",
+      "targets": [
+        "xhy_user",
+        "userMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "命中则得到已有用户 userId，未命中返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L113",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L112-L118"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L165 if (user != null) 成立时触发",
+      "action": "已有用户时 setMemberInfos 补全会员信息：memberUserMapper.getMemberInfoByUserId 读 xhy_member_user/xhy_member，memberOfferMapper.selectByExample 读 xhy_member_offer，再读 zp_chamber_branch、zp_job 填充分支职务名",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member_offer",
+        "zp_chamber_branch"
+      ],
+      "outcome": "返回带会员/任职/职务名的用户对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L67-L81",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L29-L37"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "当 L114 if (exist != null) 不成立（exist == null 需新建用户）时触发",
+      "action": "SequenceUtils.getLongSequence() 生成 userId，组装 XhyUser（shId、mobile、username、memberId=0）后调用 userService.insertUserWithFieldAnswer(shId, user)",
+      "targets": [
+        "SequenceUtils.getLongSequence",
+        "userService.insertUserWithFieldAnswer"
+      ],
+      "outcome": "进入新建用户事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L114-L127"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "新建用户分支内执行",
+      "action": "insertUser 中补 createTime/updateTime 后调用 userMapper.insertSelective(user) 写入 xhy_user",
+      "targets": [
+        "xhy_user",
+        "userMapper.insertSelective"
+      ],
+      "outcome": "新增一条用户记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L76-L80"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L81 if (StringUtils.isBlank(user.getPassword())) 成立时触发",
+      "action": "initUserPassword 读取 xhy_global_config（globalConfigMapper.selectByPrimaryKey(shId)）取加密初始密码，非空则 userMapper.updateByPrimaryKeySelective(user) 更新 xhy_user",
+      "targets": [
+        "xhy_global_config",
+        "xhy_user"
+      ],
+      "outcome": "为无密码的新用户写入协会初始密码；未配置则跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L336-L348",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "新建用户分支内（insertUserWithFieldAnswer 事务中）",
+      "action": "saveUserFormAnswer 调用 formService.getGlobalFormConfig(shId)，formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config 取用户池表单，组装 XhyFormAnswer 后调用 saveUserFieldAnswer",
+      "targets": [
+        "xhy_global_form_config",
+        "saveUserFieldAnswer"
+      ],
+      "outcome": "生成用户池答卷对象（answerMap 由 assembleAnswerMap 组装）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L59-L65",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L36-L38"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "saveUserFieldAnswer 先 getAnsByRecordIdLimitOne，经 answerMapper.selectByExampleLimitOne(example)（create_time desc）读取 xhy_form_answer 既有答卷",
+      "targets": [
+        "xhy_form_answer",
+        "answerMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "exist 为 null 或既有答卷对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L47-L55"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3738 if (exist == null) 成立时触发",
+      "action": "设置 ID 与时间后调用 answerMapper.insertSelective(formAnswer) 写入 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "answerMapper.insertSelective"
+      ],
+      "outcome": "新增一条用户池答卷记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3737-L3742"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L3738 else !(exist == null) 成立时触发",
+      "action": "先 getFields 调用 fieldMapper.selectByExample(example) 读 xhy_form_field 重排 answerMapKey，再 answerMapper.updateByPrimaryKeySelective(exist) 更新 xhy_form_answer",
+      "targets": [
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "合并更新既有答卷而不重复插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3743-L3749"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberCert.setUserId(userId) 后调用 memberCertMapper.updateByPrimaryKeySelective(memberCert) 更新 zp_member_cert，控制器返回 ResponseUtil.ok()",
+      "targets": [
+        "zp_member_cert",
+        "memberCertMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "证书与用户 ID 绑定落库，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1924-L1926"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.updateByPrimaryKeySelective(memberCert) 回写证书 userId",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1926"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.insertSelective(user) 新建用户；initUserPassword 时再 userMapper.updateByPrimaryKeySelective(user) 补初始密码",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "用户池答卷 exist==null 时 answerMapper.insertSelective(formAnswer)，否则 answerMapper.updateByPrimaryKeySelective(exist)",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserWriteServiceImpl.insertUserWithFieldAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class)，覆盖 xhy_user 插入与用户池答卷写入；insertUser 另有同类事务注解",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L75",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L87"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT:{fieldId}:{optionId}",
+      "detail": "查询既有用户池答卷字段时 fillOptionCounter 通过 redisUtil.get 读取选项计数，异常静默吞掉",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L55"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "mobile 已存在对应用户",
+      "result": "HTTP 200、业务码 0，直接复用已有 userId，不新建用户也不写用户池答卷",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L113-L116"
+      ]
+    },
+    {
+      "condition": "shId+id+deleted=0 查不到证书记录（memberCert 为 null）",
+      "result": "未做判空，L1925 setUserId 抛 NullPointerException，经全局异常处理器兜底返回失败业务码",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1923-L1925"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 shId 或 id",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/id 参数类型转换失败",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "生成用户 ID 时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，事务回滚",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "协会未配置初始用户密码（getEncryptedDefaultUserPwd 返回空白）",
+      "result": "initUserPassword 直接 return，不执行 xhy_user 密码更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L340-L343"
+      ]
+    },
+    {
+      "condition": "手机号对应用户已有用户池答卷（exist != null）",
+      "result": "HTTP 200、业务码 0，走 updateByPrimaryKeySelective 更新既有答卷而不重复插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3743-L3749"
+      ]
+    },
+    {
+      "condition": "mobile 与 username 均未提供",
+      "result": "无必填校验，仍按 mobile 查重（查不到直接返回 null）并新建 shId 下 mobile 为空的用户",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L236",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L112-L118"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "BizFormDtoToFieldAnswer.assembleAnswerMap 源码被截断，用户池答卷键值映射细节无法静态确认。",
+    "用户池表单与初始密码策略取自 xhy_global_form_config/xhy_global_config，运行期配置值未展开。",
+    "getMemberInfoByUserId 为 XML 动态 SQL，关联条件与去重口径未展开。",
+    "证书更新与用户建档不在同一事务（仅 UserWriteServiceImpl 标注 @Transactional），失败回滚边界未定义。",
+    "memberCert 未做空值校验（L1924 直接 setUserId），是否由上游保证证书存在无法静态确认。"
+  ]
+}

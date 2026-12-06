@@ -1,0 +1,129 @@
+{
+  "summary": "管理端报名用户详情接口（GET /admin/signUp/signUpUserList），admin_required：需管理端 Bearer 令牌、主体校验、请求签名与 @RequestShId 租户上下文。先用 SignUpTenantGuard.requireRequest 按 id+shId 校验报名请求（不存在抛 447），再聚合 xhy_sign_up_user 报名人、xhy_sign_up_request、xhy_sign_up_info、xhy_sign_up_code 及表单字段答案与 Redis 选项计数，组装 SignUpUserDetailVo 返回；无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端鉴权与 @RequestShId 注入 shId 后绑定必填 requestId；signUpTenantGuard.requireRequest 调 requestMapper.selectByPrimaryKeyWithTenant(requestId, shId) 读 xhy_sign_up_request 校验租户归属。",
+      "targets": ["AdminSignUpController#signUpUserList", "xhy_sign_up_request"],
+      "outcome": "请求不存在或不属于当前租户时抛 ValidateException（返回 447），否则继续。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L365-L370", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L412"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpUserService.getSignUpUserList 调 getListByRequestId，signUpUserMapper.selectByExample(example) 按 requestId 查 xhy_sign_up_user（id 倒序）。",
+      "targets": ["SignUpRegistrationServiceImpl#getSignUpUserList", "xhy_sign_up_user"],
+      "outcome": "得到该报名请求下的全部报名人列表。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2492-L2520", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L47-L56"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getRequestWithCode 用 requestMapper.selectByPrimaryKey(requestId) 读 xhy_sign_up_request，并调用 checkIsCompanyCode 判定二维码类型（企业码/分销码）。",
+      "targets": ["xhy_sign_up_request", "SignUpRequestQuerySupport"],
+      "outcome": "得到报名请求对象及码类型判断结果。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L86-L99", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L101-L116"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L94 if (request.getCodeId() > 0 && isCompanyCode) 成立时触发",
+      "action": "checkIsCompanyCode 在 codeId 非空时调用 codeMapper.selectByPrimaryKey(codeId) 读 xhy_sign_up_code；码不存在则抛 ValidateException（二维码不合法!）。",
+      "targets": ["xhy_sign_up_code"],
+      "outcome": "码存在时返回是否企业码；码缺失抛业务异常（447）。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L118-L123", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L111"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L94 if (request.getCodeId() > 0 && isCompanyCode) 成立时触发",
+      "action": "把查到的企业码对象 setCode 挂到 request 上，供后续取 code.qrUrl 填充二维码地址。",
+      "targets": ["XhySignUpRequest#code"],
+      "outcome": "request.code 就绪，qrUrl 可被后续读取。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L86-L99"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpInfoService.getSignUpInfoById 调 signUpInfoMapper.selectByPrimaryKey(id) 读 xhy_sign_up_info；填充 detailVo 的 cancelStatus、auditStatus、qrCode、buyNum、formId、subjectId 与 registrationUserId。",
+      "targets": ["xhy_sign_up_info", "SignUpUserDetailVo"],
+      "outcome": "报名详情基础字段就绪。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L62", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2492-L2520"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L2506 if (CollUtil.isNotEmpty(signUpUsers)) 成立时触发",
+      "action": "getAnsByRecordIds 分批查表单答案，读 xhy_global_form_config、xhy_form_field（fieldMapper.selectByExample(example)）并把 fieldAnswers 回填到每个报名人。",
+      "targets": ["xhy_global_form_config", "xhy_form_field", "fieldAnswers"],
+      "outcome": "报名人作答明细回填完成，detailVo.signUpUsers 就绪。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6203-L6226", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "action": "fillOptionCounter 以 Constants.FIELD_OPTION_COUNT 前缀键调用 redisUtil.get 读取各选项计数并回填 c，读取异常被静默忽略。",
+      "targets": ["Redis 选项计数缓存", "xhy_form_field"],
+      "outcome": "字段选项计数被回填；Redis 异常不影响主流程。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L41-L56", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L2506 if (CollUtil.isNotEmpty(signUpUsers)) 成立时触发",
+      "action": "signUpUserBasicService.setDelegateCompanyName 按 company_id（老数据 delegate_company 兜底）调 companyService.getByIds 补全代表单位名称。",
+      "targets": ["XhySignUpUser#delegateCompanyName"],
+      "outcome": "报名人代表单位名称补全到列表元素。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L185-L207"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器把组装好的 SignUpUserDetailVo 交给 ResponseUtil.ok 返回。",
+      "targets": ["SignUpUserDetailVo"],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 详情响应。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L365-L370", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT 前缀的选项计数键",
+      "detail": "fillOptionCounter 通过 redisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + : + optionId) 读取选项计数，仅在 counterEnable 且 option 非空时触发，异常静默吞掉。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "requestId 对应的报名请求不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示报名请求不存在！",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L36-L44", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L42"]
+    },
+    {
+      "condition": "报名请求关联的 codeId 在 xhy_sign_up_code 中查不到",
+      "result": "返回 HTTP 200、业务码 447，提示二维码不合法!",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L110-L112"]
+    },
+    {
+      "condition": "缺少必填参数 requestId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "requestId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@RequestShId 无法取得当前登录租户 shId",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "报名请求下没有报名人（signUpUsers 为空）",
+      "result": "返回 HTTP 200、业务码 0，signUpUsers 不设置且跳过表单答案与代表单位补全。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2506-L2518"]
+    }
+  ],
+  "uncertainties": [
+    "表单答案查询涉及的表未列入 staticFacts.tablesRead，其表结构与批次查询细节未完整给出。",
+    "companyService.getByIds 与 formService 下层实现未在 digest 展开，仅依据源码切片描述。"
+  ]
+}

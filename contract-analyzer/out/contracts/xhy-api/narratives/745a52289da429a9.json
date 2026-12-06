@@ -1,0 +1,208 @@
+{
+  "summary": "会员端换取一次性 scanCode 接口：POST /mina/wx/qr/scanCode，ticket 必填、@RequestUser 注入 userId；/mina/** 匿名准入叠加 Bearer/内网直连鉴权与请求体缓存，无写库。流程先取登录主体 principalType，再规范化 ticket、按 userId 做 20 次/60 秒限流，查 Redis 票据与 xhy_user 并校验二维码状态与协会一致性，最后把 ticket/userId/shId/actionId 写入 scanKey 哈希并设置 TTL，返回 scanCode。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "tokenUtils.getPrincipal() 从 Redis 会话取 XhyPrincipal 的 principalType；@RequestParam ticket 必填，调用 qrLoginService.createScanCode。",
+      "targets": [
+        "principalType",
+        "ticket"
+      ],
+      "outcome": "得到 principalType 与注入的 userId，进入 createScanCode。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/WxQrScanController.java#L32-L36",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L35-L48"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件",
+      "action": "normalizeTicket(ticket) 去除 v2 版本前缀并按 TICKET_PATTERN 校验，空白或格式不符抛 BizException(456)。",
+      "targets": [
+        "ticket"
+      ],
+      "outcome": "得到规范化后的 ticket 明文。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L555-L567"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件",
+      "action": "校验 userId 非空且大于 0，再 checkRate(\"scanCode\",userId,20,60) 用 redisUtil.incr 计数做限流。",
+      "targets": [
+        "Redis 限流计数"
+      ],
+      "outcome": "通过登录与频次校验，否则抛出 466/456 业务异常。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L226-L231",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L539-L548"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件",
+      "action": "findTicket(ticket) 先取 v2 key 的 actionId，再取 legacy ticket 的 actionId，均未命中返回 null。",
+      "targets": [
+        "Redis 票据"
+      ],
+      "outcome": "得到 TicketRef（含 key、v2 标记、actionId）或 null。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L526-L537"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（票据查找通过后执行）",
+      "action": "userService.getById(userId) 经 userMapper.selectByPrimaryKey(userId) 读取 xhy_user，user 为 null 抛 BizException(466)。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "得到当前用户实体（含 shId）；用户不存在则以 466 结束。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L242 if (ref.v2) 成立时触发",
+      "action": "v2 分支 hget status/scannedUserId/shId，校验已消费、扫码人不一致、协会不匹配，分别抛 456/466。",
+      "targets": [
+        "Redis 票据哈希"
+      ],
+      "outcome": "v2 票据状态合法时继续，否则业务异常终止。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L242-L257"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L242 if (ref.v2) 不成立时触发",
+      "action": "legacy 分支 hgetLong(ref.key,\"userId\")，扫码人存在且与当前 userId 不同则抛 BizException(466)。",
+      "targets": [
+        "Redis 票据哈希"
+      ],
+      "outcome": "legacy 票据状态合法时继续，否则业务异常终止。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L258-L263"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（票据与用户校验通过后执行）",
+      "action": "newSecret 生成 scanCode，计算 scanKey 后 hset ticket/userId/actionId；当 L269 if (user.getShId() != null) 成立时追加 hset shId。",
+      "targets": [
+        "Redis scanKey 哈希"
+      ],
+      "outcome": "一次性扫码凭证写入 Redis。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L265-L272"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件",
+      "action": "redisUtil.expire(scanKey, QrV2Constants.SCAN_TTL_SECONDS) 为一次性凭证设置过期时间。",
+      "targets": [
+        "Redis scanKey 哈希"
+      ],
+      "outcome": "scanKey 到期自动失效，保证一次性。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L273"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件",
+      "action": "记录 principalType 埋点日志，Map 仅放入 scanCode 并由 ResponseUtil.ok 返回。",
+      "targets": [
+        "HTTP 响应"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data={scanCode}。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L275-L278"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis scanKey 哈希与限流计数",
+      "detail": "hset 写入 scanKey 的 ticket/userId/shId/actionId 并 expire(SCAN_TTL_SECONDS) 形成一次性 scanCode 凭证；checkRate 以 incr(key,1) 计数、首次 expire(key,windowSeconds) 做 20 次/60 秒限流。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L267-L273",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L541-L543"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带必填参数 ticket",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "无请求上下文或 Bearer 令牌无效（getPrincipal 抛 BizException/AuthorityExpiredException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L45"
+      ]
+    },
+    {
+      "condition": "ticket 为空白或不符合 TICKET_PATTERN",
+      "result": "返回 HTTP 200、业务码 456，提示「二维码已过期，请重新获取！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L557",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L564"
+      ]
+    },
+    {
+      "condition": "userId 为空或小于等于 0",
+      "result": "返回 HTTP 200、业务码 466，提示「用户未登录！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L229"
+      ]
+    },
+    {
+      "condition": "ticket 在 Redis 中不存在（v2 与 legacy key 均未命中）",
+      "result": "返回 HTTP 200、业务码 456，提示「二维码已过期，请重新获取！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L235"
+      ]
+    },
+    {
+      "condition": "userId 对应用户不存在",
+      "result": "返回 HTTP 200、业务码 466，提示「用户不存在！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L239"
+      ]
+    },
+    {
+      "condition": "v2 票据已消费、扫码人与当前用户不一致或协会信息不匹配",
+      "result": "返回 HTTP 200、业务码 456 或 466，提示二维码过期/状态已变化/协会信息不匹配",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L245",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L250",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L256"
+      ]
+    },
+    {
+      "condition": "同一 userId 在 60 秒窗口内调用超过 20 次",
+      "result": "返回 HTTP 200、业务码 456，提示「请求过于频繁，请稍后再试！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L546"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "SCAN_TTL_SECONDS、RATE_KEY_PREFIX、SCAN_KEY_PREFIX 等常量具体取值未在切片展开",
+    "TICKET_PATTERN 正则内容与 QR_VERSION_PREFIX 版本前缀兼容细节未展开",
+    "principalType 仅用于日志埋点，未参与扫码鉴权（handlerDoc 声明）",
+    "legacy 与 v2 票据 key 之外的 Redis 状态依赖外部写入，无法静态穷举"
+  ]
+}

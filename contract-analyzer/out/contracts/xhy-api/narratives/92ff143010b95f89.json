@@ -1,0 +1,230 @@
+{
+  "summary": "管理端禁止/解禁座位排座：POST /admin/meetingSeat/setSeatDisabled，管理端 Bearer 令牌与 /admin 主体校验，@RequestShId 注入租户 shId。事务内校验座位并更新 xhy_meeting_seat 的 disabled 状态；仅禁止时加锁读取布局 xhy_meeting_seat_layout 并推进签到锚点，可能清空或改写锚点行列。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 POST /admin/meetingSeat/setSeatDisabled，绑定必填 id、disabled 与 @RequestShId 租户 shId",
+      "targets": [
+        "id",
+        "disabled",
+        "shId"
+      ],
+      "outcome": "参数绑定完成；缺参 443、类型错误 445、上下文缺失 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMeetingSeatController.java#L124-L133",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireSeat(id,shId) 调用 seatMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 xhy_meeting_seat 并按登录租户校验",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "座位存在且属于当前租户；为空或 deleted=true 返回 200、业务码 447 座位不存在",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L149-L156"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（租户校验通过后执行）",
+      "action": "内层 setSeatDisabled 经 getSeatById 调用 seatMapper.selectByPrimaryKey(fromSeatId) 再次读取 xhy_meeting_seat 并断言非空",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "座位二次读取存在；为空返回 200、业务码 447 座位不存在",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L351-L353",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L480-L481"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（座位读取完成后执行）",
+      "action": "按 disabled 分支断言：true 时要求座位无人员，false 时要求座位当前处于禁止排座状态，否则抛 447",
+      "targets": [
+        "actUserId",
+        "disabled"
+      ],
+      "outcome": "true 分支 447 该座位已有人员，无法禁止排座；false 分支 447 该座位未禁止排座",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L482-L486"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（状态断言通过后执行）",
+      "action": "seat.setDisabled(disabled) 并刷新 updateTime，seatMapper.updateByPrimaryKeySelective(seat) 写 xhy_meeting_seat",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "座位记录的 disabled/updateTime 被更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L487-L489"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L491 if (Boolean.TRUE.equals(disabled)) 时触发",
+      "action": "layoutMapper.selectByActivityForUpdate(seat.getShId(),seat.getActivityId()) 读取并锁定 xhy_meeting_seat_layout",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "得到布局记录（可能为 null），供锚点判断使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L491-L492",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatLayoutMapper.xml#L30-39"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L493 if (isAnchorAt(layout,seat.getRowNum(),seat.getColNum())) 时触发",
+      "action": "调用 nextSeatPositionInSequence 算下一格，锚点命中后逐格 getSeat→seatMapper.selectByExampleLimitOne(example) 读 xhy_meeting_seat 找首个空位",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "得到下一序列坐标与首个可用空位（均可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L591-L594",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L571-L581"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L594 if (next == null) 时触发",
+      "action": "无下一格时调用 layoutMapper.clearCheckInAnchorById(layout.getId()) 清空 xhy_meeting_seat_layout 锚点",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "布局锚点行列被置空",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L594-L596",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatLayoutMapper.xml#L41-47"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L599 if (nextAvailable == null) 时触发",
+      "action": "序列后续无可用空位时调用 layoutMapper.clearCheckInAnchorById(layout.getId()) 清空 xhy_meeting_seat_layout 锚点",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "该座位已到最后可用位，锚点行列被置空",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L598-L600",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatLayoutMapper.xml#L41-47"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L599 else !(nextAvailable == null) 时触发",
+      "action": "找到下一可用空位时 layoutMapper.updateCheckInAnchorById(layout.getId(),nextAvailable.getRowNum(),nextAvailable.getColNum()) 改写 xhy_meeting_seat_layout 锚点",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "锚点行列推进到下一个可用空位",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L601-L602",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatLayoutMapper.xml#L49-55"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat",
+      "detail": "seatMapper.updateByPrimaryKeySelective(seat)（L489）更新 xhy_meeting_seat 的 disabled 与 updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L487-L489"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat_layout",
+      "detail": "锚点推进分支改写 xhy_meeting_seat_layout：layoutMapper.clearCheckInAnchorById(layout.getId())（L595/L600）或 layoutMapper.updateCheckInAnchorById(layout.getId(),nextAvailable.getRowNum(),nextAvailable.getColNum())（L602）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L594-L602",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatLayoutMapper.xml#L41-55"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional(rollbackFor=Exception.class)",
+      "detail": "外层 setSeatDisabled(id,disabled,shId) 与内层 setSeatDisabled(id,disabled) 均标注 @Transactional(rollbackFor=Exception.class)，异常回滚座位与布局更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L500",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L478"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少 id 或 disabled 参数",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "id/disabled 传入非法类型，参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录上下文缺失，@RequestShId 无法解析出租户 ID",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "座位不存在、已删除或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447（座位不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L149-L156"
+      ]
+    },
+    {
+      "condition": "禁止排座（disabled=true）但座位已排有人员",
+      "result": "返回 HTTP 200、业务码 447（该座位已有人员，无法禁止排座）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L482-L483"
+      ]
+    },
+    {
+      "condition": "解禁排座（disabled=false）但座位未处于禁止排座状态",
+      "result": "返回 HTTP 200、业务码 447（该座位未禁止排座）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L484-L486"
+      ]
+    },
+    {
+      "condition": "外层校验后、内层二次读取时座位已被并发删除",
+      "result": "返回 HTTP 200、业务码 447（座位不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L480-L481"
+      ]
+    },
+    {
+      "condition": "锚点推进时座号与物理列映射越界（calcColFromSeatNo 找不到对应列）",
+      "result": "返回 HTTP 200、业务码 445（IllegalArgumentException：seatNo out of range）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/MeetingSeatNoUtil.java#L61-L72",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "selectByActivityForUpdate 的 FOR UPDATE 锁范围依赖 XhyMeetingSeatLayoutMapper.xml，未在切片中完整展开",
+    "锚点推进序列依赖 layout.colOrderType 与 MeetingSeatNoUtil 算法，边界行为需运行时确认",
+    "本接口未标注 @Idempotent，重复提交与并发竞争下的最终状态静态无法判定",
+    "IllegalArgumentException 由全局异常处理器统一映射为 445，具体见 GlobeExceptionHandler"
+  ]
+}

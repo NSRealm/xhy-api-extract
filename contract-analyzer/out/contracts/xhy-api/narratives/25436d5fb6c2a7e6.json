@@ -1,0 +1,250 @@
+{
+  "summary": "管理端（MINA_CONSOLE）短信验证码登录接口，白名单跳过认证与主体校验，仍受频控、签名与请求体缓存横切。先经 Redis 校验验证码（失败计数、超限锁定）并查 zp_chamber（不存在 447）；再按手机号查 shId=0 超管/销售（xhy_user、xhy_admin、xhy_tech_support_chamber）或按协会查普通管理员（无 456），无权限 426；装配 MINA 身份（xhy_admin_user_role、xhy_admin_role、zp_chamber_branch）生成 z-token、清理验证码并返回。只读无写库。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loginGuardService.verifySms(SmsCodeScene.ADMIN_LOGIN, mobile, verifyCode)：redisUtil.get(lockKey/codeKey/errorKey) 校验锁定、过期、错误次数与验证码匹配",
+      "targets": [
+        "LoginGuardService.verifySms",
+        "RedisUtil.get"
+      ],
+      "outcome": "失败按场景抛 BizException（错误/过期/计数锁定）；通过则继续，且不删除验证码",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L35-L61"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberService.getByName(chamberName)：chamberMapper.selectByExampleLimitOne(example) 读取 zp_chamber（name 相等且 deleted=0）",
+      "targets": [
+        "zp_chamber",
+        "chamberMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "返回协会 TkChamber 或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L341-L343"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L88 if (chamber == null) 时触发",
+      "action": "协会不存在时抛出 BizException(447, “请输入正确的协会名或手机号！”)",
+      "targets": [
+        "BizException",
+        "447"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，登录终止",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L88-L89"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminService.getAdminByMobile(0, mobile, 2)：userMapper.selectByExampleLimitOne 读 xhy_user（shId=0、mobile），adminMapper.selectByExampleLimitOne 读 xhy_admin（userId、isAdmin>=2、deleted=false）",
+      "targets": [
+        "xhy_user",
+        "xhy_admin"
+      ],
+      "outcome": "得到超管/销售 admin 或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L134-L150"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L96 if (admin != null) 成立时触发",
+      "action": "adminService.checkAdmin(admin, chamber) 校验协会归属：超管/销售命中为真，否则用 techSupportChamberMapper.selectByExample 读 xhy_tech_support_chamber；admin.shId!=0 抛 447",
+      "targets": [
+        "xhy_tech_support_chamber",
+        "AdminServiceImpl.checkAdmin"
+      ],
+      "outcome": "checkAdmin=true 继续；admin.shId!=0 抛 ValidateException 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L359-L372",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/TechSupportChamberServiceImpl.java#L167-L174"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L101 if (admin == null && DateUtil.offsetDay(chamber.getExpireTime(), 0).before(new Date())) 成立时触发",
+      "action": "非超管登录且协会已停用时抛出 ValidateException(“无法登录，抱歉您的产品已停用！”)",
+      "targets": [
+        "ValidateException",
+        "447"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L101-L102"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L106 if (admin == null) 成立时触发",
+      "action": "按当前协会再查：adminService.getAdminByMobile(chamber.getId(), mobile, 1) 重读 xhy_user 与 xhy_admin（isAdmin>=1）",
+      "targets": [
+        "xhy_user",
+        "xhy_admin"
+      ],
+      "outcome": "得到普通管理员 admin 或 null，命中时 checkAdmin 置为 true",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L105-L107",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L134-L144"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L108 if (admin == null) 时触发",
+      "action": "普通管理员仍查不到时抛出 BizException(456, “请输入正确的协会名或手机号！”)",
+      "targets": [
+        "BizException",
+        "456"
+      ],
+      "outcome": "返回 HTTP 200、业务码 456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L107-L110"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L113 if (!Boolean.TRUE.equals(checkAdmin)) 时触发",
+      "action": "checkAdmin 为假时抛出 NoAuthorityException()，由全局异常处理映射 426",
+      "targets": [
+        "NoAuthorityException",
+        "426"
+      ],
+      "outcome": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L113-L114"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applyMinaConsoleIdentity 装配 MINA 身份：getAdminIdentities 内 adminUserRoleMapper.selectByExample 读 xhy_admin_user_role、adminRoleMapper.selectByExample 读 xhy_admin_role，并按主键读 xhy_admin/xhy_user",
+      "targets": [
+        "xhy_admin_user_role",
+        "xhy_admin_role",
+        "AdminLoginService.applyMinaConsoleIdentity"
+      ],
+      "outcome": "无 canMinaConsole 权限或身份为空抛 BizException(568“没有权限！”)，否则得到 identityList 与 currentIdentity",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L63",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L225-L233"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L269 if (normalizedBranchId > 0) 成立时触发",
+      "action": "身份 branchId>0 时经 ChamberBranchServiceImpl.getById → chamberBranchMapper.selectByPrimaryKey(id) 读取 zp_chamber_branch，用于回填 branchName",
+      "targets": [
+        "zp_chamber_branch",
+        "ChamberBranchServiceImpl.getById"
+      ],
+      "outcome": "branchName 取到分支机构名称，否则为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L274-L277",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L283-L285"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "result 写入 chamberInfo 与 z-token（AESUtil.aesEncrypt(chamberId)），clearSms 用 redisUtil.del 删除 lock/code/error 三键，最后 ResponseUtil.ok(result)",
+      "targets": [
+        "z-token",
+        "LoginGuardService.clearSms"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，含 chamberInfo、z-token、branchName 与身份信息",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L120-L125",
+        "xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L64-L68"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "ADMIN_LOGIN 短信验证码键（lock/code/error 前缀）",
+      "detail": "verifySms 读取锁定、验证码与错误次数键；验证码错误时 incr errorKey 并 expire，次数超限时 set lockKey 且按需 del errorKey",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L37-L60"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "ADMIN_LOGIN 短信验证码键（clearSms）",
+      "detail": "登录成功后 clearSms 通过 redisUtil.del 删除 lockKey、codeKey、errorKey 三个键",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L64-L68"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "短信验证码校验失败：锁定中、已过期、错误次数超限或验证码不匹配",
+      "result": "返回 HTTP 200，业务码取自 SmsCodeScene 配置（lockedCode/expiredCode/countLockCode/wrongCode），并可能写 Redis lockKey、incr/expire errorKey",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L37-L60"
+      ]
+    },
+    {
+      "condition": "chamberName 对应的 zp_chamber 记录不存在（chamber == null）",
+      "result": "返回 HTTP 200、业务码 447，提示协会名或手机号不正确",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L88-L89"
+      ]
+    },
+    {
+      "condition": "admin == null 且协会 expireTime 早于当前时间（产品已停用）",
+      "result": "返回 HTTP 200、业务码 447，提示无法登录、产品已停用",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L101-L102"
+      ]
+    },
+    {
+      "condition": "手机号在协会下及 shId=0 范围均无管理员记录（admin == null）",
+      "result": "返回 HTTP 200、业务码 456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L107-L110"
+      ]
+    },
+    {
+      "condition": "checkAdmin 校验不通过（admin != null 但非该协会超管/销售/技术支持）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L113-L114"
+      ]
+    },
+    {
+      "condition": "超管/销售 admin.getShId() != 0",
+      "result": "返回 HTTP 200、业务码 447，提示无访问权限",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L361-L362"
+      ]
+    },
+    {
+      "condition": "无管理小程序权限（canMinaConsole 为 false）或 MINA 身份为空",
+      "result": "返回 HTTP 200、业务码 568，提示没有权限",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L228-L229"
+      ]
+    },
+    {
+      "condition": "缺少 mobile、verifyCode 或 chamberName 必填参数（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "SmsCodeScene.ADMIN_LOGIN 的 locked/expired/countLock/wrong 具体业务码与文案由场景配置决定，digest 未给出数值。",
+    "applyAdminIdentity、getAdminIdentities、getMinaConsoleIdentity 源码被截断，身份列表与 branchName 装配细节无法完全静态确认。",
+    "adminMapper.selectByPrimaryKey(id)（AdminServiceImpl#L296）所属方法未在切片展开，仅能确认发生 xhy_admin 主键读取。",
+    "AESUtil 的 z-token 加密密钥与有效期、会话落地方式未在 digest 中给出，无法判定 token 失效策略。"
+  ]
+}

@@ -1,0 +1,237 @@
+{
+  "summary": "会员端查询往年会费缴费信息（本届历史年份的已缴/处理中/未缴与年度会费定价）。/mina 会员端匿名准入，叠加 Bearer/Redis 会话、请求签名、参数空白转 null 等横切规则；入口按 minaVersion 做版本门槛后，用 openId/wx_user_openid 查 zp_login 取登录会员。随后校验会员、职务、本届与年度会费，读取 xhy_member、zp_job、xhy_org_session、xhy_membership_payment 等表组装年份列表；全程只读，无写库、无 Feign 跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 minaVersion：supportsCurrentVersion 用 StrUtil.compareVersion 与 MIN_MINA_VERSION 比较，不满足时直接返回 ResponseUtil.levelUp()。",
+      "targets": [
+        "minaVersion",
+        "MIN_MINA_VERSION"
+      ],
+      "outcome": "版本达标继续；低于最低版本返回升级引导（HTTP 200，无业务码）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L51-L54",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L127-L130"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 StrUtil.blankToDefault(openId, wx_user_openid) 兼容两种 openId 传参，调用 loginService.getByOpenId 经 loginMapper.selectByExampleLimitOne 查询 zp_login（wxOpenId、deleted=0、shId）。",
+      "targets": [
+        "zp_login",
+        "openId"
+      ],
+      "outcome": "返回 ZpLogin 登录记录；为空进入登录失效分支",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L56-L57",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L97"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L58 if (login == null) 成立时触发",
+      "action": "抛出 AuthorityExpiredException 终止请求，不再调用会员费服务。",
+      "targets": [
+        "ZpLogin"
+      ],
+      "outcome": "HTTP 200，抛 AuthorityExpiredException（无业务码）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L58-L60"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L62 if (login.getMemberId() == null || login.getMemberId() <= 0) 成立时触发",
+      "action": "抛出 ValidateException(\"请先登录会员\")，禁止非会员本人查询往年会费。",
+      "targets": [
+        "login.memberId"
+      ],
+      "outcome": "HTTP 200、业务码 447，提示“请先登录会员”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L62-L64"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 requireBackPayMember：memberQueryService.getMemberById 读 xhy_member，校验 shId 一致且非终身；memberRoleService.getRoleByMemberId 读 xhy_member/zp_job/zp_role 要求 memberModel=3。",
+      "targets": [
+        "xhy_member",
+        "zp_role",
+        "zp_job"
+      ],
+      "outcome": "任一校验失败抛 447（未找到会员信息！/已终身缴费，无需再缴/仅自然年会费模式支持往年缴费）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1343-L1356",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L33-L42"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireBackPayJob 经 memberJobQueryService.findById 调用 jobMapper.selectByPrimaryKey 读取 zp_job，校验职务存在未禁用且 feeType=1（按年缴费）。",
+      "targets": [
+        "zp_job"
+      ],
+      "outcome": "职务无效抛 447“创建订单失败，请确认职务是否存在！”；非按年缴费抛 447“当前职务缴费模式不支持缴纳往年会费”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1361-L1370",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L273-L276"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireBackPaySession 调 organizationService.getActiveOrgSession 读取 xhy_org_session，要求当前时间落在本届起止时间内；分会无当前届时以 branchId=0 回退总会。",
+      "targets": [
+        "xhy_org_session"
+      ],
+      "outcome": "无当前届抛 447“请先设置本届时间”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1376-L1385",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L987-L998"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1004 if (branchId != null && branchId > 0) 成立时触发",
+      "action": "届期解析中按 branchId>0 调用 chamberBranchMapper.selectByPrimaryKey 读取 xhy_chamber_branch 分会信息。",
+      "targets": [
+        "xhy_chamber_branch"
+      ],
+      "outcome": "取到分会信息后继续判定分会届期",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L576"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1500 if (canUseV2BackPayPricing(member,job)) 成立时触发",
+      "action": "resolveBackPayAnnualFee：chamberConfigService.getGlobalConfig 读 xhy_global_config；v2 定价时 canUseV2BackPayPricing 读 xhy_company_employee_permission 并取 YEAR_1 套餐金额。",
+      "targets": [
+        "xhy_global_config",
+        "xhy_company_employee_permission"
+      ],
+      "outcome": "金额为空抛 447“当前职务未配置年度会费”，否则返回 annualFee 与 memberFeeOptionKey",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1498-L1512",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1055 if (hasEmployeeFeeDiscount(authPermission)) 成立时触发",
+      "action": "员工优惠链：memberUserMapper.getMemberInfoByUserId 读 xhy_member_user/xhy_member；其内按 L1056 认证企业条件读 xhy_member、按 L127 会员类型条件读 xhy_user。",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "得到员工优惠与企业认证信息，参与年度会费计算",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1080",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L161"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildBackPayYears：membershipPaymentQueryService.findByMemberId 读 xhy_membership_payment，findInFlightUneffectivePayments 区分处理中，getJobMap 经 jobService.findByIds 读 zp_job；按本届开始年～min(本届结束年,当年-1)逐年组装。",
+      "targets": [
+        "xhy_membership_payment",
+        "zp_job",
+        "zp_pay_notify"
+      ],
+      "outcome": "返回年份列表 years（已缴/处理中/未缴），无年份时为空列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1392-L1407",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyQueryServiceImpl.java#L56"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getBackPayInfo 填充 MemberFeeBackPayInfoVo（jobId/jobName/annualFee/memberFeeOptionKey/届起止与届数/years），控制器返回 ResponseUtil.ok(vo)。",
+      "targets": [
+        "MemberFeeBackPayInfoVo"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回往年会费缴费信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1255-L1268",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L65"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 minaVersion（MissingServletRequestParameterException）",
+      "result": "HTTP 200、业务码 443，返回缺少必填请求参数提示",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 等非 String 参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "HTTP 200、业务码 445，返回参数类型错误提示",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "minaVersion 为空白或低于 MIN_MINA_VERSION",
+      "result": "HTTP 200，返回 ResponseUtil.levelUp() 升级引导（无业务码）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L51-L54",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L127-L130"
+      ]
+    },
+    {
+      "condition": "login == null（L58）",
+      "result": "HTTP 200，抛 AuthorityExpiredException（无业务码）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L58-L60"
+      ]
+    },
+    {
+      "condition": "login.getMemberId() 为空或 <=0（L62）",
+      "result": "HTTP 200、业务码 447，提示“请先登录会员”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L62-L64"
+      ]
+    },
+    {
+      "condition": "会员不存在或 shId 不匹配（L1347）、已终身缴费（L1350）、角色非自然年会费模式（L1354）",
+      "result": "HTTP 200、业务码 447，分别提示“未找到会员信息！”/“已终身缴费，无需再缴”/“仅自然年会费模式支持往年缴费”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1347-L1355"
+      ]
+    },
+    {
+      "condition": "职务不存在或被禁用（L1363）、职务 feeType!=1（L1366）",
+      "result": "HTTP 200、业务码 447，提示“创建订单失败，请确认职务是否存在！”或“当前职务缴费模式不支持缴纳往年会费”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1363-L1367"
+      ]
+    },
+    {
+      "condition": "无当前届（L1382）或年度会费未配置（L1502/L1508）",
+      "result": "HTTP 200、业务码 447，提示“请先设置本届时间”或“当前职务未配置年度会费”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1382-L1383",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1502-L1509"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "员工优惠与认证企业分支（L1055/L1056/L127）在辅助查询链中的实际调用时序未在截断切片中完全展开。",
+    "findInFlightUneffectivePayments 与 zp_pay_notify 的关联判定细节被截断，无法确认处理中状态的完整判定。",
+    "buildBackPayYearItem 对已缴/处理中/未缴及多年合并金额的判定规则未展开。",
+    "MIN_MINA_VERSION 的具体版本号未在切片中给出。",
+    "getCurrentOrgSession 内部查询（届期回退总会）的 SQL 细节被截断。"
+  ]
+}

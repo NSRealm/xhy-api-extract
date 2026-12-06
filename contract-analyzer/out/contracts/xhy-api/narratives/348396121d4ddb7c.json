@@ -1,0 +1,144 @@
+{
+  "summary": "会员端删除联络人接口（POST deleteContact）：参数 userId、memberId，Bearer/开发内网免登准入，租户 shId 由 AuthContext.current().requireShId() 从登录令牌取得（平台/无租户身份抛 426）；MemberWriteServiceImpl.deleteContact 在 @Transactional 下先按 (memberId, shId) 查 xhy_member，不存在抛 447；needCheck 时读 xhy_global_config 校验 contactEditable，随后删除 xhy_member_user 关联、清理 zp_login.memberId，并发布 MemberModifyEvent。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行参数绑定）",
+      "action": "绑定 @RequestParam userId、memberId（query 与 JSON form 合并取值），空白串由非 String 解析器转为 null",
+      "targets": ["userId", "memberId"],
+      "outcome": "参数就绪；缺失映射 443，类型失败映射 445",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L329-L331", "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L19-L21"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定成功后执行）",
+      "action": "AuthContext.current() 先取安全链 principal，取不到回退 TokenUtils.getPrincipalWithOutCheck 读 Redis 会话",
+      "targets": ["AuthContext", "XhyPrincipal"],
+      "outcome": "得到当前请求身份上下文，用于取租户 id",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L48-L62", "xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L84-L90"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L141 if (isPlatform()) 成立时触发",
+      "action": "requireShId 抛出 NoAuthorityException，拒绝平台身份或无法归属租户的调用",
+      "targets": ["GlobeExceptionHandler", "ResponseUtil"],
+      "outcome": "返回 HTTP 200、业务码 426（无访问权限！）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L140-L143", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（租户校验通过后进入 deleteContact）",
+      "action": "memberService.deleteContact 转 MemberWriteServiceImpl，先 memberMapper.selectByPrimaryKeyWithTenant(memberId, shId) 读 xhy_member",
+      "targets": ["xhy_member"],
+      "outcome": "得到带租户条件定位的会员记录，或 null",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L324-L326"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L327 if (member == null) 成立时触发",
+      "action": "抛出 ValidateException(\"会员不存在！\")，终止删除流程",
+      "targets": ["GlobeExceptionHandler", "ResponseUtil"],
+      "outcome": "返回 HTTP 200、业务码 447（会员不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L327-L328", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L330 if (needCheck) 成立时触发",
+      "action": "checkContactEditable 调用 getGlobalConfig(shId) 读 xhy_global_config，AssertUtils.error(!contactEditable, \"不允许修改联系人信息\")",
+      "targets": ["xhy_global_config"],
+      "outcome": "通过则继续；contactEditable=false 时返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L330-L331", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L477-L479"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（会员存在且联系人可编辑校验通过后执行）",
+      "action": "memberUserService.deleteByMemberIdAndUserId(Collections.singletonList(userId), memberId) 经 memberUserMapper 删除 xhy_member_user 中的联络人关联",
+      "targets": ["xhy_member_user"],
+      "outcome": "该 user 与 member 的联络人关系被删除",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1146-L1148", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L280-288"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（联络人关联删除后执行）",
+      "action": "orchestrationHandler.cleanMemberId(userId) 转 LoginWriteServiceImpl.cleanMemberId，loginMapper.cleanMemberId(userId) 更新 zp_login",
+      "targets": ["zp_login"],
+      "outcome": "该用户的登录记录解除 memberId 绑定",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L182-L184", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L73-L75"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（登录记录清理后执行）",
+      "action": "orchestrationHandler.publishMemberModify(memberId) 通过 SpringUtil.publishEvent 发布 MemberModifyEvent",
+      "targets": ["MemberModifyEvent"],
+      "outcome": "会员变更事件进入 Spring 事件总线",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L192-L194"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（删除与事件发布完成后返回响应）",
+      "action": "ResponseUtil.ok() 返回成功信封，回传空 data",
+      "targets": ["ResponseUtil"],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L333-L335"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_user",
+      "detail": "memberUserMapper.deleteByMemberIdAndUserId(userIds, memberId) 删除 xhy_member_user 中该会员与指定用户的联络人关联，Mapper XML 使用 foreach 批量",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1148", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L280-288"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.cleanMemberId(userId) 更新 zp_login，清理该登录记录上的 memberId 关联",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L75", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/ZpLoginMapper.xml#L16-18"]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberWriteServiceImpl#deleteContact",
+      "detail": "@Transactional(rollbackFor=Exception.class)：会员查询、联系人删除、登录清理与事件发布在同一事务边界内，抛出异常整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L321-L322"]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "SpringUtil.publishEvent(MemberModifyEvent.builder().memberId(memberId).build()) 发布会员变更事件",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L194"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberId 在当前租户下查不到会员",
+      "result": "返回 HTTP 200、业务码 447（会员不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L327-L328"]
+    },
+    {
+      "condition": "租户全局配置 contactEditable=false（不允许修改联系人信息）",
+      "result": "返回 HTTP 200、业务码 447（不允许修改联系人信息）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L477-L479"]
+    },
+    {
+      "condition": "调用方为平台身份或无租户归属",
+      "result": "返回 HTTP 200、业务码 426（无访问权限！）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L140-L143"]
+    },
+    {
+      "condition": "缺少必填参数 userId 或 memberId",
+      "result": "返回 HTTP 200、业务码 443（参数不对）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "userId/memberId 无法转换为 Long",
+      "result": "返回 HTTP 200、业务码 445（参数值不对）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    }
+  ],
+  "uncertainties": [
+    "deleteByMemberIdAndUserId 的 XML 为 foreach 批量语句，物理删除或逻辑标记的实际 SQL 未在 digest 展开。",
+    "checkContactEditable 读 xhy_global_config 的列与 contactEditable 默认值未在 digest 展开。",
+    "MemberModifyEvent 的监听方及其后续副作用未在 digest 中给出。",
+    "@OpLogAnnotation(DELETE_CONTACT) 操作日志的落库介质与失败策略未在 digest 中给出。"
+  ]
+}

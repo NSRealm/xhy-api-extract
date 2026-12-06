@@ -1,0 +1,114 @@
+{
+  "summary": "按 userId+certId 查询成员证书列表并回填证书名称，供 MMS 端获取用户证书。接口要求 Bearer 令牌认证（SecurityConfig#L86-L95），并受请求签名防重放、内网直连免登等横切规则约束。实现固定以 shId=null 进入三参重载：先按 userId+certId+deleted=0 查 zp_member_cert（cert_level desc 排序），再按 certId 查 zp_cert，证书不存在时抛业务异常（业务码 447）；全程只读，无写库与 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收必填 query 参数 userId（Long）、certId（Integer），调用 certService.getMcByUserIdAndCertId(userId,certId)，最终以 shId=null 进入三参重载",
+      "targets": ["MmsPractitionerController#getMcByUserIdAndCertId"],
+      "outcome": "进入成员证书查询流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPractitionerController.java#L67-L72",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构建 ZPExample 并调用 memberCertMapper.selectByExample(example) 查询 zp_member_cert（userId+certId+deleted=0，order by cert_level desc）",
+      "targets": ["zp_member_cert"],
+      "outcome": "得到成员证书列表（可能为空列表）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L611-L618"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（成员证书查询完成后执行）",
+      "action": "shId 为 null 时调用 certMapper.selectByPrimaryKey(certId) 读取 zp_cert（否则走 selectByPrimaryKeyWithTenant(certId,shId)）",
+      "targets": ["zp_cert"],
+      "outcome": "返回证书实体或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L619-L621"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 cert == null 时触发",
+      "action": "AssertUtils.error(cert == null,\"证书不存在！\") 抛出 ValidateException",
+      "targets": ["AssertUtils.error"],
+      "outcome": "HTTP 200、业务码 447，提示“证书不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L622",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（证书存在时执行）",
+      "action": "memberCerts.forEach(e -> e.setCertName(cert.getCertName())) 为每条成员证书回填证书名称",
+      "targets": ["ZpMemberCert"],
+      "outcome": "列表元素补充 certName 字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L623"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（查询完成后执行）",
+      "action": "Controller 以 ResponseUtil.ok(memberCertList) 返回成员证书列表",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 为成员证书数组",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPractitionerController.java#L71",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少 userId 或 certId 必填参数",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（如 certId 传非整数）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换/绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "按 certId 未查到证书（cert==null）",
+      "result": "HTTP 200、业务码 447，提示“证书不存在！”，即使成员证书列表非空也中断返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L622"
+      ]
+    },
+    {
+      "condition": "userId+certId+deleted=0 无匹配成员证书",
+      "result": "返回 HTTP 200、业务码 0、data=[]（仍会校验证书存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L618-L623"
+      ]
+    },
+    {
+      "condition": "shId 为 null（该接口固定走两参重载）",
+      "result": "不附加 shId 条件、不按租户过滤，仅按 userId+certId+deleted=0 返回数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L611-L616"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "该接口只调用两参方法，三参重载中 shId 固定为 null，租户过滤分支不会被触发。",
+    "ZPExample 实际生成 SQL 与 cert_level 排序结果以 MyBatis 映射为准，XML 未在切片中展开。",
+    "selectByPrimaryKeyWithTenant 的租户条件实现未在切片中展开。",
+    "证书名称回填仅覆盖 certName，其它成员证书展示字段未处理。"
+  ]
+}

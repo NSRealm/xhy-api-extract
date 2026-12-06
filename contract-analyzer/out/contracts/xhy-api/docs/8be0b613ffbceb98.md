@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.mms.controller.MmsQuestionnaireController#importAnswer(org.springframework.web.multipart.MultipartFile,java.lang.Long,java.lang.Long,java.lang.Integer)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/mms/controller/MmsQuestionnaireController.java#L90-L96` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：87） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：89） |
 
 ## 2. 安全与横切策略链
 
@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（12 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -73,7 +73,54 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：MMS 端问卷答案文件导入接口（POST /mms/questionnaire/importAnswer），Bearer 令牌认证并受请求签名、请求体缓存与慢 SQL 横切约束。先 Redis 防重锁、校验问卷权限与有效期，用 EasyExcel 解析上传文件；覆盖场景软删旧提交记录与旧答案，再批量写提交记录并同步参与记录与积分。写库涉及 zp_questionnaire_commit_record、xhy_form_answer、xhy_user_attend、xhy_point，事务内执行，无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 redisUtil.tryLock(lockKey, 10*60*1000) 以 FILE_IMPORT_LOCK+userId 为键加分布式锁，失败即抛 ValidateException。 | redis | 占锁成功后进入导入主流程；重复提交返回业务码 447『系统处理中，请勿重复提交！』。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L919`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643` |
+| 2 | 无条件（前置校验通过后执行） | 调用 questionnaireMapper.selectByPrimaryKey(questionnaireId) 读取 zp_questionnaire，并校验 partakeRole、数据上报指定人员、问卷有效期与发布状态。 | zp_questionnaire | 校验通过后继续；问卷不存在、无提交权限或表单已过期返回业务码 447。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L923`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1033-L1042` |
+| 3 | 无条件（前置校验通过后执行） | 调用 formService.importAnswerByFile 使用 EasyExcel 解析 file.getInputStream()，得到 XhyFormAnswer 列表，为空则抛 BizException。 | xhy_form_answer | 得到待入库的表单答案列表；无数据抛『未检测到数据』。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2550-L2557` |
+| 4 | 仅在 L945 if (userId != null && userId > 0) 成立时触发 | 调用 getRecordByUserId 内部执行 commitRecordMapper.selectByExampleLimitOne(example) 查询旧提交记录，不允许修改时抛 447。 | zp_questionnaire_commit_record | 得到旧记录 exist；命中且 isAllowModify=false 时返回 447『该问卷不允许修改已提交记录』。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1673`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L393-L399` |
+| 5 | 仅在 L1638 if (!records.isEmpty()) 成立时触发 | 调用 deleteRecordsAndAnswers 将旧记录置 deleted=true 后执行 commitRecordMapper.batchUpdateSelective(records) 软删 zp_questionnaire_commit_record。 | zp_questionnaire_commit_record | 旧提交记录被逻辑删除，为本次导入让位。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1644`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1626-L1652` |
+| 6 | 仅在 L1638 if (!records.isEmpty()) 成立时触发 | 调用 formService.deleteAnswerByRecordIds，内部执行 answerMapper.batchUpdateSelective(answerList) 软删 xhy_form_answer 旧答案。 | xhy_form_answer | 旧答案按 recordIds 逻辑删除；异常仅记日志不阻断主流程。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1476` |
+| 7 | 无条件（前置校验通过后执行） | 对每条导入答案调用 checkUniqueField，经 fieldMapper.selectByExample 与 getByConditions 查询唯一字段是否重复，重复则抛 447。 | xhy_form_field, xhy_form_answer | 唯一字段无冲突才继续；重复返回 447『您已提交，请勿重复提交』。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L242`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4411-L4445` |
+| 8 | 无条件（前置校验通过后执行） | 按 recordId 分组构造记录后执行 commitRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(recordList) 写入 zp_questionnaire_commit_record。 | zp_questionnaire_commit_record | 为每个导入记录新增提交记录，作为参与与积分发放依据。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L971`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L915-L978` |
+| 9 | 仅在 L163 if (existing != null) 成立时触发 | 调用 userAttendMapper.updateByPrimaryKeySelective(existing) 更新 xhy_user_attend 已存在的参与记录。 | xhy_user_attend | 已有参与记录被更新，避免重复插入。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L168`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L144-L149` |
+| 10 | 仅在 L988 if (typeEnum != null) 成立时触发 | 调用 userAttendMapper.insertSelective(attend) 新增 xhy_user_attend 参与记录。 | xhy_user_attend | 无既有参与记录时新增一条，支撑『我的参与』展示。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L183` |
+| 11 | 仅在 L104 if (score != 0) 成立时触发 | 调用 pointMapper.insertSelective(record) 写入 xhy_point 积分记录，失败抛 ValidateException『添加积分失败』。 | xhy_point | 问卷/信息收集积分入账；积分为 0 或非积分问卷时跳过。 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L110` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_questionnaire_commit_record`：commitRecordMapper.batchInsertSelectiveWithoutGeneratedKeys 批量新增提交记录；commitRecordMapper.batchUpdateSelective 软删旧提交记录（branch L1638）（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L971`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1644`）
+- **db_write** `xhy_form_answer`：删除旧答案时 answerMapper.batchUpdateSelective(answerList) 逻辑删除 xhy_form_answer（branch L1638）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1476`）
+- **db_write** `xhy_user_attend`：userAttendMapper.updateByPrimaryKeySelective(existing) 更新（branch L163）/ userAttendMapper.insertSelective(attend) 新增（branch L988）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L168`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L183`）
+- **db_write** `xhy_point`：pointMapper.insertSelective(record) 写入积分记录（branch L104 if (score != 0)）（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106`）
+- **transaction** `QuestionnaireServiceImpl.importAnswer`：@Transactional(rollbackFor=Exception.class) 覆盖问卷查询、覆盖删除、提交记录写入与参与/积分同步（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L916`）
+- **redis** `FILE_IMPORT_LOCK+userId`：redisUtil.tryLock(lockKey, 10*60*1000) 加锁，finally 中 redisUtil.del(lockKey) 释放（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L919`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L976`）
+- **other** `UserPointAutoGrantServiceImpl.addUserPoint`：@Async + @DataSource(WRITE) 异步发放问卷积分（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L68`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L75`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 file/userId/questionnaireId，或多部分请求解析失败 → 返回 HTTP 200、业务码 443（缺少必填请求参数）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- 参数类型转换失败（如 questionnaireId、memberId 非数值） → 返回 HTTP 200、业务码 445，提示参数类型转换或校验失败。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 同一 userId 的导入锁未释放，redisUtil.tryLock 返回 false（branch L919） → 返回 HTTP 200、业务码 447，提示『系统处理中，请勿重复提交！』。（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L920`）
+- questionnaireMapper.selectByPrimaryKey 查不到问卷（branch L924） → 返回 HTTP 200、业务码 447，提示『未找到记录!』。（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L926`）
+- partakeRole==1 且 memberId 为 0（branch L928）；或数据上报问卷未指定当前用户（branch L1037） → 返回 HTTP 200、业务码 447，提示『无提交权限』或『您没有权限提交，请联系秘书处！』。（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L929`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1039`）
+- 问卷已过期或未发布（branch L935） → 返回 HTTP 200、业务码 447，提示『表单已过期，无法提交』。（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L937`）
+- 覆盖场景下已存在提交记录且问卷不允许修改（branch L947），或唯一字段命中已有答案（branch L957） → 返回 HTTP 200、业务码 447，提示『该问卷不允许修改已提交记录』或『您已提交，请勿重复提交』。（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L948`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L957`）
+- 积分写入失败（branch L109）或积分规则缺失（branch L161） → 返回 HTTP 200、业务码 447，提示『添加积分失败』或『规则不存在』。（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L110`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L164`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- EasyExcel FormAnswerImportListener 的列映射与逐行校验未在 digest 中展示。
+- deleteRecordsAndAnswers 捕获异常仅记日志，覆盖删除失败的最终影响未静态确定。
+- @Async 异步发放积分与导入事务的边界未展开确认，异步失败可能不影响主流程。
+- BizException『未检测到数据』对应的业务码 digest 未给出，仅知状态 200。
+- 积分规则判重与 ignoreException 开关的实现细节未在 digest 展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -92,7 +139,6 @@
 | `read` (SELECT) | `xhy_form_field` | L4436 if (CollUtil.isNotEmpty(conditions)) | `fieldMapper.selectByExample(example)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1487` |
 | `write` (DML) | `xhy_user_attend` | L163 if (existing != null) | `userAttendMapper.updateByPrimaryKeySelective(existing)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L168` |
 | `write` (DML) | `xhy_user_attend` | L988 if (typeEnum != null) | `userAttendMapper.insertSelective(attend)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L183` |
-| `read` (SELECT) | `xhy_point` | L104 if (companyMemberId != null) | `pointMapper.selectCountByExample(example)` | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L111` |
 | `read` (SELECT) | `xhy_global_form_config` | L1638 if (!records.isEmpty()) | `formConfigMapper.selectByPrimaryKey(shId)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38` |
 | `read` (SELECT) | `xhy_point_rule_new` | L1237 if (questionnaire.getPointQuestionnaire() != null && questionnaire.getPointQuestionnaire() > 0) | `pointRuleMapper.selectByPrimaryKey(id)` | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L237` |
 | `read` (SELECT) | `xhy_user_attend` | L161 if (mergeIfExisting) | `userAttendMapper.selectByExampleLimitOne(example)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L137` |
@@ -138,7 +184,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/87 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/89 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

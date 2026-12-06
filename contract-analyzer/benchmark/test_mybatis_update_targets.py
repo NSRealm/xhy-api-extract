@@ -69,6 +69,15 @@ class UpdateTargetsTest(unittest.TestCase):
         self.assertEqual(writes, ["joined_rows"])
         self.assertTrue(diagnostics)
 
+    def test_insert_on_duplicate_key_update_does_not_capture_columns(self):
+        path = REPO / "xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyInvoiceRetryMapper.xml"
+        statements = {e.get("id"): e for e in ET.fromstring(path.read_text(encoding="utf-8-sig"))}
+        sql = collect_sql_text(statements["upsertBatch"], {}, set())
+        reads, writes = extract_read_write_tables(sql, "INSERT")
+        self.assertEqual(reads, [])
+        self.assertEqual(writes, ["xhy_invoice_retry"])
+        self.assertNotIn("fail_type", writes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,295 @@
+{
+  "summary": "管理端单位导入接口：注入租户 shId 并接收必填 impKey，在 @Transactional 事务内先从 Redis 读取导入预检缓存并反序列化为 CompanyFormDto 列表，按公司名查询 xhy_company 后拆分为新增/更新两组，分别批量写 xhy_company、zp_company_content、xhy_form_answer、zp_member_industry 四张表；更新分支额外发布 MemberModifyEvent，末尾删除缓存并返回 importCount。缓存失效或损坏均抛 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "控制器 importCompany(@RequestShId Integer shId, @RequestParam String impKey) 注入租户并绑定必填 impKey；CompanyWriteServiceImpl#importCompany 以 @Transactional(rollbackFor=Exception.class) 开启事务并委托 CompanyPoolFormSupport.importCompany",
+      "targets": [
+        "shId",
+        "impKey",
+        "事务"
+      ],
+      "outcome": "进入导入主流程；缺参映射 443，上下文缺失映射 426，全程处于同一事务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserManageController.java#L267-L272",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L345"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 redisUtil.get(impKey) 读取 importPreview 阶段写入的导入预检缓存",
+      "targets": [
+        "Redis impKey"
+      ],
+      "outcome": "cache 为 null 时走失效分支；非 null 时进入 JSON 解析",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L232",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L231-L269"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L234 if (cache != null) 成立时触发",
+      "action": "JSON.parseArray(cache.toString(), CompanyFormDto.class) 反序列化预检数据；抛 JSONException 时改为抛出 ValidateException(导入预检数据已损坏，请重新上传文件后再导入！)",
+      "targets": [
+        "List<CompanyFormDto>"
+      ],
+      "outcome": "得到待导入单位列表 data；缓存损坏时返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L239",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L231-L269"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（缓存解析成功后执行）",
+      "action": "按 companyName 去重后调用 getIdMapByCompanyNames，内部 companyMapper.selectByExample(example) 按 shId、deleted=false、companyName in (...) 查询 xhy_company",
+      "targets": [
+        "xhy_company"
+      ],
+      "outcome": "得到已存在单位名称→单位 ID 映射；无匹配时返回空 Map",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L278",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L271-L284"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（既有单位映射就绪后执行）",
+      "action": "把 data 拆为 addList（单位不存在，SequenceUtils.getLongSequence() 生成 ID 并写 shId）与 updateList（单位已存在，复用原 companyId）",
+      "targets": [
+        "addList",
+        "updateList"
+      ],
+      "outcome": "得到待新增与待更新的单位列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L231-L269"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L257 if (!addList.isEmpty()) 成立时触发",
+      "action": "新增单位：经 globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config 取默认单位密码并 AES 加密，再 companyMapper.batchInsertSelectiveWithoutGeneratedKeys(companyList) 批量插入 xhy_company",
+      "targets": [
+        "xhy_company",
+        "xhy_global_config"
+      ],
+      "outcome": "新增单位主表记录，密码字段为默认密码密文或空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L181",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L257 if (!addList.isEmpty()) 成立时触发",
+      "action": "调用 companyContentMapper.batchInsertSelectiveWithoutGeneratedKeys(contentList) 批量插入 zp_company_content 单位内容表",
+      "targets": [
+        "zp_company_content"
+      ],
+      "outcome": "新增单位内容表记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L182"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L257 if (!addList.isEmpty()) 成立时触发",
+      "action": "batchUpsertFormAnswer 先经 formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config、fieldMapper.selectByExample(example) 读 xhy_form_field 组装表单答案，再 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 写 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_global_form_config",
+        "xhy_form_field"
+      ],
+      "outcome": "新增单位表单答案记录，表单 ID 取自全局配置的 companyPool",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L71 if (!adds.isEmpty()) 成立时触发",
+      "action": "调用 memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 向 zp_member_industry 批量插入新增单位的行业标签关联",
+      "targets": [
+        "zp_member_industry"
+      ],
+      "outcome": "新增单位的行业标签关系写入行业关联表",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L260 if (!updateList.isEmpty()) 成立时触发",
+      "action": "更新单位：companyMapper.batchUpdateSelective(companyList) 更新 xhy_company、companyContentMapper.batchUpdateSelective(contentList) 更新 zp_company_content，并通过 SpringUtil.publishEvent 发布 MemberModifyEvent",
+      "targets": [
+        "xhy_company",
+        "zp_company_content",
+        "MemberModifyEvent"
+      ],
+      "outcome": "既有单位主表与内容表被覆盖更新，并发布会员变更事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L146",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L153"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L257 if (!addList.isEmpty()) 成立时触发",
+      "action": "先 memberIndustryMapper.selectByExample(example) 读 zp_member_industry 现有行业，再 answerMapper.batchUpdateSelective(updateList) 更新 xhy_form_answer、memberIndustryMapper.updateByExampleSelective(memberIndustry,example) 更新 zp_member_industry",
+      "targets": [
+        "xhy_form_answer",
+        "zp_member_industry"
+      ],
+      "outcome": "表单答案与行业关联按 companyId 覆盖更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（写库流程完成后执行）",
+      "action": "redisUtil.del(impKey) 删除预检缓存，返回 Map{importCount=data.size()}，控制器以 ResponseUtil.ok(map) 返回 HTTP 200、业务码 0",
+      "targets": [
+        "Redis impKey",
+        "HTTP 响应"
+      ],
+      "outcome": "缓存清理，返回导入行数",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L267",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserManageController.java#L267-L272"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "新增分支（L257 addList 非空）companyMapper.batchInsertSelectiveWithoutGeneratedKeys(companyList)；更新分支（L260 updateList 非空）companyMapper.batchUpdateSelective(companyList)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L181",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L146"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "新增分支 companyContentMapper.batchInsertSelectiveWithoutGeneratedKeys(contentList)；更新分支 companyContentMapper.batchUpdateSelective(contentList)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L182",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L153"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "batchUpsertAnswer 新增 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 与更新 answerMapper.batchUpdateSelective(updateList)",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "行业关联新增 memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 与更新 memberIndustryMapper.updateByExampleSelective(memberIndustry,example)",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CompanyWriteServiceImpl#importCompany / #batchInsert / #batchUpdate / FormServiceImpl#batchUpsertAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class) 嵌套事务覆盖全部写库，任一写库失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L345",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L158",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3582"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "impKey 导入预检缓存",
+      "detail": "入口 redisUtil.get(impKey) 读取预检数据，流程末尾 redisUtil.del(impKey) 删除缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L232",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L267"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "仅在 L260 if (!updateList.isEmpty()) 成立时通过 SpringUtil.publishEvent(MemberModifyEvent.builder().shId(shId).companyIds(companyIdS).build()) 发布会员变更事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L263"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 impKey",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "Redis 中 impKey 缓存不存在（L234 else !(cache != null)）",
+      "result": "返回 HTTP 200、业务码 447，提示“导入预检数据已失效，请重新点击上传！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L242",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "缓存 JSON 反序列化失败（如旧版 $ref 残留）",
+      "result": "返回 HTTP 200、业务码 447，提示“导入预检数据已损坏，请重新上传文件后再导入！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L239",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "表单选项计数扣减后小于 0（L1294 if (diff < 0) 相关的选项上限校验）",
+      "result": "返回 HTTP 200、业务码 447，提示“选项：xx，数量已满！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨（nowTime < lastStamp）",
+      "result": "SequenceUtils 抛 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，由全局异常处理返回错误（无业务码定义）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "addList 或 updateList 为空",
+      "result": "对应分支跳过：无新增时不写 xhy_company/zp_company_content/xhy_form_answer/zp_member_industry 新增行；无更新时不写更新行且不发布 MemberModifyEvent，接口仍返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L231-L269"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ImportCacheJsonUtils.FIELD_FILTER 具体裁剪哪些字段未展开，缓存内容完整性无法静态确认",
+    "FormServiceImpl#batchUpsertAnswer 与 updateOrInsertUserIndustry 源码被截断，答案去重与选项计数细节不确定",
+    "AESUtil、TencentGeoUtil 切片被截断，默认密码加密与地址地理编码实现细节不确定",
+    "MemberModifyEvent 的监听方与后续副作用不在本接口摘要范围",
+    "four 张表批量写入的单批条数上限未在摘要中展示，超大导入可能存在 SQL 长度风险"
+  ]
+}

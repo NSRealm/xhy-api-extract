@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -80,7 +80,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除会员绑定关系接口（POST /admin/relation/user/delete）。需管理端 Bearer 令牌登录（/admin 路径主体类型校验），并叠加请求签名校验与 @RequestShId 租户身份注入。流程为按当前租户回查 zp_member_user_relation，确认关系存在且未删除后按主键逻辑删除该表记录；无跨服务调用与事务，成功返回 HTTP 200、业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 接收 @RequestShId 注入的 shId 与 @RequestParam 必填参数 id，经签名与租户上下文横切后调用 memberRelationService.deleteUserRelation(id, shId) | POST /admin/relation/user/delete, memberRelationService.deleteUserRelation | 进入业务方法 deleteUserRelation(id, shId) | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberRelationController.java#L76-L77` |
+| 2 | 仅在 L123 if (shId == null) 成立时触发 | 校验租户 ID：shId 为空时抛出 ValidateException，提示“协会ID不能为空！” | shId | 返回 HTTP 200、业务码 447，提示“协会ID不能为空！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L123-L124` |
+| 3 | 无条件（前置校验通过后执行） | 按租户回查绑定关系：userRelationMapper.selectByPrimaryKeyWithTenant(id, shId) 查询 zp_member_user_relation | zp_member_user_relation, userRelationMapper.selectByPrimaryKeyWithTenant | 得到 ZpMemberUserRelation 对象（可能为 null 或已逻辑删除） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L126` |
+| 4 | 仅在 L127 if (userRelation == null \|\| Boolean.TRUE.equals(userRelation.getDeleted())) 成立时触发 | 校验绑定关系存在且未删除，不满足时抛出 ValidateException，提示“会员关系不存在！” | ZpMemberUserRelation | 返回 HTTP 200、业务码 447，提示“会员关系不存在！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L127-L128` |
+| 5 | 无条件（前置校验通过后执行） | 执行逻辑删除：userRelationMapper.logicDeleteById(id) 更新 zp_member_user_relation 记录 | zp_member_user_relation, userRelationMapper.logicDeleteById | 关系记录被逻辑删除，逻辑删除方法无返回值 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L130` |
+| 6 | 无条件（业务方法正常结束后执行） | 控制器调用 ResponseUtil.ok() 返回统一成功响应 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberRelationController.java#L78` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_user_relation`：userRelationMapper.logicDeleteById(id) 按主键对 zp_member_user_relation 执行逻辑删除（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L130`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443，提示缺少必填请求参数（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- id 参数类型转换失败（如非数字，MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445，参数类型转换或校验失败（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 上下文注入缺失抛出 NoAuthorityException → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- shId 为空（L123 if (shId == null) 成立） → 返回 HTTP 200、业务码 447，提示“协会ID不能为空！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L124`）
+- 绑定关系不存在或已被逻辑删除（L127 判定成立） → 返回 HTTP 200、业务码 447，提示“会员关系不存在！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L128`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 与 logicDeleteById 的 Mapper XML/SQL 未在 digest 中给出，租户过滤与删除字段赋值细节无法静态确认。
+- 请求签名与防重放的具体校验规则由 SignValidInterceptor 全量实现决定，digest 仅能确认该拦截器已挂载到本接口。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,230 @@
+{
+  "summary": "管理端删除问卷提交答案：仅限 admin 主体，叠加 Bearer/Redis 会话、请求签名等横切校验，@RequestShId 注入当前租户。先按租户校验提交记录，再在事务内逻辑删除 zp_questionnaire_commit_record，随后读取问卷与表单，回补选项计数并批量逻辑删除 xhy_form_answer（含子表单答案），最终返回统一成功响应。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 调 assertCommitRecordTenant(recordId,shId)：按租户查 commitRecordMapper.selectByPrimaryKeyWithTenant(recordId,shId)",
+      "targets": [
+        "zp_questionnaire_commit_record"
+      ],
+      "outcome": "shId 为空抛 447「shId不能为空」；记录不存在抛 447「未找到提交记录！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L452",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L292-L297"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "deleteAnswer(recordId,null) 事务内先 commitRecordMapper.selectByPrimaryKey(recordId) 读提交记录",
+      "targets": [
+        "zp_questionnaire_commit_record"
+      ],
+      "outcome": "为空抛 447「未找到问卷提交记录！」；requestUser 为 null 跳过属主校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1609-L1615"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "置 commitRecord.deleted=true、updateTime，调 commitRecordMapper.updateByPrimaryKeySelective(commitRecord) 逻辑删除",
+      "targets": [
+        "zp_questionnaire_commit_record"
+      ],
+      "outcome": "记录 deleted 字段被更新，继续删除答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1617-L1619"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "questionnaireMapper.selectByPrimaryKey(commitRecord.getQuestionnaireId()) 读取问卷取 formId",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "得到关联表单 ID，调用 formService.deleteAnswer(recordId,formId)",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1621-L1622"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.deleteAnswer 内 formMapper.selectByPrimaryKey(formId) 读取表单，form 为空直接 return",
+      "targets": [
+        "xhy_form"
+      ],
+      "outcome": "表单不存在时静默结束，答案不做删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1241-L1245"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getFields 经 fieldMapper.selectByExample 读 xhy_form_field，识别 SUB_FORM 字段后 getAnswerByFormIds 读子表单答案",
+      "targets": [
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "得到字段列表与子表单答案集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L84-L95",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6695-L6704"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAnsByRecordId 调 answerMapper.selectByExample(example) 查该 record 的主表答案",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "答案列表为空时直接返回，不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1267-L1271"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "recoverOptionCounter→dealOptionCounter：diff<0 时 redisUtil.get 校验，不足报「选项：xx，数量已满！」；否则 redisUtil.incr 回补",
+      "targets": [
+        "Redis 选项计数 Key"
+      ],
+      "outcome": "计数不足抛 447；通过后回补各选项 Redis 计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1289-L1305"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "主表与子表单答案逐条置 deleted=true、answers=null、updateTime，调 answerMapper.batchUpdateSelective(answerList) 批量逻辑删除",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "xhy_form_answer 对应答案行被批量逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1258-L1264"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 调 ResponseUtil.ok() 返回统一成功响应",
+      "targets": [
+        "HTTP 响应"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L454",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_commit_record",
+      "detail": "commitRecordMapper.updateByPrimaryKeySelective(commitRecord) 将提交记录逻辑删除（deleted=true、updateTime）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1619"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchUpdateSelective(answerList) 批量逻辑删除主表答案及子表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1264"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + fieldId:optionId",
+      "detail": "redisUtil.get 读取选项计数并校验上限，redisUtil.incr 按 diff 回补计数缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "QuestionnaireServiceImpl#deleteAnswer / FormServiceImpl#deleteAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class) 嵌套事务，任一写库或计数校验失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1608",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1240"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 上下文值为空",
+      "result": "返回 HTTP 200、业务码 447，提示「shId不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L292-L293"
+      ]
+    },
+    {
+      "condition": "recordId 在当前租户内无提交记录",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到提交记录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L295-L297"
+      ]
+    },
+    {
+      "condition": "deleteAnswer 内再次按主键查询提交记录为空（并发删除或跨租户）",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到问卷提交记录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1610-L1612"
+      ]
+    },
+    {
+      "condition": "requestUser 非空且与提交记录 userId 不一致（本路由传 null，静态上不触发）",
+      "result": "返回 HTTP 200、业务码 447，提示「无操作权限！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1614-L1615"
+      ]
+    },
+    {
+      "condition": "问卷关联的表单不存在（formMapper.selectByPrimaryKey 返回 null）",
+      "result": "静默 return，不抛异常且不删除答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1243-L1245"
+      ]
+    },
+    {
+      "condition": "该提交记录在表单侧无答案行（answerList 为空）",
+      "result": "静默 return，不执行批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1252-L1254"
+      ]
+    },
+    {
+      "condition": "选项计数回补时 Redis 剩余数量不足以抵消 diff",
+      "result": "返回 HTTP 200、业务码 447，提示「选项：xx，数量已满！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 recordId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "questionnaireMapper.selectByPrimaryKey 返回 null 时后续 questionnaire.getFormId() 可能 NPE，静态无法确认。",
+    "ZPExample 动态条件拼接与子表单（SUB_FORM）解析细节未完整展开。",
+    "fillOptionCounter 对 Redis 异常静默吞掉，而恢复计数路径无异常捕获，失败传播依赖中间件。",
+    "batchUpdateSelective 的批量 SQL 切分策略未在闭包中展开。"
+  ]
+}

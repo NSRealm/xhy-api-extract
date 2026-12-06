@@ -1,0 +1,197 @@
+{
+  "summary": "POST /admin/activity_user/confirmLivePay 管理员现场确认缴费：管理端 Bearer 认证、@LoginInfo 注入管理员、@RequestShId 隔离租户，分支管理员只能操作本分支活动。读报名记录与支付请求后置报名成功、补记支付通知并回写请求 pyId，支持 changeFee 改价；未签到时签到，同步座位、积分与参与记录，证书奖励入 Redis，主流程 @Transactional。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "前置校验通过后执行",
+      "action": "按 signUpUserId 查 xhy_sign_up_user（shId 非空走 getByIdAndShId 租户校验），缺失抛 447；activityId 为空回查 xhy_sign_up_info；assertCanOperateActivity 校验分支权限",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "取得报名记录与 activityId；缺失或跨分支返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L459"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "前置校验通过后执行",
+      "action": "setRegistrationStatus(SUCCESS) 后 updateById → signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 写 xhy_sign_up_user",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "报名状态置为报名成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "前置校验通过后执行",
+      "action": "findById 执行 requestMapper.selectByPrimaryKey 读 xhy_sign_up_request；getSignUpFee 读 xhy_sign_request_fee 算 totalFee",
+      "targets": [
+        "xhy_sign_up_request",
+        "xhy_sign_request_fee"
+      ],
+      "outcome": "取得支付请求与应付金额；totalFee>0 才补记支付",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L963"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L483 if (payNotify.getPayStatus() == -2 || payNotify.getPayStatus() == 0) 或 L183 if (payNotify.getId() == null) 成立时触发",
+      "action": "totalFee>0 补记支付：updateById → updateByPrimaryKeySelective 置 payStatus=1 写 zp_pay_notify；无通知则 insertSelective 新建并 updateRequest → updateByPrimaryKeySelective 回写 pyId 写 xhy_sign_up_request",
+      "targets": [
+        "zp_pay_notify",
+        "xhy_sign_up_request"
+      ],
+      "outcome": "支付通知确认/新建并回写请求 pyId",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L969"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L520 if (changeFee != null && changeFee.doubleValue() > 0) 成立时触发",
+      "action": "changeSignUpUserFee：selectByExample 查 xhy_sign_up_user 后 signUpUserMapper.batchUpdateSelective(signUpUserList) 更新费用",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "按改价金额重算报名人员费用",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2271"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1764 if (checkStatus == 1) 与 L1781 if (checkStatus == 1) 成立时触发",
+      "action": "updateCheckStatus：batchUpdateSelective 更新 xhy_user_attend、insertSelective 写 xhy_check_record；autoAssignOnCheckIn 更新 xhy_meeting_seat/xhy_meeting_seat_layout 并触发积分记录",
+      "targets": [
+        "xhy_user_attend",
+        "xhy_check_record",
+        "xhy_meeting_seat"
+      ],
+      "outcome": "标记签到并生成记录、分配座位、产生积分",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "前置校验通过后执行；证书奖励额外仅在 L529 if (liveSignUpInfo != null) 成立时触发",
+      "action": "addToCertAward：redisUtil.sSet(Constants.SIGN_CERT_AWARD,signUpUserId)；syncRegistrationAttendsByIds：batchInsertSelectiveWithoutGeneratedKeys 写 xhy_user_attend",
+      "targets": [
+        "Redis SIGN_CERT_AWARD",
+        "xhy_user_attend"
+      ],
+      "outcome": "证书奖励入队并同步参与记录（异常仅记日志）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L381"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "写入支付通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request",
+      "detail": "回写 pyId",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L969"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "更新报名状态与费用",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "更新/插入参与记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_check_record",
+      "detail": "写签到记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L129"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "写积分记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat",
+      "detail": "更新座位占用",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L318"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat_layout",
+      "detail": "维护签到锚点",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L602"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "confirmLivePay",
+      "detail": "@Transactional(rollbackFor=Exception.class)",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L452"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "报名记录不存在",
+      "result": "HTTP 200、业务码 447（报名信息不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L459"
+      ]
+    },
+    {
+      "condition": "分支管理员操作非本分支活动",
+      "result": "HTTP 200、业务码 447（只能核销本分支活动）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1739"
+      ]
+    },
+    {
+      "condition": "签到自动分配座位时座位号超出布局列数",
+      "result": "HTTP 200、业务码 445（IllegalArgumentException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/MeetingSeatNoUtil.java#L71"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "updateCheckStatus/autoAssignOnCheckIn/getSignUpFee 深层切片被截断，签到、座位、积分与费用细节仅据静态事实推断。"
+  ]
+}

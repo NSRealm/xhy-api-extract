@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -85,7 +85,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端只读获取活动现场收款码（GET /admin/activity_checkImg/getcollectcode）：按注入租户 shId 与 activityId 查询 zp_activity_wxacode 中已生成的收款码，从未生成过则返回 null，本接口不触发生成。受 Bearer 令牌认证、/admin 主体校验、请求签名与 @RequestShId 注入约束；无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 管理端鉴权通过后由 @RequestShId 注入 shId；activityId 为必填 @RequestParam，缺失或类型错误在进入方法前被全局异常处理器拦截 | AdminCheckUtilController#getCollectCode, tenant.shId | 鉴权或参数解析失败返回 HTTP 200、业务码 426/443/445，否则进入业务方法 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCheckUtilController.java#L50-L54`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（进入 service 后执行） | getCollectCode 先做空参短路：shId 或 activityId 为 null 时直接返回 null，不查库 | ActivityWxacodeServiceImpl.getCollectCode | 返回 null，最终 collectCode 为 null | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L170-L177` |
+| 3 | 无条件（空参短路未命中后执行） | 调用 selectByActivityId→selectByTypeAndSubjectId，执行 codeMapper.selectByExampleLimitOne(example) 查询 zp_activity_wxacode（shId、type=WX_CODE_ACTIVITY、subjectId=activityId、deleted=0） | zp_activity_wxacode, WxCodeTypeEnum.WX_CODE_ACTIVITY | 返回对应活码记录 TkActivityWxacode，无记录时为 null | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L56-L64` |
+| 4 | 无条件（查询完成后执行） | 取 wxCode==null ? null : wxCode.getCollectCode()，控制器用 Collections.singletonMap("collectCode", ...) 经 ResponseUtil.ok 返回 | ResponseUtil | 返回 HTTP 200、业务码 0，body 为 {collectCode}；未生成过时 collectCode 为 null | `xhy-api/src/main/java/com/shy/admin/controller/AdminCheckUtilController.java#L52-L53`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L175-L176` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 activityId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- activityId 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入失败（未登录或无租户上下文） → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 活动从未生成过收款码 → 返回 HTTP 200、业务码 0，collectCode 为 null（接口只读，不触发生成）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L175-L177`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 未校验 activityId 对应活动是否存在，直接按码表条件查询
+- WxCodeTypeEnum.WX_CODE_ACTIVITY 的具体 type 枚举值未在切片中展示
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

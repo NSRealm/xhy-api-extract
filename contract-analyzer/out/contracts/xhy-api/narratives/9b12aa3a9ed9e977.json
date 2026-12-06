@@ -1,0 +1,164 @@
+{
+  "summary": "管理端撤销表单申请（POST /admin/oa/apply/cancel）：需管理员 Bearer 令牌（Redis 会话）与请求签名校验，@RequestUser/@RequestShId 注入当前用户与租户。事务内按租户读取 xhy_oa_apply 并校验申请存在且为本人，置 status=-2 写回；随后取消 xhy_process：校验流程仍在审核中并带 nodeId 条件更新落库，最后发布 ProcessCancelledEvent；无跨服务 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "开启 @Transactional(rollbackFor=Exception.class)；shId 非空时执行 applyMapper.selectByPrimaryKeyWithTenant(formApplyId,shId)，否则 selectByPrimaryKey(formApplyId) 读取 xhy_oa_apply",
+      "targets": ["xhy_oa_apply"],
+      "outcome": "按登录租户查回申请记录或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L334-L341",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "依次执行 AssertUtils.error(oaApply == null,\"申请不存在\") 与 AssertUtils.error(!oaApply.getApplyUser().equals(userId),\"没有权限\") 校验",
+      "targets": ["xhy_oa_apply"],
+      "outcome": "申请不存在或无权限均抛 ValidateException，返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L343-L344"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 oaApply.id=formApplyId、status=-2，调用 applyMapper.updateByPrimaryKeySelective(oaApply) 写 xhy_oa_apply",
+      "targets": ["xhy_oa_apply"],
+      "outcome": "申请状态更新为 -2（撤销）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L346-L348"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 applicationService.cancel(processId) → pipelineEngine.cancel：processInstanceSupport.findProcessById 执行 processMapper.selectByPrimaryKey 读 xhy_process，并 AssertUtils.notNull(process,\"流程\")",
+      "targets": ["xhy_process"],
+      "outcome": "流程不存在抛 ValidateException，返回业务码 447；存在则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L97-L100",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L48-L53"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 ProcessStatusGuard.requireAuditing(process,\"流程已结束，无法取消！\") 校验流程 processStatus 仍为审核中，再设置 CANCEL 状态与 updateTime",
+      "targets": ["xhy_process"],
+      "outcome": "非审核中状态抛 ValidateException，返回业务码 447“流程已结束，无法取消！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L101-L105",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L30-L34"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L73 if (expectedNodeId == null) 成立时触发",
+      "action": "processMapper.updateByPrimaryKeySelective(process) 按主键写入 xhy_process（无并发对手的退化路径）",
+      "targets": ["xhy_process"],
+      "outcome": "写入成功并返回 true，继续发布取消事件",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L72-L76"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L73 if (expectedNodeId == null) 不成立时触发（expectedNodeId 非空）",
+      "action": "processMapper.updateByExampleSelective(update,example) 带 id/shId/nodeId/processStatus=审核中/deleted=false 条件更新 xhy_process",
+      "targets": ["xhy_process"],
+      "outcome": "影响行数为 0 时抛 ValidateException(\"流程已被他人处理，请刷新后重试！\")，业务码 447 并回滚事务",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L78-L93"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "eventPublisher.publishEvent(new ProcessCancelledEvent(...)) 发布流程取消事件，控制器返回 ResponseUtil.ok()",
+      "targets": ["ProcessCancelledEvent"],
+      "outcome": "返回 HTTP 200、业务码 0；事件监听方处理结果不在本接口静态闭包内",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L110-L114",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOaApplyController.java#L85-L88"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_oa_apply",
+      "detail": "applyMapper.updateByPrimaryKeySelective(oaApply) 将申请状态置为 -2（撤销）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L348"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "取消流程：processMapper.updateByPrimaryKeySelective(process)（expectedNodeId 为空分支）或 processMapper.updateByExampleSelective(update,example)（带审核中/nodeId 条件）写 xhy_process",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "OaApplyServiceImpl.cancel / ProcessApplicationService.cancel / ProcessPipelineEngine.cancel",
+      "detail": "@Transactional(rollbackFor = Exception.class) 逐层包裹取消逻辑，申请状态与流程状态同事务提交或回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L335",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L97"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ProcessCancelledEvent",
+      "detail": "eventPublisher.publishEvent(new ProcessCancelledEvent(this,processId,subjectId,shId,processType,applyUser)) 发布流程取消事件",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L110-L112"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 formApplyId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"]
+    },
+    {
+      "condition": "formApplyId 传入空白串或非 Long 值",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    },
+    {
+      "condition": "@RequestShId/@RequestUser 上下文缺失（未登录或租户无法解析）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "按 id+登录租户查不到申请（oaApply == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“申请不存在”",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L343"]
+    },
+    {
+      "condition": "申请存在但 applyUser 与当前登录用户不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“没有权限”",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L344"]
+    },
+    {
+      "condition": "申请关联的流程不存在",
+      "result": "返回 HTTP 200、业务码 447（AssertUtils.notNull(process,\"流程\")）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L100"]
+    },
+    {
+      "condition": "流程已结束（通过/驳回/取消）仍尝试取消",
+      "result": "返回 HTTP 200、业务码 447，提示“流程已结束，无法取消！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L101-L102",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L32-L33"
+      ]
+    },
+    {
+      "condition": "并发下流程已被他人推进（条件更新影响行数为 0）",
+      "result": "返回 HTTP 200、业务码 447，提示“流程已被他人处理，请刷新后重试！”",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L106-L107"]
+    }
+  ],
+  "uncertainties": [
+    "ProcessCancelledEvent 的监听器与业务回调不在静态切片内，取消后的联动影响不可静态判定。",
+    "transitProcess 的 expectedNodeId 由 process.getNodeId() 传入，正常走带 nodeId 条件更新分支；nodeId 为空时退化为主键更新。",
+    "申请 applyUser 为 null 时 L344 的 equals 调用存在 NPE 风险，摘要未给出空值保护，属于静态可见风险。",
+    "事件发布与事务提交的先后（监听器是否事务内同步执行）取决于事件监听配置，不在本接口闭包内。"
+  ]
+}

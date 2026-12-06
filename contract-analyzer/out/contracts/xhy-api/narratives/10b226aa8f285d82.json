@@ -1,0 +1,128 @@
+{
+  "summary": "管理端生成会刊图片，POST /admin/periodical/toImg，需管理端 Bearer 令牌并按 /admin 主体类型校验，开发环境内网直连可免登注入 shId。接口先用 Redis 锁 Constants.PERIODICAL_IMG+shId（120 分钟）做后台处理互斥，抢锁失败返回业务码 456；抢锁成功后按 shId 读取 zp_periodical 并校验归属，命中则调用资源服务 Feign ResourceClient.pdf2Images 发起 PDF 转图片请求，最后返回成功。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "调用 redisUtil.tryLock(Constants.PERIODICAL_IMG + shId, 120*60*1000)，以 setIfAbsent 方式占用 120 分钟处理锁",
+      "targets": [
+        "Redis 键 Constants.PERIODICAL_IMG+shId"
+      ],
+      "outcome": "返回 true 继续处理；返回 false 则直接返回 HTTP 200、业务码 456「后台处理中，请耐心等待！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPeriodicalController.java#L42-L43",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L637"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在锁获取成功（tryLock 返回 true）时触发",
+      "action": "periodicalService.toImg(shId,id)：shId 为空时执行 periodicalMapper.selectByPrimaryKey(id)，否则执行 periodicalMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 zp_periodical",
+      "targets": [
+        "zp_periodical"
+      ],
+      "outcome": "得到会刊记录或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L244-L246"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 periodical 非空且 periodical.getShId() 与 shId 相等时触发",
+      "action": "调用 resourceClient.pdf2Images(shId, periodical.getResourcePath(), periodical.getTitle(), id) 发起 Feign 调用",
+      "targets": [
+        "ResourceClient.pdf2Images",
+        "xhy-resource /resource/pdf2Images"
+      ],
+      "outcome": "请求 xhy-resource 将会刊 PDF 转为图片；会刊不存在或归属不符时静默返回、不发起调用",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L247-L250"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（服务处理返回后执行）",
+      "action": "控制器调用 ResponseUtil.ok() 返回成功",
+      "targets": [
+        "HTTP 响应"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 结果",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPeriodicalController.java#L46",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "outbound_feign",
+      "target": "ResourceClient.pdf2Images (/resource/pdf2Images)",
+      "detail": "调用 xhy-resource 的 POST /resource/pdf2Images，参数 shId、resourcePath、title、id，将会刊 PDF 转图片",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L250"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.PERIODICAL_IMG+shId",
+      "detail": "redisUtil.tryLock 写入 120 分钟互斥锁（setIfAbsent），切片中未见主动释放",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPeriodicalController.java#L42",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L637"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一 shId 已有后台生成任务持锁（tryLock 返回 false）",
+      "result": "返回 HTTP 200、业务码 456，提示「后台处理中，请耐心等待！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPeriodicalController.java#L42-L43"
+      ]
+    },
+    {
+      "condition": "会刊不存在或 periodical.shId 与登录 shId 不相等",
+      "result": "直接 return，不调用 pdf2Images，最终仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L247-L249"
+      ]
+    },
+    {
+      "condition": "Redis 操作抛异常导致 tryLock 内部捕获",
+      "result": "tryLock 返回 false，接口返回 HTTP 200、业务码 456",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L638-L639"
+      ]
+    },
+    {
+      "condition": "请求缺少必填参数 id",
+      "result": "返回 HTTP 200、业务码 443（参数不对）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 无法转换为 Long",
+      "result": "返回 HTTP 200、业务码 445（参数值不对）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（无访问权限！）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "pdf2Images 是否同步或异步处理、资源服务内部实现未在切片展示",
+    "切片中未见锁释放逻辑，锁可能依赖 120 分钟 TTL 过期后才能再次生成",
+    "Constants.PERIODICAL_IMG 的具体字符串值未展示",
+    "shId 为空时仍要求 periodical.getShId() 等于 null 才会调用 Feign，实际数据命中条件不确定"
+  ]
+}

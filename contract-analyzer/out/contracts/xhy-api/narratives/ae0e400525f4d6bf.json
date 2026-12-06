@@ -1,0 +1,228 @@
+{
+  "summary": "管理端添加分支机构（POST /admin/chamber_branch/add）。需 admin Bearer 鉴权、@RequestShId 注入登录租户，并受 @AdminPerm(\"orgSetting.edit\") 按钮权限校验。事务内先由 MemberBranchScopeGuard 校验仅总会可新增，再校验分会名唯一、取最大排序号后插入 zp_chamber_branch；分会类型为 3 时回写标签并写 zp_supply_demand_tag，非 3 时更新 zp_chamber，最后发布 BranchAddEvent 并调用 InfoClient.initCategory 初始化分类。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 branchScopeGuard.assertHeadquarters()：currentAdminBranch() 大于 HQ_BRANCH_ID 时抛 NoAuthorityException，阻断分会管理员。",
+      "targets": [
+        "MemberBranchScopeGuard#assertHeadquarters"
+      ],
+      "outcome": "非总会身份返回 HTTP 200、业务码 426；总会身份继续写入。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L88-L95",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L499-L507"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getBranchByName(shId,branchName) 调用 chamberBranchMapper.selectLimitOne(record,null,null) 按租户+分会名查重，命中抛 ValidateException。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "重名返回 HTTP 200、业务码 447“分会名已存在！”；否则继续。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L457-L458",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L585"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getMaxSort(shId,branchType)+1 取排序号，并补 createTime/updateTime（createTime 为空取当前时间），upline 为空默认 1。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "分支实体补齐 sortOrder、时间与上线状态字段。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L610-L612",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/TkChamberBranchMapper.xml#L30-32"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberBranchMapper.insertSelective(branch) 插入分支机构记录并回填主键 id。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "zp_chamber_branch 新增一行，后续标签关联使用 branch.getId()。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L468"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L471 if (Integer.valueOf(3).equals(branch.getBranchType())) 成立时触发",
+      "action": "回填 tags/branchClass 后 chamberBranchMapper.updateByPrimaryKeySelective(branch) 二次更新，并调用 sdTagService.addSdTags(classificationIds)。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "分会标签与商会分类字段落库，并进入标签关联流程。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L471-L477",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L474"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L471 if (Integer.valueOf(3).equals(branch.getBranchType())) 成立时触发；其中 L81 if (!tagList.isEmpty()) 成立时执行插入",
+      "action": "SupplyDemandTagServiceImpl 组装标签后 demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写入 zp_supply_demand_tag。",
+      "targets": [
+        "zp_supply_demand_tag"
+      ],
+      "outcome": "按分类标签 id 批量插入关联行；标签列表为空时不写库。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L69-L84",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberMapper.selectByPrimaryKey(shId) 读取所属商会主记录 TkChamber chamber，供后续 haveBranch 标记与校验使用。",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "得到商会实体对象。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L480"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L481 if (!Integer.valueOf(3).equals(branch.getBranchType())) 成立时触发",
+      "action": "chamber.setHaveBranch(1) 后 chamberMapper.updateByPrimaryKeySelective(chamber) 更新 zp_chamber 分支机构标记。",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "所属商会 haveBranch 置 1，标识已存在分支机构。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L481-L484",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L483"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "入驻商会/服务中心类型先归一为分会类型，再 applicationContext.publishEvent(new BranchAddEvent(branch.toBo())) 发布新增事件。",
+      "targets": [
+        "BranchAddEvent"
+      ],
+      "outcome": "事件发布；监听方副作用不在本接口静态闭包内。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L486-L494",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L494"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "infoClient.initCategory(branch.getShId(),branch.getId(),branch.getBranchType()) 调用 xhy-info-service 初始化分类，随后 ResponseUtil.ok()。",
+      "targets": [
+        "InfoClient.initCategory"
+      ],
+      "outcome": "跨服务 POST /info/server/category/initCategory；成功后接口返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L496"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_branch",
+      "detail": "chamberBranchMapper.insertSelective(branch) 新增分支；branchType=3 时再 chamberBranchMapper.updateByPrimaryKeySelective(branch) 回写 tags/branchClass。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L468",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L474"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "非 3 类型时 chamberMapper.updateByPrimaryKeySelective(chamber) 将所属商会 haveBranch 置 1。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L483"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand_tag",
+      "detail": "branchType=3 且标签非空时 demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写分会分类标签关联。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.initCategory (/info/server/category/initCategory)",
+      "detail": "向 xhy-info-service 发起 category/initCategory 调用，参数 shId、branchId、branchType。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L496"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "Spring ApplicationEventPublisher",
+      "detail": "publishEvent(new BranchAddEvent(branch.toBo())) 发布分支机构新增事件。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L494"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ChamberBranchServiceImpl#insert",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖 insert(branch,shId) 与 insert(branch) 的写库、事件与 Feign 流程。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L452",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L500"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "当前登录身份的分会 id 大于总队 HQ_BRANCH_ID（分会管理员新增分支机构）",
+      "result": "抛 NoAuthorityException，返回 HTTP 200、业务码 426。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L88-L95"
+      ]
+    },
+    {
+      "condition": "同一租户下已存在未删除的同名分会（getBranchByName 命中）",
+      "result": "抛 ValidateException，返回 HTTP 200、业务码 447“分会名已存在！”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L457-L458"
+      ]
+    },
+    {
+      "condition": "branchType=3 且为标签生成序列号时发生时钟回拨（nowTime < lastStamp）",
+      "result": "抛 RuntimeException“Clock moved backwards. Refusing to generate id”，接口失败。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法解析出当前租户（上下文注入缺失）",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "无 HTTP 请求上下文时 TokenUtils.getPrincipal() 取不到 request",
+      "result": "抛 BizException“系统异常，未获取到请求”，接口失败。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L37-L38"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "TkChamberBranch 上 @Validated 的具体校验注解与校验失败返回码未在 digest 中展开。",
+    "currentAdminBranch 在无请求上下文时按总会放行（L44-L46），异步场景可能绕过总会校验。",
+    "BranchAddEvent 监听方处理逻辑与 initCategory 远端实现不在静态闭包内。",
+    "getMaxSort 的 XML 聚合语义依赖已有数据，并发新增时的排序号唯一性未展开。"
+  ]
+}

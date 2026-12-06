@@ -48,8 +48,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -81,7 +81,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端 GET 接口，获取某活动报名配置中的“是否必选附加费用”开关。请求走 /mina/** 匿名准入并叠加 Bearer 令牌/内网免登鉴权，参数为必填的 xh_id（映射 Integer shId）与 activityId（Long）。数据流：调用报名服务查询 xhy_sign_up_info 报名配置，未命中抛 447“未找到报名配置！”，命中则直接透传 addFeeRequired；仅读一张表，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 请求经 /mina/** 匿名准入与 Bearer/内网免登鉴权后绑定必填参数：wireName xh_id 映射为 Integer shId，activityId 为 Long，并调用 activityService.getAddFeeRequiredConfig。 | xh_id, activityId | 参数绑定成功，进入活动服务读取报名配置。 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityController.java#L369-L376`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 无条件（前置校验通过后执行） | 调用 signUpInfoService.getSignUpInfoBySubjectIdAndShId(shId, activityId) 查询该活动对应的报名配置。 | xhy_sign_up_info | 转调报名服务，得到 XhySignUpInfo 或由下层断言抛异常。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L2373-L2384` |
+| 3 | 无条件（前置校验通过后执行） | 调用 signUpInfoMapper.selectByExampleLimitOne(example) 按 subjectId=activityId、shId、deleted=0 查询 xhy_sign_up_info。 | xhy_sign_up_info | 得到报名配置单条记录。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L446-L455` |
+| 4 | 仅在 L453 AssertUtils.error(signUpInfo == null, "未找到报名配置！") 命中（记录为空）时触发 | 执行 AssertUtils.error(signUpInfo == null, "未找到报名配置！") 非空断言。 | xhy_sign_up_info | 记录为空抛 ValidateException，HTTP 200、业务码 447 并提示“未找到报名配置！”。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L453` |
+| 5 | 无条件（前置校验通过后执行） | 在活动服务返回 signUpInfo == null ? null : signUpInfo.getAddFeeRequired()，再由 ResponseUtil.ok 包装。 | addFeeRequired | 返回 HTTP 200、业务码 0，data 为 Boolean 开关值（实现上可能为 null）。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L2373-L2384`, `xhy-api/src/main/java/com/shy/wx/controller/WxActivityController.java#L369-L376` |
+
+### 5.3 边界条件与异常分支
+
+- 报名配置未找到（signUpInfo == null，命中断言） → 返回 HTTP 200、业务码 447，消息“未找到报名配置！”。（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L453`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 缺少必填查询参数（xh_id 或 activityId 缺失） → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 查询参数类型转换或绑定校验失败（如 activityId=abc） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 报名配置存在但 addFeeRequired 字段为 null → 返回 HTTP 200、业务码 0，data 为 null（开关值缺失）。（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L2373-L2384`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 下层 getSignUpInfoBySubjectIdAndShId 查空即抛 447，ActivityServiceImpl 中 signUpInfo == null ? null 分支实际难以触发。
+- XhySignUpInfo.addFeeRequired 的字段默认值未在切片中展示，只能确定直接透传该字段。
+- ZPExample 动态条件由通用 Mapper 生成，具体 SQL 与索引使用静态无法展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

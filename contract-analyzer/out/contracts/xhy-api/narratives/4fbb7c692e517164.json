@@ -1,0 +1,143 @@
+{
+  "summary": "导入历届成员：管理端 POST 接口，走 Bearer 令牌、管理端主体类型校验与请求签名，并由 @RequestShId 注入租户 shId，需传 sessionId 与 Excel 文件。服务层先按租户校验届次与分支机构归属（分会管理员越权抛 426），再解析 Excel、构建岗位名→组织映射并组装成员列表，最后在事务内批量插入 xhy_org_session_member。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "orgSessionMapper.selectByPrimaryKeyWithTenant(sessionId,shId) 按租户读取届次（xhy_org_session）",
+      "targets": ["xhy_org_session"],
+      "outcome": "返回 XhyOrgSession；查不到时为 null",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L735"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验届次非空、branchId 非空，并调 branchScopeGuard.assertBranch(branchId) 做分会收口",
+      "targets": ["MemberBranchScopeGuard"],
+      "outcome": "不满足抛 HTTP 200、业务码 447「届数不存在」/「届数未关联分支机构」；越权抛 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L736",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "EasyExcel.read(file.getInputStream()).head(SessionMemberImportDto.class).sheet().doReadSync() 解析 Excel 为行列表",
+      "targets": ["SessionMemberImportDto", "MultipartFile"],
+      "outcome": "成功得到 rows；解析异常包装为 ValidateException（447「Excel解析失败：…」）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L732-L788"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L751 if (CollUtil.isEmpty(rows)) 成立时触发",
+      "action": "判断 CollUtil.isEmpty(rows) 后抛 ValidateException",
+      "targets": ["rows"],
+      "outcome": "抛 HTTP 200、业务码 447「导入数据为空」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L752"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildJobNameToOrgIdMap(shId,branchId)：getList(…,2,false) 读 zp_organization，organizationJobMapper.selectByExample 读 zp_organization_job，jobService.findByIds 读 zp_job，构建岗位名→组织 ID 映射",
+      "targets": ["zp_organization", "zp_organization_job", "zp_job"],
+      "outcome": "得到 Map<岗位名, orgId>，供组装成员时回填 orgId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L942-L965",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L874"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历 Excel 行组装 XhyOrgSessionMember：跳过空姓名，SequenceUtils.getLongSequence() 生成 id，trim 各字段，按岗位名回填 orgId 并递增 sortOrder",
+      "targets": ["xhy_org_session_member"],
+      "outcome": "得到待插入的 members 列表（可能为空）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L732-L788"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L783 if (members.isEmpty()) 成立时触发",
+      "action": "判断 members 为空后抛 ValidateException",
+      "targets": ["xhy_org_session_member"],
+      "outcome": "抛 HTTP 200、业务码 447「无有效数据可导入，请检查姓名不能为空」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L784"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "sessionMemberMapper.batchInsertSelectiveWithoutGeneratedKeys(members) 批量插入 xhy_org_session_member",
+      "targets": ["xhy_org_session_member"],
+      "outcome": "事务内落库成功，controller 返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L787"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_org_session_member",
+      "detail": "sessionMemberMapper.batchInsertSelectiveWithoutGeneratedKeys(members) 批量插入历届成员",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L787"]
+    },
+    {
+      "kind": "transaction",
+      "target": "OrganizationServiceImpl#importSessionMembers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹查询、校验与批量插入，异常整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L733"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少 sessionId 或 multipart file 参数",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "sessionId 无法转换为 Long，或 file 参数类型不匹配",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "按 shId 查不到届次（session 为 null）",
+      "result": "返回 HTTP 200、业务码 447「届数不存在」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L736"]
+    },
+    {
+      "condition": "届次未关联分支机构（branchId 为 null）",
+      "result": "返回 HTTP 200、业务码 447「届数未关联分支机构」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L738"]
+    },
+    {
+      "condition": "分会管理员操作非本分会机构（assertBranch 不匹配）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"]
+    },
+    {
+      "condition": "Excel 解析失败（文件损坏、表头不匹配等）",
+      "result": "返回 HTTP 200、业务码 447「Excel解析失败：<原因>」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L748"]
+    },
+    {
+      "condition": "解析结果为空集合（CollUtil.isEmpty(rows)）",
+      "result": "返回 HTTP 200、业务码 447「导入数据为空」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L752"]
+    },
+    {
+      "condition": "所有行姓名为空导致 members 为空",
+      "result": "返回 HTTP 200、业务码 447「无有效数据可导入，请检查姓名不能为空」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L784"]
+    }
+  ],
+  "uncertainties": [
+    "Excel 表头与 SessionMemberImportDto 字段的映射细节未在切片中展开。",
+    "buildJobNameToOrgIdMap 中 countOrganization 统计分支（L113）因 needCount=false 不会执行。",
+    "批量插入失败时的底层 MyBatis 异常类型未在切片中体现，由全局异常处理兜底。",
+    "SequenceUtils 依赖机器时钟，时钟回拨会抛 RuntimeException（L103）。"
+  ]
+}

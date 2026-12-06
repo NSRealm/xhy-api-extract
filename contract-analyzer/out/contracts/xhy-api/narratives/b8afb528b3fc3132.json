@@ -1,0 +1,177 @@
+{
+  "summary": "管理端题库导入预览接口（POST /admin/import_exl/preview/question）：要求 admin 鉴权（Bearer 令牌 + 管理端主体类型校验，开发环境内网直连免登注入租户 shId，另有签名校验）。解析上传 Excel 行数据并剔除必填项缺失行，按标题查询 zp_questionnaire 判重，命中则抛 447；否则上传文件至 COS 存档、将解析结果写入 Redis（600 秒），返回总行数、错误行号与缓存键。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 @RequestShId shId、questionnaireId 与 multipart 文件 file，调用 questionnaireDataImportService.previewQuestion(file, shId, questionnaireId)",
+      "targets": [
+        "AdminImportController#previewQuestion"
+      ],
+      "outcome": "请求进入题库导入预览服务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L98-L104",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 EasyExcel 读取上传文件流为 QuestionImportBo 列表（ignoreEmptyRow、headRowNumber(2)、autoTrim、autoCloseStream），read.sheet().doReadSync() 同步解析",
+      "targets": [
+        "QuestionImportBo"
+      ],
+      "outcome": "得到解析后的导入行列表 list",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L59-L64"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历 list：questionTile/questionType/correctOption 任一为空白时把 rowIndex 加入 rowIsIncorrect 并从 list 移除（iterator.remove）",
+      "targets": [
+        "rowIsIncorrect"
+      ],
+      "outcome": "仅保留必填字段完整的行，缺字段行号被收集",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L66-L74"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按标题集合调用 questionnaireService.getByTitle(shId, titles)，内部 questionnaireMapper.selectByExample(example) 查询 zp_questionnaire（shId、title in、deleted=0，仅选 title）",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "得到同租户下同名题目列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2368-L2374",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L76-L77"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "当 getByTitle 返回非空（存在同名题目）时",
+      "action": "按标题反查行号后抛 new ValidateException(\"第\" + 行号 + \"行题目已存在！\")，中止预览流程，不写缓存也不返回预览结果",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447（题目已存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L78-L82"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "当无同名题目（通过判重）时",
+      "action": "saveFile(file, shId) 调用 cosClientUtils.uploadFile(file.getBytes(), shId, CosFilePathEnum.EXCEL, extension) 将原始 Excel 上传至 COS 存档",
+      "targets": [
+        "COS 对象存储"
+      ],
+      "outcome": "文件存档完成；uploadFile 内部捕获 CosClientException，失败仅记日志返回空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L175-L179",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1123-L1132"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "UUIDGen.getUUID() 生成 fileKey，再执行 redisUtil.set(fileKey, ImportCacheJsonUtils.toJson(list), 600) 缓存解析行数据 600 秒",
+      "targets": [
+        "Redis 键 fileKey"
+      ],
+      "outcome": "导入行数据以 JSON 写入 Redis，供后续落库按 fileKey 重放",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L84-L89",
+        "xhy-common/src/main/java/com/shy/common/util/ImportCacheJsonUtils.java#L45-L47"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 map（allRowCount=list.size()、rowIsIncorrect、saveFilePath=fileKey），由 ResponseUtil.ok(map) 返回",
+      "targets": [
+        "响应体 map"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 及预览汇总数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L91-L95",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L102-L103"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 对象存储（shy/{shId}/ 原始 Excel 存档）",
+      "detail": "saveFile 调 cosClientUtils.uploadFile(file.getBytes(), shId, CosFilePathEnum.EXCEL, extension) 上传导入文件；上传异常被吞掉仅记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L175-L179"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 键 fileKey（UUID 生成）",
+      "detail": "redisUtil.set(fileKey, ImportCacheJsonUtils.toJson(list), 600) 写入解析后的导入行 JSON，TTL 600 秒；set 内部异常返回 false 不抛出",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L86-L89"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带 multipart 文件 file 或参数类型无法转换",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler 统一包装）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 注入失败（未登录或上下文缺失）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 兜底映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "Excel 中同租户下存在同名题目",
+      "result": "返回 HTTP 200、业务码 447，提示“第X行题目已存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L76-L82"
+      ]
+    },
+    {
+      "condition": "Excel 行 questionTile/questionType/correctOption 任一为空白",
+      "result": "该行被剔除并记入 rowIsIncorrect，接口仍返回成功（不报错）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireDataImportServiceImpl.java#L66-L74"
+      ]
+    },
+    {
+      "condition": "COS 上传抛出 CosClientException",
+      "result": "仅记录错误日志并返回空 URL，接口继续返回预览成功",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L287-L295"
+      ]
+    },
+    {
+      "condition": "Redis 写入抛出异常",
+      "result": "RedisUtil.set 捕获异常返回 false，接口仍返回成功，fileKey 可能无缓存数据",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L184-L195"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "questionnaireId 参数透传到服务层实现但未被使用，其业务语义无法静态确定",
+    "非 xlsx 等 EasyExcel 解析失败的 HTTP 状态与业务码未在 digest 中给出映射",
+    "fileKey 缓存 TTL 600 秒，后续落库需在有效期内完成，超时行为无法静态判定",
+    "COS 上传返回值未参与响应，文件是否真正写入对象存储无法静态确认",
+    "Excel 监听器 QuestionImportBoImportListener 内部的额外校验逻辑未在 digest 中展开"
+  ]
+}

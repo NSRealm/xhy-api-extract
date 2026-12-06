@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -71,7 +71,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：删除从业机构仪器设备（POST /mms/practitioner/equipment/remove）：Bearer 令牌认证（开发环境内网直连免登），方法带 @Transactional。先校验 shId 与 ids 非空，按 shId + id in ids + deleted=false 读取 xhy_practitioner_equipment，查不到则报错；查到后构造 deleted=true、updateTime 的更新列表，调用 equipmentMapper.batchUpdateSelective(updateList) 批量逻辑删除，最后返回成功。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（参数绑定与前置校验通过后执行） | 校验 shId、ids 均非空，否则 AssertUtils.error 抛 ValidateException(“参数不能为空”) | shId, ids | 为空返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L106` |
+| 2 | 无条件（前置校验通过后执行） | 构造 ZPExample（shId、id in ids、deleted=false）并调用 equipmentMapper.selectByExample(example) 读取待删除设备 | xhy_practitioner_equipment | 为空抛 ValidateException(“仪器设备不存在”)，HTTP 200/447 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L108-L111` |
+| 3 | 无条件（前置校验通过后执行） | 将查得设备逐条构造为仅含 id、deleted=true、updateTime 的更新对象列表 updateList | xhy_practitioner_equipment | 得到待软删对象列表，字段保持最小更新集 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L113-L120` |
+| 4 | 无条件（前置校验通过后执行） | 调用 equipmentMapper.batchUpdateSelective(updateList) 批量写回逻辑删除标记与更新时间 | xhy_practitioner_equipment | 事务内批量更新成功，异常时回滚 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L121` |
+| 5 | 无条件（删除完成后执行） | 由控制器调用 ResponseUtil.ok() 返回删除成功 | response | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/mms/controller/MmsPractitionerController.java#L229-L234` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_practitioner_equipment`：equipmentMapper.batchUpdateSelective(updateList) 将命中设备的 deleted 置 true 并更新 updateTime（逻辑删除）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L121`）
+- **transaction** `PractitionerEquipmentServiceImpl#remove`：@Transactional(rollbackFor=Exception.class) 包裹删除流程（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L104`）
+
+### 5.3 边界条件与异常分支
+
+- shId 为空或 ids 为空集合 → 返回 HTTP 200、业务码 447（参数不能为空）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L106`）
+- 按 shId + ids 未查到任何未删除设备 → 返回 HTTP 200、业务码 447（仪器设备不存在）（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L111`）
+- 缺少必填请求参数 shId 或 ids → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- 请求参数类型转换失败（如 ids 非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 查询只按 shId + ids 过滤，若 ids 中部分不属于当前租户会被静默忽略（只要命中至少一条即不报错）。
+- batchUpdateSelective 的分批与字段更新策略未展开，批量上限无法确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

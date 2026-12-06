@@ -1,0 +1,116 @@
+{
+  "summary": "官网证书查询接口（GET /pcWeb/cert/searchCert），属公开白名单路径，跳过认证但受全局 IP+URI 频控、请求签名校验和 @DomainMapping 域名映射租户注入约束。按 searchType 校验查询条件后，先确定可查询的 zp_cert 模板集合，再以多种过滤条件查询 zp_member_cert；随后读取 xhy_global_config 与 xhy_member 判断欠费展示并剔除欠费证书记录，最后用 ResponseUtil.ok 返回。全流程只读，无写库与跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验查询条件：searchType 缺省为 2；searchType=2 时 certNo/idCard/username 全空、searchType=1 时 certNo 或 companyName 为空，则直接 return null",
+      "targets": ["请求参数"],
+      "outcome": "不满足条件时返回空结果（data=null，业务码 0），不再查库",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L653-L658"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L660 if (certId == null) 成立时触发",
+      "action": "调用 certTemplateService.getQueryableCertByShId(shId, searchType, null)，经 certMapper.selectByExample(example) 查询 shId 下 deleted=false、searchShow=true 的 zp_cert；无模板则 return null",
+      "targets": ["zp_cert"],
+      "outcome": "得到可查询模板 id 列表 certIds；为空则返回 data=null",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L785"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L660 else !(certId == null) 成立时触发",
+      "action": "调用 certMapper.selectByPrimaryKey(certId) 读取 zp_cert，校验记录存在、shId 一致且 searchShow=true，否则抛 ValidateException(\"该证书暂不支持查询\")",
+      "targets": ["zp_cert"],
+      "outcome": "校验通过后 certIds 仅含该 certId；不通过返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L670", "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L672"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 ZPExample 组装 deleted=0、shId、certId in certIds、online=1、invalid=0、awardStatus=1、auditStatus=1 及可选 certNo/idCard/username/companyName 条件，调用 memberCertMapper.selectByExample(example) 查询 zp_member_cert",
+      "targets": ["zp_member_cert"],
+      "outcome": "得到对外可见的证书记录列表",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L695"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 setCertName(resultList) → certTemplateService.getCertByIds(certIds)，经 certMapper.selectByExample(example) 按 id in + deleted=0 查 zp_cert 补全证书名称",
+      "targets": ["zp_cert", "ZpMemberCert.certName"],
+      "outcome": "结果中每条证书补上 certName，模板缺失时 certName 为空",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L597", "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L696"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L583 if (memberCertList != null && !memberCertList.isEmpty()) 成立时触发",
+      "action": "调用 oweFeeDisplay(shId) → chamberConfigReadSpi.getGlobalConfig(shId)，经 xhyGlobalConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_config，判断 certConfig.oweFeeDisplay",
+      "targets": ["xhy_global_config"],
+      "outcome": "oweFeeDisplay=true 时保留全部结果；为 false 时继续执行欠费过滤",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberConfigReadSpiImpl.java#L22", "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L614-L617"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L598 if (!companyMap.isEmpty()) 成立时触发",
+      "action": "调用 memberFeeReadSpi.getOweFeeCompanyIds(shId, companyIds) → memberMapper.getOweFeeMembersByCompanyIds(shId,companyIds) 查询 xhy_member，移除欠费单位会员的证书记录",
+      "targets": ["xhy_member"],
+      "outcome": "命中欠费的公司证书记录被移出结果",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L765", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1110-L1127"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L604 if (!userMap.isEmpty()) 成立时触发",
+      "action": "调用 memberFeeReadSpi.getOweFeeUserIds(shId, userIds) → memberMapper.getOweFeeMembersByUserIds(shId,userIds) 查询 xhy_member，移除欠费个人会员的证书记录",
+      "targets": ["xhy_member"],
+      "outcome": "命中欠费的用户证书记录被移出结果，最终返回过滤后列表",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L770", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1129-L1146"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 用 ResponseUtil.ok(certService.searchCert(...)) 包装返回查询结果",
+      "targets": ["HTTP 响应"],
+      "outcome": "HTTP 200、业务码 0，data 为过滤后的证书记录列表（可能为 null）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20", "xhy-api/src/main/java/com/shy/pcWeb/controller/PcCertController.java#L40-L52"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求参数类型转换或绑定失败（如 searchType 非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "域名映射无法解析出租户（@DomainMapping 注入缺失）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "带 certId 查询但模板不存在、不属于当前 shId 或 searchShow 非 true",
+      "result": "返回 HTTP 200、业务码 447，提示「该证书暂不支持查询」",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L672"]
+    },
+    {
+      "condition": "searchType=2 且 certNo/idCard/username 均为空，或 searchType=1 且 certNo/companyName 为空",
+      "result": "直接返回 data=null（业务码 0），不查库",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L653-L658"]
+    },
+    {
+      "condition": "certId 为空且当前协会没有 searchShow=true 的 zp_cert 模板",
+      "result": "返回 data=null（业务码 0）",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L663-L665"]
+    },
+    {
+      "condition": "结果非空、欠费展示关闭且证书对应单位/个人命中欠费名单",
+      "result": "相关证书记录从结果中剔除，响应仍为业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L598-L609"]
+    }
+  ],
+  "uncertainties": [
+    "欠费名单 SQL 由 XhyMemberMapper.xml 动态 foreach 拼接，欠费口径无法从切片静态确认。",
+    "searchType 枚举 1/2 的业务含义仅由分支推断（1 需 certNo+companyName，2 可任填一项）。",
+    "@DomainMapping 解析不到域名对应租户时 mappingShId 注入值及 426 触发路径需运行时确认。",
+    "online/invalid/awardStatus/auditStatus 组合的业务含义未在切片中注释。"
+  ]
+}

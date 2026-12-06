@@ -56,7 +56,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -86,7 +86,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端分支机构分页列表接口（GET /admin/chamber_branch/listWithOutSettledChamber），需 Bearer 令牌与管理端主体校验，shId 由 @RequestShId 注入以隔离租户。先 PageHelper.startPage(page,size) 开启分页，再按 shId 查询未删除且 branchType!=3 的分支机构（可叠加 branchType/tagId/branchName 过滤），批量查 xhy_classification 回填 tagName，最后以 PageInfo 总数组装 list/count 返回。只读接口，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 PageHelper.startPage(page,size) 设置分页（参数默认 page=1、size=10），后续首个 MyBatis 查询被分页 | 分页参数 | 生成分页上下文，等待业务查询消费 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L121-L123` |
+| 2 | 无条件（前置校验通过后执行） | 组装查询条件并 chamberBranchMapper.selectByExample(example) 读 zp_chamber_branch：shId 等值、deleted=0、branchType!=3，可选 branchType/tagId/branchName 过滤，按 branch_type,sort_order 排序 | zp_chamber_branch | 返回当前页分支机构列表（不含入驻商会） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L151-L169` |
+| 3 | 无条件（前置校验通过后执行） | setTagName → classificationService.getTagNameByIds(shId,ids)，tagId 集合非空时 classificationMapper.selectByExample(example) 读 xhy_classification 回填 tagName | xhy_classification | 列表项 tagName 填充，tagId 为空或未命中时置空串 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L173-L184`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L316-L324` |
+| 4 | 无条件（前置校验通过后执行） | PageInfo.of(list).getTotal() 取总记录数，组装 Map（list、count）后 ResponseUtil.ok(map) 返回 | 返回体 | 成功返回 HTTP 200、业务码 0，含当前页 list 与总数 count | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L126-L129`, `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberBranchController.java#L40-L46` |
+
+### 5.3 边界条件与异常分支
+
+- page/size 非整数导致参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（无登录态或租户信息） → 返回 HTTP 200、业务码 426（NoAuthorityException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 未携带/无效 Bearer 令牌或非管理端主体访问 /admin 前缀 → 由 SecurityConfig 鉴权链拦截（管理端主体校验），不进入控制器方法（`xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92`）
+- 分页查询无命中数据 → 返回 HTTP 200、业务码 0，list 为空且 count=0（无业务异常抛出点）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L126-L129`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- PageHelper 的 count SQL 由插件生成，实际 count 查询与分页 SQL 细节未在切片中展开
+- page/size 为 0 或负数时 PageHelper 的行为由插件决定，接口未做参数下限校验
+- getTagNameByIds 在 tagId 集合为空时直接返回空 Map，不产生 xhy_classification 查询
+- 接口命名为 listWithOutSettledChamber，实际过滤依据是 queryChamberBranches 固定排除 branchType=3
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

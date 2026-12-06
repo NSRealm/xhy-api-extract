@@ -319,7 +319,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /admin/eleInvoice/eleInvoiceInfo 是管理端查询自动开票配置的接口，要求管理端 Bearer 认证、主体类型校验与请求签名，并通过 @RequestShId 注入当前租户 shId。接口以 shId、openOn=1、deleted=0 为条件调用 eleInvoiceMapper.selectByExampleLimitOne(example) 读取 xhy_ele_invoice_info 单条记录，再原样封装进 ResponseUtil.ok 返回。本接口无写库、无远程调用、无事务副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入即执行） | 安全链完成 Bearer 令牌认证与管理端主体校验后，通过 @RequestShId 解析当前登录租户 shId 作为查询条件 | shId, 管理端会话 | 认证通过得到管理员身份；注入失败抛 NoAuthorityException，返回 HTTP 200、业务码 426 | `xhy-common/src/main/java/com/shy/common/config/RequestShIdResolver.java#L17-L39`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（shId 注入成功后执行） | 调用 eleInvoiceService.getByShId(shId)，以 shId、openOn=1、deleted=0 构造条件执行 eleInvoiceMapper.selectByExampleLimitOne(example) 查询 xhy_ele_invoice_info | xhy_ele_invoice_info | 返回一条配置记录；无匹配记录时返回 null | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L51-L58`, `xhy-api/src/main/java/com/shy/admin/controller/AdminEleInvoiceController.java#L42-L46` |
+| 3 | 无条件（查询完成后执行） | 返回 ResponseUtil.ok(eleInvoiceInfo)，把查询结果放入 data | HTTP 响应 | 返回 HTTP 200、业务码 0；未开通时 data 为 null | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20`, `xhy-api/src/main/java/com/shy/admin/controller/AdminEleInvoiceController.java#L44-L45` |
+
+### 5.3 边界条件与异常分支
+
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 当前租户没有 openOn=1、deleted=0 的自动开票配置 → 返回 HTTP 200、业务码 0，data 为 null（不抛业务异常）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L57`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 管理端认证/请求签名拦截失败时的具体响应体未在 digest 中静态给出。
+- XhyEleInvoiceInfo 中 token 等敏感字段序列化时是否脱敏，未在切片中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

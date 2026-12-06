@@ -1,0 +1,246 @@
+{
+  "summary": "管理端复制问卷接口（POST /admin/questionnaire/copyQuestionnaire）：admin_required，经 Bearer 令牌/内网免登、请求签名与 @RequestShId 租户注入。先按 shId+type 查重名称、读取源问卷并校验归属；源问卷 formId 有效时复制表单及分页/字段（写 xhy_form、xhy_form_page、xhy_form_field），组装副本写入 zp_questionnaire，投票类型再复制题目与选项（写 zp_questionnaire_questions/zp_questionnaire_options）；整体在 @Transactional(rollbackFor=Exception.class) 事务内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 POST，绑定必填 @RequestParam questionnaireId、type、newQuestionnaireName，@RequestShId 注入 shId，先调用 assertQuestionnaireTenant(questionnaireId, shId) 校验源问卷归属。",
+      "targets": ["questionnaireId 参数", "type 参数", "newQuestionnaireName 参数"],
+      "outcome": "参数与鉴权通过后进入问卷归属校验；缺参/类型错误映射为 443/445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L518-L525",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "copyQuestionnaire 先 getQuestionnaireByType(shId,type)：questionnaireMapper.selectByExample(example) 读 zp_questionnaire（shId+type+deleted=0，只取 title），标题集合包含 newQuestionnaireName 时抛 447「问卷名已存在，请重新输入」。",
+      "targets": ["zp_questionnaire"],
+      "outcome": "同租户同类型下名称不重复才继续。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2052-L2054",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2417-L2426"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getQuestionnaireDetail(questionnaireId) 执行 questionnaireMapper.selectByPrimaryKey(id) 读 zp_questionnaire；结果为空或 shId 与当前租户不一致时抛 447「问卷不存在或无权操作」。",
+      "targets": ["zp_questionnaire"],
+      "outcome": "拿到源问卷实体用于生成副本。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2056-L2060",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L246-L249"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在投票类型（isVote 为 true，源问卷 type 对应 VOTE）时触发；选项读取受 L1211 if (needOptions) 控制",
+      "action": "getQuestionList(shId,questionnaireId,true,1) 执行 questionsMapper.selectByExample(example) 读 zp_questionnaire_questions，needOptions 时 setOptions → getOptionsByQuestionIds 执行 optionsMapper.selectByExample(example) 读 zp_questionnaire_options，得到待复制题目与选项。",
+      "targets": ["zp_questionnaire_questions", "zp_questionnaire_options"],
+      "outcome": "缓存投票题目与选项清单供后续复制。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2061-L2064",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1201-L1215"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L2074 if (questionnaire.getFormId() != null && questionnaire.getFormId() > 0) 成立时触发",
+      "action": "调用 formService.copyForm(formId,newQuestionnaireName) → doCopyForm：formMapper.selectByPrimaryKey(formId) 校验源表单后 createForm 执行 formMapper.insertSelective(form) 写 xhy_form，新 formId 回填问卷副本。",
+      "targets": ["xhy_form"],
+      "outcome": "生成新表单并回填副本 formId；源表单不存在/非法时抛 447「未找到表单信息！」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L365-L369",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L214 if (!pageList.isEmpty()) 成立时触发（位于 L2074 表单复制分支内）",
+      "action": "doCopyForm 用 pageMapper.selectByExample(example) 读源 xhy_form_page，重设 formId/id/时间后 batchInsertPage 执行 pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 写 xhy_form_page。",
+      "targets": ["xhy_form_page"],
+      "outcome": "源表单分页批量复制到新表单。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L996",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L212-L215"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 成立时触发（位于 L2074 表单复制分支内）",
+      "action": "doCopyForm 用 fieldMapper.selectByExample(example) 读源 xhy_form_field，resetFields 重映射 pageId 后 batchInsertField 执行 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 写 xhy_form_field。",
+      "targets": ["xhy_form_field"],
+      "outcome": "源表单字段批量复制到新表单并重映射分页。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L208"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装副本：id=null、title=newQuestionnaireName、publishStatus=0、create/updateTime=now，投票类型 voteCount=0；随后 questionnaireMapper.insertSelective(questionnaire) 写 zp_questionnaire。",
+      "targets": ["zp_questionnaire"],
+      "outcome": "问卷副本落库并生成新主键。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2066-L2078"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L2080 if (isVote) 成立时触发",
+      "action": "copyVoteQuestions 循环复制：清空 id/correctOptions/跳转关系、重置时间后 questionsMapper.insertSelective(question) 写 zp_questionnaire_questions，并逐条 optionsMapper.insertSelective(option) 写 zp_questionnaire_options。",
+      "targets": ["zp_questionnaire_questions", "zp_questionnaire_options"],
+      "outcome": "投票题目与选项复制到新问卷，跳转关系与计数被重置。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2085-L2109"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器执行 return ResponseUtil.ok()。",
+      "targets": ["响应体"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为空。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L524"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire",
+      "detail": "questionnaireMapper.insertSelective(questionnaire) 写入问卷副本（title 改为新名称、发布状态重置）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2078"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_questions",
+      "detail": "投票类型时 questionsMapper.insertSelective(question) 逐题复制题目",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2099"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_options",
+      "detail": "投票类型时 optionsMapper.insertSelective(option) 逐条复制选项",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2109"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "formId 有效时 copyForm → createForm → formMapper.insertSelective(form) 复制表单",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "batchInsertPage → pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量复制表单分页",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "batchInsertField → fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量复制表单字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "QuestionnaireServiceImpl.copyQuestionnaire",
+      "detail": "@Transactional(rollbackFor=Exception.class) 复制问卷及其表单/题目/选项的事务边界",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2050"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + 字段/选项 ID",
+      "detail": "字段读取路径中 redisUtil.get(...) 读取选项计数缓存（counterEnable 且存在 option 时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "newQuestionnaireName 在同一 shId+type 下已存在（未删除问卷标题集合命中）",
+      "result": "返回 HTTP 200、业务码 447，提示「问卷名已存在，请重新输入」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2053-L2054"
+      ]
+    },
+    {
+      "condition": "源问卷不存在或 shId 与当前租户不一致",
+      "result": "返回 HTTP 200、业务码 447，提示「问卷不存在或无权操作」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2058-L2059"
+      ]
+    },
+    {
+      "condition": "源问卷 formId 为空或 <= 0（copyForm 入口校验失败）",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到表单信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L366"
+      ]
+    },
+    {
+      "condition": "formId 对应表单记录不存在（getForm 返回 null）",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到表单信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L368"
+      ]
+    },
+    {
+      "condition": "shId 为空（@RequestShId 未注入有效值）",
+      "result": "返回 HTTP 200、业务码 447，提示「shId不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L253-L254"
+      ]
+    },
+    {
+      "condition": "assertQuestionnaireTenant 阶段 source questionnaireId 对应问卷不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到问卷信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L257-L258"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 questionnaireId/type/newQuestionnaireName，或参数类型转换/绑定失败",
+      "result": "分别返回 HTTP 200、业务码 443（缺参）或 445（类型/绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getFields/resetFields 源码切片被截断（FormServiceImpl#L226-L230、#L405-L437），字段复制与跳转重映射细节未展开。",
+    "copyForm 传入 flag/replaceForm=null，特殊页字段替换分支不生效，实际复制范围依赖未展开实现。",
+    "type 参数仅用于名称查重与 isVote 判断，未与源问卷实际 type 校验一致性。",
+    "Redis 选项计数缓存读取发生在表单字段读取路径，缓存缺失时的回源逻辑未展开。",
+    "非投票类型是否复制题目未在切片中说明，静态事实仅对 isVote 分支标注题目/选项写入。",
+    "复制表单时 pageFlagMap/replaceForm 相关特殊页处理未完整展开，特殊分页复制结果不确定。"
+  ]
+}

@@ -1,0 +1,240 @@
+{
+  "summary": "单位会员联络人变更申请（覆盖原联络人信息）：POST /mina/wx/changeApply/changeContactUsers，入参 shId、contactUsers 请求体、memberId、attachUrl、applyScanResource，@RequestUser 注入申请人，@Idempotent 防重并受 /mina/** 匿名准入与租户/签名鉴权约束。校验联络人非空、申请人身份与重复申请后插入 xhy_change_apply，非空时回写扫描件，按会员变更流程模板创建 xhy_process、写 xhy_process_log 并推进节点，最后回写 processId，成功返回业务码 0。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入后首先执行）",
+      "action": "AssertUtils.error(CollUtil.isEmpty(contactUsers), \"联络人信息不能为空！\") 校验联络人集合非空，并对 @Validated 请求体做表单校验",
+      "targets": ["contactUsers"],
+      "outcome": "集合为空时抛业务码 447「联络人信息不能为空！」；非空则继续资格校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L215-L216",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxChangeApplyController.java#L79-L83"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkCompanyMemberApply 首段校验：memberId == 0 直接抛异常；memberService.getMemberById(memberId) 加载会员，member 为 null 抛异常",
+      "targets": ["memberId"],
+      "outcome": "memberId 为 0 抛业务码 447「请先加入会员」；会员缺失抛 447「未找到会员信息」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L240-L249",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L914-L917"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L250 if (!Objects.equals(member.getUserId(),applyUserId)) 成立时触发",
+      "action": "memberUserService.getMemberUserByUserIdAndMemberId(memberId,applyUserId) → memberUserMapper.selectByExampleLimitOne(example) 读取 xhy_member_user，校验申请人为该单位负责人/联系人",
+      "targets": ["xhy_member_user"],
+      "outcome": "contactUser 为 null 抛业务码 447「只有该单位的负责人或者联系人才能申请！」；else !(...) 分支不读该表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L250-L255",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L608"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（身份校验通过后执行）",
+      "action": "findByMemberId 调用 changeApplyMapper.selectByExampleLimitOne(example) 读取 xhy_change_apply（shId、memberId、changeType=DELEGATE_PERSON、auditStatus=0、deleted=0）查重",
+      "targets": ["xhy_change_apply"],
+      "outcome": "已存在审核中的变更申请时抛业务码 447「已存在变更申请,请不要重复提交」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L297-L303",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L260"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addChangeApply → changeApplyMapper.insertSelective(changeApply) 插入 xhy_change_apply（changeType=CONTACT_PERSON，afterInfo 为联络人 JSON）",
+      "targets": ["xhy_change_apply"],
+      "outcome": "返回带自增 id 的变更申请记录，供扫描件回写与流程关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L821-L837"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 applyScanResource 非空白时触发（saveApplyScanResource 中 StrUtil.isBlank 为真即提前 return）",
+      "action": "saveApplyScanResource 组装 patch 后 changeApplyMapper.updateByPrimaryKeySelective(patch) 更新 xhy_change_apply.applyScanResource",
+      "targets": ["xhy_change_apply"],
+      "outcome": "申请表扫描件字段回写；applyScanResource 为空白时跳过本次更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L194-L203"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "pushProcess 调用 processTemplateService.getProcessConfig(shId) → processConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_process_config，取 memberChangeApply 模板 id 并由 AssertUtils.error 校验",
+      "targets": ["xhy_global_process_config"],
+      "outcome": "templateId 为空或 0 时抛业务码 447「秘书处未设置会员变更申请流程，无法进行提交！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L271-L295",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1041"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applicationService.start 的 prepareStart 调用 findNodesByTemplateIdAndNodeType → processNodeMapper.selectByExampleLimitOne(example) 读取 xhy_process_node 的 START 开始节点",
+      "targets": ["xhy_process_node"],
+      "outcome": "开始节点缺失时抛业务码 447「没有找到开始节点，请联系秘书处检查流程配置！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L614-L632",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1418"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addProcess → processMapper.insertSelective(process) 插入 xhy_process（审核中），genProcessLog → processLogMapper.insertSelective(processLog) 写 xhy_process_log 启动日志；随后 pipelineEngine.execute 推进流程",
+      "targets": ["xhy_process", "xhy_process_log"],
+      "outcome": "流程实例与启动日志落库，进入节点流转（后续步骤按分支触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L73 if (expectedNodeId == null) 成立时触发",
+      "action": "transitProcess 中 processMapper.updateByPrimaryKeySelective(process) 按主键更新 xhy_process 的 nodeId、processStatus、operateUser 等字段",
+      "targets": ["xhy_process"],
+      "outcome": "按主键落库成功并继续流程执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L64 if (result.isWait()) 成立时触发",
+      "action": "transitProcess 中 processMapper.updateByExampleSelective(update,example) 按 id、shId、nodeId=expectedNodeId、审核中、deleted 条件更新 xhy_process",
+      "targets": ["xhy_process"],
+      "outcome": "更新 0 行视为并发冲突，抛业务码 447「流程已被他人处理，请刷新后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applicationService.start 返回后 changeApplyMapper.updateByPrimaryKeySelective(updateApply) 将 processId 回写 xhy_change_apply，控制器返回 ResponseUtil.ok()",
+      "targets": ["xhy_change_apply"],
+      "outcome": "返回 HTTP 200、业务码 0，联络人变更申请进入审批流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L294",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxChangeApplyController.java#L71-L83"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_change_apply",
+      "detail": "changeApplyMapper.insertSelective(changeApply) 新增联络人变更申请；updateByPrimaryKeySelective(patch) 回写扫描件；updateByPrimaryKeySelective(updateApply) 回写流程 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L835",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L202",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L294"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective(process) 创建流程实例；transitProcess 中 processMapper.updateByPrimaryKeySelective(process)（仅在 L73 if (expectedNodeId == null) 成立时）与 processMapper.updateByExampleSelective(update,example)（仅在 L64 if (result.isWait()) 成立时）推进节点",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写流程启动与节点审批日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ChangeApplyServiceImpl.applyChangeContactUsers / ProcessApplicationService.start / ProcessPipelineEngine.execute",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖申请写入、扫描件回写、流程创建、日志与节点推进，任一失败整笔回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L214",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L386",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L44"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ProcessNodeEnteredEvent / ProcessNodeLeftEvent / ProcessApprovedEvent / ProcessRejectedEvent",
+      "detail": "eventPublisher.publishEvent 发布节点进入/离开与审批结果事件，受节点类型与阶段分支条件控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L167",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "contactUsers 为空集合",
+      "result": "返回 HTTP 200、业务码 447，提示「联络人信息不能为空！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L216"]
+    },
+    {
+      "condition": "memberId 为 0（未加入会员）",
+      "result": "返回 HTTP 200、业务码 447，提示「请先加入会员」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L242"]
+    },
+    {
+      "condition": "memberId 对应会员不存在",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到会员信息」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L248"]
+    },
+    {
+      "condition": "申请人既非单位负责人也非联系人（L250 分支 contactUser 为空）",
+      "result": "返回 HTTP 200、业务码 447，提示「只有该单位的负责人或者联系人才能申请！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L253"]
+    },
+    {
+      "condition": "该会员已存在 changeType=DELEGATE_PERSON、auditStatus=0 的变更申请",
+      "result": "返回 HTTP 200、业务码 447，提示「已存在变更申请,请不要重复提交」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L260"]
+    },
+    {
+      "condition": "秘书处未配置会员变更流程模板或流程开始节点缺失",
+      "result": "返回 HTTP 200、业务码 447，提示流程模板未设置或开始节点未找到",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L284",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L621"
+      ]
+    },
+    {
+      "condition": "缺少 shId、memberId 等必填 @RequestParam，或 contactUsers 请求体缺失、非 String 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 443（缺少必填参数）或 445（类型转换/校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "流程节点推进时并发冲突或节点图异常（下一节点缺失/环形引用）",
+      "result": "返回 HTTP 200、业务码 447「流程已被他人处理，请刷新后重试！」或节点配置相关错误",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L72",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L54"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "pipelineEngine.execute 源码切片被截断，流程节点流转与事件派发条件无法完全静态确认。",
+    "getMemberById 经 memberQueryService 实现未在切片中，会员数据实际读取口径不可判定。",
+    "流程引擎节点处理按 branch 条件读取 xhy_oa_apply、xhy_admin 等表，未逐条建步。",
+    "publishEvent 事件的监听器下游处理（通知/消息推送等）不包含在本接口闭包中。",
+    "checkCompanyMemberApply 查重固定使用 DELEGATE_PERSON 类型，联络人变更是否因此漏判重复申请需运行期确认。"
+  ]
+}

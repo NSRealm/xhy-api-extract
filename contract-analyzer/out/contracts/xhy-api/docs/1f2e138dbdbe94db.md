@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -265,7 +265,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端查询支付开票配置的只读接口，GET /mina/wx/pay/paySetting，按 shId、subjectId、type 查询 zp_pay_invoice_setting，未配置时返回内置默认配置，并把 invoiceName 拆成列表下发。安全链按 mina_bearer_or_legacy 放行（/mina/** 匿名准入、Bearer 会话或开发环境内网免登）。无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestParam 参数 shId（必填）、subjectId（默认 0）、type（必填），经 /mina/** 匿名准入、Bearer/内网免登与请求签名校验后进入控制器。 | /mina/wx/pay/paySetting, shId, subjectId, type | 三个参数完成绑定，缺失或类型错误交由全局异常处理器转换 | `xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L103-L104`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 无条件（前置校验通过后执行） | getQueryType 归一订单类型：type 等于 OrderTypeEnum.MEMBER_APPLY 时改查 MEMBER_FEE，其余原样返回。 | OrderTypeEnum | 得到查询用的 queryType | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L81-L86` |
+| 3 | 无条件（前置校验通过后执行） | 按 shId、subjectId、queryType、deleted=0 组装 example，调用 settingMapper.selectByExampleLimitOne(example) 读取 zp_pay_invoice_setting，最多一条。 | zp_pay_invoice_setting | 返回匹配的开票配置记录或 null | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L44-L51` |
+| 4 | 仅在 setting == null 成立时触发 | 命中兜底分支 getDefaultSetting：内存构造默认对象（canInvoice=0、enableSpecialTicket=false、offlinePay=true、b2bPayOnly=false、payAccountId=-1、allowDeferPay=false），不写库。 | ZpPayInvoiceSetting | 返回默认配置对象，接口不报错 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L27-L35`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L88-L102` |
+| 5 | 无条件（前置校验通过后执行） | fillClientInvoiceNames 调 splitInvoiceNames 按英文逗号拆分 invoiceName 并去重去空，回填 invoiceNameList，同时把 invoiceName 收敛为第一项（兼容老小程序）。 | ZpPayInvoiceSetting.invoiceName, invoiceNameList | 配置对象带有完整开票项目名列表与首项名称 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/util/InvoiceNameUtils.java#L66-L76`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/util/InvoiceNameUtils.java#L27-L36` |
+| 6 | 无条件（前置校验通过后执行） | 用 ResponseUtil.ok(detail) 包装 getClientDetail 的结果返回。 | ResponseUtil.ok | HTTP 200、业务码 0，data 为开票配置（或默认配置） | `xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L105-L107`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId 或 type → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/subjectId/type 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 按 shId+subjectId+type 未配置开票设置 → 返回 HTTP 200、业务码 0，data 为默认配置（canInvoice=0、payAccountId=-1 等）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L88-L102`, `xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L105-L106`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- OrderTypeEnum 各枚举的 orderType 数值未在切片内展开，归一逻辑仅按类名推断
+- getDetail 与 getPayInvoiceSetting 内部各自调用 getQueryType，存在重复归一
+- invoiceName 仅按英文逗号拆分，是否兼容其它分隔符未展开
+- 发票接收人表单等未在返回切片中的字段是否被剔除无法从切片确认
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

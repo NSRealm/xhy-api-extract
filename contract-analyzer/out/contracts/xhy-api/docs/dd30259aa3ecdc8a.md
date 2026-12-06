@@ -58,8 +58,8 @@
 | `return` | 200 | `0` | `application/json` | `json` |  |
 | `return` | 200 | `404` | `application/json` | `json` |  |
 | `return` | 200 | `-1` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -182,7 +182,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端置顶回帖（GET /admin/forum/reply/top）。需管理端 Bearer 令牌与 /admin 主体类型校验，并受请求签名、@LoginInfo（principal）与 @RequestShId（shId）注入横切约束。流程：按 id+登录租户查回帖（空返回 404）、按 topicId 查主题帖并校验数据权限，随后在 try/catch 中置 isTop=true 并 updateByPrimaryKeySelective 写 xhy_forum_reply_post，异常统一返回业务码 -1。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 仅在 L85 if (shId == null) 成立时触发 | 控制器调用 forumReplyPostService.getReplyById(id,shId)，执行 xhyForumReplyPostMapper.selectReplyById(id) 联表读取 xhy_forum_reply_post、xhy_user | xhy_forum_reply_post, xhy_user | 返回 XhyForumReplyPostDto（可能为 null） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L86` |
+| 2 | 仅在 L85 if (shId == null) 不成立时触发 | 执行 xhyForumReplyPostMapper.selectReplyByIdWithShId(id,shId) 按登录租户读取 xhy_forum_reply_post | xhy_forum_reply_post, xhy_user | 返回当前租户下的回帖 DTO（可能为 null） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L88` |
+| 3 | 仅在 L227 if (existingReply == null) 成立时触发 | 返回 ApiResult.fail(404,"回帖不存在")，不再执行置顶 | ApiResult<XhyForumReplyPost> | 返回 HTTP 200、业务码 404 | `xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L227-L229` |
+| 4 | 仅在 L51 if (shId == null) 成立时触发 | 调用 forumTopicPostService.getTopicPostById(existingReply.getTopicId(),shId)，执行 xhyForumTopicPostMapper.selectTopicPostById(id) 读取 xhy_forum_topic_post | xhy_forum_topic_post, xhy_user | 返回主题帖 DTO（可能为 null），供数据权限校验 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L52` |
+| 5 | 仅在 L51 if (shId == null) 不成立时触发 | 执行 xhyForumTopicPostMapper.selectTopicPostByIdWithShId(id,shId) 按登录租户读取 xhy_forum_topic_post | xhy_forum_topic_post, xhy_user | 返回当前租户下的主题帖 DTO（可能为 null） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L54` |
+| 6 | 无条件（前置校验通过后执行） | 调用 forumTopicPostService.checkDataAuth(principal,topicPost)：topicPost 为空抛 BizException("主题帖不存在")；非创建者且 principal.getIsAdmin()==0 抛 BizException("无权限操作此主题帖") | xhy_forum_topic_post | 校验通过后继续；否则抛业务异常 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L180`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L185` |
+| 7 | 无条件（前置校验通过后执行） | forumReplyPostService.topReply(id,shId) 内先调用 requireReply(id,shId)：shId 为 null 时执行 xhyForumReplyPostMapper.selectByPrimaryKey(id)，否则执行 selectByPrimaryKeyWithTenant(id,shId)，并校验回帖未逻辑删除 | xhy_forum_reply_post | 返回待置顶回帖实体；不存在/已删除抛 BizException("回帖不存在") | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L109`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L112` |
+| 8 | 无条件（前置校验通过后执行） | 设置 replyPost.setIsTop(true)、replyPost.setUpdateTime(new Date()) 后调用 xhyForumReplyPostMapper.updateByPrimaryKeySelective(replyPost) 更新 xhy_forum_reply_post | xhy_forum_reply_post | 置顶标记 isTop 与 updateTime 落库 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L290`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L292` |
+| 9 | 无条件（结果封装阶段执行） | 成功时返回 ApiResult.ok(置顶后的回帖)；若 topReply 抛异常则在 catch 中返回 ApiResult.fail(-1,e.getMessage()) | ApiResult<XhyForumReplyPost> | 成功返回 HTTP 200、业务码 0；异常返回 HTTP 200、业务码 -1 及异常消息 | `xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L235-L239` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_forum_reply_post`：xhyForumReplyPostMapper.updateByPrimaryKeySelective(replyPost)（UPDATE isTop=true 与 updateTime）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L292`）
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少必填参数 id → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- id 参数类型转换或校验失败 → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @LoginInfo/@RequestShId 上下文注入失败 → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- existingReply 为 null（回帖不存在或不属于当前租户） → 返回 HTTP 200、业务码 404，提示“回帖不存在”（`xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L227-L229`）
+- checkDataAuth 发现 topicPost 为 null → 返回 HTTP 200，BizException 提示“主题帖不存在”（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L180`）
+- 非主题帖创建者且 principal.getIsAdmin()==0 → 返回 HTTP 200，BizException 提示“无权限操作此主题帖”（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L185`）
+- topReply 内 requireReply 发现回帖不存在或已删除 → 异常被控制器 catch 捕获，返回 HTTP 200、业务码 -1 及异常消息（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L112`, `xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L237-L239`）
+- 未通过 admin 主体校验（Bearer 令牌无效或主体类型非管理端） → 请求被 Spring Security 过滤器链拒绝，不进入控制器方法（`xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getReplyById/getTopicPostById 在 shId 非空时走 WithShId 变体，具体租户过滤 SQL 未在摘要展开。
+- BizException 响应的具体业务码由全局异常处理器决定；本接口 catch 分支固定返回业务码 -1。
+- checkDataAuth 接收 XhyForumTopicPost 实体而 getTopicPostById 声明返回 DTO，类型转换由运行期完成。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

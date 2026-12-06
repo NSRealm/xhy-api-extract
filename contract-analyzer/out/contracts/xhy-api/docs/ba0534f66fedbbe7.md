@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -324,7 +324,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取投票题目及选项得票数（GET /admin/questionnaire/questionsWithOptions），需管理员 Bearer 令牌、签名校验与租户注入。先校验问卷归属读取 zp_questionnaire，再按 shId/questionnaireId 读取 zp_questionnaire_questions；needOptions 为 true 时读取 zp_questionnaire_options，sortType=1 按序号、否则按得票数倒序；只读，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器注入 shId，调用 assertQuestionnaireTenant(questionnaireId, shId) 校验问卷租户归属。 | AdminQuestionnaireController.getQuestionsWithOptions, QuestionnaireService.assertQuestionnaireTenant | 归属校验通过后继续查询题目与选项。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L473-L477` |
+| 2 | 无条件（前置校验通过后执行） | assertQuestionnaireTenant 委托 getQuestionnaireDetail：shId 为空抛 ValidateException，执行 questionnaireMapper.selectByPrimaryKeyWithTenant(id, shId) 读取 zp_questionnaire，查不到抛 ValidateException。 | zp_questionnaire | 命中则通过租户校验；否则返回业务码 447。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L253-L258` |
+| 3 | 无条件（前置校验通过后执行） | getQuestionList 构造 shId、questionnaireId、deleted=0 的 Example 并按 sort_order 排序，执行 questionsMapper.selectByExample(example) 查询 zp_questionnaire_questions。 | zp_questionnaire_questions | 得到题目列表 questionsList。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1204-L1207` |
+| 4 | 仅在题目列表 questionsList.isEmpty() 成立时触发 | 直接返回空题目列表，不再进入选项装配逻辑。 | zp_questionnaire_questions | 接口返回空列表，业务码 0。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1208-L1210` |
+| 5 | 仅在 L1211 if (needOptions) 成立时触发 | 调用 setOptions -> getOptionsByQuestionIds，执行 optionsMapper.selectByExample(example) 读取 zp_questionnaire_options，并按 sortType==1 用 sortOrder、否则按 selectCount 倒序装配到题目。 | zp_questionnaire_options | 题目对象填充排序后的选项及得票数列表。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1131`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1755-L1758` |
+| 6 | 无条件（前置校验通过后执行） | 控制器调用 ResponseUtil.ok(questionList) 返回题目及选项集合。 | ResponseUtil.ok | HTTP 200，业务码 0，body 为题目列表。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L478-L480` |
+
+### 5.3 边界条件与异常分支
+
+- shId 为空（如租户上下文缺失） → 返回 HTTP 200、业务码 447，异常信息“shId不能为空”。（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L254`）
+- 问卷不存在或不属于当前租户 → 返回 HTTP 200、业务码 447，异常信息“未找到问卷信息！”。（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L258`）
+- 缺少必填参数 questionnaireId → 返回 HTTP 200、业务码 443（缺少必填请求参数）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- 参数类型转换失败（如 sortType 非整数） → 返回 HTTP 200、业务码 445（参数类型转换或绑定失败）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 上下文注入缺失 → 返回 HTTP 200、业务码 426（上下文注入缺失）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- sortType 仅 1 有特殊含义，其它取值均按 selectCount 倒序，其他枚举含义 digest 未定义。
+- 得票数取自 zp_questionnaire_options 的 selectCount 字段，统计口径未展开。
+- 选项按 questionIds IN 批量查询，无缓存或二次过滤逻辑。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

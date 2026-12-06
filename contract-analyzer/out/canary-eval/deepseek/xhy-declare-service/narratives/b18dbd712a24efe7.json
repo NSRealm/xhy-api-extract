@@ -1,0 +1,237 @@
+{
+  "summary": "提交专家评审接口：Bearer 令牌鉴权 + @Idempotent 幂等，服务内以 Redis 分布式锁按 shId/roundId/userId 防并发重复提交。流程为校验申报记录与评审轮次状态、校验工作组提交权限，经 FormClient 保存表单答案、计算分类得分与空项修正分，落库 xhy_expert_review_submission / xhy_project_expert_category_score_record，重算 xhy_expert_review_round 汇总分；会审节点调 ProcessClient.audit 并清除协会草稿缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 dto 的 shId/roundId/userId（缺失抛 ValidateException），并以 redisUtil.getLock(EXPERT_REVIEW_SUBMIT_LOCK+shId:roundId:userId) tryLock 加分布式锁",
+      "targets": ["Redis EXPERT_REVIEW_SUBMIT_LOCK"],
+      "outcome": "参数缺失返回 HTTP 200/业务码 447；锁获取失败抛 BizException「该记录正在提交，请稍后重试！」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L214-L226"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "recordDao.findById(dto.getRecordId()) 查 xhy_project_declare_record，declarationDao.findById 查 xhy_project_declaration；申报记录为空抛 ValidateException",
+      "targets": ["xhy_project_declare_record", "xhy_project_declaration"],
+      "outcome": "得到申报记录与申报活动；记录不存在返回 HTTP 200/业务码 447「申报记录不存在」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L243-L248"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "expertReviewRoundService.getById(shId, roundId) 查 xhy_expert_review_round 并校验租户归属，随后按 CLOSED/CANCELLED/OPEN 校验轮次状态",
+      "targets": ["xhy_expert_review_round"],
+      "outcome": "轮次不存在返回 447；已结束/已取消/未开始抛 BizException；仅 OPEN 状态继续",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L250-L262", "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L247-L252"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processClient.getGroupUsersByGroupId(shId, groupId) 调用 ProcessClient.getGroupUsersByGroupId，按 dto.userId 过滤工作组当前成员",
+      "targets": ["ProcessClient.getGroupUsersByGroupId (/server/process/getGroupUsersByGroupId)"],
+      "outcome": "非工作组成员抛 BizException「无提交权限！」，否则得到提交人 self",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L264-L268"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getUserSubmissionByRoundId 查 xhy_expert_review_submission；不存在则新建（SequenceUtils 生成 id），已存在则校验是否允许修改",
+      "targets": ["xhy_expert_review_submission"],
+      "outcome": "已有提交且不可编辑返回 447「您已有提交记录，如需修改请联系秘书处」；否则组装 submittedAt/submitStatus=1",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L272-L285", "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L166-L173"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L297 if (CollUtil.isNotEmpty(pages)) 时触发",
+      "action": "formClient.saveAnswers(pages, submissionId, round.formId, userId) 调用 FormClient.saveAnswers 保存表单答案，取回评分/审核结论/签章/备注并检测空项分值字段",
+      "targets": ["FormClient.saveAnswers (/server/form/saveAnswers)"],
+      "outcome": "回填 rawScore、auditResultType、signUrl、remark，并在结果中返回 emptyScoreFields",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L297-L318"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L297 if (CollUtil.isNotEmpty(pages)) 时触发；其中仅在 L121 if (Objects.equals(nodeBo.getType(),ProcessNodeTypeEnum.EXPERT_SIGN.getCode())) 时触发拉取节点列表",
+      "action": "projectExpertScoreCategoryService.upsertCategoryScore 计算分类得分：读评分模块，经 ProcessClient.getNodeByNodeId、FormClient.getPageList 取节点与表单，EXPERT_SIGN 时调 ProcessClient.getNodesByTemplateId",
+      "targets": ["xhy_project_expert_score_category", "ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)", "FormClient.getPageList (/server/form/getPageList)"],
+      "outcome": "返回空项修正分（null 时使用表单原始分），并读取申报记录/申报活动/流程表单作为上下文",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ProjectExpertScoreCategoryServiceImpl.java#L117", "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectTypeServiceImpl.java#L179-L183"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L222 if (!addRecords.isEmpty()) 时触发批量新增；仅在 L225 if (!updateRecords.isEmpty()) 时触发批量更新",
+      "action": "scoreRecordDao.batchInsert(addRecords) 与 scoreRecordDao.batchUpdate(updateRecords) 批量写 xhy_project_expert_category_score_record",
+      "targets": ["xhy_project_expert_category_score_record"],
+      "outcome": "分类评分记录按记录/专家/评分模块维度新增或更新落库",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ProjectExpertScoreCategoryServiceImpl.java#L222-L226"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L321 if (Objects.equals(ProcessNodeTypeEnum.EXPERT_SIGN.getCode(),round.getNodeType())) 时触发",
+      "action": "getLastCommentRound 经 ProcessClient.getNodesByTemplateId 取节点并查上一轮 xhy_expert_review_round，finalScore=correctedScore+上一轮 summaryScore",
+      "targets": ["xhy_expert_review_round", "ProcessClient.getNodesByTemplateId (/server/process/getNodesByTemplateId)"],
+      "outcome": "会审节点写入 finalScore；非会审节点不计算最终得分",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L320-L324", "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L365-L374"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L327 if (isNew) 时触发 submissionDao.save(finalExisting)；仅在 L327 else !(isNew) 时触发 submissionDao.updateById(finalExisting)",
+      "action": "在 transactionTemplate 内新增 save 或更新 updateById xhy_expert_review_submission，写入评分/签章/审核结论/最终分",
+      "targets": ["xhy_expert_review_submission"],
+      "outcome": "提交记录落库，结果对象含 roundId、submissionId",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L293-L333"]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（事务提交后执行）",
+      "action": "expertReviewRoundService.recalcSummaryScore 经 XhyExpertReviewRoundDaoImpl 执行 recalcSummaryScore(shId,roundId,trimMean) 更新 xhy_expert_review_round 汇总分，异常仅记日志",
+      "targets": ["xhy_expert_review_round"],
+      "outcome": "返回汇总分；重算失败不回退已提交记录，后续提交/关闭轮次会重算",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L335-L341", "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyExpertReviewRoundDaoImpl.java#L38-L41"]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L343 if (Objects.equals(round.getNodeType(),ProcessNodeTypeEnum.EXPERT_AUDIT.getCode())) 时触发",
+      "action": "组装 ProcessAuditDto 调用 processClient.audit 提交审核；随后 removeDraftCache 调 ChamberClient.removeCache 清除草稿缓存",
+      "targets": ["ProcessClient.audit (/server/process/audit)", "ChamberClient.removeCache (/server/chamber/removeCache)"],
+      "outcome": "会审节点流程推进；草稿缓存清除后返回提交结果（removeCache 在审核分支后执行）",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L343-L353"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_expert_review_submission",
+      "detail": "submissionDao.save(finalExisting) 新增提交记录；submissionDao.updateById(finalExisting) 更新已有提交记录",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L327-L331"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_project_expert_category_score_record",
+      "detail": "scoreRecordDao.batchInsert(addRecords) 批量新增、scoreRecordDao.batchUpdate(updateRecords) 批量更新分类评分记录",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ProjectExpertScoreCategoryServiceImpl.java#L222-L226"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_expert_review_round",
+      "detail": "getBaseMapper().recalcSummaryScore(shId,roundId,trimMean) 更新评审轮次汇总分（XML 动态 SQL）",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/dao/impl/XhyExpertReviewRoundDaoImpl.java#L38-L41", "xhy-declare-service/src/main/java/com/declare/mapper/xml/XhyExpertReviewRoundMapper.xml#L193-219"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getGroupUsersByGroupId (/server/process/getGroupUsersByGroupId)",
+      "detail": "目标应用 xhy-api，取评审工作组用户列表用于提交权限校验",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L264"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.saveAnswers (/server/form/saveAnswers)",
+      "detail": "目标应用 xhy-api，保存评审表单答案并返回评分、审核结论、签章与备注",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L300"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.audit (/server/process/audit)",
+      "detail": "目标应用 xhy-api，会审节点提交流程审核结果",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L351"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getNodesByTemplateId (/server/process/getNodesByTemplateId)",
+      "detail": "目标应用 xhy-api，按流程模板取节点列表以定位上一评论节点",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L368"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ChamberClient.removeCache (/server/chamber/removeCache)",
+      "detail": "目标应用 xhy-api，提交后清除协会草稿缓存",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L364"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)",
+      "detail": "目标应用 xhy-api（ProjectExpertScoreCategoryServiceImpl），计算分类得分时取流程节点",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ProjectExpertScoreCategoryServiceImpl.java#L117"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getNodesByTemplateId (/server/process/getNodesByTemplateId)",
+      "detail": "目标应用 xhy-api（ProjectExpertScoreCategoryServiceImpl），EXPERT_SIGN 节点时取节点列表",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ProjectExpertScoreCategoryServiceImpl.java#L122"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.getPageList (/server/form/getPageList)",
+      "detail": "目标应用 xhy-api，计算分类得分时获取表单页面结构",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ProjectExpertScoreCategoryServiceImpl.java#L135"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)",
+      "detail": "目标应用 xhy-api（ProjectTypeServiceImpl），取节点用于表单绑定/评分上下文",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ProjectTypeServiceImpl.java#L183"]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExpertReviewSubmissionServiceImpl.submitExpertReview / ExpertReviewRoundServiceImpl.recalcSummaryScore",
+      "detail": "提交主体使用 transactionTemplate 包裹保存；recalcSummaryScore 带 @Transactional(rollbackFor=Exception.class)",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L232-L233"]
+    },
+    {
+      "kind": "redis",
+      "target": "EXPERT_REVIEW_SUBMIT_LOCK:{shId}:{roundId}:{userId}",
+      "detail": "Redisson 分布式锁防止同一专家同一轮次并发提交产生重复 submission",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L220-L224", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L652"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "提交参数不完整（L216 if (dto == null || shId/roundId/userId 为 null)）",
+      "result": "HTTP 200、业务码 447，抛 ValidateException「提交参数不完整」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L216-L217"]
+    },
+    {
+      "condition": "获取提交锁失败或被中断（L225 if (!locked) / L229 catch InterruptedException）",
+      "result": "HTTP 200、业务码 447，BizException「该记录正在提交，请稍后重试！」或「提交被中断，请稍后重试！」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L224-L231"]
+    },
+    {
+      "condition": "申报记录不存在（L245 if (recordBo == null)）",
+      "result": "HTTP 200、业务码 447，ValidateException「申报记录不存在」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L244-L246"]
+    },
+    {
+      "condition": "评审轮次不存在（L251 if (round == null)）",
+      "result": "HTTP 200、业务码 447，ValidateException「评审轮次不存在」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L250-L252"]
+    },
+    {
+      "condition": "轮次状态非 OPEN（CLOSED / CANCELLED / 其他，L254-L260）",
+      "result": "HTTP 200、业务码 447，BizException「评审轮次已结束」/「评审轮次已取消」/「评审轮次未开始」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L254-L261"]
+    },
+    {
+      "condition": "提交人不在工作组（L267 if (self == null)）",
+      "result": "HTTP 200、业务码 447，BizException「无提交权限！」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L265-L268"]
+    },
+    {
+      "condition": "已有提交且不可编辑（L282 AssertUtils.error(...)）",
+      "result": "HTTP 200、业务码 447，ValidateException「您已有提交记录，如需修改请联系秘书处」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L274-L282"]
+    },
+    {
+      "condition": "评分模块节点信息缺失或模块数据异常（L118 nodeBo == null / L188 scoreCategoryBo == null）",
+      "result": "HTTP 200、业务码 447：ValidateException「未找到节点信息」或 BizException「评分模块数据异常！」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ProjectExpertScoreCategoryServiceImpl.java#L117-L119", "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectExpertScoreCategoryServiceImpl.java#L188-L189"]
+    }
+  ],
+  "uncertainties": [
+    "BizException 归入 digest 已知业务码 447 系按 responses 的 exception 分支推断，未逐异常类确认。",
+    "transactionTemplate.execute 与 recalcSummaryScore 的事务边界：重算在提交事务之外，失败仅记日志不回退。",
+    "upsertCategoryScore 内部空项修正公式（EmptyItemCorrectFormulaUtil）实现被截断，仅知可能抛公式解析类异常。",
+    "submitLock.tryLock 的等待秒数常量 EXPERT_REVIEW_SUBMIT_LOCK_WAIT_SECONDS 数值未在 digest 给出。",
+    "ProcessNodeUtils.getLastCommentNode 选取上一会审节点的排序规则未展开。",
+    "removeDraftCache 内部 Redis 键规则未展开，仅知最终调用 ChamberClient.removeCache。"
+  ]
+}

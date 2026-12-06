@@ -53,7 +53,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -79,7 +79,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端「保存申请扫描件模版」接口（POST /admin/memberOffer/saveApplyDocTemplate）：经 Bearer 令牌与管理端主体类型鉴权，@RequestShId 注入租户。链路读取 xhy_global_form_config 取 offerForm 表单 id，docTemplate 非空时从 COS/HTTP 限长下载文件并按 magic bytes 校验必须为 docx，最后 formMapper.updateByPrimaryKeySelective 更新 xhy_form.doc_template。无跨服务 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | memberOfferApplySpi.saveApplyDocTemplate 转发：getGlobalFormConfig(shId) 调 formConfigMapper.selectByPrimaryKey(shId) 读取全局表单配置并取 offerForm 表单 id | xhy_global_form_config, XhyGlobalFormConfig | 得到待更新表单 id（配置缺失时未判空，见 uncertainties） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberOfferApplySpiImpl.java#L96-L100`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38` |
+| 2 | 仅在 L2187 if (StringUtils.isNotBlank(docTemplate)) 时触发 | cosClientUtils.getFileBytesFromUrl(docTemplate) 从 COS（HTTP 兜底）限长下载模板字节，字节为空抛 ValidateException | COSClientUtils.getFileBytesFromUrl, docTemplate | 下载失败或空文件返回 HTTP 200、业务码 447（模板文件下载失败或文件为空） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2187-L2189`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L569-L577` |
+| 3 | 仅在 L2187 if (StringUtils.isNotBlank(docTemplate)) 时触发 | Base64FileUtils.getExtByFileHeader(fileBytes) 按文件头 magic bytes 判定真实扩展名，结果不等于 .docx 时抛 ValidateException | Base64FileUtils.getExtByFileHeader | 格式不合规返回 HTTP 200、业务码 447（模板格式错误，仅支持 docx） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2190-L2191`, `xhy-common/src/main/java/com/shy/common/util/Base64FileUtils.java#L183-L226` |
+| 4 | 无条件（前置校验通过后执行） | formMapper.updateByPrimaryKeySelective(form) 把 docTemplate 写入 xhy_form.doc_template（docTemplate 为空白时写空值即清空模板） | xhy_form, XhyForm.docTemplate | 指定表单模板列更新，接口返回 HTTP 200、业务码 0 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2193-L2196` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form`：formMapper.updateByPrimaryKeySelective(form) 更新 xhy_form 指定表单的 doc_template 列（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2196`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 docTemplate → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- @RequestShId 租户上下文注入失败 → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- docTemplate 非空但文件下载失败或下载内容为空 → 返回 HTTP 200、业务码 447（模板文件下载失败或文件为空！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2189`）
+- 下载文件的 magic bytes 判定的真实扩展名不是 .docx（如 doc/pdf/zip/图片） → 返回 HTTP 200、业务码 447（模板格式错误，仅支持 docx 格式文件！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2191`）
+- COS 读取异常且 HTTP 兜底非 2xx 或响应体超限 → 返回空字节数组，随后触发 HTTP 200、业务码 447（下载失败或文件为空）（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L585-L607`）
+- docTemplate 传空白串 → 跳过下载与格式校验，直接把 xhy_form.doc_template 置空，返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2187-L2196`）
+- 文件地址为空白（COSClientUtils 防御分支） → 返回 HTTP 200、业务码 447（获取图片字节数组失败！）（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L571-L572`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- formConfig 为 null 时 formConfig.getOfferForm() 未做空判，可能抛 NPE，错误映射未在 digest 中给出。
+- resolveOoxmlType 仅扫描文件前 CONTENT_CHECK_LEN 字节，特殊结构或超大 docx 可能被误判。
+- COS bucket/key 解析与下载超时参数依赖外部配置，实际可达性无法静态判定。
+- updateByPrimaryKeySelective 仅更新 doc_template 列，其余列是否保留取决于实体默认值。
+- getExtByFileHeader 依赖 zip 容器内 word/ 特征，不同工具产出的 docx 可能判定差异。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

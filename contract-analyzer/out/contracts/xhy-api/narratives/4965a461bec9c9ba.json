@@ -1,0 +1,194 @@
+{
+  "summary": "管理端新增问卷接口（POST /admin/questionnaire/addQuestionnaire）：需 admin 登录态，叠加 Bearer 令牌/开发环境内网免登、请求签名、@RequestShId 租户注入与 @Idempotent 防重。服务端按 type 解析 SubjectEnum 分支出表单（写 xhy_form，问卷类型再写 xhy_form_page，SUBMISSION_WORKS 类型再写 xhy_form_field），归一化 cover/allowModify 后写入 zp_questionnaire，最后维护 xhy_point_relation 积分关联；整体在 @Transactional(rollbackFor=Exception.class) 事务内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 POST /addQuestionnaire，@RequestShId 注入 shId 并 record.setShId(shId)，再调用 questionnaireService.addQuestionnaire(record)；入口带 @Validated、@Idempotent 防重及管理端主体/签名校验。",
+      "targets": ["TkQuestionnaire 请求体", "shId 租户上下文"],
+      "outcome": "参数绑定与鉴权通过后进入 QuestionnaireServiceImpl.addQuestionnaire。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L152-L166",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 publishStatus 为 1 且 publishTime 为空时触发（L338-L341）",
+      "action": "预处理：publishStatus==1 且 publishTime 为空时置当前时间；随后 QuestionnaireTypeEnum.getFormSubject(type) 解析 SubjectEnum，决定后续表单创建分支。",
+      "targets": ["TkQuestionnaire 发布状态", "SubjectEnum"],
+      "outcome": "生成发布时间并确定 subjectEnum（为 null 时不创建表单）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L338-L343"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L351 else !(record.getType().equals(QuestionnaireTypeEnum.QUESTIONNAIRE.getType())) 成立时触发",
+      "action": "非问卷类型调用 formService.createForm(shId,pageShowStyle,title)：buildForm 生成雪花 ID 后执行 formMapper.insertSelective(form) 写入 xhy_form，并回填 record.formId。",
+      "targets": ["xhy_form"],
+      "outcome": "新表单 ID 回填到问卷记录，供后续关联。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L351 if (record.getType().equals(QuestionnaireTypeEnum.QUESTIONNAIRE.getType())) 成立时触发",
+      "action": "问卷类型调用 createFormWithPage：先 createForm 写 xhy_form，再 addPage；addPage 先 pageMapper.selectByExampleLimitOne(example) 查重、pageMapper.getPageMaxSort(shId,formId) 取序号，最后 pageMapper.insertSelective(page) 写 xhy_form_page。",
+      "targets": ["xhy_form_page", "xhy_form"],
+      "outcome": "落库「第一页」（sortOrder=max+1）；同表单下重名分页抛 447「分页名称已存在！」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6628-L6638",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1006"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 成立时触发",
+      "action": "SUBMISSION_WORKS 分支 initForm 先 staticFormFieldMapper.selectByExample(example) 读 xhy_static_form_field 模板，转换后 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 写 xhy_form_field。",
+      "targets": ["xhy_form_field", "xhy_static_form_field"],
+      "outcome": "模板字段批量落库；字段列表为空时不写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L208",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L305-L310"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "normalizeCoverSetting 将 partakeRole==0 的 cover 置 false，allowModify 为空默认 true；随后 questionnaireMapper.insertSelective(record) 写入 zp_questionnaire。",
+      "targets": ["zp_questionnaire"],
+      "outcome": "问卷主体落库并生成主键 id。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L360-L364"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L596 if (userPointEnum != null) 成立时触发（pointRuleId 为 null 分支）",
+      "action": "调用 userPointService.addPointRelation；pointRuleId 为空时 clearPointRelation 执行 pointRelationMapper.clearPointRelation(subjectId, userPointEnum.getAutoType()) 更新 xhy_point_relation。",
+      "targets": ["xhy_point_relation"],
+      "outcome": "清除该问卷原有积分规则关联。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L594-L599",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L603-L604"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L607 if (relation == null) 成立时触发",
+      "action": "pointRuleId 非空时先 findBySubjectId 执行 pointRelationMapper.selectByExampleLimitOne(example) 读 xhy_point_relation；查无结果则构造 relation 并 pointRelationMapper.insertSelective(relation) 写 xhy_point_relation。",
+      "targets": ["xhy_point_relation"],
+      "outcome": "新增积分关联（subjectId=问卷 id，subjectType=问卷类型）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L601-L612"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L613 if (!relation.getPointRuleId().equals(pointRuleId)) 成立时触发",
+      "action": "已有积分关联且 pointRuleId 不同时 setPointRuleId 后执行 pointRelationMapper.updateByPrimaryKeySelective(relation) 更新 xhy_point_relation。",
+      "targets": ["xhy_point_relation"],
+      "outcome": "将积分规则同步到已有关系记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L613-L615"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "service 返回新增问卷 id，控制器执行 return ResponseUtil.ok(result)。",
+      "targets": ["响应体"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为新增问卷主键（int result）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L368",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L164-L165"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire",
+      "detail": "questionnaireMapper.insertSelective(record) 新增问卷主体记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L364"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "createForm → formMapper.insertSelective(form) 创建表单（非问卷类型分支及问卷类型建页前均经过）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "createFormWithPage → addPage → pageMapper.insertSelective(page) 写入默认第一页",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1006"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "batchInsertField → fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入模板字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "pointRuleId 为空时 pointRelationMapper.clearPointRelation 清除；有值时 pointRelationMapper.insertSelective(relation) 新增或 pointRelationMapper.updateByPrimaryKeySelective(relation) 更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L615"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "QuestionnaireServiceImpl.addQuestionnaire / FormServiceImpl.createFormWithPage",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L336",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6629"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "问卷类型创建默认第一页时，同 shId+formId 下已存在同名、未删除且 refPageId 为空的分页",
+      "result": "返回 HTTP 200、业务码 447，提示「分页名称已存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6558-L6559"
+      ]
+    },
+    {
+      "condition": "雪花 ID 生成时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException，返回 HTTP 200 异常响应（业务码未在静态事实中标注）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "QuestionnaireTypeEnum.getFormSubject 的 type→SubjectEnum 映射未在切片展开，无法判定各 type 具体走 initForm/createFormWithPage/createForm 哪条分支。",
+    "pointRuleId 由请求体传入，本接口未校验其对应积分规则是否属于当前租户。",
+    "addQuestionnaire 与 createFormWithPage 均标注 @Transactional，嵌套事务的合并/回滚细节依赖 Spring 传播行为。",
+    "validPageName 仅做业务查重，未体现数据库唯一约束，并发下仍可能写入同名分页。",
+    "normalizeCoverSetting 的 dbRecord 传 null，仅按请求 partakeRole 判定，数据库既有值不参与归一化。"
+  ]
+}

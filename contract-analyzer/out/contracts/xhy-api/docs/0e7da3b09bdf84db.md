@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（33 处） |
 
@@ -221,7 +221,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[WARNING] CLOSURE_TRUNCATED`：方法调用闭包达到上限 300，仍有 14 个下游方法未展开，DB/Feign/异常可能不完整。
+- `[WARNING] CLOSURE_TRUNCATED`：方法调用闭包达到上限 300，仍有 16 个下游方法未展开，DB/Feign/异常可能不完整。
 - `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/300 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：

@@ -1,0 +1,205 @@
+{
+  "summary": "POST /mms/user/updateBasicInfo 更新会员用户基础信息并保存用户基础信息表单答案。需 Bearer 令牌认证，受请求签名、请求体缓存与空白参数转 null 等横切规则约束，服务方法带 @Transactional(rollbackFor=Exception.class) 整体事务。流程先断言 userId/formAnswers 非空并校验手机号是否被占用，再更新 xhy_user 并重新绑定单位，最后读表单配置与字段后按 exist 是否为空分支 insert/update xhy_form_answer，同时读取 Redis 选项计数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（Bearer 鉴权与参数绑定通过后执行，方法级事务开启）",
+      "action": "Controller 接收 @RequestBody UserFormDto 与 shId，调用 wxMyInfoService.updateBasicInfo(shId,dto) 进入 @Transactional 方法并以 AssertUtils.error 断言 userId、formAnswers 非空",
+      "targets": ["MmsUserController#updateBasicInfo", "WxMyInfoService#updateBasicInfo"],
+      "outcome": "断言失败抛 ValidateException（业务码 447）并整体回滚；否则继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L234-L238",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L743-L746"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数断言通过后执行）",
+      "action": "userService.getById(userId) → userMapper.selectByPrimaryKey(userId) 读取 xhy_user 得到原用户（原 mobile 用于后续比对）",
+      "targets": ["xhy_user"],
+      "outcome": "得到 XhyUser 对象；userId 不存在时返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L113-L116"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L749 if (userFormDto.getMobile() != null && !Objects.equals(userFormDto.getMobile(),user.getMobile())) 成立时触发",
+      "action": "userService.getExistMobile(shId,mobile,userId) → userMapper.selectByExampleLimitOne(example) 查 xhy_user 判断手机号是否被他人占用",
+      "targets": ["xhy_user", "UserQueryServiceImpl#getExistMobile"],
+      "outcome": "存在占用者时抛 ValidateException（业务码 447，提示姓名与单位名称）并回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L97-L109",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L751-L754"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（手机号占用校验通过后执行）",
+      "action": "BeanUtils.copyProperties 把 dto 回填到 user 后 userService.updateById(user) → 性别描述转码并 userMapper.updateByPrimaryKeySelective(user) 更新 xhy_user",
+      "targets": ["xhy_user", "UserWriteServiceImpl#updateById"],
+      "outcome": "用户基础信息与 updateTime 写入 xhy_user",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L756-L760",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L63-L72"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（用户基础信息更新后执行）",
+      "action": "userService.bindingCompany(shId,userId,companyName,false) → bindUserCompany 用 companyPoolMapper.selectByExampleLimitOne 读 xhy_company 解析 companyId，再 userMapper.updateByPrimaryKeySelective(user) 更新 xhy_user",
+      "targets": ["xhy_company", "xhy_user"],
+      "outcome": "user 的 companyId 绑定关系刷新并写回 xhy_user",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L575-L578",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L801"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（用户与单位信息更新后执行）",
+      "action": "formService.getGlobalFormConfig(shId) → formConfigMapper.selectByPrimaryKey 读 xhy_global_form_config；getFields(shId,userBasicInfoForm,true) → fieldMapper.selectByExample 读 xhy_form_field 并 fillOptionCounter 读 Redis 选项计数",
+      "targets": ["xhy_global_form_config", "xhy_form_field"],
+      "outcome": "得到表单配置（userBasicInfoForm/userPool）与字段列表，用于构造答案 map",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（saveUserFieldAnswer 入口先查询已存答案）",
+      "action": "saveUserFieldAnswer 先 getAnsByRecordIdLimitOne(shId,formId,recordId) → formConfigMapper.selectByPrimaryKey 与 answerMapper.selectByExampleLimitOne(example) 读 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "exist 为 null 时走新增，非空时走更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3735-L3738",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L3738 if (exist == null) 成立时触发",
+      "action": "SequenceUtils.getLongSequence() 生成主键并补 createTime/updateTime 后 answerMapper.insertSelective(formAnswer) 写入 xhy_form_answer",
+      "targets": ["xhy_form_answer", "SequenceUtils#getLongSequence"],
+      "outcome": "新增一条用户基础信息表单答案（recordId=userId、formId=formConfig.userPool）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3738-L3742"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L3738 else !(exist == null) 成立时触发",
+      "action": "getFields 读 xhy_form_field 后 resetAnswerMapKey 合并旧答案键，再 answerMapper.updateByPrimaryKeySelective(exist) 更新 xhy_form_answer",
+      "targets": ["xhy_form_answer", "xhy_form_field"],
+      "outcome": "覆盖更新已有表单答案及 updateTime",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3743-L3749"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（全部写库完成后执行）",
+      "action": "Controller 不接收返回值，直接 ResponseUtil.ok() 返回",
+      "targets": ["响应体"],
+      "outcome": "HTTP 200、业务码 0，data 为空对象",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L236-L237",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "用户基础信息表单答案按 exist 是否为空二选一：answerMapper.insertSelective(formAnswer) 新增或 answerMapper.updateByPrimaryKeySelective(exist) 更新",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3738-L3749"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.updateByPrimaryKeySelective(user) 先更新用户基础信息（L71），bindingCompany→bindUserCompany 中再次更新 companyId（L577）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "com.shy.wx.service.WxMyInfoService#updateBasicInfo",
+      "detail": "@Transactional(rollbackFor=Exception.class) 方法级事务，参数断言、手机号占用或写库任一步失败均整体回滚",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L743"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + fieldId:answerId",
+      "detail": "fillOptionCounter 经 redisUtil.get 读取表单字段选项计数缓存（只读，无写入）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userFormDto.userId 为空",
+      "result": "HTTP 200、业务码 447（userId不能为空！），事务回滚",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L745",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "userFormDto.formAnswers 为空集合",
+      "result": "HTTP 200、业务码 447（表单信息不能为空！），事务回滚",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L746",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "提交的 mobile 与原值不同且已被同协会其他用户占用",
+      "result": "HTTP 200、业务码 447（手机号码已被占用，提示姓名与单位名称）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L752",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "请求缺少必填参数 shId",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 或 body 中数值字段类型不匹配",
+      "result": "HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "首次提交（xhy_form_answer 无对应记录，exist == null）",
+      "result": "执行 insertSelective 新增答案；再次提交则走 updateByPrimaryKeySelective 更新",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3738-L3749"]
+    },
+    {
+      "condition": "SequenceUtils 生成主键时检测到系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛 RuntimeException(Clock moved backwards...)，事务回滚并由全局异常处理返回错误响应",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103"]
+    },
+    {
+      "condition": "正常完成",
+      "result": "HTTP 200、业务码 0，data 为空对象",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "uncertainties": [
+    "resetAnswerMapKey 4 参实现（L3757-L3788）被截断，旧答案键合并与字段映射逻辑未完全展开。",
+    "resolveCompanyId 的单位匹配规则与 L801 查询条件未展开，companyName 为空时行为未确认。",
+    "getGlobalFormConfig 返回 null（配置缺失）时后续 formConfig.getUserBasicInfoForm 的空指针行为未静态确认。",
+    "bindingCompany 传 authStatus=false 对用户认证状态/单位绑定的后续影响未展开。",
+    "UserFormDto 是否带 @Valid 字段校验、以及请求体合并过滤器对参数的改写细节未展开。"
+  ]
+}

@@ -1,0 +1,110 @@
+{
+  "summary": "添加会员风采接口（POST /admin/member_guide/add），需管理端 Bearer 令牌、/admin 主体类型与请求签名校验，租户 shId 由 @RequestShId 注入并强制覆盖请求体 shId。流程为：事务内补全发布时间，读取会员与岗位信息计算排序号，先 updateSortForAdd 再 insertSelective 写入 zp_member_guide，并批量删除官网导航与会员风采 Redis 缓存。无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "注入 @RequestShId 租户 shId，按 Valid.Create 校验 TkMemberGuide，并用 mem.setShId(shId) 覆盖请求体 shId 后调用 memberGuideService.insert(mem)",
+      "targets": ["AdminMemberGuideController#add", "TkMemberGuide"],
+      "outcome": "进入新增流程",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L90-L95"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 guide.getPublishTime() 为空时触发",
+      "action": "将 guide.publishTime 置为当前时间 new Date()",
+      "targets": ["TkMemberGuide.publishTime"],
+      "outcome": "发布时间补全",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L178-L180"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberQueryService.getMemberById(guide.getMemberId()) 读取会员，并用 member.getBranchId() 写入 guide.branchId",
+      "targets": ["xhy_member", "TkMemberGuide.branchId"],
+      "outcome": "风采归属分支确定",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L181-L182"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getMaxSortByJobId：jobService.findById(jobId) 经 jobMapper.selectByPrimaryKey 查 zp_job，再调用 memberGuideMapper.getMaxSortByJob 取同岗位最大排序，guide.sortOrder 设为最大值加 1",
+      "targets": ["zp_job", "memberGuideMapper.getMaxSortByJob"],
+      "outcome": "排序号就绪",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L184-L185", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L199-L202"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 memberGuideMapper.updateSortForAdd(guide.getShId(), guide.getSortOrder(), member.getBranchId()) 调整 zp_member_guide 既有记录排序",
+      "targets": ["zp_member_guide", "memberGuideMapper.updateSortForAdd"],
+      "outcome": "同分支已有风采排序后移",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L187"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 memberGuideMapper.insertSelective(guide) 向 zp_member_guide 插入会员风采",
+      "targets": ["zp_member_guide", "memberGuideMapper.insertSelective"],
+      "outcome": "新会员风采落库",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L189"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + shId + “:”) 按前缀批量删除官网导航缓存",
+      "targets": ["Redis PC_WEB_NAVIGATION:*"],
+      "outcome": "官网导航相关缓存失效",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L191", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L128"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L192 if (guide.getPublishStatus() == 1) 成立时触发",
+      "action": "redisUtil.batchDel(Constants.PC_MEMBER_GUIDE + shId) 删除会员风采缓存",
+      "targets": ["Redis PC_MEMBER_GUIDE:{shId}"],
+      "outcome": "已发布会员风采缓存失效",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L192-L193"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L96", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_guide",
+      "detail": "memberGuideMapper.updateSortForAdd(guide.getShId(),guide.getSortOrder(),member.getBranchId()) 调整排序后，memberGuideMapper.insertSelective(guide) 插入新风采",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L187", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L189"]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberGuideServiceImpl.insert",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，排序调整与插入一并回滚",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L175"]
+    },
+    {
+      "kind": "redis",
+      "target": "PC_WEB_NAVIGATION:{shId}:* / PC_MEMBER_GUIDE:{shId}",
+      "detail": "RedisUtil.batchDel 按前缀删除缓存；会员风采缓存仅在 publishStatus==1 时删除",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L191", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L193"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    }
+  ],
+  "uncertainties": [
+    "memberQueryService.getMemberById 返回 null 时直接取 branchId 会空指针，digest 未给出显式校验。",
+    "updateSortForAdd 与 getMaxSortByJob 的 Mapper XML 动态条件未展开，排序迁移细节不可静态确认。",
+    "Redis 缓存 key 的实际后缀（如 siteId）仅由注释说明，删除范围未完全展开。",
+    "请求体校验失败时的统一错误码未在 responses 中给出。"
+  ]
+}

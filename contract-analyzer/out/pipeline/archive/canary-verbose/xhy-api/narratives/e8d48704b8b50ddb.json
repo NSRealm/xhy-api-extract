@@ -1,0 +1,275 @@
+{
+  "summary": "爱签电子签章盖章结果回调接口 POST /admin/document/notify/asignSeal：命中安全白名单 /admin/document/notify/**，完全跳过认证与主体校验，仅依赖爱签时间戳 + HMAC-SHA256 回调验签（10 分钟防重放窗口）。验签通过后解析回调 JSON 取合同号，按合同号查询 xhy_official_document；签署完成时幂等下载爱签盖章件 PDF、上传腾讯云 COS 并调用 updateSealSuccess 更新 xhy_official_document（失败时用 updateSealFailed 记录原因），拒签/驳回（状态 5/6）时调用 updateSealFailed 置失败，其余状态不动库；控制器把结果映射为 HTTP 200 success / 401 invalid signature / 400 rejected / 500 error 的纯文本响应。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（命中 /admin/document/notify/** 安全白名单，跳过认证与主体校验直接进入）",
+      "action": "控制器接收回调：读取原始请求体字节流 rawBody 并按 UTF-8 解码为字符串，从 request.getQueryString() 取原始 query（验签材料的一部分），再取请求头 X-ASSA-Timestamp 与 X-ASSA-Signature，调用 documentSealService.updateSealFromCallback(timestamp, query, body, signature)",
+      "targets": [
+        "AdminDocumentNotifyController#asignSeal",
+        "DocumentSealServiceImpl#updateSealFromCallback"
+      ],
+      "outcome": "进入盖章结果处理流程；返回为 MediaType.TEXT_PLAIN_VALUE 的纯文本响应",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentNotifyController.java#L86-L99",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L291"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（收到回调后首先执行验签）",
+      "action": "调用 aiQianClient.verifyCallback(timestamp, query, rawBody, signature) -> aiQianSigner.verifyCallback：先校验 timestamp 与 signature 均非空，再校验时间戳与当前时间差在 10 分钟窗口内（withinTimeWindow），最后以 appId + timestamp + query + rawBody 计算 HMAC-SHA256 Base64 签名并与 X-ASSA-Signature 忽略大小写比较",
+      "targets": [
+        "AiQianClient#verifyCallback",
+        "AiQianSigner#verifyCallback",
+        "AiQianSigner#withinTimeWindow",
+        "AiQianSigner#hmacSha256Base64"
+      ],
+      "outcome": "验签通过继续；验签失败返回 false 并抛出 AiQianException(SIGN_INVALID_CODE, \"签名校验失败\")，控制器返回 HTTP 401 \"invalid signature\" 且不写库；apiSecret 未配置或签名计算失败时抛 AiQianException，控制器返回 HTTP 400 \"rejected\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L275-L279",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L149-L152",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianSigner.java#L85-L107",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianSigner.java#L99-L107",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianSigner.java#L203-L217"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（验签通过后执行）",
+      "action": "用 JSONObject.parseObject 解析回调原始 body 得到 JSON 对象，只从 body 中读取 contractNo（不信任 URL 参数），并调用 AssertUtils.error 校验合同号非空",
+      "targets": [
+        "回调 JSON body 的 contractNo 字段"
+      ],
+      "outcome": "得到合同号 contractNo；合同号为空时抛出 ValidateException「回调缺少合同号」（业务码 447），不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L280-L283"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（contractNo 非空校验通过后执行）",
+      "action": "调用 documentMapper.selectByAsignContractNo(contractNo) 查询表 xhy_official_document（Mapper XML：XhyOfficialDocumentMapper.xml 的 selectByAsignContractNo），按爱签合同号反查公文记录",
+      "targets": [
+        "xhy_official_document",
+        "documentMapper.selectByAsignContractNo"
+      ],
+      "outcome": "查不到公文时记录 warn 日志并直接返回 true（控制器返回 HTTP 200 \"success\"），不写库；查到则得到 document（含 shId、id）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L284-L288",
+        "xhy-biz/xhy-biz-document/src/main/resources/com/shy/db/dao/XhyOfficialDocumentMapper.xml#L210-L215"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L293 if (Integer.valueOf(SIGN_STATUS_FINISHED).equals(signStatus)) 成立时触发",
+      "action": "解析签署状态 signStatus（body.signStatus 为空时回退读取 body.status），等于 SIGN_STATUS_FINISHED 时调用 saveSealedPdf(document.getShId(), document.getId(), contractNo) 获取盖章件并落库，然后返回 true",
+      "targets": [
+        "DocumentSealServiceImpl#saveSealedPdf"
+      ],
+      "outcome": "进入盖章件下载、COS 上传与 xhy_official_document 更新流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L289-L296"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L293 if (Integer.valueOf(SIGN_STATUS_FINISHED).equals(signStatus)) 成立时触发",
+      "action": "saveSealedPdf 内调用 loadDocument(shId, docId)：shId 或 docId 为 null 时返回 null，否则通过 ZPExample（id、shId、deleted=false）调用 documentMapper.selectOneByExample 查询表 xhy_official_document 的最新状态，判断是否已签发且已有 sealPdfUrl",
+      "targets": [
+        "xhy_official_document",
+        "documentMapper.selectOneByExample"
+      ],
+      "outcome": "命中 L550 幂等跳过条件（current 状态为 STATUS_ISSUED 且 sealPdfUrl 非空）时直接返回，不重复下载/上传/写库，控制器返回 HTTP 200 \"success\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L546-L555",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L633-L642"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L293 if (Integer.valueOf(SIGN_STATUS_FINISHED).equals(signStatus)) 成立时触发（且未命中 L550 已签发幂等跳过分支）",
+      "action": "调用 aiQianClient.get(PATH_CONTRACT_DOWNLOAD + contractNo, downloadQuery())（packaged=0）获取爱签盖章件下载信息，AssertUtils 校验 files 与 downloadUrl 非空后调用 aiQianClient.download(downloadUrl) 下载 PDF 字节流，再调用 cosClientUtils.uploadFile(sealedBytes, shId, CosFilePathEnum.DOCUMENT_SEAL, FileSuffixEnum.PDF) 上传腾讯云 COS 得到 sealPdfUrl",
+      "targets": [
+        "AiQianClient#get",
+        "AiQianClient#download",
+        "COSClientUtils#uploadFile"
+      ],
+      "outcome": "得到非空 sealPdfUrl；任一步失败（爱签未返回文件、下载失败、COS 返回空地址等）抛异常进入 L571 catch 分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L556-L565",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L661-L666",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L106-L109",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L140-L147",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L293 if (Integer.valueOf(SIGN_STATUS_FINISHED).equals(signStatus)) 成立时触发（盖章件下载与 COS 上传均成功）",
+      "action": "调用 documentMapper.updateSealSuccess(contractNo, sealPdfUrl, new Date()) 更新表 xhy_official_document 的盖章件地址与盖章时间（Mapper XML：updateSealSuccess）；影响行数为 0 时记录已处理跳过的日志",
+      "targets": [
+        "xhy_official_document",
+        "documentMapper.updateSealSuccess"
+      ],
+      "outcome": "xhy_official_document 更新为盖章成功状态；控制器返回 HTTP 200 \"success\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L566-L570",
+        "xhy-biz/xhy-biz-document/src/main/resources/com/shy/db/dao/XhyOfficialDocumentMapper.xml#L250-L261"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L293 if (Integer.valueOf(SIGN_STATUS_FINISHED).equals(signStatus)) 成立时触发（且 L571 catch (Exception e) 捕获到 saveSealedPdf 内的异常）",
+      "action": "catch (Exception e) 中以 StringUtils.defaultIfBlank(e.getMessage(), \"盖章件保存失败\") 作为 reason，调用 documentMapper.updateSealFailed(contractNo, reason) 将失败原因写入表 xhy_official_document（Mapper XML：updateSealFailed），方法仍返回 true",
+      "targets": [
+        "xhy_official_document",
+        "documentMapper.updateSealFailed"
+      ],
+      "outcome": "失败原因落库；控制器返回 HTTP 200 \"success\"（异常不再向控制器抛出）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L571-L576",
+        "xhy-biz/xhy-biz-document/src/main/resources/com/shy/db/dao/XhyOfficialDocumentMapper.xml#L273-L282"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L298 if (Integer.valueOf(5).equals(signStatus) || Integer.valueOf(6).equals(signStatus)) 时触发",
+      "action": "signStatus 为 5（拒签）或 6（驳回）时调用 documentMapper.updateSealFailed(contractNo, \"爱签签署未完成（\" + signStatus + \"），请重新盖章\")（Mapper XML：updateSealFailed）将表 xhy_official_document 更新为盖章失败状态",
+      "targets": [
+        "xhy_official_document",
+        "documentMapper.updateSealFailed"
+      ],
+      "outcome": "xhy_official_document 置为盖章失败并记录失败原因，方法返回 true，控制器返回 HTTP 200 \"success\"；其它状态（如 3 签约中）重复推送时不动库",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L297-L301",
+        "xhy-biz/xhy-biz-document/src/main/resources/com/shy/db/dao/XhyOfficialDocumentMapper.xml#L273-L282"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（回调处理结束后统一映射 HTTP 响应）",
+      "action": "控制器按 try/catch 结果返回纯文本：updateSealFromCallback 返回 false 或 AiQianException.code == SIGN_INVALID_CODE 时返回 ResponseEntity.status(401).body(\"invalid signature\")；其它 AiQianException 与 BizException 返回 ResponseEntity.status(400).body(\"rejected\")；其它 Exception 返回 ResponseEntity.status(500).body(\"error\")；正常返回 ResponseEntity.ok(\"success\")",
+      "targets": [
+        "AdminDocumentNotifyController#asignSeal"
+      ],
+      "outcome": "HTTP 200 \"success\" / 401 \"invalid signature\" / 400 \"rejected\" / 500 \"error\"（文本响应），第三方回调据此决定是否重试",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentNotifyController.java#L100-L121"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_official_document",
+      "detail": "仅在 L293 if (Integer.valueOf(SIGN_STATUS_FINISHED).equals(signStatus)) 成立时触发（且盖章件下载与 COS 上传成功）：documentMapper.updateSealSuccess(contractNo, sealPdfUrl, new Date()) 更新盖章件地址与盖章时间。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L566-L570"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_official_document",
+      "detail": "仅在 L293 if (Integer.valueOf(SIGN_STATUS_FINISHED).equals(signStatus)) 成立时触发且 saveSealedPdf 内 L571 catch (Exception e) 捕获到异常：documentMapper.updateSealFailed(contractNo, reason) 写入失败原因。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L571-L575"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_official_document",
+      "detail": "仅在 L298 if (Integer.valueOf(5).equals(signStatus) || Integer.valueOf(6).equals(signStatus)) 时触发：documentMapper.updateSealFailed(contractNo, \"爱签签署未完成（…），请重新盖章\") 将公文置为盖章失败。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L298-L300"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "爱签开放平台 HTTP 接口（AiQianClient.get / AiQianClient.download）",
+      "detail": "仅在 L293 签署完成分支且未命中已签发幂等跳过时触发：GET 爱签合同下载接口（PATH_CONTRACT_DOWNLOAD + contractNo，packaged=0）获取 files[0].downloadUrl，并下载盖章件 PDF 字节流；该调用为 RestTemplate HTTP 外呼，不属于 staticFacts.outboundFeign（无 Feign 客户端）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L556-L562",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L106-L109",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L140-L147"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "腾讯云 COS（COSClientUtils.uploadFile，目录 CosFilePathEnum.DOCUMENT_SEAL，后缀 PDF）",
+      "detail": "仅在 L293 签署完成分支且下载成功后触发：cosClientUtils.uploadFile(sealedBytes, shId, CosFilePathEnum.DOCUMENT_SEAL, FileSuffixEnum.PDF) 将盖章 PDF 上传 COS 并返回 sealPdfUrl。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L563-L565",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "验签失败：X-ASSA-Timestamp 或 X-ASSA-Signature 为空、时间戳超出 10 分钟窗口、或 HMAC-SHA256 签名与请求头不一致",
+      "result": "verifyCallback 返回 false，抛出 AiQianException(SIGN_INVALID_CODE, \"签名校验失败\")，控制器返回 HTTP 401 \"invalid signature\"，不写库、不触发爱签重试。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianSigner.java#L85-L107",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L277-L279",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentNotifyController.java#L105-L110"
+      ]
+    },
+    {
+      "condition": "爱签 apiSecret 未配置（hmacSha256Base64 中 secret 为空白），或 HMAC-SHA256 计算过程异常",
+      "result": "抛出 AiQianException(null, \"爱签 apiSecret 未配置，请检查 Nacos 配置\") 或 AiQianException(null, \"爱签签名计算失败\")；控制器返回 HTTP 400 \"rejected\"，不写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianSigner.java#L203-L217",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentNotifyController.java#L111-L112"
+      ]
+    },
+    {
+      "condition": "回调 body 缺少 contractNo（AssertUtils.error(StringUtils.isBlank(contractNo), \"回调缺少合同号\")）",
+      "result": "抛出 ValidateException「回调缺少合同号」，控制器不写库；若该异常属于 BizException 子类则由 catch (BizException) 返回 HTTP 400 \"rejected\"，否则落入 catch (Exception) 返回 HTTP 500 \"error\"（继承关系未在切片中给出）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L282-L283",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentNotifyController.java#L113-L121"
+      ]
+    },
+    {
+      "condition": "按 contractNo 在 xhy_official_document 中查不到公文（L285 if (document == null)）",
+      "result": "记录 warn 日志并直接返回 true，控制器返回 HTTP 200 \"success\"，不写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L284-L288",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentNotifyController.java#L100-L104"
+      ]
+    },
+    {
+      "condition": "重复回调且盖章件已落库（L550 命中：current 状态为 STATUS_ISSUED 且 sealPdfUrl 非空）",
+      "result": "幂等跳过爱签下载、COS 上传与写库，控制器返回 HTTP 200 \"success\"。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L546-L555"
+      ]
+    },
+    {
+      "condition": "签署完成分支下 saveSealedPdf 内部发生任何异常（爱签未配置、返回结构异常、files 为空、downloadUrl 为空、下载失败、COS 上传返回空 URL 等）",
+      "result": "L571 catch (Exception e) 将原因（异常消息，缺省「盖章件保存失败」）通过 documentMapper.updateSealFailed(contractNo, reason) 写入 xhy_official_document，方法仍返回 true，控制器返回 HTTP 200 \"success\"。",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L556-L576",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L46-L55",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L202-L216"
+      ]
+    },
+    {
+      "condition": "ValidateException 逃逸到全局异常处理（GlobeExceptionHandler 兜底路径）",
+      "result": "由 GlobeExceptionHandler 映射为 HTTP 200、业务码 447；BizException 映射为业务码 447（status 为 0 时）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "源码切片仅保留 24/29 个核心方法：AiQianClient#getData、AiQianClient#unwrapData、AiQianClient#buildHeaders、AiQianSigner#sign、COSClientUtils#uploadFile(byte[], String) 等方法体未展开，其内部重试、超时与异常包装细节无法静态确认。",
+    "XhyOfficialDocumentMapper.xml 的 selectByAsignContractNo / updateSealSuccess / updateSealFailed 未提供 XML 原文，具体更新字段、WHERE 条件与幂等条件（注释提及 status in (4,5)）无法静态确认。",
+    "常量 SIGN_STATUS_FINISHED、PATH_CONTRACT_DOWNLOAD、XhyOfficialDocument.STATUS_ISSUED 的具体取值未在源码切片中展示。",
+    "cn.hutool.core.exceptions.ValidateException 与 com.shy.db.asign.AiQianException/BizException 的继承关系未在切片中体现，因此 L283 等校验异常最终命中控制器 catch (BizException) 返回 400 还是 catch (Exception) 返回 500 无法仅凭切片确认。",
+    "爱签 host / app-id / api-secret 与腾讯云 COS 存储桶配置来自外部配置（Nacos），静态无法判定是否已配置及可用性。",
+    "Controller 的 @RequestBody(required=false) byte[] 在经过请求体缓存过滤器/安全链时的实际解码与取原始字节行为未在切片中展开。"
+  ]
+}

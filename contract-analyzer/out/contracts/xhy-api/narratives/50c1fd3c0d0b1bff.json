@@ -1,0 +1,248 @@
+{
+  "summary": "GET /admin/memberShip/exportRecordList 是管理端「导出会员缴费信息」接口，需 admin_required（Bearer 令牌 + 管理端主体校验 + 请求签名与防重放），并由 @RequestShId/@RequestUser 注入租户与管理员。按标签会员、分会/专委会、缴费日期（dateType=1）或会费年度、岗位等条件查询缴费记录，补充缴费模式、专委会与发票信息后生成 Excel 上传 COS 并返回地址。全程只读 13 张表、不写库、无 Feign，sort 为必填参数，异常码涉及 443/445/426/447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 GET /admin/memberShip/exportRecordList：@RequestShId 注入 shId、@RequestUser 注入 userId，sort 必填，dateType 默认 1，其余筛选可空；调用 membershipPaymentService.exportRecordList(...) 后 ResponseUtil.ok(path) 返回。",
+      "targets": [
+        "AdminMemberShipController#exportRecordList",
+        "membershipPaymentService.exportRecordList"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为导出文件地址；缺少 sort 时返回 443。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberShipController.java#L68-L78",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminService.getAdminRegion(shId,userId) 解析管理员数据区域：getByUserId 用 adminMapper.selectByExampleLimitOne 读 xhy_admin，并查 xhy_user 装配用户信息，得到 regionCode 供缴费记录过滤。",
+      "targets": [
+        "xhy_admin",
+        "xhy_user"
+      ],
+      "outcome": "得到 regionCode（区域码/区域前缀）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L339",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L70"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L343 if (CollUtil.isNotEmpty(tagIds)) 成立时触发",
+      "action": "tagService.getSubjectIdsByTagIds(shId,tagIds,1) 经 subjectMapper.selectByExample 读 xhy_tag_subject，得到标签关联会员 memberIds；memberIds 为空时直接返回 null，不再查询缴费记录。",
+      "targets": [
+        "xhy_tag_subject",
+        "memberIds"
+      ],
+      "outcome": "memberIds 作为后续缴费记录过滤条件；为空则接口返回 HTTP 200、业务码 0 且 data 为 null。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L308",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L343-L347"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L353 if (branchId != null) 成立时触发",
+      "action": "branchId 先经 chamberConfigService.getBranchIdNeed2Null 处理（当前实现原样返回）；非空时 chamberBranchService.getIsCommittee(branchId) 经 chamberBranchMapper.selectByPrimaryKey 读 zp_chamber_branch，branchType==2 记为 isCommittee。",
+      "targets": [
+        "zp_chamber_branch",
+        "isCommittee"
+      ],
+      "outcome": "得到是否专委会标识，供缴费记录查询使用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L398",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L350-L355"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L357 if (dateType != 1) 成立时触发",
+      "action": "checkMemberFeeYearRange(startYear,endYear)：两端均空直接返回，否则要求成对、startYear<=endYear 且落在 1900~2100，非法抛 ValidateException（年份不正确）。",
+      "targets": [
+        "startYear",
+        "endYear"
+      ],
+      "outcome": "校验通过继续查询；失败返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L210-L217"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L361 if (dateType == 1) 成立时触发",
+      "action": "按缴费日期查询：getMemberShipPayList(shId,null,branchId,startTime,endTime,sort,false,...) 调用 membershipPaymentMapper.getMemberShipPaymentByShId，读取 xhy_membership_payment、xhy_member、xhy_user、zp_job、xhy_company、zp_chamber_branch、zp_pay_notify。",
+      "targets": [
+        "xhy_membership_payment",
+        "xhy_member",
+        "zp_pay_notify"
+      ],
+      "outcome": "得到缴费记录列表 list 与 memFeeSum（此处 needSumFee=false，为 null）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L240-L241",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L361-L365"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L361 else !(dateType == 1) 成立时触发",
+      "action": "按会费年度查询：getMemberShipPayListByPayYear(...) 调用 membershipPaymentMapper.getMemberShipPayListByPayYear 与 getMemFeeSumByPayYear，读取 xhy_membership_payment、xhy_member、xhy_user、zp_job 等表。",
+      "targets": [
+        "xhy_membership_payment",
+        "getMemFeeSumByPayYear"
+      ],
+      "outcome": "得到缴费记录列表 list 与年度会费汇总 memFeeSum。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L224-L226"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（缴费记录查询完成后执行）",
+      "action": "补充展示信息：setMemberModel 经 roleService.getByRoleCodes 读 zp_role 回填缴费模式；setCommitteeInfo 调 chamberBranchService.getBranchMap 读 zp_chamber_branch 组装会员所属专委会/分支机构名称。",
+      "targets": [
+        "zp_role",
+        "zp_chamber_branch"
+      ],
+      "outcome": "list 上的 memberModel、专委会/分支机构名称被填充。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L197",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L372-L376"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L357 if (needChamberName) 成立时触发",
+      "action": "getBranchMap 内 chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber，补充总会商会名称供分支机构展示。",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "补充商会名称；needChamberName 为 false 时跳过该读库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L357-L358"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将 list 映射为 ZpMemShipNotifyListForExport：payTime 取 createTime 的 yyyy-MM-dd；endTime 年份为 9999 置「终身」；自然模式（feeType=1、memberModel=3、startYear=endYear、MM-dd=12-31）置「{endYear}年度」，否则置日期。",
+      "targets": [
+        "ZpMemShipNotifyListForExport",
+        "endDay"
+      ],
+      "outcome": "得到导出的 exportList。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L378-L397"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 exportList 非空后 setInvoiceInfo(shId,exportList,list) 补充发票信息：invoiceRecordMapper.selectByExample 读 zp_invoice_record，payNotifyMapper.selectByExample 读 zp_pay_notify。",
+      "targets": [
+        "zp_invoice_record",
+        "zp_pay_notify"
+      ],
+      "outcome": "exportList 上的发票/支付相关字段被填充。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L100",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyQueryServiceImpl.java#L56"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ExcelUtils.writeExcel(exportList,会员缴费信息,null,ZpMemShipNotifyListForExport.class) 生成字节，cosClientUtils.uploadFile 上传 COS，控制器 ResponseUtil.ok(path) 返回 CDN 地址。",
+      "targets": [
+        "会员缴费信息.xlsx",
+        "COS"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为导出文件地址。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L404-L405",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 对象存储 xlsx 导出文件",
+      "detail": "ExcelUtils.writeExcel 生成「会员缴费信息」字节后由 cosClientUtils.uploadFile(bytes,shId,CosFilePathEnum.EXCEL,FileSuffixEnum.XLSX) 上传，返回 CDN 地址；不写数据库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L404-L405",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "dateType != 1 且 startYear/endYear 缺失、startYear>endYear、startYear<1900 或 endYear>2100",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException「年份不正确」，不生成文件。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L214-L215"
+      ]
+    },
+    {
+      "condition": "tagIds 非空但标签未关联任何会员（memberIds 为空，L345）",
+      "result": "直接 return null，HTTP 200、业务码 0，data 为 null，不查缴费记录、不生成文件。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L345-L347"
+      ]
+    },
+    {
+      "condition": "缴费记录查询结果 list 为 null 或为空（L368）",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException「暂无数据！」，不生成文件。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L368-L370"
+      ]
+    },
+    {
+      "condition": "映射后的 exportList 为空（L399）",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException「暂无数据！」，不生成文件。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L399-L401"
+      ]
+    },
+    {
+      "condition": "ExcelUtils.writeExcel 时 needHead 为 true 且 headers、clazz 均为 null（L113）",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException「excel表头数据不能为空！」；本接口传入实体 class，通常不触发。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 sort（MissingServletRequestParameterException）",
+      "result": "HTTP 200、业务码 443，由 GlobeExceptionHandler 统一包装。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（MethodArgumentTypeMismatchException）",
+      "result": "HTTP 200、业务码 445，由 GlobeExceptionHandler 统一包装。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426，由 GlobeExceptionHandler 统一包装。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "setCommitteeInfo（L290-L330）与 setInvoiceInfo（L408-L434）源码被截断，具体补充的专委会/发票字段无法静态确认。",
+    "getMemberShipPaymentByShId 等动态 SQL 的过滤组合由 XhyMembershipPaymentMapper.xml（L81-164 等）决定，实际 WHERE 需以 XML 为准。",
+    "标签到会员的映射固定按 subjectType=1 语义取数，其他 subjectType 是否参与无法静态确认。",
+    "COS bucket 与 CDN 前缀由外部配置决定，返回 URL 的完整形式无法静态确定。",
+    "Excel 行数截断方法 truncateExcelRows（L72-L90）切片被截断，导出上限无法静态确定。"
+  ]
+}

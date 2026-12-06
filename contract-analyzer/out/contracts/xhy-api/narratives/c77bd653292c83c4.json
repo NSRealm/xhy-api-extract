@@ -1,0 +1,199 @@
+{
+  "summary": "接口 POST /server/form/fillAutoCalFieldAns 由 FormServer 暴露，命中 SecurityConfig 安全链白名单（public_ignore_path），完全跳过认证与主体校验；请求体 AutoCalFieldDto 经请求体缓存过滤器解析。业务以只读计算为主：先按 calForm 取子表单上的 STATISTICS 字段映射，再遍历请求字段按 autoCalcFormula 读取已存答案与聚合结果（xhy_global_form_config、xhy_form_field、xhy_form_answer）并求值回填 answerItems；仅当已存答案为空白且重算后非空时用 answerMapper.updateByPrimaryKeySelective 写回 xhy_form_answer，无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "控制器 fillAutoCalFieldAns 接收 @RequestBody AutoCalFieldDto，调用 formService.fillAutoCalFieldAns(autoCalFieldDto)",
+      "targets": [
+        "FormServer#fillAutoCalFieldAns",
+        "formService.fillAutoCalFieldAns"
+      ],
+      "outcome": "进入自动计算字段填充业务，返回 List<FormFieldBo>",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/FormServer.java#L45-L48"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAutoCalcFields(shId, calForm) 先后经 fieldMapper.selectByExample 读取 xhy_form_field：先取 calForm 下 SUB_FORM 字段的 refForm，再用 getFieldsByFormIds 批量取子表单中 paramType=STATISTICS 字段构建 statFieldMap",
+      "targets": [
+        "xhy_form_field",
+        "autoCalFieldDto.calForm"
+      ],
+      "outcome": "无子表单时返回空列表，后续引用字段全部 log.warn 跳过；否则得到统计字段映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7043-L7053",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2936"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（遍历 autoCalFieldDto.getFields() 时逐个执行）",
+      "action": "对每个字段读取 formParamLimit，limit 为 null 或 autoCalcFormula 空白则 return 跳过；否则 trim 公式并用 AutoCalcFormulaUtil.extractFieldIds 提取引用的统计 fieldId 集合",
+      "targets": [
+        "autoCalFieldDto.fields",
+        "AutoCalcFormulaUtil.extractFieldIds"
+      ],
+      "outcome": "无公式字段不参与计算；其余字段进入引用取值与求值",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7064-L7071"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（遍历到 statFieldMap 命中的引用 fieldId 时执行，未命中则 log.warn 后跳过）",
+      "action": "getAutoCalValue 内 getAnsByRecordIdLimitOne 先 formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config 取资料池表单，再 answerMapper.selectByExampleLimitOne 读 xhy_form_answer（create_time desc 取一条），并用 getFormAllFields → fieldMapper.selectByExample 读 xhy_form_field 回填字段定义",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "答案为空、answers 为空或未命中该 fieldId 时返回 BigDecimal.ZERO",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7243-L7245",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7081",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L51"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L7253 if (StringUtils.isBlank(raw)) 成立时触发",
+      "action": "已存答案中该字段答案为空白时，getFields(shId, formId, false) 读 xhy_form_field 后 recalcStatisticsFields 重算子表单与统计字段，再重新读取 raw",
+      "targets": [
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "重算后 raw 可能变为具体数值，也可能仍为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7253-L7256",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5111"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L7257 if (StringUtils.isNotBlank(raw)) 成立时触发",
+      "action": "answer.setAnswer(answer.assembleAnswerMap()) 后 answerMapper.updateByPrimaryKeySelective(answer) 写回 xhy_form_answer 的答案快照",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "重算结果持久化，避免下次重复计算；raw 仍为空则不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7257-L7259"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（遍历到 statFieldMap 命中的引用 fieldId 时执行）",
+      "action": "answerMapper.getAutoAggResult(shId, subFormId, fieldId) 读取 xhy_form_answer 聚合值（XML 动态 SQL）并放入 aggs",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "聚合结果供 sum/avg/max/min 公式使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7082",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L258-L271"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（公式非空且引用取值完成后执行）",
+      "action": "AutoCalcFormulaUtil.evaluate(formula, values, aggs) 求值，formatAutoCalcScore 格式化后 e.setAnswerItems(Collections.singletonList(new FormAnswerItem(...)))；异常被 catch 后 log.warn",
+      "targets": [
+        "AutoCalcFormulaUtil.evaluate",
+        "FormFieldBo.answerItems"
+      ],
+      "outcome": "成功则字段 answerItems 替换为格式化结果（0 输出字符串 0）；失败仅记日志、字段答案保持原值",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7084-L7089",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7235-L7240"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（全部字段处理完成后执行）",
+      "action": "返回 autoCalFieldDto.getFields() 作为 List<FormFieldBo>",
+      "targets": [
+        "FormFieldBo"
+      ],
+      "outcome": "HTTP 200 JSON，响应体为回填 answerItems 后的字段列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7090-L7091"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.updateByPrimaryKeySelective(answer) 更新 xhy_form_answer 的 answer 字段；仅当 L7257 if (StringUtils.isNotBlank(raw)) 成立时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7257-L7259"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT",
+      "detail": "getFields 链路 FormFieldReadSupport.fillOptionCounter 只读 redis 选项计数并按 fieldId:optionId 回填 option.c，异常静默吞掉",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L53"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "公式存在多余字符（evaluate 后 parser.pos != s.length()）",
+      "result": "抛出 BizException『自动计算公式解析异常：存在多余字符』，被 L7087 catch 后 log.warn，该字段不填充答案，接口仍返回 HTTP 200",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/AutoCalcFormulaUtil.java#L94-L95",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7087-L7089"
+      ]
+    },
+    {
+      "condition": "公式使用不支持的函数或占位符（fn == null）",
+      "result": "抛出 BizException『自动计算公式仅支持 sum、avg、max、min 聚合函数与 [fieldId] 占位符』，同样被捕获记录，字段保留原答案，HTTP 200",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/AutoCalcFormulaUtil.java#L166-L167",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7087-L7089"
+      ]
+    },
+    {
+      "condition": "公式语法错误（括号未闭合、数字格式错误、[fieldId] 格式错误等）",
+      "result": "抛出 BizException（如『统计计算公式：括号未闭合』），被捕获后仅 log.warn，接口返回 HTTP 200",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L309-L310",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7087-L7089"
+      ]
+    },
+    {
+      "condition": "formParamLimit 为 null 或 autoCalcFormula 为空白",
+      "result": "跳过该字段，不计算也不写库，接口返回 HTTP 200",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7065-L7067"
+      ]
+    },
+    {
+      "condition": "公式引用的 fieldId 不在 statFieldMap 中",
+      "result": "log.warn『fillAutoCalFieldAns unknown stat fieldId=…』并 continue，该引用不进入 values/aggs，接口仍返回 HTTP 200",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7075-L7078"
+      ]
+    },
+    {
+      "condition": "已存答案为空白且重算后 raw 仍为空",
+      "result": "不执行 updateByPrimaryKeySelective，getAutoCalValue 返回 BigDecimal.ZERO",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7244-L7246",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L7257-L7260"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "digest diagnostics 提示切片截断（保留 24/64 方法），EvalParser.parseTerm、fillSubFormAggregates、applyStatistics 等实现未展示，公式求值与重算细节无法完整静态确认",
+    "getAutoAggResult 的 XML（L258-L271）聚合口径未展开，sum/avg 的统计范围与过滤条件由 SQL 全文决定",
+    "assembleAnswerMap 源码被截断，写回时答案 map 的组装与 needAssemblePropertyAnswerMap 行为无法静态确认",
+    "引用 fieldId 未命中 statFieldMap 时不写入 values，缺失引用在表达式中的取值（是否按 0）取决于未展示的 EvalParser 实现",
+    "FIELD_STAT_BATCH_SIZE 等常量值未展示，redis 计数回填异常对 option.c 的影响范围不确定"
+  ]
+}

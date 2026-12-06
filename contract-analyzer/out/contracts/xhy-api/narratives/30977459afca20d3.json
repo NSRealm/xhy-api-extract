@@ -1,0 +1,217 @@
+{
+  "summary": "管理端创建论坛回帖：POST /admin/forum/reply/create，需 /admin 管理端认证与请求签名、请求体缓存等横切规则，方法体经 Valid.Create 校验并由管理端以登录租户覆盖 shId。服务层在 @Transactional 内校验主题帖与父回帖归属，初始化字段后插入 xhy_forum_reply_post、自增 xhy_forum_topic_post 评论数；随后在 try/catch 内推送两类订阅消息（异步），并写入 xhy_user_message 站内消息。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "`requireTopic(topicId, shId)` 调 `xhyForumTopicPostMapper.selectByPrimaryKeyWithTenant(topicId,shId)`（shId 为空时 selectByPrimaryKey）读取主题帖。",
+      "targets": ["xhy_forum_topic_post"],
+      "outcome": "主题帖不存在或 deleted=true 时抛 BizException(\"主题帖不存在\")，返回业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L94-L99"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L122 if (reply.getParentId() != null && reply.getParentId() > 0) 成立时触发",
+      "action": "`requireReply(parentId, shId)` 调 `xhyForumReplyPostMapper.selectByPrimaryKeyWithTenant(id,shId)`（shId 为空时 selectByPrimaryKey）读取父回帖。",
+      "targets": ["xhy_forum_reply_post"],
+      "outcome": "父回帖不存在/已删除抛“回帖不存在”；父回帖 topicId 与入参不一致抛“父回帖不属于当前主题帖”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L109-L112",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L124-L125"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（事务内执行）",
+      "action": "初始化 likeCount=0、deleted=false、createTime/updateTime=now 后执行 `xhyForumReplyPostMapper.insertSelective(reply)` 写入回帖。",
+      "targets": ["xhy_forum_reply_post"],
+      "outcome": "回帖记录落库，返回对象即入参实例（事务提交生效）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L130-L137"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（事务内执行）",
+      "action": "`xhyForumTopicPostMapper.incrementCommentCount(reply.getTopicId())` 将对应主题帖评论数 +1。",
+      "targets": ["xhy_forum_topic_post"],
+      "outcome": "主题帖 comment_count 自增。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L140",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L29-34"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（异常被 try/catch 捕获后仅记录日志）",
+      "action": "`getReplyInfo(reply)` 调 `xhyForumTopicPostMapper.selectTopicPostById(topicId)` 读取主题帖 id/title，标题超 10 字截断。",
+      "targets": ["xhy_forum_topic_post", "xhy_user"],
+      "outcome": "组装出 ReplyInfo 的 topicId/topicTitle；后续据此确定通知对象与通知文案。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L167-L171",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L86-92"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L173 else !(reply.getParentId() == null || reply.getParentId() == 0) 成立时触发",
+      "action": "`xhyForumReplyPostMapper.selectReplyById(reply.getParentId())` 读取父回帖作者与内容，确定被回复人及通知内容。",
+      "targets": ["xhy_forum_reply_post", "xhy_user"],
+      "outcome": "replyUserId/msgTitle 取父回帖作者与内容；parentId 为空时则取主题帖作者与标题。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L173-L182",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumReplyPostMapper.xml#L96-107"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L146 if (!replyInfo.replyUserId.equals(reply.getUserId())) 成立时触发",
+      "action": "调用 `forumReplyNoticeSpi.pushForumReplyWxNotice(...)` 向被回复人推送 FORUM_REPLY_NOTICE 订阅消息，标题为《被回复的主题/回帖内容》。",
+      "targets": ["ForumReplyNoticeSpi", "xhy_user_message"],
+      "outcome": "触发微信订阅消息推送（@Async 异步执行），异常被外层 catch 记录 error 日志。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L146-L149",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/message/spi/ForumReplyNoticeSpiImpl.java#L21-L26"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L151 if (!topicPost.getUserId().equals(reply.getUserId()) && !topicPost.getUserId().equals(replyInfo.replyUserId)) 成立时触发",
+      "action": "再次调用 `forumReplyNoticeSpi.pushForumReplyWxNotice(...)` 向主题帖所有者推送订阅消息。",
+      "targets": ["ForumReplyNoticeSpi", "xhy_user_message"],
+      "outcome": "主题帖作者收到异步订阅消息通知；通知对象与上一步不同时才发送。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L151-L154"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L151 if (messageType != null) 成立时触发",
+      "action": "`userMessageMapper.insertSelective(message)` 向 xhy_user_message 写入站内消息（type、subStatus、title、linkId）。",
+      "targets": ["xhy_user_message"],
+      "outcome": "站内消息落库并回填 messageId，subStatus 取通知结果状态。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L151-L164"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 `return ApiResult.ok(reply)` 返回创建的回帖对象。",
+      "targets": ["ApiResult"],
+      "outcome": "HTTP 200、业务码 0，data 为创建的 XhyForumReplyPost。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L110-L112",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_forum_reply_post",
+      "detail": "xhyForumReplyPostMapper.insertSelective(reply) 插入回帖记录（事务内，L137）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L137"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_forum_topic_post",
+      "detail": "xhyForumTopicPostMapper.incrementCommentCount(reply.getTopicId()) 主题帖评论数 +1。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L140",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L29-34"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 写入站内消息，branch=L151 if (messageType != null)。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ForumReplyPostServiceImpl.createReply",
+      "detail": "@Transactional 包裹回帖插入与主题帖评论数更新，异常时整体回滚。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L118"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "SubscribeTemplateServiceImpl.push",
+      "detail": "@Async 异步执行订阅消息推送（WX 渠道），不阻塞主线程。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85-L91"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "RedisUtil.get/set 缓存微信服务号 access_token（TTL 7000），属通知链路。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52-L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "主题帖不存在或 topicPost.deleted=true",
+      "result": "返回 HTTP 200、业务码 447，errmsg=主题帖不存在。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L98-L99",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L80-L84"
+      ]
+    },
+    {
+      "condition": "parentId>0 且父回帖不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447，errmsg=回帖不存在。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L111-L112",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L80-L84"
+      ]
+    },
+    {
+      "condition": "父回帖 topicId 与入参 topicId 不一致",
+      "result": "返回 HTTP 200、业务码 447，errmsg=父回帖不属于当前主题帖。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L124-L125"
+      ]
+    },
+    {
+      "condition": "通知链路（getReplyInfo / pushForumReplyWxNotice）抛出任意异常",
+      "result": "被 try/catch 捕获并记录 error 日志，接口仍返回 HTTP 200、业务码 0，回帖创建成功。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L143-L157"
+      ]
+    },
+    {
+      "condition": "消息 ID 序列生成时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛 RuntimeException，经全局兜底返回 HTTP 200、业务码 534（网络开小差提示）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L141-L145"
+      ]
+    },
+    {
+      "condition": "通知邮件发送失败抛出 ValidateException（L146 通知分支内）",
+      "result": "若异常传播到全局处理器则返回 HTTP 200、业务码 447，errmsg=邮件发送失败!。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L106"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "push 标注 @Async：通知/邮件异常在异步线程抛出，是否影响主请求响应无法静态判定。",
+    "getTemplateIdByScenarioId、resolveNoticeLink、CompositeNoticeHandler.notice 切片被截断，通知渠道与模板细节未知。",
+    "WxOpenReadSpiImpl.getMpOpenIdByUnionId / getMpTemplateId 切片被截断，微信模板消息定位细节未知。",
+    "XhyForumReplyPost 的 Valid.Create 字段校验规则未在 digest 中给出。",
+    "回帖主键（id）生成方式未在切片中体现，可能由数据库自增或序列实现。"
+  ]
+}

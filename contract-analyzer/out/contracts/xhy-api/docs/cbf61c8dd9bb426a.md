@@ -54,7 +54,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -84,7 +84,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端查询当前商会后台操作日志：GET /admin/chamber_admin/opLogs（admin_required），受开发环境内网免登+租户注入、Bearer 令牌、管理端主体类型、请求签名防重放等横切约束。以 @RequestShId 注入的 shId 为租户条件、可选 opType 过滤、op_time 倒序并经 PageHelper 分页，读取 zp_admin_op_log 后返回 total 与 list，无写库与 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @RequestShId shId、@RequestParam page(默认1)/type(可选)/size(默认10)，调用 adminOpLogService.getOpLogs(shId, type, page, size)。 | AdminChamberAdminController#opLogs, shId/page/type/size | 参数就绪并进入服务层查询逻辑。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberAdminController.java#L98-L103` |
+| 2 | 无条件（前置校验通过后执行） | 构建 ZPExample(ZpAdminOpLog)：andEqualTo("shId", shId)，type 非空时追加 andEqualTo("opType", type)，setOrderByClause("op_time desc") 并 PageHelper.startPage(page, size)。 | zp_admin_op_log, ZPExample, PageHelper.startPage(page, size) | 形成带租户、可选类型、时间倒序与分页的查询条件。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminOpLogServiceImpl.java#L44-L50` |
+| 3 | 无条件（前置校验通过后执行） | 执行 adminOpLogMapper.selectByExample(example) 查询 zp_admin_op_log 记录列表。 | zp_admin_op_log, adminOpLogMapper.selectByExample(example) | 取得当前商会的操作日志分页记录。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminOpLogServiceImpl.java#L51` |
+| 4 | 无条件（前置校验通过后执行） | 用 PageInfo.of(opLogs).getTotal() 取总数，组装 map(total,list) 并 return ResponseUtil.ok(opLogs)。 | total, list, ResponseUtil.ok | 返回 HTTP 200、业务码 0 的 JSON，data 含 total 与 list。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminOpLogServiceImpl.java#L53-L56`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- page/type/size 传入非整型等参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 无法解析出当前登录租户（NoAuthorityException） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- PageHelper 在页码越界、size 非法等场景的具体分页行为未在切片中体现。
+- type 过滤对应的 opType 字典取值未在静态事实中给出。
+- 慢 SQL 监控仅记录超过 1000ms 的查询，不改变业务结果。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

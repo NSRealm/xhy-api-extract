@@ -1,0 +1,193 @@
+{
+  "summary": "管理端创建选举。请求体 ElectionDto 的 shId 由管理端登录租户覆盖（TenantBodyShIdAdvice），鉴权为 Bearer 令牌+管理端主体校验并带签名防重放；先生成雪花 ID、事务外生成小程序码（读 zp_chamber、微信接口、Redis token 缓存与 COS 上传，失败仅留空码），再在短事务内按 userIds/options/subjects 非空分别批量插入 xhy_election_user、xhy_election_options、xhy_election_subject，最后插入 xhy_election 主体。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求通过鉴权与签名校验后执行）",
+      "action": "控制器 create(@RequestBody ElectionDto electionDto) 接收请求体并调用 electionService.create；管理端 request body 的 shId 已被 TenantBodyShIdAdvice 用登录租户覆盖。",
+      "targets": [
+        "ElectionDto",
+        "TenantBodyShIdAdvice",
+        "ElectionService.create"
+      ],
+      "outcome": "进入创建流程，后续以登录租户 shId 落库。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L38-L42",
+        "xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "从 ElectionDto 取 shId 与 election，用 SequenceUtils.getLongSequence() 生成 electionId 并回填 election.setId/election.setShId。",
+      "targets": [
+        "SequenceUtils.getLongSequence",
+        "XhyElection.id"
+      ],
+      "outcome": "得到选举主键与租户归属，供各子表批量插入复用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L82-L86"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（事务外、写库前执行）",
+      "action": "genQrCodeQuietly 事务外生成小程序码：chamberService.findById 经 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，再经微信 getwxacode、Redis token 缓存与 COS 上传取得二维码地址并 setQrCode。",
+      "targets": [
+        "zp_chamber",
+        "WxQrCodeUtil.getWxaCode",
+        "COSClientUtils.uploadFile"
+      ],
+      "outcome": "成功写入 qrCode；协会缺失或微信异常仅返回空串并记日志，不阻断创建。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L88-L90",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L142-L153"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L95 if (CollUtil.isNotEmpty(electionDto.getUserIds())) 成立时触发",
+      "action": "按 userIds 构造 XhyElectionUser（新 id/electionId/userId/shId）后执行 electionUserMapper.batchInsertSelectiveWithoutGeneratedKeys(electionUsers) 写 xhy_election_user。",
+      "targets": [
+        "xhy_election_user",
+        "batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "评审人批量落库；userIds 为空时跳过本步。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L95-L105"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L108 if (CollUtil.isNotEmpty(electionDto.getOptions())) 成立时触发",
+      "action": "为每个选项回填 shId/electionId/sortOrder（自增）与新 id 后执行 electionOptionsMapper.batchInsertSelectiveWithoutGeneratedKeys(electionDto.getOptions()) 写 xhy_election_options。",
+      "targets": [
+        "xhy_election_options",
+        "batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "选项按顺序批量落库；options 为空时跳过本步。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L108-L118"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L121 if (CollUtil.isNotEmpty(electionDto.getSubjects())) 成立时触发",
+      "action": "按 subjects 构造 XhyElectionSubject（新 id/electionId/subjectName/subjectDesc/shId）后执行 electionSubjectMapper.batchInsertSelectiveWithoutGeneratedKeys(electionSubjects) 写 xhy_election_subject。",
+      "targets": [
+        "xhy_election_subject",
+        "batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "评审对象批量落库；subjects 为空时跳过本步。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L121-L132"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行，位于 transactionTemplate 短事务内）",
+      "action": "最后插入选举主体：electionMapper.insertSelective(election) 写 xhy_election。",
+      "targets": [
+        "xhy_election",
+        "electionMapper.insertSelective"
+      ],
+      "outcome": "选举主体与前述子表数据在同一短事务内提交。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L134"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，响应体不带新 electionId。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L41-L42"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_election_user",
+      "detail": "electionUserMapper.batchInsertSelectiveWithoutGeneratedKeys(electionUsers) 批量插入评审人；仅在 L95 if (CollUtil.isNotEmpty(electionDto.getUserIds())) 成立时触发。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L95-L104"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_options",
+      "detail": "electionOptionsMapper.batchInsertSelectiveWithoutGeneratedKeys(electionDto.getOptions()) 批量插入选项；仅在 L108 if (CollUtil.isNotEmpty(electionDto.getOptions())) 成立时触发。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L108-L117"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_subject",
+      "detail": "electionSubjectMapper.batchInsertSelectiveWithoutGeneratedKeys(electionSubjects) 批量插入评审对象；仅在 L121 if (CollUtil.isNotEmpty(electionDto.getSubjects())) 成立时触发。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L121-L131"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election",
+      "detail": "electionMapper.insertSelective(election) 插入选举主体记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L134"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "redis 键 Constants.MINA_TOKEN + appId",
+      "detail": "生成小程序码前 redisUtil.get 查 access_token 缓存，缺失时调微信 stable_token 并 redisUtil.set(key, token, 7000) 写入。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 小程序码文件 shy/{shId}/二维码路径",
+      "detail": "cosClientUtils.uploadFile(bytes, shId, CosFilePathEnum.QR_CODE, FileSuffixEnum.JPG) 上传二维码图片并返回 CDN 地址。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L197-L199",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "系统时钟回拨导致 SequenceUtils.getLongSequence 拒绝生成 ID",
+      "result": "抛 RuntimeException“Clock moved backwards. Refusing to generate id”，由全局异常处理器兜底返回 HTTP 200。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    },
+    {
+      "condition": "协会信息缺失或微信/上传接口异常导致小程序码生成失败",
+      "result": "创建继续执行，仅 qrCode 写入空串并记录错误日志，最终返回 200/code 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L145-L153"
+      ]
+    },
+    {
+      "condition": "userIds/options/subjects 任一为空集合",
+      "result": "对应批量插入分支整体跳过，不写该表；选举主体 xhy_election 仍照常插入，返回 200/code 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L95-L121"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本路由 digest 仅给出 return 200/0，未见 443/445/447/426 的异常映射分支。",
+    "ElectionDto 内部结构及 election 为空时的参数校验分支未在切片中展开。",
+    "transactionTemplate 所用事务管理器的传播与回滚配置未在 digest 中给出。",
+    "ElectionDto 的 options 元素类型与 sortOrder 覆盖口径仅按切片归纳。"
+  ]
+}

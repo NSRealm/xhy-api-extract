@@ -1,0 +1,266 @@
+{
+  "summary": "会员端「提交考试答案」接口：POST /mina/wx/questionnaire/commitAnswerBatch，带 @Idempotent 幂等锁，受 mina_bearer_or_legacy 认证（/mina/** 匿名准入、Bearer 或内网免登）与请求签名约束，userId 由 @RequestUser 注入。服务层依次校验登录用户、考试信息、报名记录与考试次数/时间窗，自动改卷后插入考试结果与答案、更新到场时间并异步发放积分；写库涉及 zp_examination_result、xhy_questionnaire_answer、xhy_user_attend、xhy_sign_up_user、xhy_point，无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 @RequestBody 答案列表与 questionnaireId、examinationType，组装 ExaminationCommitDto（userId 来自 @RequestUser）并调用 examinationService.commit(commitDto)",
+      "targets": [
+        "WxQuestionnaireController.commitAnswerBatch",
+        "ExaminationCommitDto"
+      ],
+      "outcome": "进入考试提交服务；返回时 ResponseUtil.ok(result)，HTTP 200、业务码 0，data 为 ZpExaminationResult",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxQuestionnaireController.java#L101-L112"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "commit 校验 commitDto.getUserId()==0 抛 ValidateException；userService.getById 经 userMapper.selectByPrimaryKey 查 xhy_user，用户为空抛 447",
+      "targets": [
+        "xhy_user",
+        "ExaminationServiceImpl.commit"
+      ],
+      "outcome": "未登录/用户不存在返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3058-L3081",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExaminationById 经 examinationMapper.selectByPrimaryKey 查 zp_examination（为空抛 447），再 setExerciseInfo 读取 xhy_exercise 补习题信息",
+      "targets": [
+        "zp_examination",
+        "xhy_exercise"
+      ],
+      "outcome": "考试存在则继续，不存在返回 447「未找到考试信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1315-L1347",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L259-L268"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "按 examination.type 与 examinationType 分支执行（前置校验通过后）",
+      "action": "签到/次数校验：type==3 统计当日已提交记录比对 formalLimit；type==1/4 经 xhy_sign_up_info、xhy_sign_up_user、zp_training_course 查报名；考试结束、正式/模拟次数上限（xhy_examination_resit、zp_examination_result）抛 447",
+      "targets": [
+        "xhy_sign_up_info",
+        "xhy_examination_resit",
+        "zp_examination_result"
+      ],
+      "outcome": "通过则得到 signUserId，任一校验失败返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1349-L1359",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L972-L992"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "autoCorrect 自动改卷得 ExaminationAutoCorrectResult；partakeExamination 组装 ZpExaminationResult，redisUtil.getExpire 读 RACE_TIME 计时键算用时并 redisUtil.del 删除该键",
+      "targets": [
+        "ZpExaminationResult",
+        "Redis RACE_TIME 计时键"
+      ],
+      "outcome": "得到待落库的考试结果对象与考试用时",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3598-L3600",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L939-L970"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L963 if (commitDto.getExaminationType() == 1) 成立时触发",
+      "action": "updateUserPassStatus 按考试是否通过/是否录入评分决定状态，signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 更新 xhy_sign_up_user 报名记录",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "正式考试回写报名记录的通过/待评状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "examinationResultMapper.insertSelective(examinationResult) 插入 zp_examination_result 考试结果记录并返回主键 id",
+      "targets": [
+        "zp_examination_result"
+      ],
+      "outcome": "考试结果落库，后续答案与到场记录均关联该 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L967"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addResultAnswers 组装 XhyQuestionnaireAnswer（recordId=考试结果 id、recordType=考试、SequenceUtils 序列号主键）后 questionnaireAnswerMapper.insertSelective 写 xhy_questionnaire_answer",
+      "targets": [
+        "xhy_questionnaire_answer"
+      ],
+      "outcome": "答案明细落库，与考试结果 id 关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3584"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "updateAttendTime 先按考试与用户查 xhy_user_attend，非空则回填 attendTime 后 userAttendMapper.batchUpdateSelective(attends)；查询为空或异常仅记日志",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "更新到场时间，异常不阻断考试提交主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L128-L142"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "addExaminationPoint 校验报名记录归属（不匹配抛 447）后调 @Async addUserPoint，按积分规则 pointMapper.insertSelective(record) 写 xhy_point",
+      "targets": [
+        "xhy_point",
+        "UserPointAutoGrantServiceImpl.addUserPoint"
+      ],
+      "outcome": "异步发放考试积分，score 为 0 时不写积分记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L74",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_examination_result",
+      "detail": "examinationResultMapper.insertSelective(examinationResult) 插入考试结果记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L967"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_questionnaire_answer",
+      "detail": "questionnaireAnswerMapper.insertSelective(questionnaireAnswer) 保存考试答案明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3584"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(attends) 批量更新到场时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 插入积分记录（仅在 L104 if (score != 0) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 回写报名记录考试状态（仅在 L963 if (commitDto.getExaminationType() == 1) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserPointServiceImpl.addPoint/addPointWithScoreConfig",
+      "detail": "@Transactional(rollbackFor=Exception.class) 积分写入事务；addUserPoint 另标注 @Async 异步执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L91",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L74"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.RACE_TIME 考试计时键",
+      "detail": "redisUtil.getExpire(key) 读取考试剩余用时后 redisUtil.del(key) 删除计时键",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L954",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L957"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "commitDto.getUserId()==0（未登录）",
+      "result": "返回 HTTP 200、业务码 447，提示「请先登录系统！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3061"
+      ]
+    },
+    {
+      "condition": "userMapper.selectByPrimaryKey 查不到当前用户",
+      "result": "返回 HTTP 200、业务码 447「未找到个人信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3066"
+      ]
+    },
+    {
+      "condition": "examinationId 对应的考试不存在",
+      "result": "返回 HTTP 200、业务码 447「未找到考试信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1318"
+      ]
+    },
+    {
+      "condition": "正式考试结束时间早于当前时间减 2 分钟",
+      "result": "返回 HTTP 200、业务码 447「考试时间已结束！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1333"
+      ]
+    },
+    {
+      "condition": "正式考试剩余次数、模拟考试次数或每日答题次数达上限",
+      "result": "返回 HTTP 200、业务码 447（「考试参与次数已达上限」「模拟考试参与次数已达上限」「今天参与答题次数已打上限」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1337",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1343",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1357"
+      ]
+    },
+    {
+      "condition": "培训/正式考试未找到报名记录（type==1/4 报名查询为空）",
+      "result": "返回 HTTP 200、业务码 447「未找到报名记录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L976",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L989"
+      ]
+    },
+    {
+      "condition": "参数类型转换/绑定失败（@RequestBody 或 query 参数非法）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 分支）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "autoCorrect/assembleResult/resolveStartPaperId 源码切片被截断，改卷、评分与选卷（zp_exam_paper、zp_exam_paper_question 读取）细节无法逐行复核。",
+    "updateUserPassStatus 与 UserPointAutoGrantServiceImpl.addUserPoint 的完整实现被截断，积分规则匹配与状态回写细节未展开。",
+    "userAttendMapper.batchUpdateSelective 的 XML 动态 SQL 未在 digest 中给出。",
+    "限流、请求签名与开发环境内网免登的具体放行规则未在 digest 中展开。"
+  ]
+}

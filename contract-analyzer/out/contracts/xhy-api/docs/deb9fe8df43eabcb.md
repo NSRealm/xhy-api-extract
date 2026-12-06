@@ -64,6 +64,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -88,7 +89,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端新增/修改选举接口（POST /admin/election/saveElection），请求体为 @RequestBody @Validated XhyElection，管理端建议会以登录租户覆盖 body 的 shId。服务层按 election.id 是否为空二分：新增时校验 shId 非空、用 SequenceUtils 生成主键后 insertSelective 写入 xhy_election；修改时先按 id+shId 查询确认选举存在再 updateByPrimaryKeySelective 更新。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 POST 请求，签名/防重放、令牌与 /admin 主体校验通过后解析 @RequestBody @Validated XhyElection，并由 TenantBodyShIdAdvice 用登录租户覆盖请求体 shId。 | XhyElection, shId | 得到待保存的选举实体（shId 已按登录租户校正） | `xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L66-L71`, `xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28` |
+| 2 | 仅在 L559 if (election.getId() == null) 成立时触发 | 执行 AssertUtils.error(election.getShId() == null, "shId不能为空")，shId 为空时抛 ValidateException 终止。 | XhyElection.shId | shId 非空则继续新增，否则返回业务码 447「shId不能为空」 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L559-L560` |
+| 3 | 仅在 L559 if (election.getId() == null) 成立时触发 | 调用 SequenceUtils.getLongSequence() 生成雪花风格主键并 election.setId(...)，时钟回拨时抛 RuntimeException。 | XhyElection.id | 新增记录获得唯一主键 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L561`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125` |
+| 4 | 仅在 L559 if (election.getId() == null) 成立时触发 | 调用 electionMapper.insertSelective(election) 将选举记录写入 xhy_election。 | xhy_election | xhy_election 新增一条选举记录 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L562` |
+| 5 | 仅在 L559 else !(election.getId() == null) 成立时触发 | 调用 getElectionByIdAndShId(id,shId)，内部执行 electionMapper.selectByPrimaryKeyWithTenant(electionId,shId) 查询 xhy_election；为空或已逻辑删除则 AssertUtils.error 抛异常。 | xhy_election | 选举存在则继续更新，否则返回业务码 447「选举不存在！」 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L564`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L183` |
+| 6 | 仅在 L559 else !(election.getId() == null) 成立时触发 | 调用 electionMapper.updateByPrimaryKeySelective(election) 按主键选择性更新 xhy_election 记录。 | xhy_election | xhy_election 记录被更新（仅更新非空字段） | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L565` |
+| 7 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok()，HTTP 200、业务码 0，无业务数据体。 | 响应体 | 前端收到保存成功响应 | `xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L69-L70`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_election`：新增分支 electionMapper.insertSelective(election)（L562）；修改分支 electionMapper.updateByPrimaryKeySelective(election)（L565），均写入 xhy_election（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L562`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L565`）
+
+### 5.3 边界条件与异常分支
+
+- 仅在 L559 if (election.getId() == null) 成立时触发，且请求体/租户校正后 shId 仍为空 → 返回 HTTP 200、业务码 447，提示「shId不能为空」（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L560`）
+- 仅在 L559 else !(election.getId() == null) 成立时触发，且按 id+shId 查不到选举或已逻辑删除 → 返回 HTTP 200、业务码 447，提示「选举不存在！」（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L564`）
+- 仅在 L102 if (nowTime < lastStamp) 成立时触发（新增分支生成主键时系统时钟回拨） → 返回 HTTP 200，抛出 RuntimeException「Clock moved backwards. Refusing to generate id」（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @Validated 对请求体字段的校验失败错误码未在 responses 中给出，实际映射（443/445/447）未确定。
+- TenantBodyShIdAdvice 的租户覆盖是否仅对实现 TenantShIdBody/@KeepBodyShId 的实体生效，XhyElection 是否在其覆盖范围内未在切片中确认。
+- election.getShId() 为空的判断发生在租户覆盖之后，覆盖逻辑对 shId 的实际影响未完全确定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

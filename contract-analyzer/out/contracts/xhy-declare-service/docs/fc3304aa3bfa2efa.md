@@ -43,8 +43,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -285,7 +285,7 @@
 ### 5.3 边界条件与异常分支
 
 - 缺少必填查询参数 recordId、userId 或 roundId（或传入空白字符串被非 String @RequestParam 解析器转为 null） → 触发 MissingServletRequestParameterException，由 GlobeExceptionHandler 捕获并返回 HTTP 200、业务码 443。（`xhy-declare-service/src/main/java/com/declare/controller/MmsExpertReviewController.java#L83-L84`）
-- 查询参数 recordId、userId 或 roundId 类型转换或绑定失败（无法解析为 Long） → 触发 TypeMismatch/BindException，由 GlobeExceptionHandler 捕获并返回 HTTP 200、业务码 445。（`xhy-declare-service/src/main/java/com/declare/controller/MmsExpertReviewController.java#L83-L84`）
+- 查询参数 recordId、userId 或 roundId 类型转换或绑定失败（无法解析为 Long） → 触发 MethodArgumentTypeMismatchException，由 GlobeExceptionHandler 捕获并返回 HTTP 200、业务码 445。（`xhy-declare-service/src/main/java/com/declare/controller/MmsExpertReviewController.java#L83-L84`）
 - 根据 recordId 未查询到申报记录（declareRecord == null） → getRecordDetail 内 AssertUtils.error 抛出 ValidateException("未找到申报记录！")，返回 HTTP 200、业务码 447（因此 expertCommentDetailWithRound L3547 的 recordBo == null 分支正常情况下不会触发）。（`xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1645-L1647`, `xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3546-L3548`）
 - 根据 declareRecord.getDeclarationId() 未查询到申报主题（declaration == null） → getRecordDetail 内 AssertUtils.error 抛出 ValidateException("未找到申报主题信息！")，返回 HTTP 200、业务码 447。（`xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1649-L1650`）
 - 申报材料表单页查询结果 pageAnswersBos 为空 → 抛出 ValidateException("未找到申报材料！")，返回 HTTP 200、业务码 447。（`xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1653-L1657`）

@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -329,7 +329,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：小程序端证书搜索接口，按证书编号、身份证号、姓名、单位名称或指定证书模板查询对外可查的会员证书记录。请求经 /mina/** 匿名准入、Bearer 令牌/开发内网免登鉴权与请求签名校验，@DesensitizationData 对响应脱敏；核心为读取 zp_cert 可查询模板与 zp_member_cert 证书记录、回填证书名称，再按 xhy_global_config 的欠费展示开关结合 xhy_member 欠费数据剔除欠费会员。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 经 /mina/** 匿名准入、Bearer 令牌与开发内网免登鉴权、请求签名拦截及 @DesensitizationData 脱敏后进入控制器；按 searchType 做入参前置校验，条件不满足直接返回 null | WxCertController#searchCert, searchCert 入参前置校验 | 不满足查询条件时 HTTP 200、业务码 0，data 为 null 且不查库 | `xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L161-L171`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L653-L658`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L95` |
+| 2 | 仅在 L660 if (certId == null) 成立时触发 | certTemplateService.getQueryableCertByShId(shId,searchType,null) 以 shId、deleted=false、searchShow=true 构造 example，调用 certMapper.selectByExample(example) 查询 zp_cert 可查询模板并取 id 集合 | zp_cert, certMapper.selectByExample(example) | 可查询模板为空时 HTTP 200、业务码 0 返回 null；否则得到 certIds | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L785`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L662-L666` |
+| 3 | 仅在 L660 else !(certId == null) 成立时触发 | certMapper.selectByPrimaryKey(certId) 读取指定 zp_cert；证书为空、不属于当前 shId 或未开启查询时抛 ValidateException，否则 certIds 取该证书 id | zp_cert, certMapper.selectByPrimaryKey(certId) | 校验失败返回 HTTP 200、业务码 447 与文案“该证书暂不支持查询”；通过则继续 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L670-L674` |
+| 4 | 无条件（前置校验通过后执行） | 以 deleted=0、shId、certId in certIds、online=1、invalid=0、awardStatus=1、auditStatus=1 及可选 idCard/username/certNo/companyName 构造 example，memberCertMapper.selectByExample(example) 查询 zp_member_cert | zp_member_cert, memberCertMapper.selectByExample(example) | 得到符合条件的会员证书记录列表（可能为空） | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L676-L695` |
+| 5 | 无条件（前置校验通过后执行） | setCertName 对结果 certId 去重后调用 certTemplateService.getCertByIds，其内部 certMapper.selectByExample(example) 查询 zp_cert 并回填证书名称 | zp_cert, certTemplateService.getCertByIds | 证书记录补全 certName 字段 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L597`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1061-L1073` |
+| 6 | 仅在 L583 if (memberCertList != null && !memberCertList.isEmpty()) 成立时触发 | dealOweFeeUser 调用 chamberConfigReadSpi.getGlobalConfig(shId)，即 xhyGlobalConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_config 的 certConfig.oweFeeDisplay 欠费展示开关 | xhy_global_config, chamberConfigReadSpi.getGlobalConfig | 欠费展示开启时保留全部记录并直接返回结果列表 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberConfigReadSpiImpl.java#L22`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L582-L584` |
+| 7 | 仅在 L598 if (!companyMap.isEmpty()) 成立时触发 | 按 companyId 分组后调用 memberFeeReadSpi.getOweFeeCompanyIds，最终执行 memberMapper.getOweFeeMembersByCompanyIds(shId,companyIds) 查询 xhy_member 中欠费单位并移除其证书 | xhy_member, memberMapper.getOweFeeMembersByCompanyIds | 欠费单位对应的证书从结果列表剔除 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L765`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1110-L1127` |
+| 8 | 仅在 L604 if (!userMap.isEmpty()) 成立时触发 | 按 userId 分组后调用 memberFeeReadSpi.getOweFeeUserIds，最终执行 memberMapper.getOweFeeMembersByUserIds(shId,userIds) 查询 xhy_member 中欠费个人会员并移除其证书 | xhy_member, memberMapper.getOweFeeMembersByUserIds | 欠费个人会员证书被剔除，返回过滤后的列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L770`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1129-L1146` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId → HTTP 200、业务码 443，缺少必填请求参数（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/searchType/certId 等非字符串参数无法转换为目标类型 → HTTP 200、业务码 445，参数类型转换失败（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- certId 非空但证书不存在、不属于当前 shId 或 searchShow 未开启 → HTTP 200、业务码 447，文案“该证书暂不支持查询”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L670-L672`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- searchType=2 且 certNo、idCard、username 均为空 → HTTP 200、业务码 0，data 返回 null，不执行数据库查询（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L653-L655`）
+- searchType=1 且 certNo 或 companyName 为空 → HTTP 200、业务码 0，data 返回 null，不执行数据库查询（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L656-L658`）
+- certId 为空且该协会没有已开启查询的证书模板 → HTTP 200、业务码 0，data 返回 null（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L662-L665`）
+- 欠费展示开关关闭且结果命中欠费单位或欠费个人会员 → HTTP 200、业务码 0，命中记录从结果列表中剔除后返回（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L598-L608`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ZPExample 实际生成的 SQL、排序方式与慢 SQL（>1000ms）监控细节未在闭包中展开，无法确认数据库层执行计划。
+- certConfig.oweFeeDisplay 与 GlobalConfigBo 的映射关系仅由方法名与字段名推断，实体定义未展示。
+- 请求签名校验（SignValidInterceptor）的具体校验项与失败返回码未在响应对照表中列出。
+- @DesensitizationData 脱敏作用于哪些返回字段未展开，无法逐字段说明脱敏结果。
+- getOweFeeMembersByCompanyIds/UserIds 的 XML 含 foreach 动态条件，实际 SQL 形态未完整展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

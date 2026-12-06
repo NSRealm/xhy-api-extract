@@ -55,8 +55,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -87,7 +87,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端单位会员报名通知列表接口（GET /admin/activity_user/companyMemberNotifyList），管理端 Bearer 令牌 + /admin 主体类型校验，开发环境内网直连可免登并按 shId 注入租户。先按 activityId 查活动（缺失抛 447）与报名配置（缺失抛 447），再按 registrationStatus 分支查已报名单位分页数据或未报名单位列表，并按会员 ID 批量补联系人/代表用户，最终返回 {list,total}；纯读库、无写表、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | controller 注入 @RequestShId shId，接收必填 activityId、默认值 registrationStatus=1/page=1/limit=10 及可选 jobId，调用 companyMemberNotifyList | activityId, registrationStatus, page/limit/jobId | 缺少 activityId 返回业务码 443、类型错误返回 445；正常进入 service | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L121-L127` |
+| 2 | 无条件（前置校验通过后执行） | activityService.findById(activityId) → activityMapper.selectByPrimaryKey(activityId) 读 xhy_activity，并用 legacyMinaAssembler.enrichActivity 合并报名配置字段 | xhy_activity, xhy_sign_up_info | 活动不存在抛 ValidateException("未找到活动信息！")（447）；存在则继续查报名配置 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1846-L1853`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/support/LegacyMinaActivitySignUpAssembler.java#L28-L32` |
+| 3 | 无条件（活动查询返回后执行） | getSignUpInfoBySubjectIdAndShId 以 subjectId+shId+deleted=0 查询 signUpInfoMapper.selectByExampleLimitOne 读 xhy_sign_up_info | xhy_sign_up_info | 报名配置不存在 AssertUtils.error 抛 ValidateException，返回 HTTP 200、业务码 447「未找到报名配置！」；否则取 signUpInfo.getId() 作为 suId | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L446-L455` |
+| 4 | 仅在 L584 if (registrationStatus == 1) 时触发 | getRegisteredCompanyTimes 聚合已报名单位，PageHelper.startPage 后 getCompanyMembersByCompanyIds 分页查报名单位会员（xhy_sign_up_user 联查 xhy_member、zp_job）并回填报名/签到时间 | xhy_sign_up_user, xhy_member, zp_job | 无任何单位报名时返回空列表（不再执行后续 IN 查询）；否则返回当前页已报名单位会员数据 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L584-L602`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L1152-1164` |
+| 5 | 仅在 registrationStatus != 1（L584 if 的 else 分支）时触发 | getRegisteredCompanyIds 取已报名单位 ID，PageHelper.startPage 后 getUnRegisterCompanyMembers 以 NOT IN 分页查未报名单位会员（联查 xhy_member、xhy_company、zp_job） | xhy_member, xhy_company, zp_job | 返回当前页未报名单位会员列表 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L618-L622`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L1308-1335` |
+| 6 | 仅在 L869 if (userType == null) 时触发 | memberUserService.getByMemberIds(memberIds) → getContactUsersByMemberIds 与 getDelegateUserByMemberIds 批量读联系人/代表用户（xhy_member_user、xhy_user、xhy_member） | xhy_member_user, xhy_user, xhy_member | memberIds 为空返回空列表；否则合并联系人+代表并按 userType 升序返回 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L863-L873`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L881-L884` |
+| 7 | 无条件（前置查询返回后执行） | 按 memberId 分组用户、按 userType 排序 toBo 回填 companyMembersBos.users，组装 {list,total}（total 取 PageInfo.of(list).getTotal()）后 ResponseUtil.ok(map) | {list,total} | 返回 HTTP 200、业务码 0，data 为单位会员报名通知分页数据（list+total） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L684-L695`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L126-L127` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 activityId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- activityId 等参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 无法解析当前租户上下文 → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L123`）
+- activityId 对应活动不存在 → 返回 HTTP 200、业务码 447「未找到活动信息！」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1849-L1851`）
+- 按 activityId+shId 查不到报名配置 → 返回 HTTP 200、业务码 447「未找到报名配置！」（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L453`）
+- enrichActivity 内 getSignUpInfoBySubjectIdAndType 查不到报名配置 → 返回 HTTP 200、业务码 447「参数错误-223」（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81-L83`）
+- registrationStatus=1 且本次活动没有任何单位报名 → 返回 HTTP 200、业务码 0，list 为空列表（total=0），不发起空 IN 查询（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L587-L591`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- PageHelper 分页依赖 ThreadLocal，total 取 PageInfo.of(list) 的口径无法静态完全确定。
+- 已报名/未报名两条 XML 动态 SQL（foreach/if）的联表字段与过滤细节未展开。
+- branchId 取 activity.getBranchId() 传入单位会员过滤，其组织架构语义未在闭包内。
+- LegacyMinaActivitySignUpAssembler.mergeToActivity 合并字段对返回数据的影响仅部分可见。
+- registrationStatus 传 1 以外任意值均走未报名分支，0/2 等取值的业务语义未明确。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -55,7 +55,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -86,7 +86,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /admin/process/getMyCc 分页查询“抄送给我的”流程列表，管理端登录主体鉴权；page 默认 1、limit 默认 10，shId/userId 取自登录上下文。服务层 PageHelper 分页后调用 processMapper.getMyCc 查 xhy_process，再补全当前操作人、最新审核日志、申请人资料与各流程类型显示标题（OA 查 xhy_oa_apply/xhy_oa_template，项目申报经 metadata provider 远程调用 xhy-declare 的 DeclareClient.getApplySubject），返回 list 与 count。仅读库，无写库副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入后执行） | 绑定 @RequestParam(defaultValue="1") page 与 (defaultValue="10") limit，注入 @RequestShId shId、@RequestUser userId 后转调 processService.getMyCc | page, limit, shId | 参数类型错误返回 445，上下文注入失败返回 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminProcessController.java#L99-L105`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97` |
+| 2 | 无条件（前置校验通过后执行） | PageHelper.startPage(page, limit) 后调用 processMapper.getMyCc(shId,userId,processIds) 查 xhy_process；该入口 applySubject 为 null 故 processIds 不预过滤，SQL 含 foreach/if 动态标签 | xhy_process | 得到当前页 ProcessToDoVo 抄送列表 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L274-L275`, `xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessMapper.xml#L229-L245` |
+| 3 | 仅在抄送列表非空（processIds 非空）时触发 | processOperateUserService.getCurOperateUserInfo 解析当前待办人，内部 processLogMapper.findNodeLogs(shId,processIds) 读取 xhy_process_log 及关联 xhy_process_node | xhy_process_log, xhy_process_node | 得到每条流程的当前操作人信息 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L327-L329`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L104-L120` |
+| 4 | 仅在 L331 if (CollUtil.isNotEmpty(processList)) 成立时触发 | processLogService.listLatestLogsByProcessIds → processLogMapper.selectByExample(example) 查询 xhy_process_log（shId、deleted=false、processId in、createTime desc），按 processId 取首条 | xhy_process_log | 得到每条流程最新日志，用于回填驳回备注 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L331-L334`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L516-L523` |
+| 5 | 仅在 L55 if (!users.isEmpty()) 成立时触发 | memberUserSpi.getByIds → getByIdsWithMemberInfo（memberUserMapper.getMemberInfoByUserIds 查 xhy_member_user/xhy_member），并联动查询 xhy_member_offer、xhy_member、zp_chamber_branch、zp_job 补全申请人资料 | xhy_member_user, xhy_member | 得到申请人用户名、单位、手机与岗位名称 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L50-L55`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136` |
+| 6 | 仅在 L353 if (Objects.equals(processType,ProcessTypeEnum.OA_APPLY.getType())) 成立时触发 | OA_APPLY 类型调用 oaApplyService.getTodoListMeta 取申请标题与模板标题，内部查询 xhy_oa_apply 与 xhy_oa_template | xhy_oa_apply, xhy_oa_template | 得到 OA 申请标题与流程模板名 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L353-L357`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L436` |
+| 7 | 仅在 L360 if (provider != null) 成立时触发 | 其它类型按 processType 从 ProcessMetadataRegistry 取 provider 调 getApplySubject：项目申报经 DeclareClient.getApplySubject 远程调用，积分申请经 pointApplyMapper.selectByExample 查 xhy_point_apply | DeclareClient.getApplySubject, xhy_point_apply | 得到各类型显示标题映射；远程或查询失败时该类型标题缺失 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L359-L365`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L36-L39` |
+| 8 | 无条件（前置校验通过后执行） | 回填申请人信息、申请标题、驳回备注（最新日志 operateStatus 为 -1/-2 时取 remark）与 processUserBo，组装 {list, count} 返回 | ProcessToDoVo | HTTP 200，业务码 0，data 为 {list,count} | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L368-L385`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L278-L281` |
+
+### 5.2 副作用汇总
+
+- **outbound_feign** `DeclareClient.getApplySubject (/admin/declaration/server/getApplySubject)`：项目申报等跨服务类型取列表显示标题时远程调用 xhy-declare；受 L360 if (provider != null) 控制，分批大小由 BatchExecutor/CROSS_SERVICE_BATCH_SIZE 决定（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L38`）
+
+### 5.3 边界条件与异常分支
+
+- page / limit 参数类型转换或绑定失败 → HTTP 200，业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId / @RequestUser 上下文注入缺失或未登录 → HTTP 200，业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 该用户无抄送流程（processMapper.getMyCc 返回空列表） → 正常返回 {list: [], count: 0}，不抛异常（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L278-L281`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 本入口 applySubject 固定为 null，filterMemberCandidates 的 3 个 447 校验（候选过多/取标题失败/命中过多）实际不可达。
+- ProcessOperateUserServiceImpl.getCurOperateUserInfo 源码被截断，待办人解析策略与操作人解析器注册表未完全展开。
+- 各 metadata provider 的 getApplySubject 下层数据来源被截断，标题组成字段未完全确认。
+- memberUserSpi 跨模块查询的下层 SQL 细节未展开，仅按静态事实列出涉及表。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,238 @@
+{
+  "summary": "会员小程序个人名片查询接口（GET /mina/wx/userCardInfo，@DesensitizationData 响应脱敏）：openId 有效时读取登录态、shareKey 命中分享缓存时关闭脱敏，再调用 getUserInfoForMemberCard 组装名片。请求受 /mina/** 匿名准入、Bearer/内网免登与签名校验约束；流程读取用户、会员、单位、证书、动态字段与专家数据，仅当用户无可用小程序码时在 L64 else 分支生成并写 zp_user_wxacode。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L72 if (StringUtils.isNotBlank(openId)) 成立时触发",
+      "action": "loginService.getByOpenId → loginMapper.selectByExampleLimitOne(example) 读 zp_login；login 为空抛 AuthorityExpiredException，本人访问则补 memberId 并关闭脱敏",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "取到访客登录态；login 为 null 时抛 AuthorityExpiredException（HTTP 200）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L72-L83",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L96"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L85 if (StringUtils.isNotBlank(shareKey)) 成立时触发",
+      "action": "redisUtil.get(Constants.CARD_SHARE_KEY + shareKey) 查分享缓存，值与 userId 相同则 DesensitizationContextHolder.remove() 关闭脱敏",
+      "targets": [
+        "CARD_SHARE_KEY"
+      ],
+      "outcome": "分享码属于本人时跳过响应脱敏，否则保持默认脱敏",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L85-L90",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L146"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getUserInfoForMemberCard → memberUserMapper.getMemberInfoByUserId(userId) 读 xhy_member_user、xhy_member、xhy_user，过滤可见会员与任职",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "user 为 null 抛 ValidateException「未找到用户信息！」，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L95-L101",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L117 if (member == null && user.getCompanyId() != null && user.getCompanyId() != 0L) 成立时触发",
+      "action": "companyEmployeePermissionService.hasEmployeeResourceAuth → companyEmployeePermissionMapper.selectByExampleLimitOne(example) 读 xhy_company_employee_permission 判断员工名片资源权限",
+      "targets": [
+        "xhy_company_employee_permission"
+      ],
+      "outcome": "员工无权限时 member 保持为空，继续按非会员路径处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyCompanyEmployeePermissionServiceImpl.java#L49",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L117-L126"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L120 if (hasAuthority) 成立时触发",
+      "action": "getVisibleCompanyMember → memberService.getByCompanyId → memberMapper.selectByExample(example) 读 xhy_member，选中单位会员并置 userType=4",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "员工有名片权限时以所属单位会员作为名片身份（userType=4）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L64",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L120-L126"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userWxAcodeService.getUserWxacode → wxacodeMapper.selectLimitOne(wxacode,null,null) 读 zp_user_wxacode，已有可用 wxacode 时直接复用",
+      "targets": [
+        "zp_user_wxacode"
+      ],
+      "outcome": "命中已有小程序码时短路返回，不进入生成与写库分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserWxAcodeServiceImpl.java#L40",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserWxAcodeServiceImpl.java#L60-L65"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L64 else !(null != userWxacode && StringUtils.isNoneEmpty(userWxacode.getWxacode())) 成立时触发",
+      "action": "chamberService.findById 读 zp_chamber，WxQrCodeUtil 取码后 wxacodeMapper.insertSelective(wxacode)、updateByExampleSelective(wxacode,example) 写 zp_user_wxacode",
+      "targets": [
+        "zp_user_wxacode",
+        "zp_chamber"
+      ],
+      "outcome": "生成并持久化小程序码；chamber 缺失/已删除或取码失败返回 null 且不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserWxAcodeServiceImpl.java#L45",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserWxAcodeServiceImpl.java#L55"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "dynamicFieldShowService.searchDynamicField → 读 xhy_dynamic_field_show、xhy_form_field、xhy_form_answer 等表，装配 dynamicFields",
+      "targets": [
+        "xhy_dynamic_field_show",
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "动态字段列表回填名片；字段选项计数可能叠加 Redis 缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L74",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L51"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L233 if (CollUtil.isNotEmpty(businessCardConfig.getpersonalRelativeCertList())) 成立时触发",
+      "action": "memberCertService.getMemberCardPersonalCert → memberCertMapper.selectByExample(example) 读 zp_member_cert，组装 memberCerts",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "个人关联证书配置非空时填充名片证书列表，否则跳过该查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L200",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L147-L149"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L162 if (member == null) 成立时触发",
+      "action": "expertService.getByUserId → expertInfoMapper.selectByExampleLimitOne(example) 读 zp_expert_info，命中则置 jobName=专家",
+      "targets": [
+        "zp_expert_info"
+      ],
+      "outcome": "非会员专家身份标签显示「专家」，未命中保持为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L76",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L162-L167"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L177 if (member != null) 成立时触发",
+      "action": "memberService.selectJobList → memberMapper.selectJobList(memberId,shId) 读 xhy_member、zp_job、zp_chamber_branch；jobService 读 zp_job 生成身份标签",
+      "targets": [
+        "xhy_member",
+        "zp_job",
+        "zp_chamber_branch"
+      ],
+      "outcome": "会员职务、身份标签与会员单位信息覆盖写入名片",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L382",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L275"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L215 if (mcId > 0) 成立时触发",
+      "action": "getMcId 解析名片证书主键：经 MemberCertServiceImpl 执行 memberCertMapper.selectByPrimaryKey(mcId) 读 zp_member_cert",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "mcId > 0 时加载对应证书信息，否则跳过该查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L151",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L210-L225"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_user_wxacode",
+      "detail": "仅 L64 else 分支：wxacodeMapper.insertSelective(wxacode) 生成后由 wxacodeMapper.updateByExampleSelective(wxacode,example) 刷新同用户小程序码",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserWxAcodeServiceImpl.java#L45",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserWxAcodeServiceImpl.java#L55"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserWxAcodeServiceImpl.getUserWxacode",
+      "detail": "@DataSource(DataSourceType.WRITE) 强制走写库数据源",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserWxAcodeServiceImpl.java#L59"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "CARD_SHARE_KEY / MINA_TOKEN",
+      "detail": "shareKey 非空时读 CARD_SHARE_KEY 分享缓存；生成小程序码时读/写微信 access_token 缓存 MINA_TOKEN（7000s）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L86",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "openId 非空但按 openId+shId 查无登录记录（login == null）",
+      "result": "抛 AuthorityExpiredException，返回 HTTP 200",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L73-L75"
+      ]
+    },
+    {
+      "condition": "userId 对应 xhy_user 不存在（user == null）",
+      "result": "抛 ValidateException「未找到用户信息！」，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L97-L98"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 shId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "shId、userId、memberId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "chamber 不存在/已删除或微信取码失败",
+      "result": "getUserWxacode 返回 null，名片 userWxacode 为空且不新增/更新 zp_user_wxacode",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserWxAcodeServiceImpl.java#L67-L76"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getUserInfoForMemberCard 后半段（L199 之后）源码被截断，getMcId 调用位置与 step 顺序按会员信息处理之后推断。",
+    "searchDynamicField、getMemberCardPersonalCert 等下层实现被截断，动态字段与证书查询条件未逐一确认。",
+    "xhy_global_config、xhy_global_form_config、xhy_static_list_column_config 的读取所在层级被截断，未展开。"
+  ]
+}

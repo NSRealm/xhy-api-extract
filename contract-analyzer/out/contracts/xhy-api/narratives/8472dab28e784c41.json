@@ -1,0 +1,354 @@
+{
+  "summary": "管理端入会/入驻审核接口（POST /minaAdmin/userApply/audit），admin_required 管理端令牌，@Idempotent 幂等锁与 @AdminOperateLog 审计，shId、userId 由 @RequestShId/@RequestUser 注入。先按租户读取申请并做分会机构收口，再按 auditStatus 分派忽略/通过/拒绝：有流程时走流程引擎审核并写流程日志、流程状态与审核表单答案，无流程时直接建会员或任职并回写申请。主要副作用为写 9 张业务表、发布审核通知事件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "注入 @RequestShId shId、@RequestUser userId 与请求体 applyDto，经 @Idempotent 幂等与 @AdminOperateLog 审计后调用 userApplyService.audit，再由 UserApplyAuditServiceImpl.audit 以 @Transactional 执行",
+      "targets": [
+        "MinaUserApplyController.audit",
+        "UserApplyAuditServiceImpl.audit"
+      ],
+      "outcome": "进入审核事务；任一步异常整体回滚；但 XhyNoRuleAllocator 采用 @Transactional(propagation=Propagation.REQUIRES_NEW) 独立提交编号游标，若已分配编号后主事务异常回滚，游标不会回退（重试时可能出现跳号）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaUserApplyController.java#L36-L43",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L189-L191",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52-L58"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 applyId 非空，用 memberApplyMapper.selectByPrimaryKeyWithTenant(apply.getId(),shId) 读取 xhy_member_apply，为空抛 447；再 branchScopeGuard.assertApplyBranch 校验分会归属",
+      "targets": [
+        "xhy_member_apply",
+        "MemberBranchScopeGuard.assertApplyBranch"
+      ],
+      "outcome": "申请存在且机构校验通过；申请不存在返回 447，跨机构抛 NoAuthorityException 返回 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L193-L199",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L104-L109"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L200 if (auditStatus == 3) 成立时触发",
+      "action": "调用 ignore(apply.getId()) 读取申请，置 applyStatus=WAIT_CHECK、auditStatus=3、auditTime 后经 updateApply 的 memberApplyMapper.updateByPrimaryKeySelective 写 xhy_member_apply 并返回",
+      "targets": [
+        "xhy_member_apply"
+      ],
+      "outcome": "忽略申请并直接返回成功（业务码 0），不再进入后续审核分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L200-L203",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L161-L164"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 memberApply.getApplyJob() 非空，为空时按 linkId 是否为 0 抛出 请选择任职职务 或 请选择会员等级！",
+      "targets": [
+        "MemberApplyAuditDto.memberApply.applyJob"
+      ],
+      "outcome": "校验通过继续；为空返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L205-L207"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L209 if (memberApply.getProcessId() != null) 成立时触发",
+      "action": "processService.findProcessById 读 xhy_process；doAuditProcess 用 memberApplyMapper.selectByPrimaryKey(process.getSubjectId()) 重读 xhy_member_apply，组装 ProcessAuditDto 后调用 applicationService.audit",
+      "targets": [
+        "xhy_process",
+        "xhy_member_apply",
+        "ProcessApplicationService.audit"
+      ],
+      "outcome": "进入流程引擎审批；流程不存在、节点不匹配、无操作权限或流程已结束时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L209-L213",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L673-L685"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L209 if (memberApply.getProcessId() != null) 成立时触发",
+      "action": "pipeline 写审核流水 processLogMapper.insertSelective(processLog) 到 xhy_process_log；并 processMapper.updateByPrimaryKeySelective 更新 xhy_process 当前节点或等待状态",
+      "targets": [
+        "xhy_process_log",
+        "xhy_process"
+      ],
+      "outcome": "审核流水落库，流程实例推进或以等待状态挂起",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L306 if (CollUtil.isNotEmpty(dto.getPageAnswers())) 成立时触发",
+      "action": "保存节点审核表单答案：answerMapper.batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective、insertSelective、updateByPrimaryKeySelective 写 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "审核提交的页面答案新增或更新落库；超页面多份限制时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发",
+      "action": "流程回调 ProjectDeclareProcessCallback 通过 DeclareClient.getRecordById（/admin/declaration/server/getRecordById）远程读取 xhy-declare 的申报记录",
+      "targets": [
+        "DeclareClient.getRecordById",
+        "xhy-declare"
+      ],
+      "outcome": "取得申报记录用于流程节点流转；Feign 异常导致审核事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L216 switch (auditStatus) 的 case 1 成立时触发",
+      "action": "通过分支读 zp_job（jobService.findById），经 userGetPass/settleUserGetPass 调用 memberOfferMapper.insertSelective(offer) 写 xhy_member_offer、candidateMapper.insertSelective 写 xhy_member_offer_candidate",
+      "targets": [
+        "xhy_member_offer",
+        "xhy_member_offer_candidate",
+        "zp_job"
+      ],
+      "outcome": "会员/任职记录与候选记录写入，申请状态置为完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L216-L222",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L720"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L446 if (!noBo.getAllFragments().isEmpty()) 或 L408 if (Objects.equals(XhyNoEnum.INCREASE_JOB_LEVEL.getType(),rule.getType())) 等编号分配分支成立时触发",
+      "action": "编号分配：certNoMapper.batchUpdateSelective、noRuleMapper.incrCurrentValue 写 xhy_no_rule；noJobLevelConfigMapper.incrJobLevelCurrentValue 等写 xhy_no_job_level_config",
+      "targets": [
+        "xhy_no_rule",
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "编号占用与当前值递增，避免任职/会员编号重复",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L693 if (applyStatus != userApply.getApplyStatus()) 成立时触发",
+      "action": "经 updateApply 的 memberApplyMapper.updateByPrimaryKeySelective(updateItem) 回写 xhy_member_apply 审核状态与时间，并发布 MemberApplyAuditNotifyEvent/MemberApplyApprovedEvent",
+      "targets": [
+        "xhy_member_apply"
+      ],
+      "outcome": "申请档案更新，事务提交后异步发送审核结果通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L723-L725",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L223-L226"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L216 switch (auditStatus) 的 case 2 成立时触发",
+      "action": "拒绝分支 refuse：读 zp_pay_notify，已支付时置 refundStatus=WAIT_REFUND 经 payNotifyMapper.updateByPrimaryKeySelective 写 zp_pay_notify，再更新 xhy_member_apply 并发布 JOIN_REFUSE 事件",
+      "targets": [
+        "zp_pay_notify",
+        "xhy_member_apply"
+      ],
+      "outcome": "申请置为驳回并进入退款流程，接口返回成功（业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L123-L131",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L142-L145"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_apply",
+      "detail": "memberApplyMapper.updateByPrimaryKeySelective(updateItem) 回写申请的 applyStatus、auditStatus、auditTime、reason",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L725"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.insertSelective / updateByPrimaryKeySelective 经 saveOrUpdate 回写退款状态与退款时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写入流程审核流水（节点、操作人、审核结果）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.updateByPrimaryKeySelective / updateByExampleSelective 更新流程当前节点与等待状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.updateSortByAdd 调整排序后 insertSelective(offer) 新增任职记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L711",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L720"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer_candidate",
+      "detail": "candidateMapper.updateByPrimaryKeySelective / insertSelective(candidate) 维护任职候选记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L328",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L349"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / insertSelective / updateByPrimaryKeySelective 保存审核表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "certNoMapper.batchUpdateSelective 占用编号碎片，noRuleMapper.incrCurrentValue 递增规则当前值",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue、incrTagCurrentValue、incrBranchCurrentValue、insertSelective 分配并创建编号配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "com.shy.common.client.DeclareClient 调用 xhy-declare 读取申报记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserApplyAuditServiceImpl.audit / ProcessApplicationService.audit",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹申请审核与流程审批的全部写库动作",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L190",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L111"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberApplyAuditNotifyEvent / MemberApplyApprovedEvent",
+      "detail": "审核通过/拒绝通知事件，事务提交后由监听器异步消费发送",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L225",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L411"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "applyDto.memberApply.id 为空",
+      "result": "返回 HTTP 200、业务码 447，提示 applyId不能为空！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L193"
+      ]
+    },
+    {
+      "condition": "按 applyId + shId 查不到申请（跨租户或不存在）",
+      "result": "返回 HTTP 200、业务码 447，提示 申请不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L197"
+      ]
+    },
+    {
+      "condition": "申请缺少 applyJob（未选择任职职务/会员等级）",
+      "result": "返回 HTTP 200、业务码 447，提示 请选择任职职务 或 请选择会员等级！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L205-L206"
+      ]
+    },
+    {
+      "condition": "分会管理员审核非本机构的申请",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"
+      ]
+    },
+    {
+      "condition": "流程不存在、当前节点为空或流程已结束",
+      "result": "返回 HTTP 200、业务码 447（流程不存在！/未找到当前节点！/流程已结束，不能再审批！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L523",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L531-L533"
+      ]
+    },
+    {
+      "condition": "提交的 curNodeId 与流程当前节点不一致（重复提交或已被他人处理）",
+      "result": "返回 HTTP 200、业务码 447，提示 与流程所处节点不匹配，请检查是否重复提交！或 流程已被他人处理，请刷新后重试！",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L543",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L72"
+      ]
+    },
+    {
+      "condition": "审核表单文件缺失、非可信存储地址或长度超限",
+      "result": "返回 HTTP 200、业务码 447（请上传审核表/请上传有效的审核表单文件）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L571",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L577"
+      ]
+    },
+    {
+      "condition": "拒绝时对公转账未审核或订单已退款",
+      "result": "返回 HTTP 200、业务码 447（请先去处理对公转账审核！/用户订单已退款，无法通过审核！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L426",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L429"
+      ]
+    },
+    {
+      "condition": "编号分配成功（XhyNoRuleAllocator#allocate 等 REQUIRES_NEW 独立事务已提交）后，后续主事务写入或校验失败",
+      "result": "主事务回滚业务表写入，但 xhy_no_rule / xhy_no_job_level_config 编号游标已独立提交不会回退，重试时可能出现跳号",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52-L58"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "auditStatus 非 1/2/3 时 switch 无匹配分支，方法最终行为（不更新、不报错）未被切片明确证实。",
+    "流程 pipeline 的节点 handler、一次性节点跳过链与流程回调触发节点类型被截断，Feign 回调确切时机无法静态确认。",
+    "xhy_form_answer 写入依赖节点表单配置（formId/recordId/页面多份限制），动态 SQL 与数量校验无法完整判定。",
+    "编号规则分配类型由配置决定，实际命中的 INCREASE/JOB_LEVEL/TAG/BRANCH 分支无法静态确定。",
+    "会员与任职创建链路（approveMemberApply/addMemberOffer）源码被截断，9 张写表的具体调用顺序无法逐条确认。",
+    "事务提交后的通知事件由监听器异步消费，短信模板与发送结果不在闭包内。"
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "summary": "管理端批量删除表决接口（POST /admin/vote/batchDelete，ids 以 @RequestParam 列表传入），要求管理端登录主体（Bearer 令牌 + 管理端主体类型校验），@RequestShId 注入当前登录租户。服务层在 ids 为空时直接返回；shId 为空时按请求 ids 处理，否则先按 id+租户条件查询 zp_vote 过滤出本租户 id，最后以 batchUpdateSelective 将选中记录 deleted 置 true 做逻辑删除。无事务注解、无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ids 为 null 或空时直接 return，不做任何查询与更新",
+      "targets": [
+        "ids"
+      ],
+      "outcome": "返回 ResponseUtil.ok()（HTTP 200、业务码 0），无写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1735-L1737"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L1740 if (shId == null) 时触发",
+      "action": "shId 为空时 targetIds 直接取请求 ids，不做租户过滤（兼容内部旧调用）",
+      "targets": [
+        "ids"
+      ],
+      "outcome": "targetIds 等于请求 ids，进入后续删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1740-L1742"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L1740 else !(shId == null) 时触发",
+      "action": "voteMapper.selectByExample(example) 按 id in ids 且 shId=登录租户查询 zp_vote，抽取命中 id 作为 targetIds",
+      "targets": [
+        "zp_vote"
+      ],
+      "outcome": "只保留当前租户的表决 id，避免跨租户删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1743-L1745"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "targetIds 为空直接 return；否则构造只含 id、deleted=true（shId 非空时回填 shId）的 ZpVote 列表，voteMapper.batchUpdateSelective(votes) 批量逻辑删除 zp_vote",
+      "targets": [
+        "zp_vote"
+      ],
+      "outcome": "命中记录 deleted 置 true，控制器返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1747-L1759",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L189-L191"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_vote",
+      "detail": "投票表决逻辑删除：voteMapper.batchUpdateSelective(votes) 将选中 id 的 deleted 置 true，shId 非空时同时回填 shId；仅在 targetIds 非空时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1759"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "ids 为 null 或空列表",
+      "result": "直接返回成功（HTTP 200、业务码 0），不产生任何写操作",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1735-L1737"
+      ]
+    },
+    {
+      "condition": "shId 非空但请求 ids 均不属于当前租户",
+      "result": "targetIds 为空直接返回成功，不修改其它租户数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1747-L1749"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 ids",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "ids 含非数字元素导致类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文缺失（未登录或非管理端主体）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入异常映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "batchUpdateSelective 的实际 SQL 与批量原子性未在切片中给出，接口无显式 @Transactional。",
+    "逻辑删除后是否需级联处理分组、任务或投票明细等关联数据未在闭包中体现。",
+    "ids 传入重复元素或超长列表时的分批策略未在切片中出现。"
+  ]
+}

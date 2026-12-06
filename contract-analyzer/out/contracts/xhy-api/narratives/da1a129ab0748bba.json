@@ -1,0 +1,256 @@
+{
+  "summary": "提交大题页评分的写接口（POST /mms/skillExam/score/submit）。需 Bearer 令牌认证，经请求体缓存与请求签名等横切校验，并由 @RequestUser 注入考评员；事务外完成考卷、权限、考试时间、试题、考生与必填校验，事务内写表单答案、新增或更新评分、写评分日志并重算考生合计。主要写库表：xhy_form_answer、xhy_skill_exam_score、xhy_skill_exam_score_log、xhy_skill_exam_user。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入 submitPageScore 后先执行）",
+      "action": "getPaperDetail 读 xhy_skill_exam_paper（空抛 447 未找到考卷），isExamExaminer 读 xhy_skill_examiner（不通过抛 447 无考评权限），assertInExamTime 读 xhy_skill_exam 校验未开始/已结束/已下线",
+      "targets": ["xhy_skill_exam_paper", "xhy_skill_examiner", "xhy_skill_exam"],
+      "outcome": "校验通过后继续；任一失败抛 ValidateException 业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1517-L1520",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L395-L407"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（权限与考试时间校验通过后执行）",
+      "action": "formService.getPageById 读 xhy_form_page（空或 formId 与考卷不符抛 447 试题不存在）；selectExamUserBySignUser 读 xhy_skill_exam_user（空抛 447 考生记录不存在）；scoreStatus=3 抛 447 已弃考",
+      "targets": ["xhy_form_page", "xhy_skill_exam_user"],
+      "outcome": "校验通过后继续读取字段配置与已有评分",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1521-L1527",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2804-L2807"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "selectPageFieldConfigMap 经 getFields 读 xhy_form_field 与 xhy_global_form_config，无 score 字段抛 447 该试题暂无评分项！；selectPageScores 读 xhy_skill_exam_score，toClaim 为空抛 447 已评价完成",
+      "targets": ["xhy_form_field", "xhy_global_form_config", "xhy_skill_exam_score"],
+      "outcome": "得到 toClaim 待评字段与 existByFieldId 已评分映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1529-L1539",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1943-L1953"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（待评字段确定后逐个执行）",
+      "action": "getUntriggeredJumpFieldIds 计算未触发跳题字段，对 toClaim 调 assertRequiredIfShown：required=true 且无答案项时抛 447「[字段名] 为必填项！」",
+      "targets": ["toClaim 评分字段"],
+      "outcome": "任一必填缺失即抛 ValidateException 447，此时尚未开始写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2046-L2061",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L523-L547"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（必填校验通过后执行）",
+      "action": "loadMergedPageFields 经 getFieldsWithAnswer 读 xhy_form_answer 页面旧答案并与本次提交合并（会员信息读取仅在 L55 if (!users.isEmpty()) 成立时触发），生成前后快照与 afterScoreMap",
+      "targets": ["xhy_form_answer", "xhy_form_page"],
+      "outcome": "得到 mergedFieldMap、beforeSnapshot、afterSnapshot、afterScoreMap",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1547-L1558",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2384-L2393"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（必填校验通过后执行）",
+      "action": "进入 transactionTemplate.execute 事务调用 doSubmitScore（事务内只做原子写）；formService.saveAnswer 以 @Transactional(rollbackFor=Exception.class) 包裹表单答案保存",
+      "targets": ["transactionTemplate.execute", "FormServiceImpl#saveAnswer"],
+      "outcome": "事务开启；后续答案、评分、日志写入任一步抛异常均整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1560-L1563",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3042"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L3094 if (exist.containsKey(pageBo.getId())) 成立时触发",
+      "action": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 插入、batchUpdateSelective(updateList) 批量更新、updateByExampleSelective(answer,example) 更新 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "表单答案落库；recordId/formId/pageAnswers 为空、超页多份限制、选项数量已满均抛 447 并回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1597 if (exist != null) 成立时触发",
+      "action": "skillExamScoreMapper.updateByPrimaryKeySelective(update) 更新 xhy_skill_exam_score 中该字段已有评分行",
+      "targets": ["xhy_skill_exam_score"],
+      "outcome": "旧评分行被覆盖更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1603"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1597 else !(exist != null) 成立时触发",
+      "action": "skillExamScoreMapper.insertSelective(score) 插入 xhy_skill_exam_score 新评分行",
+      "targets": ["xhy_skill_exam_score"],
+      "outcome": "该字段评分新增落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1619"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（评分写库后执行）",
+      "action": "skillExamUserMapper.updateByPrimaryKeySelective(touch) 更新 xhy_skill_exam_user，随后 skillExamUserMapper.selectByPrimaryKey 回读，latest.scoreStatus=3 抛 447 该考生已弃考",
+      "targets": ["xhy_skill_exam_user"],
+      "outcome": "考生记录刷新；弃考则抛 447 并回滚事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1929-L1931"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（考生记录刷新后执行）",
+      "action": "skillExamScoreLogMapper.insertSelective(buildScoreLog(...)) 写 xhy_skill_exam_score_log；再 selectByExample 读 xhy_skill_exam_score 重算合计并 updateByPrimaryKeySelective(update) 更新 xhy_skill_exam_user",
+      "targets": ["xhy_skill_exam_score_log", "xhy_skill_exam_score", "xhy_skill_exam_user"],
+      "outcome": "评分日志留痕，考生合计分数与状态刷新",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2072",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2592"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（事务提交后执行）",
+      "action": "transactionTemplate.execute 返回评分记录 id，控制器 ResponseUtil.ok(id) 返回业务码 0",
+      "targets": ["/mms/skillExam/score/submit"],
+      "outcome": "HTTP 200、业务码 0，data 为评分记录 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1560-L1563",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSkillExamController.java#L114-L117"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "doSubmitScore 内 formService.saveAnswer 写表单答案：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)、batchUpdateSelective(updateList)、updateByExampleSelective(answer,example)（branch L3094 if (exist.containsKey(pageBo.getId()))）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_exam_score",
+      "detail": "按字段是否已评新增或更新评分行：skillExamScoreMapper.updateByPrimaryKeySelective(update) / skillExamScoreMapper.insertSelective(score)",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1603",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1619"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_exam_score_log",
+      "detail": "skillExamScoreLogMapper.insertSelective(buildScoreLog(examUser,paper,page,operatorUserId,sourceType,beforeSnapshot,afterSnapshot,names)) 记录评分变更日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2072"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_exam_user",
+      "detail": "skillExamUserMapper.updateByPrimaryKeySelective(touch) 刷新考生记录，重算合计时再次 updateByPrimaryKeySelective(update) 更新分数与状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1929",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2592"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#saveAnswer / transactionTemplate.execute",
+      "detail": "@Transactional(rollbackFor=Exception.class) 表单答案事务，以及 submitPageScore 用 transactionTemplate 包裹 doSubmitScore 写库段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3042",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1561"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil.get/incr(Constants.FIELD_OPTION_COUNT ...)",
+      "detail": "saveAnswer 校验选项计数：先 redisUtil.get(key) 再 redisUtil.incr(key,diff) 更新选项占用计数（branch L1294 if (diff < 0) 与 L1304 if (diff != 0)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "提交人不是该批次考评员（isExamExaminer 返回 false）",
+      "result": "HTTP 200、业务码 447、message 为 无考评权限！",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1519"
+      ]
+    },
+    {
+      "condition": "paperId+shId 未查到未删除的考卷（paper == null）",
+      "result": "HTTP 200、业务码 447、message 为 未找到考卷！",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L390-L391"
+      ]
+    },
+    {
+      "condition": "考试批次不存在、尚未开始、已结束或已下线（assertInExamTime 校验失败）",
+      "result": "HTTP 200、业务码 447，message 分别为 未找到考试批次！/考试尚未开始，暂不能考评！/考试已结束，不能再考评！/考试批次已下线，不能再考评！",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L399-L406"
+      ]
+    },
+    {
+      "condition": "pageId 对应页面不存在或 page.formId 与考卷 formId 不一致",
+      "result": "HTTP 200、业务码 447、message 为 试题不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1521-L1522"
+      ]
+    },
+    {
+      "condition": "按 examId+signUserId 查不到考生拓展记录（examUser == null）",
+      "result": "HTTP 200、业务码 447、message 为 考生记录不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1525-L1526"
+      ]
+    },
+    {
+      "condition": "考生 scoreStatus=3（已弃考）",
+      "result": "HTTP 200、业务码 447、message 为 该考生已弃考，不能修改评分",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1527",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1930-L1931"
+      ]
+    },
+    {
+      "condition": "本页无 bzType=score 字段，或本页评分字段均已落库（toClaim 为空）",
+      "result": "HTTP 200、业务码 447，message 为 该试题暂无评分项！/该试题已评价完成，请勿重复提交！",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1530-L1539"
+      ]
+    },
+    {
+      "condition": "待评字段 required=true 且客户端答案缺失（branch L2056 if (clientAnswer == null || CollUtil.isEmpty(clientAnswer.getAnswerItems()))）",
+      "result": "HTTP 200、业务码 447，message 为「[字段名] 为必填项！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2056-L2059"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "doSubmitScore（L1565-L1626）、buildScoreSnapshot、collectFieldScores、merge 系列方法源码被截断，事务内写库操作的精确先后与快照内容无法逐行确认。",
+    "saveAnswer 中 batchInsert/batchUpdate/updateByExample 三者的实际分支由 formBo 与库内历史答案决定，静态无法完全确认。",
+    "getFieldsWithAnswer 链路读取 xhy_member/xhy_member_user/xhy_member_offer/zp_chamber_branch/zp_job 的触发条件为 branch L55 if (!users.isEmpty())，依赖登录用户会员数据。",
+    "FormServiceImpl#L5111/L5120 的 xhy_form_field 读取（branch L3145 if (existMap.containsKey(pageFieldBo.getId()))）所属方法被截断，作用无法确认。",
+    "考试时间校验依赖 xhy_skill_exam 的 examStartTime/examEndTime/publishStatus 实际数据，未配置时间时相应校验被跳过。",
+    "答题选项计数使用 Redis key（FIELD_OPTION_COUNT）与 incr 的最终一致性依赖缓存实现，静态无法确认并发细节。"
+  ]
+}

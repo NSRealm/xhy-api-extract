@@ -1,0 +1,300 @@
+{
+  "summary": "会员端提交知识竞赛单轮考试答案接口：POST /mina/wx/knowledgeRace/commitAnswerBatch，body 为答案列表 list（可为空），raceId、examinationId、wx_user_openid 必填，带 @Idempotent 幂等并受 /mina/** 匿名准入与签名防重放横切约束；缺参返回 443、类型错误返回 445。流程校验答案非空、openId 登录态、竞赛及轮次映射与参与次数后调用 ExaminationService.commit 批改落库（xhy_sign_up_user、zp_examination_result、xhy_questionnaire_answer、xhy_user_attend、xhy_point），最后新增或更新 xhy_user_knowledge_race_result 并回填排名返回。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "绑定 body 答案列表 list 与必填参数 raceId、examinationId、wx_user_openid（@Idempotent 幂等锁先于业务执行）并调用 submitExaminationAnswers",
+      "targets": [
+        "list",
+        "raceId",
+        "examinationId"
+      ],
+      "outcome": "参数绑定成功进入业务；缺少必填参数返回 HTTP 200、业务码 443，类型转换失败返回 445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxKnowledgeRaceController.java#L89-L94"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L576 if (null == list || list.isEmpty()) 成立时触发",
+      "action": "抛出 ValidateException(“答题记录不能为空！”)，终止提交",
+      "targets": [
+        "list"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L576-L577"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（答案列表非空后执行）",
+      "action": "以 list.get(0).getShId() 为租户，loginService.getByOpenId 经 loginMapper.selectByExampleLimitOne(example) 查询 zp_login 登录记录",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "取得 login.userId；login 为空或 userId==0 时抛 NeedLoginException（HTTP 200 业务异常）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L579-L582",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L90-L96"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（登录校验通过后执行）",
+      "action": "getKnowledgeRaceDetail 查 xhy_knowledge_race，getRaceExamination 查 xhy_knowledge_race_examination，selectUserRaceResult 查 xhy_user_knowledge_race_result 并取首轮校验 partakeNum",
+      "targets": [
+        "xhy_knowledge_race",
+        "xhy_knowledge_race_examination",
+        "xhy_user_knowledge_race_result"
+      ],
+      "outcome": "竞赛或轮次缺失返回 200/447；首轮参与次数达上限抛 BizException 返回 200/447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L585-L601",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L833-L840"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（竞赛与次数校验通过后执行）",
+      "action": "构建 ExaminationCommitDto（examinationType=1）并调用 examinationService.commit(commitDto) 自动批改，内部校验用户 xhy_user 与报名参与次数",
+      "targets": [
+        "ExaminationCommitDto",
+        "xhy_user"
+      ],
+      "outcome": "批改完成进入落库流程；未登录、用户不存在或参与次数超限返回 200/447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L603-L606",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3058-L3072"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L963 if (commitDto.getExaminationType() == 1) 成立时触发",
+      "action": "signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 回写 xhy_sign_up_user 报名记录（partakeExamination 内）",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "报名记录考试参与状态更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（partakeExamination 执行中）",
+      "action": "examinationResultMapper.insertSelective(examinationResult) 插入 zp_examination_result 考试结果记录",
+      "targets": [
+        "zp_examination_result"
+      ],
+      "outcome": "生成考试结果记录并落库，获得结果 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L967"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（考试结果插入后执行）",
+      "action": "addResultAnswers 经 questionnaireAnswerMapper.insertSelective(questionnaireAnswer) 写入 xhy_questionnaire_answer 答案明细",
+      "targets": [
+        "xhy_questionnaire_answer"
+      ],
+      "outcome": "本次作答答案明细落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3074",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3584"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（答案明细落库后执行）",
+      "action": "userAttendWriteService.updateAttendTime 经 userAttendMapper.batchUpdateSelective(attends) 更新 xhy_user_attend 参加时间",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "考试参加记录的最近参加时间更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3076-L3077",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "addExaminationPoint 经 pointMapper.insertSelective(record) 写入 xhy_point 考试积分记录",
+      "targets": [
+        "xhy_point"
+      ],
+      "outcome": "新增积分记录；添加积分失败抛 ValidateException 返回 200/447",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L104-L110"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L615 if (userRaceResult == null) 成立时新增；仅在 L633 if (CommonUtil.collectionIsNotNull(examIds)) 成立时更新",
+      "action": "无竞赛记录时 raceResultMapper.insertSelective(record) 新增 xhy_user_knowledge_race_result；有记录时 getScore 取各轮最优成绩后 updateByPrimaryKeySelective(record) 更新",
+      "targets": [
+        "xhy_user_knowledge_race_result",
+        "zp_examination_result"
+      ],
+      "outcome": "竞赛结果记录新增或更新（首轮 partakeNum 加 1，写入最优分数与用时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L615-L644",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3290-L3292"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（竞赛结果写库完成后执行）",
+      "action": "通过时 getNextExamination 取下一轮设置 nextExaminationId；raceResultMapper.getUserKnowledgeRaceRank 计算排名后由 ResponseUtil.ok 返回",
+      "targets": [
+        "xhy_user_knowledge_race_result",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为含排名与下一轮考试 id 的考试结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L648-L657",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxKnowledgeRaceController.java#L94"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_knowledge_race_result",
+      "detail": "raceResultMapper.insertSelective(record) 无竞赛记录时新增（L615 分支），raceResultMapper.updateByPrimaryKeySelective(record) 有记录时更新最优成绩与参与次数（L633 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L628",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L644"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 回写报名记录，仅在考试类型为 1 时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_examination_result",
+      "detail": "partakeExamination 内 examinationResultMapper.insertSelective(examinationResult) 插入考试结果记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L967"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_questionnaire_answer",
+      "detail": "addResultAnswers 经 questionnaireAnswerMapper.insertSelective(questionnaireAnswer) 写入答题明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3584"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(attends) 更新考试参加时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 发放考试积分（score != 0 时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "KnowledgeRaceServiceImpl.submitExaminationAnswers / UserPointServiceImpl.addPoint",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，考试结果、报名状态、答题明细、积分与竞赛结果写库在同一事务内，异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L573",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L91"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil.del / 考试缓存键",
+      "detail": "partakeExamination 中先 getExpire 校验再 redisUtil.del 删除考试相关 Redis 缓存键，删除范围由运行期键规则决定",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L954-L957"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求缺少必填参数 raceId、examinationId 或 wx_user_openid",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "raceId 或 examinationId 传入值无法转换为 Long",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "L576 if (null == list || list.isEmpty()) 成立（body 答案列表为空）",
+      "result": "返回 HTTP 200、业务码 447，提示“答题记录不能为空！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L576-L577"
+      ]
+    },
+    {
+      "condition": "L581 if (login == null || login.getUserId() == 0) 成立（openId 未匹配登录用户）",
+      "result": "抛 NeedLoginException，由全局异常处理返回 HTTP 200 业务异常（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L581-L582",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "知识竞赛不存在（race == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到知识竞赛”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L586"
+      ]
+    },
+    {
+      "condition": "考试轮次不属于该知识竞赛（raceExamination == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“知识竞赛考试轮次异常！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L591"
+      ]
+    },
+    {
+      "condition": "L600 if (Objects.equals(firstExam,examinationId) && userRaceResult != null && userRaceResult.getPartakeNum() >= race.getPartakeNum()) 成立",
+      "result": "抛 BizException，返回 HTTP 200、业务码 447，提示“提交失败，已无参与次数！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/KnowledgeRaceServiceImpl.java#L601"
+      ]
+    },
+    {
+      "condition": "提交时用户不存在或考试参与次数/报名校验不通过（validIfNecessary 链路）",
+      "result": "返回 HTTP 200、业务码 447，如“未找到个人信息！”或考试参与次数已达上限",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3066",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1337"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "validIfNecessary/partakeExamination/autoCorrect 源码切片被截断，报名与考试次数判定细节无法完全静态确认。",
+    "partakeExamination 内 xhy_sign_up_user 回写与 zp_examination_result 插入的真实先后顺序未展开。",
+    "Redis 考试缓存键的 key 规则与删除范围未在 digest 中给出。",
+    "getUserKnowledgeRaceRank 的排序与并列规则由 Mapper XML 动态 SQL 决定，未逐行核对。",
+    "addExaminationPoint 的积分规则与分值依赖运行期配置，score=0 时不写 xhy_point。"
+  ]
+}

@@ -1,0 +1,145 @@
+{
+  "summary": "管理端修改任职关联的会籍：按 offerId+shId 读取任职记录并校验存在性，做分会机构收口，memberId>0 时再校验会员存在且个人会员必须与任职本人一致，最后按主键选择性更新 xhy_member_offer 的 member_id。接口为 admin_required（Bearer/Redis 会话 + 管理端主体类型），并受 @Idempotent 并发防重、请求签名、请求体缓存等横切规则约束；业务校验失败返回 447，机构越权返回 426。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "AdminMemberOfferController#updateOfferLink 接收 @RequestShId shId 与 @RequestParam offerId、memberId（默认 -1），在 @Idempotent 并发防重锁保护下调用 memberOfferService.updateOfferLink(shId, offerId, memberId)。",
+      "targets": [
+        "AdminMemberOfferController#updateOfferLink"
+      ],
+      "outcome": "进入业务层；正常完成后返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L281-L287"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入业务层后执行）",
+      "action": "memberOfferMapper.selectByPrimaryKeyWithTenant(offerId, shId) 读取 xhy_member_offer，并用 AssertUtils.error(offerUser == null, \"任职信息不存在！\") 校验任职记录存在。",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "记录存在则继续；为 null 返回业务码 447「任职信息不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L141",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L142"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（任职记录校验通过后执行）",
+      "action": "branchScopeGuard.assertBranch(offerUser.getBranchId()) 做机构收口：总会管理员放行，分会管理员操作非本机构任职时抛 NoAuthorityException。",
+      "targets": [
+        "MemberBranchScopeGuard"
+      ],
+      "outcome": "通过则继续；机构越权返回业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L74-L86"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L144 if (memberId > 0) 成立时触发",
+      "action": "memberQueryService.getByIdAndShId(memberId, shId) 内部执行 memberMapper.selectByPrimaryKeyWithTenant(memberId, shId) 读取 xhy_member，并 AssertUtils.error(member == null, \"会员等级不存在！\")。",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "会员存在则继续；为 null 返回业务码 447「会员等级不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L124",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L146"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L147 if (member.getMemberType() == 1) 成立时触发",
+      "action": "个人会员（memberType==1）时校验任职关联人本人一致性：AssertUtils.error(!Objects.equals(offerUser.getUserId(), member.getUserId()), \"当前会籍类型为个人会员，任职关联的会籍必须为本人！\")。",
+      "targets": [
+        "xhy_member",
+        "xhy_member_offer"
+      ],
+      "outcome": "本人一致则继续；不一致返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L147-L148"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 XhyMemberOffer（id=offerId、memberId、updateTime=new Date()），调用 memberOfferMapper.updateByPrimaryKeySelective(offer) 选择性写入 xhy_member_offer。",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "按主键更新任职关联会籍（member_id、update_time），接口返回业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L157"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.updateByPrimaryKeySelective(offer)：按主键选择性更新任职关联会籍的 member_id、update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L157"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 offerId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "offerId/memberId 参数类型转换失败或空白串解析失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型/校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "offerUser == null（按 offerId+shId 查不到任职记录）",
+      "result": "返回 HTTP 200、业务码 447「任职信息不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L142",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "memberId > 0 但 member == null（查不到会员）",
+      "result": "返回 HTTP 200、业务码 447「会员等级不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L146",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "memberId > 0、会员为个人会员（memberType==1）且任职关联人与该会员非同一用户",
+      "result": "返回 HTTP 200、业务码 447「当前会籍类型为个人会员，任职关联的会籍必须为本人！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L148",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "分会管理员（adminBranch > 0）操作非本机构任职（branchId 为 null 视为总会）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 机构越权）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "memberId 传 0 或负数时跳过会员校验，updateByPrimaryKeySelective 仍会将该值写入 member_id，负值落库的实际语义未在 digest 中说明。",
+    "develop 环境内网直连免登并按 shId 注入租户身份（InnerAccessAuthFilter）是否启用取决于运行环境配置。",
+    "branchScopeGuard.currentAdminBranch 在取不到登录主体时按总会 0 放行，运行时是否总能取到主体未静态判定。"
+  ]
+}

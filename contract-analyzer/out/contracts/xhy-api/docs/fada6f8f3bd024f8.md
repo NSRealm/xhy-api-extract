@@ -295,7 +295,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：PC 官网任职名录搜索条件查询（GET /pcWeb/memberOffer/searchFields），安全链白名单 public_ignore_path 跳过认证，但受全局频控、签名与域名映射横切约束，shId 由 @DomainMapping 注入。先取全局表单配置的 offerForm，读取展示字段与字段定义（含虚拟列兜底），过滤出可搜索字段后按字段属性补充职位、行业、专家分类、分支机构等选项，返回 SearchFieldVo 列表。全流程只读，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（安全链白名单放行后，取 @DomainMapping mappingShId） | 控制器依次调用 formService.getGlobalFormConfig、dynamicFieldShowService.getShowFields2Search(shId, offerForm, 2) 与 fillOfferDirectorySearchOptions，最后 ResponseUtil.ok 返回字段列表。 | PcMemberOfferController#searchFields | 进入只读查询流程，无认证要求但受全局横切约束。 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberOfferController.java#L62-L69`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200` |
+| 2 | 无条件（入口调用后执行） | formConfigMapper.selectByPrimaryKey(shId) 查询 xhy_global_form_config，取 offerForm 作为名录表单 id。 | xhy_global_form_config | 得到 offerForm 供字段配置查询使用。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39` |
+| 3 | 无条件（offerForm 取得后执行） | getShowFields(shId, offerForm, 2) 调 dynamicFieldShowMapper.selectByExample(example) 查 xhy_dynamic_field_show（shId/formId/location/deleted，按 sort 排序）；结果为空直接返回空列表。 | xhy_dynamic_field_show | 得到展示字段配置；无配置时搜索条件为空。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L205-L210`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L67-L75` |
+| 4 | 无条件（展示配置非空时执行） | getFieldByIds→fieldMapper.selectByExample(example) 查 xhy_form_field（id in、deleted=0），过滤非本租户字段并 trans2Bo，注入 needCover/markExpired/columnWidth，location=2 按配置 sort 排序。 | xhy_form_field | 得到本次可展示的 FormFieldBo 集合。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1480-L1488`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L217-L227` |
+| 5 | 无条件（字段元数据装配后执行） | 配置中存在但 xhy_form_field 无记录的字段，由 VirtualFieldCandidateProvider 虚拟模板补回；Cert 提供方经 staticListColumnConfigMapper.selectByExample(example) 查 xhy_static_list_column_config（listType=CERT、deleted=0）。 | xhy_static_list_column_config | 虚拟列（证书类）字段以固定模板参与搜索条件。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/virtualfield/CertVirtualFieldCandidateProvider.java#L54-L75` |
+| 6 | 无条件（字段列表生成后执行） | 用 FormFieldTypeEnum.canSearch 过滤可搜索字段，再逐项 SearchFieldVo.fromField 构造返回项。 | SearchFieldVo | 得到初步搜索字段列表。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L178-L182` |
+| 7 | 仅在 L183 if (StaticFieldPool.JOB_ID.getFieldProperty().equals(e.getFieldProperty()) \|\| StaticFieldPool.APPLY_JOB....) 成立时触发 | job_id/apply_job 字段经 SubjectSearchContext.getSubjectSearchHandler(JOB_SEARCH).getSubjectList 取职位选项；industry_ids/classification_id_list 经 CLASSIFICATION_SEARCH 处理器取行业/专家分类选项。 | SubjectSearchContext, SearchFieldVo | 搜索字段带上对应下拉选项 FormOption。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L183-L200` |
+| 8 | 仅在 L105 if (branchOptions == null) 成立时触发 | 字段为 branch_id/offer_branch 时调用 chamberBranchService.getChamberBranchesWithoutSettle(shId)，即 chamberBranchMapper.selectByExample(example) 查 zp_chamber_branch（deleted=0、branchType!=3、上线条件），branchToOption 后 setOptions。 | zp_chamber_branch | 分支类字段返回分支机构选项并复用缓存。 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberOfferController.java#L98-L112`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L341-L349` |
+| 9 | 仅在 L116 if (offerJobOptions == null) 成立时触发 | 字段为 job_id/apply_job/offer_job 时调用 jobService.findByShId(shId,null,2)（getByShId→jobMapper.selectByExample(example) 查 zp_job），jobToOption 后 setOptions。 | zp_job | 职位类字段返回职位选项并复用缓存，最终返回 SearchFieldVo 列表（HTTP 200、业务码 0）。 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberOfferController.java#L113-L122`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L265` |
+
+### 5.3 边界条件与异常分支
+
+- 未配置名录展示字段（xhy_dynamic_field_show 查询为空） → 返回空数组 []，HTTP 200、业务码 0。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L207-L210`）
+- 字段 paramType 不可搜索（FormFieldTypeEnum.canSearch=false） → 该字段被过滤，不出现在返回列表。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L180-L181`）
+- SubjectSearchContext 未注册对应 SubjectSearchEnum 处理器 → 抛 BizException("不支持搜索该类型")，返回 HTTP 200、业务码 447。（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/context/SubjectSearchContext.java#L46-L51`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- @DomainMapping 域名映射上下文缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- JobServiceImpl.getByShId 与 ClassificationServiceImpl 切片被截断，职位范围与分类过滤细节未确认。
+- FormFieldTypeEnum.canSearch 支持的 paramType 集合未展开。
+- virtualFieldCandidateProviders 的 Bean 全集（除证书虚拟列外）未枚举。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

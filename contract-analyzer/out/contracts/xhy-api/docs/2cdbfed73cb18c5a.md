@@ -214,7 +214,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：官网 PC 端菜单栏获取行业分类的只读接口（GET /pcWeb/company/getIndustryList）。该路由位于安全链白名单 public_ignore_path，完全跳过认证与主体校验，但仍受全局 IP+URI 限流、请求签名拦截与 MyBatis 慢 SQL 监控约束，并通过 @DomainMapping 由官网域名注入 mappingShId。控制器经 MemberCompanyService 逐层委派到 companyMapper.getUsedTags(mappingShId)，只读 xhy_classification 与 zp_member_industry，无写库、无 Feign、无事务，结果由 ResponseUtil.ok 包装返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET 请求，@DomainMapping 按官网域名解析并注入 mappingShId 上下文参数 | PcCompanyController#getIndustryList | 得到 mappingShId 并进入业务处理，白名单路由不触发认证失败 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcCompanyController.java#L70-L75` |
+| 2 | 无条件（前置校验通过后执行） | 调用 MemberCompanyService.getUsedTags(mappingShId) 委派查询 | MemberCompanyService.getUsedTags | 请求委派至 memberCompanyQueryService，不做额外处理 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCompanyServiceImpl.java#L109-L112` |
+| 3 | 无条件（前置校验通过后执行） | 执行 companyMapper.getUsedTags(mappingShId) 只读查询，涉及 xhy_classification 与 zp_member_industry | xhy_classification, zp_member_industry | 返回该域名租户已使用的行业分类列表 List<XhyClassification> | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L417-L420`, `xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyCompanyMapper.xml#L496-504` |
+| 4 | 无条件（前置校验通过后执行） | ResponseUtil.ok(tagList) 包装成功响应并返回，业务码 0 | ResponseUtil.ok | HTTP 200、application/json，body 含 code=0 与行业分类列表 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcCompanyController.java#L70-L75`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- @DomainMapping 上下文注入缺失（域名无法映射租户），抛出 NoAuthorityException → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- companyMapper.getUsedTags 的 XML 仅展示 L496-504 片段，动态条件与排序细节未完整展开
+- mappingShId 依赖运行期官网域名映射配置，映射失败的具体条件静态不可判定
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

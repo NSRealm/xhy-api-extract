@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -81,7 +81,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改分组内表决排序接口（POST /admin/vote/move），admin_required 主体并受请求签名与 @RequestShId 租户注入约束。先 requireVote 按 id+租户校验表决存在，再断言 groupId 非 0（未分组不可排序），随后按 shId+groupId 取出整组表决并按目标 sortOrder 重排，最后 voteMapper.batchUpdateSelective 批量写回 zp_vote。主要副作用为 zp_vote 批量更新，无事务与远程调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 requireVote(id,shId)：id 为空抛 ValidateException；否则按租户 voteMapper.selectByPrimaryKeyWithTenant(id,shId)（shId 为空回退 selectByPrimaryKey）读取 zp_vote，不存在或已删除抛“表决不存在！” | zp_vote | 取得 ZpVote，否则抛业务异常（业务码 447） | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L131-L141` |
+| 2 | 无条件（前置校验通过后执行） | AssertUtils.error 校验 vote.getGroupId()==0，未分组时抛 ValidateException（表决事项尚未分组，无法排序！） | zp_vote | 抛业务异常（447）或继续取整组数据 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1598-L1599` |
+| 3 | 无条件（前置校验通过后执行） | 调用 getVoteListByGroupId(vote.getShId(),vote.getGroupId()) 以 shId、deleted=0、groupId 条件读 zp_vote 并按 sort_order 排序 | zp_vote | 返回同组表决列表（groupId 为空/0 时返回空列表） | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1600`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1610-L1614` |
+| 4 | 无条件（前置校验通过后执行） | 调用 arrangeSort(voteList,sortOrder,id) 按目标位置重算整组表决的排序值 | zp_vote | voteList 中各表决 sortOrder 被重新分配 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1601` |
+| 5 | 无条件（前置校验通过后执行） | 调用 voteMapper.batchUpdateSelective(voteList) 批量写回 zp_vote 排序字段 | zp_vote | controller 返回 ResponseUtil.ok()，HTTP 200、业务码 0 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1602`, `xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L143-L144` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_vote`：voteMapper.batchUpdateSelective(voteList) 批量更新 zp_vote 同组表决的排序字段（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1602`）
+
+### 5.3 边界条件与异常分支
+
+- id 为空（L132 if (id == null)） → 返回 HTTP 200、业务码 447，抛出 ValidateException“表决不存在！”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L132-L133`）
+- 表决不存在或已删除（含跨租户查不到） → 返回 HTTP 200、业务码 447，抛出 ValidateException“表决不存在！”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L137-L138`）
+- 表决尚未分组（vote.getGroupId()==0） → 返回 HTTP 200、业务码 447，AssertUtils.error 抛出“表决事项尚未分组，无法排序！”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1599`）
+- 缺少必填参数 id/sortOrder（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换或绑定失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- arrangeSort 的排序算法源码未包含在摘要中，重排边界（首尾/越界）无法静态判定
+- voteMapper.batchUpdateSelective 的 XML 片段未给出，批量更新字段与分批策略无法静态判定
+- vote.getGroupId() 为 null 时 L1599 的 ==0 比较可能拆箱空指针，异常映射未在摘要中给出
+- groupId 为空/0 时提前返回空列表的分支在 L1599 断言后通常不可达，实际覆盖无法静态确认
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

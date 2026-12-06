@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -169,7 +169,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端按证书 id 获取证书全部等级的查询接口（GET /admin/cert/getCertLevelsByCertId）。访问需管理端 Bearer 令牌、主体类型校验与请求签名拦截，并由 @RequestShId 注入租户 shId。流程为按 certId+shId 读取 zp_cert 校验证书归属（缺失抛“未找到证书模板！”），再按证书 shId+formId+CERT_LEVEL 字段属性读取 xhy_form_field，返回其 option 等级选项列表；只读无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET 请求：@RequestShId 注入租户 shId，@RequestParam Integer certId 必填，调用 certService.getCertLevelsByCertId(shId, certId)。 | certService.getCertLevelsByCertId | 参数绑定成功后进入业务查询；缺少 certId 或类型错误返回业务码 443/445。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L468-L473` |
+| 2 | 无条件（前置校验通过后执行） | getLevelPermitField 内 certMapper.selectByPrimaryKeyWithTenant(certId,shId) 按主键+租户读取 zp_cert，cert==null 时 AssertUtils.error 抛“未找到证书模板！”。 | zp_cert | 证书存在则继续；证书不存在或跨租户中断并返回业务码 447。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L846-L851` |
+| 3 | 无条件（前置校验通过后执行） | formService.getFieldByProperty(cert.getShId(), cert.getFormId(), CERT_LEVEL.getFieldProperty()) 转发 FormQueryService，fieldMapper.selectByExampleLimitOne(example) 查 xhy_form_field 等级字段。 | xhy_form_field | 返回等级字段 XhyFormField；证书未配置等级字段时为 null。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L850`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L100-L107` |
+| 4 | 无条件（前置校验通过后执行） | levelPermit 为 null 时返回空 ArrayList，否则返回 levelPermit.getOption()，最终由 ResponseUtil.ok 包装。 | FormOption | HTTP 200、业务码 0，data 为证书等级 option 列表或空数组。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L449-L456`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 certId 或参数类型转换失败 → 返回 HTTP 200、业务码 443（缺少必填请求参数）或 445（参数类型转换失败）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 无法注入当前租户 shId（上下文注入缺失） → 返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 证书模板不存在或 certId 不属于 shId 租户 → 返回 HTTP 200、业务码 447，message 为“未找到证书模板！”。（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L849`）
+- 证书未配置等级字段（levelPermit 为 null） → 返回 HTTP 200、业务码 0、data 为空数组。（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L452-L453`）
+- 等级字段存在但其 option 为 null → 返回 HTTP 200、业务码 0、data 为 null（直接返回 getOption()）。（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L455`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 证书等级字段（fieldProperty=CERT_LEVEL）与 option 内容来自表单配置动态数据，具体等级项静态无法判定。
+- xhy_form_field 查询使用 limit 1，若同属性字段重复配置，返回哪条取决于数据库返回顺序。
+- selectByPrimaryKeyWithTenant 的租户过滤 SQL 未在 digest 中展开（dao-method-heuristic），跨租户可见性无法静态确认。
+- getCertLevelsByCertId 未额外校验 shId 与证书归属，shId 为空时是否放行取决于 selectByPrimaryKeyWithTenant 实现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

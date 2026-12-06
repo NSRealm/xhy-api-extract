@@ -48,8 +48,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -74,7 +74,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端 GET /mina/wx/member_fee/applyPaymentInfo 按申请ID返回补缴岗位与会员费信息：先校验 minaVersion，过旧返回升级提示；随后读 xhy_member_apply 并回填申请主体/表单ID，若存在 applyJob 则读 zp_job、zp_role、xhy_global_config 等重算会员价格与员工折扣，并回填已缴至与价格选项。接口无写库、无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（接口入口前置版本校验） | supportsCurrentVersion(minaVersion) 比对版本，低于 MIN_MINA_VERSION 时 return ResponseUtil.levelUp() 升级提示 | WxMemberFeeController.applyPaymentInfo | 版本不满足返回升级提示（HTTP 200）；满足则继续 | `xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L68-L76` |
+| 2 | 无条件（版本校验通过后执行） | getById(applyId) 经 memberApplyMapper.selectByPrimaryKey 读 xhy_member_apply，apply 为空抛 ValidateException（447） | xhy_member_apply | 读取申请实体；不存在返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1215-L1218`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L919-L920` |
+| 3 | 无条件（申请读取后执行）；内部读取受 L709 if (apply.getApplyType() == 12)、L712 else !(apply.getApplyType() == 13)、L1235 if (apply.getPractitionerType() != null && apply.getPractitionerType() > 0) 控制 | fillApplyDetail：setApplySubject 读 xhy_user，getApplyFormId 读 xhy_global_form_config/xhy_member_apply_type，practitionerType>0 读从业类型 | xhy_global_form_config, xhy_member_apply_type, xhy_actor_type | 回填申请主体、formId 与 practitionerFormId | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1228-L1240` |
+| 4 | 仅在 L921 if (apply.getApplyJob() == null \|\| apply.getApplyJob() == 0) 时触发 | 直接 return null，跳过岗位与费用查询 | XhyMemberApply.applyJob | 返回 HTTP 200、业务码 0 的空数据 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L917-L935` |
+| 5 | 无条件（applyJob 有效时执行） | jobService.findById 经 jobMapper.selectByPrimaryKey(jobId) 读 zp_job | zp_job | 得到岗位 TKJob；为空时跳过后续组装 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L275` |
+| 6 | 仅在 L925 if (job != null) 时触发 | roleMapper.selectLimitOne 读 zp_role 回填 memberModel；getGlobalConfig 读 xhy_global_config；读 xhy_company_employee_permission 取员工折扣权限 | zp_role, xhy_global_config, xhy_company_employee_permission | 回填会员模型、协会配置与员工折扣权限 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L97` |
+| 7 | 仅在 L143 if (memberApply.getMemberType() == 1) 时触发 | memberType==1 时 userQueryService.getById 读 xhy_user，按员工折扣重算会员价 | xhy_user | job.membershipFees 更新为员工折扣价 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 8 | 仅在 L1055 if (hasEmployeeFeeDiscount(authPermission)) 时触发 | hasEmployeeFeeDiscount 分支经 memberUserMapper.getMemberInfoByUserId 读 xhy_member_user/xhy_member 算员工折扣 | xhy_member_user, xhy_member | 得到员工折扣系数用于价格计算 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1080` |
+| 9 | 无条件（job 非空时执行）；内部读取受 L952 if (apply.getMemberId() != null && apply.getMemberId() > 0)、L954 if (MemberTypeEnum.PERSONAL.getMemberType() == apply.getMemberType() && apply.getSubjectId() != null)、L962 if (MemberTypeEnum.COMPANY.getMemberType() == apply.getMemberType() && apply.getSubjectId() != null) 控制 | resolveMemberPayedToForApply：getMemberInfoByUserId 读 xhy_member_user/xhy_member，selectByExampleLimitOne 读 xhy_member（企业） | xhy_member_user, xhy_member | job.payedTo 回填已缴费截止日期 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L947-L966` |
+| 10 | 仅在 L925 if (job != null) 时触发 | attachApplyMemberFeePriceOptions 组装 memberFeePriceOptions；controller 返回 ResponseUtil.ok(job) | TKJob.membershipFees, TKJob.memberFeePriceOptions | 返回 HTTP 200、业务码 0 的岗位费用信息 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L482-L491` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId/applyId/minaVersion → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- 参数类型转换失败（如 applyId 非数字） → 返回 HTTP 200、业务码 445（参数类型/绑定校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- minaVersion 为空或低于最低版本 → 返回 HTTP 200 升级提示（ResponseUtil.levelUp()），不查询数据库（`xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L127-L130`）
+- applyId 对应申请记录不存在 → 返回 HTTP 200、业务码 447（申请记录不存在！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L920`）
+- apply.applyJob 为空或 0 → 返回 HTTP 200、业务码 0、data 为空（null）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L917-L935`）
+- applyJob 对应岗位不存在（job == null） → 返回 HTTP 200、业务码 0 的空岗位信息，价格选项不做处理（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L917-L935`）
+- applyType 非 12/13 且未匹配到会员类型申请表单 → 返回 HTTP 200、业务码 447（未找到对应会员类型的申请表单！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L307`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- roleService.getByRoleCode 为 null 时 job.setMemberModel(role.getMemberModel()) 可能 NPE。
+- MIN_MINA_VERSION 取值与 ResponseUtil.levelUp() 的具体响应体/业务码需运行期确认。
+- 会员价格、员工折扣与已缴费至日期依赖运行期配置数据，静态无法确定。
+- 51 个下层方法仅保留 24 个源码切片，部分读取细节依据静态事实推断。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

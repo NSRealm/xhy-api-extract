@@ -121,7 +121,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端宴会资源组（桌）修改接口，admin_required：需 Bearer 会话、管理端主体校验与 @RequestShId 租户注入，并经过请求体缓存与签名校验。控制器先校验 group.id、资源组/活动/资源租户归属，再由 @Transactional 的 updateGroup 校验容客数并更新 zp_activity_resource_group；组被删除时还会批量删除 zp_activity_resource_user 并重排组序号。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 仅在控制器入参 group.getId() == null 时触发 | updateGroup 入口判断 group.getId() == null 时直接 return ResponseUtil.badArgument()，不进入后续读写流程 | updateTable 请求参数 group | 返回 HTTP 200、业务码 443 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L121-L124`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85` |
+| 2 | 无条件（前置校验通过后执行） | requireGroup 调用 activityResourceService.getResourceGroupById(groupId, shId)，即 resourceGroupMapper.selectByPrimaryKeyWithTenant 读取 zp_activity_resource_group；为 null 抛 ValidateException「资源组不存在！」 | zp_activity_resource_group | 资源组属于当前租户则继续，否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L620-L626`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L265-L268` |
+| 3 | 仅在 L126 if (group.getActivityId() != null) 成立时触发 | requireActivity 调用 activityService.getByIdAndShId(activityId, shId)，即 activityMapper.selectByPrimaryKeyWithTenant 读取 xhy_activity；为 null 抛 ValidateException「活动不存在！」 | xhy_activity | 活动属于当前租户则继续，否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L887-L893`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L281-L285` |
+| 4 | 仅在 L129 if (group.getResourceId() != null) 成立时触发 | requireResource 调用 activityResourceService.getResourceById(resourceId, shId)，即 activityResourceMapper.selectByPrimaryKeyWithTenant 读取 zp_activity_resource；为 null 抛 ValidateException「资源不存在！」 | zp_activity_resource | 资源属于当前租户则继续，否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L611-L618`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L254-L263` |
+| 5 | 仅在 L406 if (group.getSeatNum() != null) 成立时触发 | getUserCountByGroupId 通过 resourceUserMapper.selectCount 统计 zp_activity_resource_user 已分配人数；若 group.seatNum 小于已分配人数抛 ValidateException | zp_activity_resource_user | 容客数校验通过则继续，否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L406-L410`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L437-L442` |
+| 6 | 无条件（前置校验通过后执行） | 控制器覆盖 group.setShId(shId) 后，updateGroup 事务内调用 resourceGroupMapper.updateByPrimaryKeySelective(group) 更新 zp_activity_resource_group | zp_activity_resource_group | 资源组主记录更新完成 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L412`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L132-L133` |
+| 7 | 仅在 L413 if (group.getDeleted() != null && group.getDeleted()) 成立时触发 | getUsersByGroupId 中 activityResourceMapper.selectByPrimaryKey 读 zp_activity_resource，resourceUserMapper.getBanquetUsersByGroupId 读 zp_activity_resource_user 名单并补标签信息 | zp_activity_resource, zp_activity_resource_user | 得到待删除的组内用户列表 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L413-L420`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L1059-L1072` |
+| 8 | 仅在 L417 if (userList != null && userList.size() > 0) 成立时触发 | deleteResourceUsers 以 ZPExample 按 id 集合调用 resourceUserMapper.deleteByExample(example) 删除 zp_activity_resource_user | zp_activity_resource_user | 组内已分配用户记录被删除 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L431-L434`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L417-L420` |
+| 9 | 仅在 L413 if (group.getDeleted() != null && group.getDeleted()) 成立时触发 | resourceGroupMapper.updateSortByActivityId(group.getActivityId(),group.getSortOrder(),group.getResourceId()) 更新 zp_activity_resource_group 的组序号 | zp_activity_resource_group | 排序更新后事务提交，接口返回 HTTP 200、业务码 0 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L422`, `xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/ZpActivityResourceGroupMapper.xml#L23-25` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_activity_resource_group`：resourceGroupMapper.updateByPrimaryKeySelective(group) 更新组主记录；group.deleted 为 true 时再以 updateSortByActivityId(...) 重排组序号（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L412`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L422`）
+- **db_write** `zp_activity_resource_user`：deleteResourceUsers 以 resourceUserMapper.deleteByExample(example) 批量删除组内已分配用户记录（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L434`）
+- **transaction** `ActivityResourceServiceImpl.updateGroup`：@Transactional(rollbackFor = Exception.class) 包裹容客数校验、资源组更新、用户删除与排序更新（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L404`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 group 的 id 为空 → 返回 HTTP 200、业务码 443（ResponseUtil.badArgument()）（`xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L122-L124`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 资源组不存在或不属于当前租户 → 返回 HTTP 200、业务码 447，ValidateException「资源组不存在！」（`xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L267-L268`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- group.activityId 非空但活动不存在或不属于当前租户 → 返回 HTTP 200、业务码 447，ValidateException「活动不存在！」（`xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L282-L283`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- group.resourceId 非空但资源不存在或不属于当前租户 → 返回 HTTP 200、业务码 447，ValidateException「资源不存在！」（`xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L259-L260`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- 修改后的容客数 seatNum 小于该组已分配人数 → 返回 HTTP 200、业务码 447，ValidateException「已分配人数大于此次修改的容客数！」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L408-L409`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- @RequestShId 租户上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- deleteByExample 依赖 ZPExample 生成的 where 条件，最终 SQL 未在 digest 中给出。
+- getUsersByGroupId 中 autoGroupNo 为 true 时的组号回填仅作用于内存对象，digest 未体现其落库。
+- updateSortByActivityId 的完整 XML 语句未在 digest 中展示，仅给出 L23-25 片段。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

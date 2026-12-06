@@ -1,0 +1,162 @@
+{
+  "summary": "会员端 /mina/** 邮箱验证码绑定用户接口：@RequestBody LoginByEmailDto 先经 emailCodeGuard.verify 校验邮箱验证码，再检查邮箱/手机号占用与手机号、姓名、单位名称必填；随后 createUserByAuthMobile 插入 xhy_user、初始化密码并批量写 xhy_form_answer，bindingCompany 回填企业信息更新 xhy_user，bindingMember 按 zp_login 是否存在做 insert/update，最后清理 Redis 验证码并返回用户信息。整个服务方法 @Transactional(rollbackFor=Exception.class)。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求体解析完成后执行）",
+      "action": "emailCodeGuard.verify(email, code, false) 依次读取 Redis 锁定键、错误计数与验证码缓存；已锁定、错误次数超限或验证码不一致时抛 ValidateException（member 分支 responseStyle=false）。",
+      "targets": ["Redis 验证码校验"],
+      "outcome": "验证码校验通过后继续；失败中断并抛 447",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L26-L56", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2018"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（验证码校验通过后执行）",
+      "action": "getOneByEmail(shId, email) -> userService.findByEmail -> userMapper.selectByExample(example) 读取 xhy_user（shId+email+deleted=0）；返回非空即邮箱已占用并抛 447。",
+      "targets": ["xhy_user"],
+      "outcome": "邮箱未被占用时继续",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L143", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2020-L2022"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（邮箱占用检查通过后执行）",
+      "action": "校验 mobile、username、companyName 非空后，getOneByMobileWithoutMemberInfo -> userMapper.selectByExampleLimitOne(example) 查询 xhy_user 判断手机号是否已被占用，命中即抛 447。",
+      "targets": ["xhy_user"],
+      "outcome": "必填字段与手机号唯一性校验通过",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L118", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2041"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "createUserByAuthMobile(shId, mobile)：SequenceUtils 生成 id 后 userMapper.insertSelective(user) 写 xhy_user，随后 initUserPassword 执行 userMapper.updateByPrimaryKeySelective(user) 初始化协会个人初始密码。",
+      "targets": ["xhy_user"],
+      "outcome": "用户记录创建并写入初始密码",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（用户创建后执行）",
+      "action": "createUserPoolAnswerForMobile 调用 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量写入 xhy_form_answer 手机号用户池答卷。",
+      "targets": ["xhy_form_answer"],
+      "outcome": "用户池表单答案批量落库",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（用户创建后执行）",
+      "action": "copyProperties 后 bindingCompany(record,false) -> bindUserCompany：resolveCompanyId 读取 xhy_company（companyPoolMapper.selectByExampleLimitOne），再 userMapper.updateByPrimaryKeySelective(user) 更新 xhy_user 的 companyId。",
+      "targets": ["xhy_user", "xhy_company"],
+      "outcome": "用户企业信息回填",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L801"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（用户与企业信息准备完成后执行）",
+      "action": "disposeJobNameForWxUserInfo 读取成员/企业信息补齐岗位名后，userClaim 调用 bindingMember，先 loginMapper.selectByExampleLimitOne(example) 查询 zp_login 是否已有绑定。",
+      "targets": ["zp_login", "xhy_member"],
+      "outcome": "得到可能为空的 zp_login 记录，决定后续新增或更新",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginQueryServiceImpl.java#L28"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L43 if (login == null) 成立时触发",
+      "action": "loginMapper.insertSelective(login) 新增 zp_login 登录绑定记录。",
+      "targets": ["zp_login"],
+      "outcome": "首次登录绑定记录插入",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L53"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L43 else !(login == null) 成立时触发",
+      "action": "loginMapper.updateByPrimaryKeySelective(login) 更新已有 zp_login 登录绑定的成员/用户关联。",
+      "targets": ["zp_login"],
+      "outcome": "既有登录绑定被更新",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L58"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（登录绑定完成后执行）",
+      "action": "emailCodeGuard.clear(email,false) 删除 Redis 验证码、错误计数与锁定键，再 return ResponseUtil.ok(map) 返回 id、user、userId。",
+      "targets": ["Redis", "响应体"],
+      "outcome": "HTTP 200、业务码 0，返回绑定后的用户信息",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L58-L62", "xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L150-L153"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "createUserByAuthMobile 的 userMapper.insertSelective(user)、initUserPassword 与 bindingCompany 的 userMapper.updateByPrimaryKeySelective(user) 新增并更新协会用户",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量写入用户池表单答案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "bindingMember 内 loginMapper.insertSelective(login) 或 loginMapper.updateByPrimaryKeySelective(login) 新增/更新登录绑定",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L53", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L58"]
+    },
+    {
+      "kind": "transaction",
+      "target": "本地数据库事务",
+      "detail": "MemberUserServiceImpl.submitUserInfo、UserWriteServiceImpl.createUserByAuthMobile、LoginWriteServiceImpl.bindingMember 均标注 @Transactional(rollbackFor=Exception.class)",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2014", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L243", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L39"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 邮箱验证码/错误计数/锁定键",
+      "detail": "verify 读取锁定键与错误计数并在验证码错误时 incr/expire 计数；成功后 clear 删除验证码、错误计数与锁定键",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L26-L56", "xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L58-L62"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "邮箱已被占用（L2021 if (user != null) 成立）",
+      "result": "HTTP 200、业务码 447，提示「邮箱已经被占用！请重新验证！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2022"]
+    },
+    {
+      "condition": "mobile/username/companyName 任一为空白",
+      "result": "HTTP 200、业务码 447，提示「手机号不能为空！」「姓名不能为空！」或「单位名称不能为空！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2029", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2032", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2035"]
+    },
+    {
+      "condition": "手机号已被占用（L2040 if (exist != null) 成立）",
+      "result": "HTTP 200、业务码 447，提示「手机号码已被占用！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2041"]
+    },
+    {
+      "condition": "同一邮箱绑定了多个用户（L186 if (userList.size() > 1) 成立）",
+      "result": "HTTP 200、业务码 447，提示「当前邮箱绑定了多个用户！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L187"]
+    },
+    {
+      "condition": "Redis 无验证码缓存（过期）或与入参 code 不一致",
+      "result": "HTTP 200、业务码 447，提示「验证码错误！」",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L54"]
+    },
+    {
+      "condition": "验证码错误次数达到 MAX_ERRORS 或该邮箱已被锁定",
+      "result": "HTTP 200、业务码 447，提示「验证码错误次数过多，请30分钟后再试！」",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L41", "xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L72-L77"]
+    },
+    {
+      "condition": "生成雪花 ID 时系统时间回拨（nowTime < lastStamp）",
+      "result": "HTTP 200、业务码 447（RuntimeException 兜底）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    }
+  ],
+  "uncertainties": [
+    "verify 以 responseStyle=false 调用，故 BizException 452/433/438 的 MMS 分支在本接口不触发。",
+    "initUserPassword/createUserPoolAnswerForMobile 源码被截断，其内部读取配置与写入细节按 dbOps 推断。",
+    "LoginWriteServiceImpl.bindingMember 的 zp_login 查询与分支判定源码被截断，仅由 dbOps branch 推断。",
+    "@Validated LoginByEmailDto 的字段校验注解与校验失败映射码未在 digest 的 responses 中给出。",
+    "disposeJobNameForWxUserInfo 依赖 user.memberInfos，构建该列表的成员/企业查询闭环未完全展示。",
+    "TokenUtils 相关异常（未获取请求信息/AuthorityExpiredException）在 /mina 匿名链路中的实际触发码未知。"
+  ]
+}

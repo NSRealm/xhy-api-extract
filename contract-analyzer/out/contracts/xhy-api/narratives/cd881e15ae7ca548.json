@@ -1,0 +1,243 @@
+{
+  "summary": "MmsFormController 的 POST /mms/form/updateSingleFieldAns 修改单个表单字段答案，控制器固定以 isUserEdit=true、outerModify=true 调用 FormServiceImpl.updateSingleFieldAns；需 Bearer 令牌（Redis 会话，开发环境内网直连可免登），并受请求体缓存、签名防重放、@Idempotent、@OpLogAnnotation(UPDATE_MEMBER_FIELD) 与慢 SQL 监控等横切约束。流程为读取并校验字段可写性、归一化答案、按 answerId 或 formId+recordId 定位答案行，处理选项计数/得分/统计/跳题后 updateByPrimaryKeySelective 写 xhy_form_answer、发布 MemberModifyEvent，并按需 updateSingleColumnById 回写实体表（表名静态未知）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getFieldById 读取字段：shId 为空走 fieldMapper.selectByPrimaryKey，否则 selectByExampleLimitOne；field 为空断言「字段不存在」",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "字段不存在时返回 HTTP 200、业务码 447；存在则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3468-L3471",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3474-L3481"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验字段可写性：outerModify 命中业务/校验字段抛「调用错误！」；isUserEdit 时不可编辑抛「该字段无法修改！」、userEditForbidden 抛「信息无法修改！」",
+      "targets": [
+        "SingleFieldAnswer.fieldId"
+      ],
+      "outcome": "命中校验返回 HTTP 200、业务码 447；通过则调用 upsertSingleFieldAnswer",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4720",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4726"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "FormAnswerUtils.normalizePresentAnswers 仅对日期字段把展示值「至今」逐项还原为日期约定值",
+      "targets": [
+        "SingleFieldAnswer.answers"
+      ],
+      "outcome": "答案项归一化后参与后续比较",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/FormAnswerUtils.java#L75-L88"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L4079 if (fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "answerMapper.selectByPrimaryKeyWithTenant(fieldAnswer.getAnswerId(),field.getShId()) 按答案 id+租户读取；answer 为空抛「未找到表单答案！」",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "取到 answer；为空时 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4081",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4083"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L4079 else !(fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "getAnsByRecordId 按 formId+recordId 查 answerMapper.selectByExample；未命中改查引用字段 rootField 的 formId；pageId 过滤后条数不等于 1 抛「修改失败！」",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "确定唯一 answer；否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1271",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4105"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "dealOptionCounter 校验并 redisUtil.incr 回写选项计数，dealAnswerScore 重算得分；updateStatAns 内 answerMapper.selectByPrimaryKeyWithTenant 读取统计答案",
+      "targets": [
+        "Redis FIELD_OPTION_COUNT",
+        "xhy_form_answer"
+      ],
+      "outcome": "计数不足抛「数量已满！」447；否则得到待写回答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4773"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "updateStatAns 写回统计字段：answerMapper.updateByPrimaryKeySelective(answer) 更新答案行",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "统计答案落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "dealJump 处理跳题后将新答案放入 answer.getAnswer()，answerMapper.updateByPrimaryKeySelective(answer) 更新答案表",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "答案行落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build()) 发布会员资料修改事件",
+      "targets": [
+        "MemberModifyEvent"
+      ],
+      "outcome": "事件同步发布给监听器",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L4743 if (!StaticFieldPool.bizFields().contains(field.getFieldProperty())) 成立时触发",
+      "action": "staticField 存在且非 ignoreTableField 时调用 answerMapper.updateSingleColumnById(field.getShId(),staticField,recordId,answer) 更新实体表",
+      "targets": [
+        "<unknown>",
+        "xhy_form_field"
+      ],
+      "outcome": "实体表对应列被更新；自定义字段提前 return 不写实体表",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4744"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.updateByPrimaryKeySelective(answer) 在 upsertSingleFieldAnswer 与 updateStatAns 两处更新答案表 xhy_form_answer",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "<unknown>",
+      "detail": "answerMapper.updateSingleColumnById(field.getShId(),staticField,fieldAnswer.getRecordId(),answer) 更新实体表 <unknown>，SET 目标列由 StaticFieldPool 动态决定",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4744",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L34-L36"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#updateSingleFieldAns/upsertSingleFieldAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹答案更新流程，任一步异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4709",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4074"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT",
+      "detail": "选项计数校验与回写：diff 小于 0 时 redisUtil.get 校验名额，diff 不为 0 时 redisUtil.incr 更新计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "SpringUtil.publishEvent 发布会员资料修改事件，携带当前 fieldAnswer",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "field 为 null（fieldId 不存在或按 shId 过滤后无记录）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「字段不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4717"
+      ]
+    },
+    {
+      "condition": "outerModify 为 true 且字段属于业务字段或校验字段（控制器固定传 true）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「调用错误！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4720"
+      ]
+    },
+    {
+      "condition": "isUserEdit 为 true 且 field.editable=false（控制器固定传 true）",
+      "result": "返回 HTTP 200，BizException「该字段无法修改！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4723"
+      ]
+    },
+    {
+      "condition": "isUserEdit 为 true 且字段在 StaticFieldPool.userEditForbidden 中",
+      "result": "返回 HTTP 200，BizException「信息无法修改！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4726"
+      ]
+    },
+    {
+      "condition": "answerId 非空但按 answerId+field.shId 查不到答案",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「未找到表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4083"
+      ]
+    },
+    {
+      "condition": "answerId 为空且按 formId/引用字段 formId+recordId 均查不到答案，或字段所在页答案数不等于 1",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「未找到表单答案！」或「修改失败！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4096",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4105"
+      ]
+    },
+    {
+      "condition": "选项计数字段 diff 小于 0 且 Redis 中的剩余计数不足",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「选项：xx，数量已满！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "condition": "dealAnswerScore 计算得分过程中抛出异常",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「保存失败，计算得分异常！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4124"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "updateStatAns 与 dealJump 源码切片被预算截断，其内部处理细节仅能依据 dbOps/分支静态事实推断。",
+    "实体表 <unknown> 的具体表名与 SET 列由 StaticFieldPool 动态解析，静态不可判定。",
+    "service 另接受带 shId 的重载，除控制器外的其它调用方参数未纳入本接口闭包。",
+    "MemberModifyEvent 监听器的副作用与事务提交先后顺序未在闭包中给出。"
+  ]
+}

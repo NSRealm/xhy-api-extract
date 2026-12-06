@@ -1,0 +1,232 @@
+{
+  "summary": "会员端查询刷题信息接口（标注 @ApiDeprecated 4.6）：GET /mina/wx/questionExercise/info，shId/examinationId 必填、@RequestUser 注入 myUserId，走 /mina/** 匿名准入+Bearer/内网直连鉴权、请求签名校验与全局限流。先读 zp_examination 校验考试支持刷题，再在 @DataSource(WRITE) 的 recordInfo 中读 xhy_exercise 与 xhy_exercise_record；无未结束记录时 insertSelective 新建 xhy_exercise_record，按试卷/题库来源解析题目，最后读 xhy_question_exercise 汇总已答/答错/未答题目。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "接收 shId、examinationId 与 @RequestUser myUserId；examinationService.getById 经 examinationMapper.selectByPrimaryKey 读 zp_examination，为 null 或 exerciseId==-1 抛 447。",
+      "targets": [
+        "zp_examination"
+      ],
+      "outcome": "得到考试配置，通过后调用 exerciseService.info。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxQuestionExerciseController.java#L74-L84",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L256"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（考试支持刷题校验通过后执行）",
+      "action": "exerciseService.info -> recordInfo(myUserId, exerciseId, null)，该方法标注 @DataSource(DataSourceType.WRITE) 走写库数据源。",
+      "targets": [
+        "ExerciseServiceImpl.recordInfo"
+      ],
+      "outcome": "进入刷题记录主流程。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L93-L96",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L134-L159"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件",
+      "action": "exerciseMapper.selectByPrimaryKey(exerciseId) 读 xhy_exercise，为空则 AssertUtils.error 抛 447「未找到练习！」。",
+      "targets": [
+        "xhy_exercise"
+      ],
+      "outcome": "得到练习配置 exercise（含 sourceType/openOn/paperIds/questionnaireIds）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L137",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L138"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L368 if (isPaperSource(exercise)) 成立时触发",
+      "action": "resolveExercisePaperId 断言 paperIds 已配置、所选试卷属于练习，经 examPaperMapper.selectByPrimaryKey 与 getByIds 的 selectByExample 读 zp_exam_paper。",
+      "targets": [
+        "zp_exam_paper"
+      ],
+      "outcome": "确定本次练习的唯一试卷 paperId。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L93",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L111"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L368 if (isPaperSource(exercise)) 成立时触发",
+      "action": "listQuestionIdsInPaperOrder 经 examPaperQuestionMapper.selectByExample 读 zp_exam_paper_question，按 sortOrder、id 排序取卷内题号。",
+      "targets": [
+        "zp_exam_paper_question"
+      ],
+      "outcome": "得到 allQuestionIds（试卷来源且保持卷内顺序）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L439"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L368 if (isPaperSource(exercise)) 不成立时触发",
+      "action": "按 questionnaireIds 调 questionnaireService.findQuestionIdByQuestionnaireIds，经 questionsMapper.selectByExample 读 zp_questionnaire_questions（id 升序）。",
+      "targets": [
+        "zp_questionnaire_questions"
+      ],
+      "outcome": "得到题库来源的 allQuestionIds 或 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2120"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（题目解析之后执行）",
+      "action": "unfinishRecord 经 recordMapper.selectByExampleLimitOne 读 xhy_exercise_record（userId+exerciseId+deleted=0+finishTime 为空，create_time desc）。",
+      "targets": [
+        "xhy_exercise_record"
+      ],
+      "outcome": "得到未结束记录 record 或 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L131"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L142 if (record == null) 成立时触发",
+      "action": "startExercise 先断言无未结束记录，再 exerciseMapper.selectByPrimaryKey 复查 xhy_exercise 并校验 openOn、paperIds/questionnaireIds 配置，生成记录对象。",
+      "targets": [
+        "xhy_exercise",
+        "XhyExerciseRecord"
+      ],
+      "outcome": "得到待插入的新记录（id 由 SequenceUtils.getLongSequence 生成）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L190",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L189"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L142 if (record == null) 成立时触发",
+      "action": "recordMapper.insertSelective(record) 写入 xhy_exercise_record 新刷题记录。",
+      "targets": [
+        "xhy_exercise_record"
+      ],
+      "outcome": "新建记录落库并作为返回的 record。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L207"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（记录确定之后执行）",
+      "action": "三次 getMyExerciseQuestionIds 经 questionExerciseMapper.selectByExample 读 xhy_question_exercise，按 correct=true/false/null 取题号。",
+      "targets": [
+        "xhy_question_exercise"
+      ],
+      "outcome": "得到 trueQuestionIds、falseQuestionIds、unKnowQuestIds。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L287"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件",
+      "action": "组装 allQuestionIds、trueQuestionIds、falseQuestionIds、unKnowQuestIds、record 的 Map 并 ResponseUtil.ok 返回。",
+      "targets": [
+        "HTTP 响应"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为刷题信息 Map。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L151-L158"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_exercise_record",
+      "detail": "recordMapper.insertSelective(record) 在无未结束记录时新建 xhy_exercise_record（exerciseId、userId、shId、createTime）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L207"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExerciseServiceImpl.recordInfo",
+      "detail": "@DataSource(DataSourceType.WRITE) 数据源切面使读操作走写库数据源；digest 记录中未见 @Transactional 注解。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L135"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 shId 或 examinationId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/examinationId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型/绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "examination 为 null 或 examination.getExerciseId() 等于 -1",
+      "result": "返回 HTTP 200、业务码 447，提示「当前考试不支持刷题练习」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxQuestionExerciseController.java#L81"
+      ]
+    },
+    {
+      "condition": "exerciseId 对应练习不存在",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到练习！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L138"
+      ]
+    },
+    {
+      "condition": "需要新建记录时仍存在未结束记录",
+      "result": "返回 HTTP 200、业务码 447，提示「有未结束的记录，请先结束后开启新的练习！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L189"
+      ]
+    },
+    {
+      "condition": "练习未开启（openOn=false），或试卷来源未配 paperIds、题库来源未配 questionnaireIds",
+      "result": "返回 HTTP 200、业务码 447，提示「暂不支持练习！」/「请先配置练习试卷！」/「未配置刷题题库！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L192",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L196",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L199"
+      ]
+    },
+    {
+      "condition": "试卷来源下未选卷、所选卷不属于练习或试卷不存在/已删除",
+      "result": "返回 HTTP 200、业务码 447，提示「请选择练习试卷！」/「所选试卷不属于本次练习！」/「试卷不存在或已删除，请联系秘书处！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L338",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L346"
+      ]
+    },
+    {
+      "condition": "@RequestUser 等上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "examination.exerciseId 为 -1 表示不支持刷题练习，该约定来自控制器判断而非字典说明",
+    "ExamPaperServiceImpl.getByIds 源码被截断，取存活试卷集合的逻辑无法完全静态确认",
+    "startExercise 复查 exercise 后未判空，极端并发删除时存在空指针风险",
+    "recordInfo 仅标注 @DataSource(WRITE)，实际事务边界与回滚语义未在切片体现",
+    "题库来源按 id 升序返回，试卷来源保持卷内 sortOrder，题序规则依赖底层实现"
+  ]
+}

@@ -1,0 +1,193 @@
+{
+  "summary": "小程序端「提交问卷」写接口（POST），/mina 匿名准入叠加 Bearer/内网免登、请求签名防重放与 @Idempotent(uniqSufIdx={1}) 幂等锁。用 wx_user_openid 查 zp_login 换身份，再校验问卷有效期、参与角色、指定人员、编辑归属、唯一字段与覆盖提交，事务内写 zp_questionnaire_commit_record 并 saveAnswers 落 xhy_form_answer。事务后 addAttendAndPoint 写 xhy_user_attend、xhy_point，另有异步积分、用户信息同步事件与 Redis 选项计数，无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestBody @Validated record 与 wx_user_openid 并加 @Idempotent(uniqSufIdx={1}) 幂等锁；loginService.getByOpenId 调 loginMapper.selectByExampleLimitOne(example) 读 zp_login，为空返回 401",
+      "targets": ["zp_login", "wx_user_openid"],
+      "outcome": "缺 openid 返回 443；无登录记录返回 HTTP 200、业务码 401 并终止",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxQuestionnaireController.java#L114-L122", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L97"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "questionnaireMapper.selectByPrimaryKey(record.getQuestionnaireId()) 读 zp_questionnaire；不存在抛 447「问卷不存在!」，已过期或 publish_status=0 抛 447「该问卷已过期」",
+      "targets": ["zp_questionnaire"],
+      "outcome": "校验不通过抛 ValidateException，业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2282-L2290"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L2291 if (questionnaire.getPartakeRole() != null && questionnaire.getPartakeRole() == 1) 成立时触发",
+      "action": "memberId 为 0 时 memberUserService.getMemberInfoByUserId(userId) 读 xhy_member_user 联查 xhy_member 取成员，仍为 0 抛 447「无提交权限」",
+      "targets": ["xhy_member_user", "xhy_member"],
+      "outcome": "抛 447 终止提交",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2291-L2296", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L18-L28"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L2298 if (questionnaire.getPartakeRole() != null && questionnaire.getPartakeRole() == 3) 成立时触发",
+      "action": "校验 userId != 0，再 userService.getById 经 userMapper.selectByPrimaryKey 读 xhy_user，用户为空或 username 为空抛 447「请先完善基本信息！」",
+      "targets": ["xhy_user"],
+      "outcome": "未登录抛 447「请先登录！」，信息不完整抛 447",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2298-L2302", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1035 if (questionnaire.getType() == QuestionnaireTypeEnum.DATA_REPORT.getType()) 成立时触发",
+      "action": "checkCommitUser 读 xhy_questionnaire_user 指定人员清单（getQuestionnaireUsers），清单非空且不含当前 userId 时抛 447「您没有权限提交，请联系秘书处！」",
+      "targets": ["xhy_questionnaire_user"],
+      "outcome": "数据上报问卷限定人员提交，其他人被拒绝",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1033-L1042"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L2307 if (record.getId() != null) 成立时触发",
+      "action": "编辑提交时 commitRecordMapper.selectByPrimaryKeyWithTenant(record.getId(), shId) 读 zp_questionnaire_commit_record 校验归属，记录不存在或问卷不匹配抛 447；不允许修改再抛 447",
+      "targets": ["zp_questionnaire_commit_record"],
+      "outcome": "抛 447「未找到提交记录！」或「该问卷不允许修改已提交记录」",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2307-L2313"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L2316 if (userId != null && userId > 0) 成立时触发",
+      "action": "formService.checkUniqueField 经 getByConditions 用 answerMapper.getByConditions(动态 XML) 查 xhy_form_answer 做唯一字段校验，不可重复时抛 447「您已提交，请勿重复提交」",
+      "targets": ["xhy_form_answer"],
+      "outcome": "唯一字段命中即拒绝重复提交",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2315-L2319", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4436-L4442"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L2322 if (isCoverEnabled(questionnaire) && userId != null && userId > 0) 成立时触发",
+      "action": "getRecordByUserId 调 commitRecordMapper.selectByExampleLimitOne(example) 查已有提交记录；存在时校验 isAllowModify，允许则复用其 id 改为覆盖提交",
+      "targets": ["zp_questionnaire_commit_record"],
+      "outcome": "coverResubmit 标记为 true，后续走 update 分支；不允许修改抛 447",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2321-L2331", "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1669-L1674"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L2341 if (record.getId() == null) 成立时触发",
+      "action": "transactionTemplate 内用 SequenceUtils.getLongSequence() 生成 id 并回填时间/openId/timeUsed 后 commitRecordMapper.insertSelective(record) 写 zp_questionnaire_commit_record",
+      "targets": ["zp_questionnaire_commit_record"],
+      "outcome": "新增一条提交记录，获取新主键",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2341-L2347"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L2341 else !(record.getId() == null) 成立时触发",
+      "action": "transactionTemplate 内回填 updateTime/timeUsed 后 commitRecordMapper.updateByPrimaryKeySelective(record) 更新 zp_questionnaire_commit_record",
+      "targets": ["zp_questionnaire_commit_record"],
+      "outcome": "覆盖更新既有提交记录",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2348-L2352"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "事务内 formService.saveAnswers(answer, false) 落答卷：answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 批量写 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "答案按字段是否已存在分别插入或更新",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L163 if (existing != null) 或 L988 if (typeEnum != null) 或 L104 if (score != 0) 成立时触发",
+      "action": "事务提交后 addAttendAndPoint：userAttendMapper.updateByPrimaryKeySelective(existing)/insertSelective(attend) 写 xhy_user_attend，再 pointMapper.insertSelective(record) 按积分规则写 xhy_point",
+      "targets": ["xhy_user_attend", "xhy_point"],
+      "outcome": "生成或合并报名记录并发放问卷积分",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L168", "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_commit_record",
+      "detail": "commitRecordMapper.insertSelective(record) 新增或 commitRecordMapper.updateByPrimaryKeySelective(record) 覆盖更新问卷提交记录",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2347", "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2352"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "formService.saveAnswers 内 answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 批量写入表单答案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.updateByPrimaryKeySelective(existing) 合并或 userAttendMapper.insertSelective(attend) 新增报名记录",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L168", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L183"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 发放问卷提交积分",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl.saveAnswers / transactionTemplate",
+      "detail": "saveAnswers 使用 @Transactional(rollbackFor=Exception.class)；提交记录与表单答案写入由 transactionTemplate.execute 包裹",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230", "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2340"]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 发布用户个人信息同步事件",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 选项计数",
+      "detail": "redisUtil.get 读取、redisUtil.incr 自增表单选项提交计数，用于选项名额控制",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "wx_user_openid 未匹配到 zp_login（按 openid 与 shId 查询）",
+      "result": "返回 HTTP 200、业务码 401（ResponseUtil.unauthorized），不执行问卷提交",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxQuestionnaireController.java#L118-L121", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L79-L81"]
+    },
+    {
+      "condition": "record.questionnaireId 对应问卷不存在",
+      "result": "返回 HTTP 200、业务码 447，提示「问卷不存在!」",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2283-L2285"]
+    },
+    {
+      "condition": "问卷已过 end_time 或 publish_status=0",
+      "result": "返回 HTTP 200、业务码 447，提示「该问卷已过期」",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2287-L2289"]
+    },
+    {
+      "condition": "partakeRole=1 且无法解析到成员（memberId 仍为 0）",
+      "result": "返回 HTTP 200、业务码 447，提示「无提交权限」",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2291-L2296"]
+    },
+    {
+      "condition": "partakeRole=3 且 userId=0（未登录）或用户信息 username 为空",
+      "result": "返回 HTTP 200、业务码 447，提示「请先登录！」或「请先完善基本信息！」",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2298-L2301"]
+    },
+    {
+      "condition": "record.id 非空但记录不存在/不属于该问卷，或问卷不允许修改",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到提交记录！」或「该问卷不允许修改已提交记录」",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2307-L2312"]
+    },
+    {
+      "condition": "唯一性字段与已有答卷重复（checkUniqueField 返回 false）",
+      "result": "返回 HTTP 200、业务码 447，提示「您已提交，请勿重复提交」",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2316-L2318"]
+    },
+    {
+      "condition": "只允许提交一次（cover）且已存在记录但问卷不允许修改",
+      "result": "返回 HTTP 200、业务码 447，提示「该问卷不允许修改已提交记录」",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2325-L2327"]
+    }
+  ],
+  "uncertainties": [
+    "digest 提示源码切片仅保留 24/101 个核心方法，saveAnswers 与 addAttendAndPoint 内部实现被截断，答案拆分与积分发放的完整条件链无法静态确认。",
+    "@TaskExecute(taskType=SystemMessageTypeEnum.QUESTIONNAIRE) 与 @Async 积分发放的执行时机、消息内容未包含在切片中。",
+    "ZpQuestionnaireCommitRecord 的 @Validated 具体约束未在 digest 中给出，参数校验细节无法确认。",
+    "addAttendAndPoint 在 transactionTemplate 之后调用，其自身事务与异常回滚边界无法静态确认。"
+  ]
+}

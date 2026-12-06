@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（16 处） |
 
@@ -81,7 +81,47 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：上传并保存指定专家类型的申请表模板地址：/admin 管理端接口，需 Bearer 令牌、管理端主体类型与请求签名校验，@LoginInfo 注入主体并取租户 shId。按 actorTypeId 查询该协会未软删的专家类型配置行，复用 update 逻辑做默认类型与模板占位符校验（下载 COS 模板并与申请页、人员类型字段比对），最后以 updateByPrimaryKeySelective 单条更新 xhy_expert_apply_type.docTemplate，无事务、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 请求进入控制器且已通过管理端鉴权与请求签名校验时 | 绑定 @RequestParam actorTypeId、docTemplate 与 @LoginInfo XhyPrincipal，调用 expertApplyTypeService.saveDocTemplate(principal.getShId(), actorTypeId, docTemplate) | AdminExpertApplyTypeController#saveDocTemplate | 参数绑定成功进入服务层；缺少参数或类型错误由全局异常处理器转 443/445 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExpertApplyTypeController.java#L61-L67` |
+| 2 | 无条件（参数绑定成功进入服务层后执行） | 前置校验：AssertUtils.error(StringUtils.isBlank(docTemplate), "请先上传模板文件")、AssertUtils.error(actorTypeId == null, "请选择专家类型") | ExpertApplyTypeServiceImpl#saveDocTemplate | 任一校验失败返回 HTTP 200、业务码 447（请先上传模板文件 / 请选择专家类型） | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L204-L205` |
+| 3 | 无条件（前置参数校验通过后执行） | findByActorTypeId 执行 expertApplyTypeMapper.selectByExample(example)，按 shId+actorTypeId+deleted=0 查询 xhy_expert_apply_type 配置行 | xhy_expert_apply_type | 查到则继续；为空抛 447 未找到专家类型！ | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L269`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L207-L208` |
+| 4 | 无条件（前置校验通过后执行） | 以 exist.getId() 调 update(shId, update)：getById 再执行 expertApplyTypeMapper.selectByExample 查 xhy_expert_apply_type，回写 shId/actorTypeId 后进入分支校验 | xhy_expert_apply_type, ExpertApplyTypeServiceImpl#update | getById 为空抛 447 未找到专家类型！；查询成功继续 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L85`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L128-L134` |
+| 5 | 仅在 L141 if (!DEFAULT_ACTOR_TYPE_ID.equals(exist.getActorTypeId())) 成立时触发 | 删除分支内（deleted=true 时 L139 先拦默认类型）执行 actorTypeRefMapper.selectSubjectIdsByType 读 xhy_actor_type_ref、expertApplyMapper.selectCountByExample 读 zp_expert_apply，非空则 447 | xhy_actor_type_ref, zp_expert_apply | 有专家或有申请记录时返回 447（不能删除，请改为停用！） | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L115`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L149` |
+| 6 | 仅在 L158 if (StringUtils.isNotBlank(applyType.getDocTemplate())) 成立时触发 | validateDocTemplate 先 formService.getGlobalFormConfig → formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config，取 expertForm 表单 id | xhy_global_form_config | 未配置专家表单（expertFormId 为空）时直接返回，跳过占位符校验 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L306-L311` |
+| 7 | 仅在 L158 if (StringUtils.isNotBlank(applyType.getDocTemplate())) 成立时触发 | getApplyPageFields 读 xhy_apply_field、xhy_form_field、xhy_form_page 组装申请页；非默认类型再 getTypeFormId 读 xhy_actor_type、loadTypeFields 读 xhy_form_field 替换个人信息页 | xhy_apply_field, xhy_form_field, xhy_form_page | 得到模板占位符比对用的页与字段集合 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2236`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeServiceImpl.java#L77` |
+| 8 | 仅在 L158 if (StringUtils.isNotBlank(applyType.getDocTemplate())) 成立时触发 | 依次执行 validateDocTemplateAliases、validateDocTemplatePlaceholders：COSClientUtils.getFileBytesFromUrl 下载模板，FormTemplateCopyUtils.collectTemplatePlaceholderIds 解析占位符并与字段集合比对 | COS 模板文件, FormTemplateCopyUtils | 下载为空或占位符/别名不匹配时抛 447（模板文件下载失败或文件为空！/ 模板里的占位符找不到对应字段…） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1820`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1829` |
+| 9 | 无条件（全部分支校验通过后执行） | 设置 updateTime 后执行 expertApplyTypeMapper.updateByPrimaryKeySelective(applyType)，仅把 id、docTemplate、updateTime 写入 xhy_expert_apply_type | xhy_expert_apply_type | 更新成功；控制器返回 ResponseUtil.ok()，HTTP 200、业务码 0 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L161-L162`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_expert_apply_type`：expertApplyTypeMapper.updateByPrimaryKeySelective(applyType) 单条更新 xhy_expert_apply_type 的 docTemplate 与 updateTime（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L162`）
+- **redis** `Redis FIELD_OPTION_COUNT 计数缓存`：读取字段时仅在 counterEnable 且有 option 的情况下 redisUtil.get 读取选项计数缓存，本接口不写缓存（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`）
+- **other** `COS 模板文件`：COSClientUtils.getFileBytesFromUrl 只读下载模板文件用于占位符校验，不落盘、不回写（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L557-L559`）
+
+### 5.3 边界条件与异常分支
+
+- docTemplate 为空或全空白 → HTTP 200、业务码 447，提示请先上传模板文件（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L204`）
+- actorTypeId 未传或为空白 → HTTP 200、业务码 447，提示请选择专家类型（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L205`）
+- 缺少 actorTypeId 或 docTemplate 请求参数 → HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- actorTypeId 非数字等类型转换/绑定失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- shId+actorTypeId 查不到未软删的专家类型配置行 → HTTP 200、业务码 447，提示未找到专家类型！（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L208`）
+- 模板文件下载失败或下载内容为空 → HTTP 200、业务码 447，提示模板文件下载失败或文件为空！（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1820`）
+- 模板占位符在该专家类型字段集合中找不到对应字段 → HTTP 200、业务码 447，提示模板里的占位符找不到对应字段…（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1829`）
+- @LoginInfo 登录主体/租户上下文注入缺失 → HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- saveDocTemplate 复用 update：仅设置 id 与 docTemplate，deleted/enable 为 null，故 L137/L154 的删除、停用校验分支在本接口不会进入，静态闭包仍包含其分支读表。
+- validateDocTemplatePlaceholders 的别名与占位符比较底层实现（FormServiceImpl#L1812-L1833、FormTemplateCopyUtils）切片被截断，完整校验规则未静态确认。
+- COS 文件下载的底层访问与异常映射（FormServiceImpl#L1920 抛 BizException、无业务码）未在切片中展开。
+- 未配置专家表单（expertFormId 为空）时直接跳过占位符校验，是否符合预期取决于线上配置数据。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

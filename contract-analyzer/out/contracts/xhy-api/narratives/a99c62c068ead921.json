@@ -1,0 +1,153 @@
+{
+  "summary": "会员端邮箱验证码登录：POST /mina/wx/user/loginByEmail，需 shId、mobile、email、code、openId 五个参数。/mina/** 匿名准入，Bearer 令牌或开发环境内网免登，并经请求签名校验。流程先用 EmailCodeGuard 校验邮箱验证码（错误 5 次锁定 30 分钟），再按手机号查 xhy_user 并核对邮箱，装配会员信息后经 bindingMember 在事务内写 zp_login（无记录 insert、有记录 update），清理验证码缓存并返回 userId 与 user。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（控制器入口）",
+      "action": "WxUserController.loginByEmailCode 接收 shId、mobile、email、code、openId，调用 memberUserService.loginByEmail(...)，结果经 ResponseUtil.ok 包装。",
+      "targets": ["WxUserController#loginByEmailCode", "ResponseUtil.ok"],
+      "outcome": "返回业务码 0 的 JSON 响应体。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L485-L491"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务后首步校验）",
+      "action": "emailCodeGuard.verify(email, code, false)：redisUtil.get 查锁定键与错误计数键；错误次数达 MAX_ERRORS 时 redisUtil.set 锁定并抛异常；验证码不匹配则 redisUtil.incr+expire 后抛 ValidateException(\"验证码错误！\")。",
+      "targets": ["EmailCodeGuard#verify", "Constants.REDIS_EMAIL_CODE_PREFIX + email"],
+      "outcome": "校验通过继续登录；失败返回业务码 447。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L31-L54"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（验证码校验通过后执行）",
+      "action": "userQueryService.getOneByMobileWithoutMemberInfo 执行 userMapper.selectByExampleLimitOne(example)，按 shId+mobile+deleted=0 读 xhy_user；未找到抛 ValidateException(\"未找到用户信息！\")。",
+      "targets": ["xhy_user", "UserQueryServiceImpl#getOneByMobileWithoutMemberInfo"],
+      "outcome": "得到 XhyUser；不存在时返回业务码 447。",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L111-L118", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2078-L2080"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（用户查询成功后执行）",
+      "action": "校验 email.equals(user.getEmail())，不一致时抛 ValidateException(\"邮箱与当前手机号绑定的用户的邮箱不一致！\")。",
+      "targets": ["XhyUser.email", "MemberUserServiceImpl#loginByEmail"],
+      "outcome": "邮箱一致继续；不一致返回业务码 447。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2082-L2083"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（邮箱校验通过后执行）",
+      "action": "setMemberInfos(user)：memberUserMapper.getMemberInfoByUserId 联查 xhy_member_user、xhy_member，memberOfferMapper.selectByExample 读 xhy_member_offer，并补 jobName 与 memberId/userType。",
+      "targets": ["xhy_member", "xhy_member_user", "xhy_member_offer"],
+      "outcome": "user 装配 memberInfos、offers、memberId、userType。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L37"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（会员信息装配后执行）",
+      "action": "disposeJobNameForWxUserInfo：memberQueryService.getByIds 按 id 分批读 xhy_member，对单位会员（memberType=2）的职务追加单位名称。",
+      "targets": ["xhy_member", "MemberUserServiceImpl#disposeJobNameForWxUserInfo"],
+      "outcome": "user.memberInfos 的 jobName 形如 职务(单位名)。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1830-L1852", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L131"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（userClaim → bindingMember 入口先读库）",
+      "action": "loginWriteService.bindingMember 先 loginMapper.selectByExampleLimitOne(example) 查 zp_login 是否已有该 wxOpenId 的登录记录。",
+      "targets": ["zp_login", "LoginQueryServiceImpl#getById"],
+      "outcome": "得到已有 ZpLogin 或 null，决定后续 insert/update。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginQueryServiceImpl.java#L28", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L39"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L43 if (login == null) 成立时触发",
+      "action": "loginMapper.insertSelective(login) 在事务内新增 zp_login 登录记录。",
+      "targets": ["zp_login", "loginMapper.insertSelective"],
+      "outcome": "zp_login 新增一行，登录主体建立。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L53"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L43 else !(login == null) 成立时触发",
+      "action": "loginMapper.updateByPrimaryKeySelective(login) 在事务内更新已有 zp_login 记录。",
+      "targets": ["zp_login", "loginMapper.updateByPrimaryKeySelective"],
+      "outcome": "zp_login 对应行被更新。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L58"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（登录写入完成后执行）",
+      "action": "emailCodeGuard.clear(email,false) 用 redisUtil.del 删除验证码、错误计数、锁定键；组装 map 放入 user 与 id 后经 ResponseUtil.ok 返回。",
+      "targets": ["RedisUtil.del", "ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0，data 含 userId、user、id。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L58-L61", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2090-L2095"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "bindingMember 事务内 loginMapper.insertSelective(login)（branch=L43 if (login == null)）新增或 loginMapper.updateByPrimaryKeySelective(login)（branch=L43 else !(login == null)）更新登录记录。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L53", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L58"]
+    },
+    {
+      "kind": "transaction",
+      "target": "LoginWriteServiceImpl.bindingMember",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，包裹 zp_login 的查、插、更新。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L39"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.REDIS_EMAIL_CODE_PREFIX + email / EMAIL_VERIFY_ERR_COUNT_MEMBER / EMAIL_LOCK_MEMBER",
+      "detail": "校验时读验证码与错误计数；错误时 incr 计数并设置过期；成功后 del 清理验证码、计数与锁定键。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L44", "xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L49-L50", "xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L59"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "按 shId+mobile 未查到用户（user == null）",
+      "result": "返回 HTTP 200、业务码 447，提示 未找到用户信息！",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2079-L2080"]
+    },
+    {
+      "condition": "请求 email 与用户绑定邮箱不一致",
+      "result": "返回 HTTP 200、业务码 447，提示 邮箱与当前手机号绑定的用户的邮箱不一致！",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2082-L2083"]
+    },
+    {
+      "condition": "邮箱已被锁定（锁定键存在于 Redis）",
+      "result": "返回 HTTP 200、业务码 447，提示 验证码错误次数过多，请30分钟后再试！",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L33-L34"]
+    },
+    {
+      "condition": "错误次数已达 MAX_ERRORS（第 5 次错误后）",
+      "result": "写入锁定键并返回 HTTP 200、业务码 447，提示 验证码错误次数过多，请30分钟后再试！",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L39-L41"]
+    },
+    {
+      "condition": "邮箱验证码不存在或与提交 code 不匹配",
+      "result": "错误计数 incr 并返回 HTTP 200、业务码 447，提示 验证码错误！",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L48-L54"]
+    },
+    {
+      "condition": "responseStyle=true 的 MMS 复用分支（本会员接口传 false，不返回这些码）",
+      "result": "对应返回业务码 452（验证码已过期！）、433（验证码错误！）、438（验证码错误次数过多）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L45-L46", "xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L51-L52", "xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L74"]
+    },
+    {
+      "condition": "缺少 shId/mobile/email/code/openId 任一必填 @RequestParam",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "shId 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    }
+  ],
+  "uncertainties": [
+    "LoginWriteServiceImpl.bindingMember 源码被截断，除 zp_login 读写外的 token/Redis 细节未确认。",
+    "MAX_ERRORS 与 LOCK_SECONDS 常量值未在切片中展示（注释称 5 次错误锁 30 分钟）。",
+    "userClaim 返回 Map 中除 userId 外的键由下层实现决定。",
+    "MemberOfferJobNameSupport.fillJobName 与 getNotExpiredMemberId 的内部规则未展示。"
+  ]
+}

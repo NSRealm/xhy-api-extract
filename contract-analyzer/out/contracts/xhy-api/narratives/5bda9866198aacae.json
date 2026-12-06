@@ -1,0 +1,215 @@
+{
+  "summary": "GET /qr/minaCode 为公开白名单接口（SecurityConfig 安全链忽略认证），供 MMS 端生成扫码登录票与小程序码/普通二维码。流程先做 IP 限流与 anti 安全校验，再校验 actionId、shId，读取协会与小程序版本信息，随后在 Redis 双写旧票与 v2 票并生成二维码图片。无写库与 Feign，主要副作用为 Redis 缓存与 COS 图片上传。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "请求进入后执行",
+      "action": "命中 SecurityConfig 安全链白名单（ignore path），完全跳过认证与主体校验，直接进入 MmsQrController#qrCode 并绑定 anti/shId 两个 @RequestParam",
+      "targets": [
+        "SecurityConfig 白名单"
+      ],
+      "outcome": "匿名可访问；缺少 anti 或 shId 时由全局处理器返回业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L90 if (request.isRateLimit()) 成立时触发",
+      "action": "checkRate(\"ticket\", IpUtil.getClientIp(), 30, 60)：redisUtil.incr(key,1) 计数、首次 expire 60 秒，count>30 抛 BizException(456,\"请求过于频繁，请稍后再试！\")",
+      "targets": [
+        "Redis 限流 key"
+      ],
+      "outcome": "未超限继续创建票据；超限抛 BizException(456)",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L539-L548"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AntiUtil.checkAnti(anti, redisUtil) 解密 anti 并校验 clientId、13 位时间戳、二维码矩形与鼠标坐标，借助 Redis 防重放（时间戳必须递增）",
+      "targets": [
+        "anti",
+        "Redis 防重放 key"
+      ],
+      "outcome": "任一校验失败抛 ValidateException（业务码 447，如“非法请求-1！”），通过返回 AntiResult(false,0)",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/util/AntiUtil.java#L26-L90"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 actionId：为空或开启校验且不属于 CONSOLE_LOGIN/MMS_LOGIN 时抛 BizException(400,\"登录类型不合法！\")；mina 模式下 shId 为空或<=0 抛 BizException(400,\"缺少协会信息！\")",
+      "targets": [
+        "QrCreateRequest.actionId",
+        "QrCreateRequest.shId"
+      ],
+      "outcome": "校验通过继续读取协会；否则抛 BizException(400)",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L95-L104"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L107 if (mina) 成立时触发",
+      "action": "chamberService.findById(shId) 内 chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber；为空时 requireMinaVersion 抛 ValidateException(\"未找到协会信息\")，否则抛 BizException(456,\"未找到协会信息！\")",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "得到 TkChamber（appid/secret 供小程序码使用），为空则失败",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L112"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L116 if (request.isCheckMinaVersion()) 成立时触发",
+      "action": "chamberService.getVersion(shId) 内 chamberVersionMapper.selectByExampleLimitOne(example) 查 zp_chamber_version；为空且 requireMinaVersion 抛 ValidateException(\"未找到小程序信息\")；releaseVersion<3.2.2 时 mina 降级为 false",
+      "targets": [
+        "zp_chamber_version"
+      ],
+      "outcome": "得到小程序版本信息，或触发 447/降级为普通二维码判定",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L357"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "nextTicket() 生成唯一 ticket（冲突最多重试 10 次）、newSecret() 生成 pollSecret；redisUtil.hset/expire 双写旧票与 v2 票，v2 票写 actionId/status/pollSecretHash/createAt（shId 非空时写 shId）",
+      "targets": [
+        "Redis 票据 hash"
+      ],
+      "outcome": "旧票与 v2 票均带 TTL 落 Redis；10 次仍冲突抛 ValidateException(\"生成二维码失败，请稍后重试\")",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L129-L146"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L150 if (mina) 成立时触发",
+      "action": "wxQrCodeUtil.getWxaCodeUnLimit(chamber.getAppid(), chamber.getSecret(), MINA_SCAN_PAGE, shId, ticket, false) 取 accessToken 生成小程序码并上传 COS，返回 qrUrl",
+      "targets": [
+        "WxQrCodeUtil",
+        "COS"
+      ],
+      "outcome": "isMinaCode=true，qrUrl 为 COS 上的小程序码文件 URL",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L202-L216"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L150 else !(mina) 成立时触发",
+      "action": "ZxingUtil.encode(qrDomain+ticket,200,200) 生成普通二维码字节，cosClientUtils.uploadTmpFile(bytes, CosFilePathEnum.QR_CODE, FileSuffixEnum.JPG) 上传 COS",
+      "targets": [
+        "COSClientUtils"
+      ],
+      "outcome": "isMinaCode=false，qrUrl 为 COS 临时文件 URL",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1158-L1169"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器将下层返回 Map 中的 ticket、qrUrl、isMinaCode 放入 res，调用 ResponseUtil.ok(res) 输出",
+      "targets": [
+        "MmsQrController#qrCode"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 含 ticket/qrUrl/isMinaCode（pollSecret 不下发）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L100-L105"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 票据/限流/防重放键",
+      "detail": "旧票 hash 与 v2 票 hash 双写并 expire(TTL)；限流 incr/expire；anti 防重放 get/set；小程序 accessToken 缓存",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L134",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L146"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 对象存储",
+      "detail": "小程序码 WxQrCodeUtil 内部 uploadFile 与普通二维码 cosClientUtils.uploadTmpFile 上传二维码图片（QR_CODE/JPG）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L202-L216",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1158-L1169"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "anti 为空、长度不足、解密失败，或 clientId/时间戳/二维码矩形/鼠标坐标格式非法，或时间戳未递增",
+      "result": "返回 HTTP 200、业务码 447，提示“非法请求-1！”至“非法请求！-8”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/util/AntiUtil.java#L41",
+        "xhy-api/src/main/java/com/shy/qr/util/AntiUtil.java#L48"
+      ]
+    },
+    {
+      "condition": "开启限流且同一 IP 60 秒内请求超过 30 次",
+      "result": "返回 HTTP 200、业务码 456，提示“请求过于频繁，请稍后再试！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L546"
+      ]
+    },
+    {
+      "condition": "actionId 为空或不属于允许的登录类型",
+      "result": "返回 HTTP 200、业务码 400，提示“登录类型不合法！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L97"
+      ]
+    },
+    {
+      "condition": "mina 模式 shId 为空或非正数",
+      "result": "返回 HTTP 200、业务码 400，提示“缺少协会信息！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L103"
+      ]
+    },
+    {
+      "condition": "按 shId 查不到协会：requireMinaVersion 时抛 ValidateException，否则抛 BizException(456)",
+      "result": "返回 HTTP 200、业务码 447（“未找到协会信息”）或 456（“未找到协会信息！”）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L112",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L114"
+      ]
+    },
+    {
+      "condition": "requireMinaVersion 且查不到协会小程序版本",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到小程序信息”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L120"
+      ]
+    },
+    {
+      "condition": "ticket 生成连续 10 次与 Redis 已有键冲突",
+      "result": "返回 HTTP 200、业务码 447，提示“生成二维码失败，请稍后重试”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L515"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 anti/shId（443）或参数类型转换失败（445）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）或 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "QrCreateRequest.legacyMms(shId, anti) 设置的 isRateLimit/validateAction/checkMinaVersion/requireMinaVersion/withPollSecret 开关未在切片展开，实际走哪些分支取决于该构造。",
+    "WxQrCodeUtil.getAccessToken 获取微信 token 失败时返回空串（L47-L81 被截断），小程序码生成失败路径未完全确认。",
+    "COSClientUtils.uploadTmpFile 的具体存储路径与返回 URL 生成规则未在切片中展开。",
+    "RedisUtil 内部异常被捕获后仅返回 false，是否影响二维码生成结果未静态确认。"
+  ]
+}

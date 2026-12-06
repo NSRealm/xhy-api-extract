@@ -43,8 +43,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -213,7 +213,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mms/supplyDemand/tagTree 查询供求分类树。请求需 Bearer 令牌并经过请求签名校验；按必填 query 参数 shId 将客户端 type=0 映射为存储分类 type 后查询 xhy_classification，按 parentId 组装两级树，再把存储 type 递归转换回客户端 type 后返回。接口只读，无写库、无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | @RequestParam 解析必填 shId，空值/类型错误由全局异常处理映射；请求已通过 Bearer 令牌与签名校验 | shId | 参数缺失返回 443、类型错误返回 445；通过后继续 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L77-L84`, `xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L44-L54` |
+| 2 | 无条件（前置校验通过后执行） | SupplyTypeMapper.toClassificationType(0) 将客户端供求类型映射为存储分类 type | XhyClassification.type | 得到供求分类对应的存储 type，用于后续查询 | `xhy-common/src/main/java/com/shy/common/util/SupplyTypeMapper.java#L21-L40`, `xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L77-L84` |
+| 3 | 无条件（前置校验通过后执行） | classificationService.getTagTree 内 classificationMapper.selectByExample(example) 按 shId+type+deleted=0 查询 xhy_classification，按 sort_order asc, id 排序 | xhy_classification | 得到同协会同类型的全量分类记录 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L43-L60`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L270-L294` |
+| 4 | 无条件（前置校验通过后执行） | 以 parentId=0 作为一级、parentId>0 挂入对应父节点 childTags，组装两级树 | childTags | 返回两级分类树；无数据时返回空列表 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L270-L294` |
+| 5 | 无条件（前置校验通过后执行） | toClientView 递归将存储 type 转回客户端 type，随后 ResponseUtil.ok(tree) 返回 | response | HTTP 200、业务码 0，data 为分类树 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L169-L179`, `xhy-common/src/main/java/com/shy/common/util/SupplyTypeMapper.java#L42-L62` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 类型转换失败（如传非整数字符串） → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 该 shId + 供求分类 type 下无任何分类数据 → 返回 HTTP 200、业务码 0，data 为空数组（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L270-L294`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ClassificationTypeEnum.SUPPLY_DEMAND.getType() 的具体数值未在 digest 中直接给出（注释称存储 type 为 19）
+- shId 传空白串时经空白串转 null 解析器处理后的最终返回码未静态确认
+- childTags 的初始化与持久化无写入，仅在返回视图上生效，具体实体初始化逻辑未在切片中给出
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

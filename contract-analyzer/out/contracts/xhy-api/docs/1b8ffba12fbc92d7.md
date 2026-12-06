@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -274,7 +274,45 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端从业机构查询接口，GET /mina/practitioner/searchCompanyPractitioner，WxPractitionerController 接收单位名称 companyName 与协会 shId。经 mina 匿名准入、Bearer/内网免登、请求签名与全局 IP+URI 频控等横切后，按单位名查单位、按关联行取已审核从业记录并逐条组装表单答案与展示字段。全流程只读，无写库与 Feign 调用，仅条件性读取 Redis 字段选项计数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | WxPractitionerController 接收 companyName、shId，转 practitionerService.searchCompanyPractitioner(shId, companyName)。 | WxPractitionerController#searchCompanyPractitioner | 进入从业服务，最终由 ResponseUtil.ok 包装返回 List<PractitionerInfo>。 | `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L294-L299` |
+| 2 | 无条件（前置校验通过后执行） | companyService.getExistByCompanyName(shId, companyName) 按单位名查单位，company 为 null 时 AssertUtils.error 抛 447「暂无单位信息！」。 | companyService.getExistByCompanyName | 得到单位 company；不存在则 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L157-L158`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L73-L76` |
+| 3 | 无条件（前置校验通过后执行） | actorTypeRefService.listActiveBySubject(shId, company.getId()) 以 actorTypeRefMapper.selectByExample(example) 读 xhy_actor_type_ref（shId+subjectId+deleted=0）。 | xhy_actor_type_ref | 得到单位下有效关联行 refIds；为空则短路返回空列表。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L944-L948`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L84-L94` |
+| 4 | 无条件（前置校验通过后执行） | 按 refIds 执行 practitionerMapper.selectByExample(example) 读 xhy_practitioner（id in refIds、shId、deleted=0、auditStatus=1），结果为空抛 447「暂无执业机构信息！」。 | xhy_practitioner | 得到已审核从业记录 practitioners；为空则 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L949-L956`, `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L161-L162` |
+| 5 | 无条件（前置校验通过后执行） | practitionerTypeService.getTypeList(shId, 2) 经 configMapper.getTypeList 连表读 xhy_actor_type、xhy_practitioner_type_config、zp_cert；formService.getGlobalFormConfig(shId) 读 xhy_global_form_config。 | xhy_actor_type, xhy_practitioner_type_config, zp_cert | 得到类型 Map 与 global form 配置 formConfig；xhy_global_form_config 经 formConfigMapper.selectByPrimaryKey 读取。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L67-L74`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39` |
+| 6 | 无条件（前置校验通过后执行） | practitionerQueryService.getActorTypeRefMap(从业记录 id 列表) 经 ActorTypeRefServiceImpl#mapByIds 调 actorTypeRefMapper.selectByIds 分批读 xhy_actor_type_ref，构建 id→关联行 Map。 | xhy_actor_type_ref | 得到 refMap，供后续按类型存在性过滤与取 typeId。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L229-L233`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L45-L58` |
+| 7 | 无条件（前置校验通过后执行） | 逐条 practitionerDetail(shId, id, false)：practitionerMapper.selectByPrimaryKey 读 xhy_practitioner，取 xhy_actor_type_ref 关联行，getTypeInfo 读 xhy_actor_type/xhy_practitioner_type_config/zp_cert。 | xhy_practitioner, xhy_actor_type_ref, xhy_actor_type | 缺失时抛 447「该从业人员不存在！」或「从业类型不存在！」；否则得到 formAnswers。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L119-L125`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L42` |
+| 8 | 无条件（前置校验通过后执行） | getPractitionerFormAnswers 内 formQueryService.getAnsByRecordIdLimitOne 以 answerMapper.selectByExampleLimitOne 读 xhy_form_answer，getFields 以 fieldMapper.selectByExample 读 xhy_form_field。 | xhy_form_answer, xhy_form_field | 得到引用字段答案与表单全部字段，组装 FormFieldBo 列表。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L51`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L36` |
+| 9 | 仅在 L135 if (includePendingAnswers && Objects.equals(practitionerType.getSubjectType(),2) && Objects.equals(pract...) 成立时触发 | loadPendingPractitionerAnswers 内 answerMapper.selectByExample(example) 读 xhy_form_answer 待审答案并覆盖 formAnswers；本接口固定传 includePendingAnswers=false，不会进入。 | xhy_form_answer | 分支不触发，pendingFormAnswers 保持 false；触发且有数据时以待审答案替换。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L69`, `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L135-L142` |
+| 10 | 无条件（前置校验通过后执行） | dynamicFieldShowService.getShowFieldIds(shId, type.getFormId(), 1) 以 dynamicFieldShowMapper.selectByExample(example) 读 xhy_dynamic_field_show，按展示字段过滤后组装 PractitionerInfo。 | xhy_dynamic_field_show | 返回 practitionerInfos 列表，ResponseUtil.ok 包装（HTTP 200、业务码 0）。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L74`, `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L177-L188` |
+
+### 5.2 副作用汇总
+
+- **redis** `Redis FIELD_OPTION_COUNT 字段选项计数键`：FormFieldReadSupport.fillOptionCounter 对启用计数的字段选项执行 RedisUtil.get 读取计数，只读不写回。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 companyName 或 shId → HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- companyName/shId 参数类型转换失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 按 unit 名称未查到单位（company == null） → HTTP 200、业务码 447「暂无单位信息！」（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L158`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 单位下无已审核从业记录（practitioners 为空） → HTTP 200、业务码 447「暂无执业机构信息！」（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L162`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 从业记录按 id 查不到（practitioner == null） → HTTP 200、业务码 447「该从业人员不存在！」（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L120`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- 关联类型取不到配置（practitionerType == null） → HTTP 200、业务码 447「从业类型不存在！」（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L125`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- CompanyQueryService.getExistByCompanyName 的实现与是否带 deleted/状态过滤在截断切片外，无法确认。
+- mapByIds 内部 actorTypeRefMapper.selectByIds 的 SQL 未在 dbOps 展开，分批读取细节据切片推断。
+- 结果未分页；仅返回关联行与类型均存在、且答案字段命中的从业记录。
+- 字段选项计数 Redis 键值缺失时的回退口径未在切片中展开。
+- 类型列表仅登记中类型的 SQL 条件（dynamicTags=if）细节未完全展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

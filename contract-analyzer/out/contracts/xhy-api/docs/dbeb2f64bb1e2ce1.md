@@ -51,7 +51,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mina/wx/message/unReadCount 统计当前用户小程序未读消息数：userId 为 0 时直接返回 0，否则按 shId、userId、deleted=0、readStatus=0 且排除管理端类型统计 xhy_user_message。接口属 /mina/** 匿名准入并受 Bearer/内网直连认证与请求签名横切；只读，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器即执行） | 接收 GET /mina/wx/message/unReadCount，@RequestUser(false) 解析 userId（允许匿名），shId 为可选 query 参数；/mina/** 匿名准入，叠加 Bearer/内网直连认证与请求签名校验。 | WxMessageController#unReadCount, userId/shId | 得到 userId 与 shId 后进入未读统计逻辑；shId 类型错误由全局异常处理器转 445。 | `xhy-api/src/main/java/com/shy/wx/controller/WxMessageController.java#L78-L87`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 仅在 L80 if (userId == 0) 成立时触发 | 直接 return ResponseUtil.ok(0)，不查询数据库。 | HTTP 响应体 | HTTP 200、业务码 0、data 为 0。 | `xhy-api/src/main/java/com/shy/wx/controller/WxMessageController.java#L78-L87` |
+| 3 | 仅在 L80 if (userId == 0) 不成立时触发 | 调用 messageService.getUnReadMessageCountForWx(shId,userId)，执行 userMessageMapper.selectCountByExample(example)，按 shId、userId、deleted=0、readStatus=0 并排除管理端类型统计 xhy_user_message；userId 为 null/0 时直接返回 0。 | xhy_user_message | 得到未读消息计数。 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L320-L331`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L330` |
+| 4 | 无条件（统计完成后执行） | return ResponseUtil.ok(unReadMessageCount) 返回未读数量。 | HTTP 响应体 | HTTP 200、业务码 0、data 为未读计数。 | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- userId 为 0（未登录）或服务层收到 null/0 的 userId → 控制器 L80 提前返回 0；服务层 L322 也直接返回 0，接口 HTTP 200、业务码 0。（`xhy-api/src/main/java/com/shy/wx/controller/WxMessageController.java#L78-L87`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L320-L331`）
+- shId 参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型/绑定校验失败）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 上下文注入缺失（@RequestUser 解析抛 NoAuthorityException） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 消息类型属 CONSOLE_ONLY_TYPES 或最终评论投票消息（WX_EXCLUDE_FINAL_COMMENT_VOTE_MSG） → 这些消息被排除在统计条件外，不计入未读数，接口仍返回业务码 0。（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L320-L331`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @RequestUser(false) 未登录时的注入值（0 或 null）未在 digest 展开；若为 null，控制器 userId == 0 拆箱存在 NPE 风险。
+- WX_EXCLUDE_FINAL_COMMENT_VOTE_MSG 与 CONSOLE_ONLY_TYPES 常量内容未展开，排除的具体消息类型无法确定。
+- shId 由前端显式传入，源码未见与 token 内租户比对，跨租户统计风险取决于上层调用方。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

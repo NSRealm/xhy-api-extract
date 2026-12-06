@@ -1,0 +1,296 @@
+{
+  "summary": "管理端修改单个表单字段答案（POST /admin/expert/updateSingleFieldAns），受 Bearer 会话、/admin 主体类型与 @AdminPerm(expertList.edit) 约束，@Idempotent 防重。先读 xhy_form_field 与 xhy_global_process_config 判定分支：命中修改审核时写 xhy_form_field_audit 并发起 xhy_process/xhy_process_log 流程；否则同步 zp_expert_tag、xhy_user 并更新 xhy_form_answer、发布 MemberModifyEvent。整体在 @Transactional 内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（鉴权、@AdminPerm 按钮权限与 @Idempotent 幂等校验通过后执行）",
+      "action": "AdminPermAspect 按 @AdminPerm(\"expertList.edit\") 校验按钮权限与租户 shId；AdminExpertController.updateSingleFieldAns 接收 @RequestBody @Validated SingleFieldAnswer，调用 expertService.updateSingleFieldAns(fieldAnswer,false,-1L)。",
+      "targets": [
+        "SingleFieldAnswer",
+        "@AdminPerm(expertList.edit)"
+      ],
+      "outcome": "进入专家字段答案修改业务方法，管理端固定 isUserEdit=false、userId=-1",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L81-L87",
+        "xhy-api/src/main/java/com/shy/admin/aop/AdminPermAspect.java#L36-L50"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ExpertServiceImpl.updateSingleFieldAns 转发到 ExpertFormServiceImpl；后者调 formService.getFieldById → fieldMapper.selectByPrimaryKey(fieldId) 读 xhy_form_field，并 getProcessConfig → processConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_process_config。",
+      "targets": [
+        "xhy_form_field",
+        "xhy_global_process_config"
+      ],
+      "outcome": "得到字段实体 field、租户 shId 与 expertModify 流程模板 processTemplateId",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertServiceImpl.java#L360-L363",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3470",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessConfigReadServiceImpl.java#L18"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(field == null,\"字段不存在\") 校验字段存在性。",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "字段为空时抛出 ValidateException，返回 HTTP 200、业务码 447「字段不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L444-L445"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L155 if (formFieldAudit != null) 成立时触发",
+      "action": "formFieldAuditSpi.addFieldAuditRecord 命中在途审核时先 applicationService.audit 推进审批，再 formFieldAuditMapper.updateByPrimaryKeySelective 更新 xhy_form_field_audit 的 newAnswer，接口返回 0。",
+      "targets": [
+        "xhy_form_field_audit"
+      ],
+      "outcome": "字段新答案写入审核记录并推进流程，业务方法返回 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/FieldAuditServiceImpl.java#L155-L163",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/FieldAuditServiceImpl.java#L162"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L448 if (isUserEdit && field.getModifyAudit() && fieldAnswer.getProcessType() != null && processTemplateId !=... 成立时触发",
+      "action": "无在途审核时 applicationService.start 启动流程，processMapper.insertSelective 写 xhy_process、ProcessLogSupport 插 xhy_process_log，随后 formFieldAuditMapper.insertSelective 新增 xhy_form_field_audit。",
+      "targets": [
+        "xhy_process",
+        "xhy_process_log",
+        "xhy_form_field_audit"
+      ],
+      "outcome": "生成新审核记录与流程实例（含流程日志），业务方法返回 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/FieldAuditServiceImpl.java#L187",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L448 else !(isUserEdit && field.getModifyAudit() && fieldAnswer.getProcessType() != null && processTemplateId !=... 成立时触发",
+      "action": "expertTagService.syncTagsFromFieldAnswer：字段属性为分类时先 deleteExpertTags 用 expertTagMapper.updateByExampleSelective 软删 zp_expert_tag，再 expertTagMapper.batchInsertSelectiveWithoutGeneratedKeys 批量写新标签。",
+      "targets": [
+        "zp_expert_tag"
+      ],
+      "outcome": "专家标签按答案分类重建；非分类字段直接返回不写表",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L101",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L140"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L454 if (COMPANY_NAME.getFieldProperty().equals(field.getFieldProperty())) 成立时触发",
+      "action": "userService.bindingCompany → userQueryService.getById 经 userMapper.selectByPrimaryKey 读 xhy_user 取 companyId，最终 userMapper.updateByPrimaryKeySelective 回写 xhy_user 的单位名称。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "单位名称字段同步到 xhy_user.company_name",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L458 if (field.getFieldProperty().equals(MOBILE.getFieldProperty())) 成立时触发",
+      "action": "AssertUtils.error(!PhoneUtil.isPhone(mobile),\"手机号码格式错误...\") 校验格式，再 userService.checkMobileWithId 用 userMapper.selectByExampleLimitOne 查 xhy_user 是否已被同租户占用，占用则抛 ValidateException。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "格式不合法或号码已被占用均返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L458-L461",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L168"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L448 else !(isUserEdit && field.getModifyAudit() && fieldAnswer.getProcessType() != null && processTemplateId !=... 成立时触发",
+      "action": "formService.updateSingleFieldAns 经 upsertSingleFieldAnswer 读 xhy_form_answer 后 answerMapper.updateByPrimaryKeySelective 回写答案，随后 SpringUtil.publishEvent(MemberModifyEvent) 发布事件。",
+      "targets": [
+        "xhy_form_answer",
+        "MemberModifyEvent"
+      ],
+      "outcome": "字段答案落库并发布会员修改事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L4743 if (!StaticFieldPool.bizFields().contains(field.getFieldProperty())) 成立时触发",
+      "action": "字段映射到静态实体列时 answerMapper.updateSingleColumnById 按列更新实体表（目标表未解析为 <unknown>）；非静态字段或忽略表字段时直接返回。",
+      "targets": [
+        "xhy_form_answer",
+        "<unknown>"
+      ],
+      "outcome": "实体列同步更新；控制器返回 HTTP 200、业务码 0，data 为 1",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4743-L4744",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L34-36"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field_audit",
+      "detail": "formFieldAuditMapper.updateByPrimaryKeySelective 更新在途审核，formFieldAuditMapper.insertSelective 新增字段修改审核记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/FieldAuditServiceImpl.java#L162",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/FieldAuditServiceImpl.java#L187"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.updateByPrimaryKeySelective 回写答案；answerMapper.updateSingleColumnById 同步静态列（目标表未解析为 <unknown>）；另含 batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective 等答案批量写",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4744"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective 新建流程实例，processMapper.updateByPrimaryKeySelective/updateByExampleSelective 推进流程状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective 写入流程节点处理日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.updateByPrimaryKeySelective 更新单位名称绑定；userMapper.selectByExampleLimitOne 查手机号占用",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L166"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_expert_tag",
+      "detail": "expertTagMapper.updateByExampleSelective 软删旧标签、expertTagMapper.batchInsertSelectiveWithoutGeneratedKeys 批量插入分类标签",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L101",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L140"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "流程回调 ProjectDeclareProcessCallback 调用 xhy-declare 的 DeclareClient.getRecordById 查询申报记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "答案更新后 SpringUtil.publishEvent(MemberModifyEvent) 发布会员修改事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 选项计数键",
+      "detail": "表单选项计数通过 redisUtil.get/incr 读写 Redis 计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExpertFormServiceImpl.updateSingleFieldAns",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖字段审核/标签同步/答案更新全流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L442"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "fieldId 查不到 xhy_form_field（field == null）",
+      "result": "返回 HTTP 200、业务码 447，提示「字段不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L445"
+      ]
+    },
+    {
+      "condition": "手机号字段答案格式不合法（AssertUtils.error 校验失败）",
+      "result": "返回 HTTP 200、业务码 447「手机号码格式错误，仅支持大陆及港澳台！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L460"
+      ]
+    },
+    {
+      "condition": "手机号已被同租户其他用户占用（user != null）",
+      "result": "返回 HTTP 200、业务码 447「提交失败，手机号码已被占用！姓名：{}，单位名称：{}」",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L167-L168"
+      ]
+    },
+    {
+      "condition": "表单答案不存在（answer == null 或 answerList.isEmpty()）",
+      "result": "返回 HTTP 200、业务码 447「未找到表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4083",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4096"
+      ]
+    },
+    {
+      "condition": "分页答案条数不为 1（pageAnswers.size() != 1）",
+      "result": "返回 HTTP 200、业务码 447「修改失败！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4105"
+      ]
+    },
+    {
+      "condition": "isUserEdit 为真且字段不可编辑或属于用户禁改字段",
+      "result": "抛出 BizException，返回 HTTP 200、业务码 447（「该字段无法修改！」/「信息无法修改！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4722-L4726"
+      ]
+    },
+    {
+      "condition": "outerModify 为真且字段属于 bizFields/checkFields",
+      "result": "抛出 ValidateException「调用错误！」，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4718-L4720"
+      ]
+    },
+    {
+      "condition": "生成序列号时检测到时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException「Clock moved backwards. Refusing to generate id」，请求失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "静态闭包中 49 处写库/Feign 调用带分支，本说明按主数据流合并为 10 步，流程引擎内部节点处理未逐一展开。",
+    "answerMapper.updateSingleColumnById 的物理表未解析（<unknown>），实际落表可能不同于 xhy_form_answer。",
+    "本入口 isUserEdit=false，字段修改审核分支（xhy_form_field_audit/xhy_process）在本请求中不会被触发，仅作静态闭包记录。",
+    "FieldAuditServiceImpl、ProcessApplicationService、ExpertTagServiceImpl 之外的深层方法源码切片被截断，细节按静态 DB/异常事实推断。"
+  ]
+}

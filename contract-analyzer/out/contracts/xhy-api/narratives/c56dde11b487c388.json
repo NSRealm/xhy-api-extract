@@ -1,0 +1,92 @@
+{
+  "summary": "培训分类树查询接口，GET /mms/training/tagList，返回当前协会下“有课程使用”的一级分类（含 childTags 二级）。接口要求 Bearer 令牌（Redis 会话鉴权，开发环境内网直连可按 shId 注入租户身份），协会 shId 取自 @LoginInfo 注入的 XhyPrincipal（声明的 shId 查询参数实际未参与过滤）。核心数据流：先由 courseMapper.getUsedTagId 从 zp_training_course 聚合已用 tag_id，解析去重后两次查询 xhy_classification（已用分类及其父级），再组装、排序一级分类树；全链路只读，无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（接口进入后立即校验登录协会）",
+      "action": "tagList 通过 requirePrincipalShId(principal) 校验 @LoginInfo 主体及其 shId 非空，并作为查询租户",
+      "targets": ["XhyPrincipal", "shId"],
+      "outcome": "通过则返回 shId；主体或 shId 为空抛 ValidateException，业务码 447",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsTrainingController.java#L229-L232"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "trainingService.getTagListWithUsed(shId) 调 courseMapper.getUsedTagId(shId)，由 XML 聚合查询 zp_training_course 的 tag_id 并返回 CSV 列表",
+      "targets": ["zp_training_course"],
+      "outcome": "得到该协会课程已使用分类 id 的 CSV 集合，无课程时为空",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1144", "xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpTrainingCourseMapper.xml#L59-61"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（已用分类 CSV 取回后执行）",
+      "action": "CommonUtil.parseCsvIds 展平各 CSV、过滤 null 与非正数并去重得到 usedTagId",
+      "targets": ["usedTagId"],
+      "outcome": "usedTagId 为空时直接返回空数组（业务码 0），不再查分类表",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1142-L1179"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1150 if (CollUtil.isEmpty(usedTagId)) 不成立时触发",
+      "action": "classificationService.getTagByIds(usedTagId) → classificationMapper.selectByExample(example) 查 xhy_classification（deleted=0 且 id in usedTagId）",
+      "targets": ["xhy_classification"],
+      "outcome": "得到已使用分类实体列表（已删除分类被过滤）",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L368", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L361-L369"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（已用分类查询完成后执行）",
+      "action": "把已用分类的 parentId>0 的父级 id 并入 allIds，再次 getTagByIds → classificationMapper.selectByExample(example) 查 xhy_classification",
+      "targets": ["xhy_classification"],
+      "outcome": "得到一级+二级分类全集，用于组装父子关系",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L368", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1142-L1179"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（分类全集加载后执行）",
+      "action": "按 sortOrder（nullsLast）再按 id 排序，取 parentId==0 的一级分类并挂 childTags（仅含 usedSet 内二级），过滤既未使用又无子节点的一级，经 ResponseUtil.ok 返回",
+      "targets": ["XhyClassification", "childTags"],
+      "outcome": "HTTP 200、业务码 0，data 为一级分类树数组（可能为空数组）",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1142-L1179", "xhy-api/src/main/java/com/shy/mms/controller/MmsTrainingController.java#L69-L70"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未携带有效 Bearer 令牌或会话失效，@LoginInfo 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "登录主体 principal 为 null 或 shId 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到当前登录协会！”",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsTrainingController.java#L230"]
+    },
+    {
+      "condition": "可选查询参数 shId 传入非整数等类型错误",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "当前协会下没有任何课程使用分类",
+      "result": "返回 HTTP 200、业务码 0，data 为空数组",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1142-L1179"]
+    },
+    {
+      "condition": "tag_id CSV 解析后为空（空白、0 或负数）",
+      "result": "返回 HTTP 200、业务码 0，data 为空数组",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1142-L1179"]
+    },
+    {
+      "condition": "分类已逻辑删除（deleted!=0）",
+      "result": "该分类不参与树组装，不会出现在返回结果中",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L361-L369"]
+    }
+  ],
+  "uncertainties": [
+    "声明的 shId 查询参数在控制器中未被使用，实际过滤条件只用登录主体的 shId。",
+    "getUsedTagId 的 XML 仅见片段（L59-61），是否额外过滤课程删除/发布状态未能确认。",
+    "分类实体字段（名称、sortOrder、childTags）结构未在切片中展示。",
+    "请求签名校验阈值与慢 SQL（>1000ms）日志等横切参数来自外部配置，未展开。"
+  ]
+}

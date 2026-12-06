@@ -44,8 +44,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -320,7 +320,43 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：接口 GET /server/form/findByRecordId 由 FormServer 暴露，命中 SecurityConfig 安全链白名单（public_ignore_path），完全跳过认证与主体校验；必填 shId、formId、onlyShow 与可缺省 recordId 经查询参数绑定。业务为只读组装：先读 xhy_global_form_config 判断是否联络人表单（contactForm==formId），是则走 getBizFormAnswers 读取 xhy_form_page/xhy_form_field/xhy_form_answer 及资料池答案，否则走 getPagesWithAnswer 读取页面、答案与字段定义，逐页组装 FormPageBo 返回；无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 控制器 findByRecordId 接收 @RequestParam shId、formId、@RequestParam onlyShow 与未加注解的 Long recordId（可缺省为 null），调用 formService.getPagesWithAnswer(shId, formId, recordId, onlyShow) | FormServer#findByRecordId, formService.getPagesWithAnswer | 进入页面答案组装业务，返回 List<FormPageBo> | `xhy-api/src/main/java/com/shy/server/FormServer.java#L144-L145` |
+| 2 | 无条件（前置校验通过后执行） | getGlobalFormConfig(shId) 转 FormQueryService 后执行 formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config | xhy_global_form_config | 得到 contactForm、companyMemberForm、资料池 formId 等全局配置 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1606`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38` |
+| 3 | 仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 成立时触发 | 构造 BizFormRecordIdComposite（formId=formConfig.getCompanyMemberForm()、contactIds=singletonList(recordId)、pageFlag=CONTACT_FIELD_FORM）并调用 getBizFormAnswers(composite) | BizFormRecordIdComposite, getBizFormAnswers | 联络人表单兼容分支接管后续组装，不再走普通 getPagesWithAnswer 5 参逻辑 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1607-L1614` |
+| 4 | 仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 成立时触发 | getBizFormAnswers 先 AssertUtils.error(composite.getFormId() == null, "表单id不能为空！") 校验，再 getPageList 经 pageMapper.selectByExample 读取 xhy_form_page（deleted=0，sort_order 排序） | xhy_form_page | formId 为 null 抛 ValidateException（447）；否则取得页面列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227-L5229`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995` |
+| 5 | 仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 成立时触发 | getFields 经 fieldMapper.selectByExample 读取 xhy_form_field 并按 pageId 分组；getAnsByRecordId 经 answerMapper.selectByExample 读取 xhy_form_answer（使用 formConfig.subjectPoolForm 兼容字段池）并按 pageId 分组 | xhy_form_field, xhy_form_answer | 得到 pageId→字段、pageId→答案两个映射 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5230-L5232`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227` |
+| 6 | 仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 成立时触发 | pageList 按 pageFlag 过滤后逐页 buildPageFieldAnswer：ansMap 命中则转 PageFieldBo；个人/企业/会员/联系人字段页从资料池取数；其余页面 getPageFields 仅返回字段定义 | FormPageBo, buildPageFieldAnswer | 每页构造一个 FormPageBo 并填充 pageFieldAnswers | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5233-L5236`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5313-L5317` |
+| 7 | 仅在 L5279 if (page.getFlag().equals(SubjectEnum.PERSON_FIELD_FORM.getSubjectType())) 成立时触发 | 个人字段表单页调用 getAnsByRecordIdLimitOne(shId, formConfig.getUserPool(), composite.getUserId())，经 answerMapper.selectByExampleLimitOne 读取 xhy_form_answer 后 buildPageFields 组装并回填 recordId | xhy_form_answer, xhy_global_form_config | 命中资料池答案则填充个人字段答案，未命中时仍生成单条 PageFieldBo | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5279-L5284`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L51` |
+| 8 | 仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 不成立时触发（普通表单分支） | 调用 getPagesWithAnswer 5 参：getPageListWithDefault 经 pageMapper.selectByExample 读 xhy_form_page（为空则构造默认页 id=0、flag=-1、pageName=表单信息）；getAnsByRecordId 读 xhy_form_answer（recordId 为 null 直接返回空 Map）；dealPageFieldMap → getFields → fieldMapper.selectByExample 读 xhy_form_field 并按 pageId 分组 | xhy_form_page, xhy_form_answer, xhy_form_field | 得到页面列表与答案/字段映射，进入逐页组装 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1619-L1631`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1668-L1681` |
+| 9 | 仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 不成立时触发（普通表单分支） | pageList 逐页 BeanUtils.copyProperties 到 FormPageBo 后调用 setPageField(pageBo, ansMap, pageFieldMap) 填充页面字段答案，返回 List<FormPageBo> | FormPageBo, setPageField | HTTP 200 JSON，返回按页组织的字段与答案 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1627-L1632`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2740-L2750` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.FIELD_OPTION_COUNT`：getFields/getFormAllFields 链路 fillOptionCounter 只读 redis 选项计数，按 fieldId:optionId 回填 option.c（异常静默吞掉）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L53`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 shId、formId 或 onlyShow → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId、formId、recordId 或 onlyShow 类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- contactForm==formId 且 formConfig.getCompanyMemberForm() 为 null（composite.formId 为 null） → 抛出 ValidateException，返回 HTTP 200、业务码 447，消息『表单id不能为空！』（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- recordId 缺省（null） → getAnsByRecordId 直接返回空 Map，页面只含字段定义，接口返回 HTTP 200（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1215-L1217`）
+- 普通分支下该表单无页面配置（pageList 为空） → 构造默认页（id=0、flag=-1、pageName=表单信息、sortOrder=1）参与组装，接口返回 HTTP 200（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1670-L1680`）
+- 联络人字段页 contactIds 为空导致 fieldAnswerBos 为空 → 使用 getPageFields(fields) 生成仅含字段定义的空答案，接口返回 HTTP 200（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5307-L5310`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 切片截断：setPageField、buildPageFields、getAnsByRecordIds、getPageFields、getFormAllFields 等实现未展示，答案与字段合并细节无法静态确认
+- dealPageFieldMap 的 isApply 分支在本路由恒为 false（4 参 getPagesWithAnswer 传 false），xhy_apply_field 读取不会触发
+- page.getFlag() 为 null 且该页无已存答案时，buildPageFieldAnswer 中 page.getFlag().equals(...) 可能抛 NullPointerException
+- 资料池 formId 来自 xhy_global_form_config，配置缺失时 subjectPoolForm/getUserPool 等取值行为未展示
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,189 @@
+{
+  "summary": "发送通知消息：管理端 GET /admin/election/sendMessage，需管理端登录（Bearer 令牌 + /admin 主体校验，开发环境内网直连可免登注入 shId），shId 由 @RequestShId 注入、electionId 为必填 query 参数，另有请求签名防重放校验。服务层校验选举存在且投票人非空后，组装 ELECTION_NOTICE 消息按 Constants.NOTICE_BATCH_SIZE 分批异步 batchPush，逐条发送并回写发送状态。最终写入 xhy_user_message 表，接口立即返回 HTTP 200、业务码 0、无 data。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 assertElection → getElectionByIdAndShId，经 electionMapper.selectByPrimaryKeyWithTenant 查询 xhy_election，为空或已逻辑删除即报错",
+      "targets": [
+        "xhy_election"
+      ],
+      "outcome": "选举存在则继续；否则抛 ValidateException，业务码 447「选举不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L191-L193",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L183"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 findUsers → electionUserMapper.findUsers(shId,electionId) 查询 xhy_election_user 投票人列表，为空即报错",
+      "targets": [
+        "xhy_election_user"
+      ],
+      "outcome": "users 为空抛 ValidateException，业务码 447「请设置投票人」",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L192",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L588"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 ELECTION_NOTICE 消息（shId/userId/type/title/linkId），按 Constants.NOTICE_BATCH_SIZE 分批调用 subscribeTemplateService.batchPush 异步投递",
+      "targets": [
+        "XhyUserMessage 消息对象"
+      ],
+      "outcome": "每批异步提交一个通知任务，接口不等待发送结果；消息行此时尚无主键",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L584-L606"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 batchPush 异步任务（@Async noticeTaskExecutor）被执行时触发（每批一次）",
+      "action": "异步读取模板/场所/登录/公众号数据，组装 VarReplaceBo 与 NoticeParam，逐条 compositeNoticeHandler.notice(param) 并回填 subStatus",
+      "targets": [
+        "通知发送渠道"
+      ],
+      "outcome": "单条发送异常仅记录日志并置 NOTICE_SEND_FAIL_STATUS，继续处理后续消息，不中断整批",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L197-L289"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L282 if (messages.get(0).getId() != null) 成立时触发",
+      "action": "执行 userMessageMapper.batchUpdateSelective(messages) 批量更新 xhy_user_message 的发送结果与 subStatus 字段",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "已有主键的消息批量更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L282 else !(messages.get(0).getId() != null) 成立时触发",
+      "action": "为 messages 逐条 SequenceUtils.getLongSequence() 生成主键后执行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages)，插入 xhy_user_message",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "无主键的消息批量插入落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()，通知发送由异步线程继续执行",
+      "targets": [
+        "HTTP 响应体"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L45-L50",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "异步任务内 userMessageMapper.batchUpdateSelective(messages) 与 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages) 均写 xhy_user_message",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "noticeTaskExecutor 异步任务池",
+      "detail": "@Async(noticeTaskExecutor) 的 SubscribeTemplateServiceImpl.batchPush 在独立线程池发送通知，接口线程不等待",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L198"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil / Constants.MINA_TOKEN 前缀",
+      "detail": "微信 access_token 缓存读写：redisUtil.get/set(Constants.MINA_TOKEN+appId)，经 RedisTemplate.opsForValue 操作",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 electionId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "electionId 类型转换失败（非 Long）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换/绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法取到当前登录租户（shId 上下文缺失）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "选举不存在或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447（选举不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L192",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L183"
+      ]
+    },
+    {
+      "condition": "选举未设置投票人（findUsers 返回空集合）",
+      "result": "返回 HTTP 200、业务码 447（请设置投票人）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L588"
+      ]
+    },
+    {
+      "condition": "异步批量发送中单条通知发送抛异常",
+      "result": "捕获异常并记录日志，该条置 NOTICE_SEND_FAIL_STATUS 失败状态，继续处理后续消息",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L271-L276"
+      ]
+    },
+    {
+      "condition": "微信公众号模板列表获取失败（WxErrorException 等）",
+      "result": "捕获并记录日志后返回 null 模板 ID，模板消息降级，不抛业务异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L95-L99"
+      ]
+    },
+    {
+      "condition": "邮件发送失败",
+      "result": "抛 ValidateException，业务码 447（邮件发送失败!）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "batchPush 为 @Async 异步执行，注释说明在发送完成后才写 message，与调用方事务的提交时序无法静态确认。",
+    "通知实际投递渠道（短信/公众号模板消息/站内信）由 CompositeNoticeHandler 内部分发，策略细节未在切片中给出。",
+    "resolveNoticeLink、resolveActivityName、needResourceVarReplace 等 4 个方法源码被预算截断，链接与变量替换逻辑无法判定。",
+    "Redis 相关缓存键的完整定义与过期策略未在切片中展示，仅能确认 access_token 读写路径。"
+  ]
+}

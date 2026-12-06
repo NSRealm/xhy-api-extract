@@ -52,7 +52,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -77,7 +77,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端按分类名称排序接口（GET /admin/classification/sortByWord，需 admin 鉴权）。注入登录租户 shId 后按 type 查询同 sh_id+type 未删除分类，按 XhyClassification::compare 名称比较器重排并重写 sort_order，仅在列表非空时批量更新 xhy_classification。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入即执行） | 接收 GET /admin/classification/sortByWord，注入 @RequestShId shId，绑定 type（默认 1），调用 classificationService.sortByWord(shId,type)。 | AdminClassificationController.sortByWord | 参数就绪，进入服务层排序逻辑。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminClassificationController.java#L82-L87` |
+| 2 | 无条件（请求进入即执行） | getListByType 组装 shId+type+deleted=0 条件，执行 classificationMapper.selectByExample(example) 查询 xhy_classification，默认按 sort_order asc, id 排序。 | xhy_classification | 得到待按名称排序的分类列表 tagList。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L59`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L43-L60` |
+| 3 | 仅当查询结果为空（tagList.isEmpty()）时触发 | sortByWord 直接 return，不调用批量更新，不产生写库副作用。 | xhy_classification | 接口仅返回成功，xhy_classification 无数据变更。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L328-L339` |
+| 4 | 仅当查询结果非空时触发 | 使用 XhyClassification::compare 对 tagList 排序，并按下标 setSortOrder(i+1) 重排排序值。 | xhy_classification | 得到按分类名排序且 sort_order 连续的新列表。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L328-L339` |
+| 5 | 仅在 L298 if (!tagList.isEmpty()) 成立时触发 | batchUpdate 中调用 classificationMapper.batchUpdateSelective(tagList) 批量更新 xhy_classification 的 sort_order。 | xhy_classification | 同 sh_id+type 分类的排序值落库。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L299`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L296-L301` |
+| 6 | 无条件（流程结束后执行） | 返回 ResponseUtil.ok()，响应体为业务码 0 的 JSON。 | AdminClassificationController.sortByWord | HTTP 200、业务码 0，无返回数据体。 | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_classification`：classificationMapper.batchUpdateSelective(tagList) 批量更新同 sh_id+type 分类的 sort_order（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L299`）
+
+### 5.3 边界条件与异常分支
+
+- type 参数非整数，参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 注入失败（无登录租户上下文） → 返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 同 sh_id+type 未查询到任何未删除分类 → 返回 HTTP 200、业务码 0，提前 return，不执行批量更新（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L328-L339`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyClassification::compare 的比较规则（名称/拼音/其他字段）未在 digest 中展开。
+- 接口为 GET 但会触发写库，sortByWord 未标注事务，写库异常时不保证回滚。
+- batchUpdateSelective 的批量 XML 语句未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

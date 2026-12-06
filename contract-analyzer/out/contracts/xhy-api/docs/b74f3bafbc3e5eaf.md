@@ -69,7 +69,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：获取 H5 缓存 URL（GET /mina/wx/h5cache/getUrl），可选 query 参数 key 经 H5CacheKeyUtil.resolve 白名单解析后回落默认 key，再从 Redis 读取 URL 并包装返回。接口处于会员端匿名准入、Bearer/开发内网免登与请求签名横切之下；无数据库访问，唯一基础设施副作用是读取 Redis。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入 handler 前由过滤器/拦截器执行） | 接收 GET /mina/wx/h5cache/getUrl，解析可选参数 key（@RequestParam required=false）；会员端 /mina/** 匿名准入，Bearer 令牌/开发环境内网免登与请求签名校验生效。 | key | 获得可能为 null 的 key，进入控制器逻辑。 | `xhy-api/src/main/java/com/shy/wx/controller/WxH5CacheController.java#L40-L42`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 无条件（取参完成后执行） | 调用 H5CacheKeyUtil.resolve(key) 解析缓存 key：key 非空白且命中 ALLOWED_KEYS 白名单时取其 trim 后值，否则返回默认 key（DEFAULT_KEY）。 | H5CacheKeyUtil.resolve | 得到最终用于访问 Redis 的缓存 key。 | `xhy-common/src/main/java/com/shy/common/util/H5CacheKeyUtil.java#L24-L33` |
+| 3 | 无条件（key 解析完成后执行） | 执行 redisTemplate.opsForValue().get(H5CacheKeyUtil.resolve(key)) 从 Redis 读取 H5 缓存 URL。 | Redis | 得到 url 或 null。 | `xhy-api/src/main/java/com/shy/wx/controller/WxH5CacheController.java#L43` |
+| 4 | 仅在 url == null 时触发 | 返回 ResponseUtil.fail(-1, "URL不存在")。 | ResponseUtil.fail | 返回 HTTP 200、业务码 -1，message 为“URL不存在”。 | `xhy-api/src/main/java/com/shy/wx/controller/WxH5CacheController.java#L45-L46` |
+| 5 | 仅在 url != null 时触发 | 返回 ResponseUtil.ok(url)，HTTP 200、业务码 0，data 为 URL 字符串。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 和 H5 缓存 URL。 | `xhy-api/src/main/java/com/shy/wx/controller/WxH5CacheController.java#L49`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `Redis H5 缓存 key（经 H5CacheKeyUtil.resolve 解析）`：通过 redisTemplate.opsForValue().get(...) 读取 Redis 中的 H5 缓存 URL，本接口只读不写。（`xhy-api/src/main/java/com/shy/wx/controller/WxH5CacheController.java#L43`）
+
+### 5.3 边界条件与异常分支
+
+- Redis 中对应 key 无值（url == null） → 返回 HTTP 200、业务码 -1，message 为“URL不存在”。（`xhy-api/src/main/java/com/shy/wx/controller/WxH5CacheController.java#L45-L46`）
+- key 为空、空白或不在白名单 → 回落默认 key（DEFAULT_KEY）后继续查询，不因 key 非法报错。（`xhy-common/src/main/java/com/shy/common/util/H5CacheKeyUtil.java#L28-L32`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ALLOWED_KEYS 白名单与 DEFAULT_KEY 的具体常量值未在摘要中给出。
+- Redis 中 H5 URL 的写入方、过期策略与多租户隔离未在摘要中给出。
+- 请求签名校验的版本/密钥判定细节未展开。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 - **事件 / Redis / MQ 交互**：`opsForValue` (`xhy-api/src/main/java/com/shy/wx/controller/WxH5CacheController.java#L43`)

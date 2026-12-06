@@ -1,0 +1,189 @@
+{
+  "summary": "MMS 端修改列表列配置（POST /mms/listColumnConfig/updateListColumns），需 Bearer 令牌与请求签名校验，开发环境内网直连免登。服务先做专委会只读校验（分会身份抛 426）并对申报记录 MMS、专家评分 MMS 校验字段归属（抛 447），再在本地事务中比对现有 xhy_list_column_config：按 fieldId 区分新增/更新并分别执行 batchUpdateSelective、batchInsertSelective，最后把未提交列 batchUpdateSelective 逻辑删除。写库仅 xhy_list_column_config，无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 @Validated @RequestBody ListColumnConfigVo 并调用 updateListColumnConfigs；先执行 assertCommitteeMemberWritable，listType=专委会时经 tokenUtils.getPrincipal() 取登录态，分会管理员（adminBranch>0）抛 NoAuthorityException。",
+      "targets": [
+        "ListColumnConfigServiceImpl.updateListColumnConfigs",
+        "TokenUtils.getPrincipal"
+      ],
+      "outcome": "校验通过继续后续流程；分会身份返回业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsListColumnConfigController.java#L50-L52",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L157-L158"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L132 if (Objects.equals(configVo.getListType(),ListColumnTypeEnum.DECLARE_MMS.getType())) 成立时触发",
+      "action": "validateDeclarationMmsFields 经 handlerContext.getColumnFormFields 取当前项目申报表字段（下层按报名/活动/培训/证书类型分支读取表单与报名数据），逐列校验 fieldId 属于申报表，不属于则抛 ValidateException。",
+      "targets": [
+        "ListColumnConfigServiceImpl.validateDeclarationMmsFields",
+        "ListColumnFormHandlerContext.getColumnFormFields"
+      ],
+      "outcome": "字段归属通过并回填列名/宽度；非法字段返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L162-L171"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L136 if (Objects.equals(configVo.getListType(),ListColumnTypeEnum.EXPERT_SCORE_MMS.getType())) 成立时触发",
+      "action": "validateExpertScoreColumns 先读取静态列配置：staticListColumnConfigMapper.selectByExample(example) 查 xhy_static_list_column_config 得到 staticProps，静态列跳过字段校验，其余列校验属于申报表，失败抛 ValidateException。",
+      "targets": [
+        "xhy_static_list_column_config",
+        "ListColumnConfigServiceImpl.validateExpertScoreColumns"
+      ],
+      "outcome": "静态列允许保存；非法字段返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L189-L205",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L119"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "本地事务 transactionTemplate.executeWithoutResult 内读取现有列配置 columnConfigMapper.selectByExample(example) 查 xhy_list_column_config，以 fieldId→id 建映射；遍历提交列时 fieldId 为空抛 ValidateException「key不能为空！」。",
+      "targets": [
+        "xhy_list_column_config",
+        "transactionTemplate.executeWithoutResult"
+      ],
+      "outcome": "得到 existColumns/existFieldMap，非法 fieldId 返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L140",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L219-L221"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L263 if (!updateList.isEmpty()) 成立时触发",
+      "action": "对匹配到现有记录的列配置执行 columnConfigMapper.batchUpdateSelective(updateList)，批量更新 xhy_list_column_config。",
+      "targets": [
+        "xhy_list_column_config",
+        "columnConfigMapper.batchUpdateSelective"
+      ],
+      "outcome": "已存在列配置被批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L263-L265"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L268 if (!insertList.isEmpty()) 成立时触发",
+      "action": "对未匹配到现有记录的列执行 columnConfigMapper.batchInsertSelective(insertList)，向 xhy_list_column_config 批量插入新列配置。",
+      "targets": [
+        "xhy_list_column_config",
+        "columnConfigMapper.batchInsertSelective"
+      ],
+      "outcome": "新增列配置被批量插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L268-L270"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L288 if (!deletedList.isEmpty()) 成立时触发",
+      "action": "在 existColumns 非空且 updateList 非空（未在 L273 提前返回）时，把不在 updateIds 中的原列配置置 deleted=true，执行 columnConfigMapper.batchUpdateSelective(deletedList) 逻辑删除 xhy_list_column_config。",
+      "targets": [
+        "xhy_list_column_config",
+        "columnConfigMapper.batchUpdateSelective"
+      ],
+      "outcome": "未提交的多余列配置被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L273-L289"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "事务提交后控制器返回 ResponseUtil.ok()，无业务数据体。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsListColumnConfigController.java#L50-L52"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_list_column_config",
+      "detail": "columnConfigMapper.batchUpdateSelective(updateList) 更新现有列、columnConfigMapper.batchInsertSelective(insertList) 新增列、columnConfigMapper.batchUpdateSelective(deletedList) 逻辑删除未提交列",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L264",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L269",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L289"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "local transaction (transactionTemplate)",
+      "detail": "updateListColumnConfigsInTransaction 在 transactionTemplate.executeWithoutResult 内执行全部列配置写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L140"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "listType=专委会关注且登录态为分会管理员（adminBranch>0）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L157-L158"
+      ]
+    },
+    {
+      "condition": "DECLARE_MMS 列表中某列 fieldId 不属于当前项目申报表",
+      "result": "返回 HTTP 200、业务码 447（ValidateException「存在不属于当前项目申报表的字段」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L170-L171"
+      ]
+    },
+    {
+      "condition": "EXPERT_SCORE_MMS 列表中非静态列 fieldId 不属于申报表",
+      "result": "返回 HTTP 200、业务码 447（ValidateException「存在不属于当前项目申报表的字段」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L204-L205"
+      ]
+    },
+    {
+      "condition": "提交的列配置中 fieldId 为 null",
+      "result": "返回 HTTP 200、业务码 447（ValidateException「key不能为空！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L235-L236"
+      ]
+    },
+    {
+      "condition": "DECLARE_MMS 取报名信息时 signUpInfo 为空",
+      "result": "返回 HTTP 200、业务码 447（ValidateException「参数错误-223」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L82-L83"
+      ]
+    },
+    {
+      "condition": "未指定 signUpType 且按 subjectId 查不到报名配置",
+      "result": "返回 HTTP 200、业务码 447（「未找到报名配置！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L453"
+      ]
+    },
+    {
+      "condition": "listType 对应的列类型未注册 handler",
+      "result": "返回 HTTP 200、业务码 447（BizException「不支持该列表类型」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/context/ListColumnFormHandlerContext.java#L68-L69"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "事务由 transactionTemplate 编程式开启，digest 的 transactions 未标注事务边界，隔离级别与回滚范围无法静态确认。",
+    "batchUpdateSelective/batchInsertSelective 的 Mapper XML 未展开，实际 SQL 字段与批量大小不确定。",
+    "专委会只读校验在取不到登录态（异常被捕获）时直接放行，内部调用场景行为不确定。",
+    "DECLARE_MMS/EXPERT_SCORE_MMS 下层 handler 与报名、活动、培训、证书读取链部分源码被截断。",
+    "@Validated 对 ListColumnConfigVo 的具体约束字段未在 digest 中给出。"
+  ]
+}

@@ -1,0 +1,379 @@
+{
+  "summary": "个人提交离职（从业登记注销）申请接口，POST /mina/practitioner/submitDepartApply，会员端匿名准入叠加 Bearer/内网免登与请求签名校验，并由 @Idempotent 做并发防重；applyId 与 applyTemplateId 均未传时直接返回 509。接口按 applyId 分流：重提分支更新 xhy_practitioner_apply、写表单答案与流程日志并重启流程；新提交分支插入申请与表单答案、同步从业主体/登记/单位及编号规则，随后免审直接生效或插入 xhy_process 发起流程；流程回调另有 DeclareClient.getRecordById 远程调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@Idempotent 幂等锁生效；applyId 与 applyTemplateId 均为空或<=0 时 ResponseUtil.fail(509)，否则按 applyId 分流",
+      "targets": [
+        "WxPractitionerController#submitDepartApply"
+      ],
+      "outcome": "参数双空返回 HTTP 200、业务码 509；否则进入 reSubmitDepartApply 或 submitDepartApply",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L169-L176"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L172 if (applyId != null && applyId > 0) 成立时触发",
+      "action": "reSubmitDepartApply→getPendingApplyForResubmit 调 selectByPrimaryKey 读 xhy_practitioner_apply；再经 getTypeInfo、validateResubmitTemplate、getRegistrationDetailBySubjectIdAndType 校验从业类型、申请模板与有效登记",
+      "targets": [
+        "xhy_practitioner_apply",
+        "xhy_practitioner_registration",
+        "xhy_apply_template"
+      ],
+      "outcome": "申请不存在/非本人/类型不符/非处理中、从业类型已变更、模板缺失、无有效登记等抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L647-L651",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ApplyTemplateServiceImpl.java#L312"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L172 if (applyId != null && applyId > 0) 成立时触发",
+      "action": "saveApplyAnswers 写 xhy_form_answer；updateApplyForResubmit 调 practitionerApplyMapper.updateByPrimaryKeySelective(update) 更新 xhy_practitioner_apply；restartApplyProcess 校验 xhy_process 后写 xhy_process_log",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_practitioner_apply",
+        "xhy_process_log"
+      ],
+      "outcome": "表单答案、申请记录与流程日志落库；流程未发起/不存在/非开始节点抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L619",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L172 else !(applyId != null && applyId > 0) 成立时触发",
+      "action": "submitExistingRegistrationApply 校验从业类型、登记启用与申请模板，并用 listByUserId、listByOldRegistrationId 读 xhy_practitioner_apply 查重复申请",
+      "targets": [
+        "xhy_practitioner_apply",
+        "xhy_apply_template"
+      ],
+      "outcome": "已有处理中申请、该类型未开启登记、模板类型不匹配等抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L708-L710"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L172 else !(applyId != null && applyId > 0) 成立时触发",
+      "action": "saveApply 调 practitionerApplyMapper.insertSelective(apply) 插入 xhy_practitioner_apply，saveApplyAnswers 继续写 xhy_form_answer",
+      "targets": [
+        "xhy_practitioner_apply",
+        "xhy_form_answer"
+      ],
+      "outcome": "新申请记录（处理中状态）与表单答案落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L609"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L460 if (exist == null) 成立时触发",
+      "action": "从业信息同步：practitionerMapper.insertSelective(exist)/updateByPrimaryKeySelective(exist)/resetAuditStatus 写 xhy_practitioner，userMapper 写 xhy_user，actorTypeRefMapper 写 xhy_actor_type_ref",
+      "targets": [
+        "xhy_practitioner",
+        "xhy_user",
+        "xhy_actor_type_ref"
+      ],
+      "outcome": "从业主体、账号与主体类型关联落库，需审核时重置审核状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L465-L473",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L145"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L474 if (Objects.equals(apply.getApplyType(),APPLY_TYPE_DEPART)) 成立时触发",
+      "action": "registrationMapper 写 xhy_practitioner_registration，equipmentMapper 写 xhy_practitioner_equipment；编号分配经 XhyNoRuleAllocator/noRuleMapper 递增 xhy_no_rule 与 xhy_no_job_level_config",
+      "targets": [
+        "xhy_practitioner_registration",
+        "xhy_practitioner_equipment",
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "登记注销、仪器设备与编号规则落库（xhy_no_rule 规则递增）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L492",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L110 if (content == null) 成立时触发",
+      "action": "单位信息同步：companyMapper 写 xhy_company，companyContentMapper 写 zp_company_content，memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys 写 zp_member_industry",
+      "targets": [
+        "xhy_company",
+        "zp_company_content",
+        "zp_member_industry"
+      ],
+      "outcome": "单位、单位内容与会员行业数据落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111-L116",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L244 if (processTemplateId == null || processTemplateId == 0) 成立时触发",
+      "action": "免审直接生效：finishApply 调 practitionerApplyMapper.updateByPrimaryKeySelective(update) 更新 xhy_practitioner_apply，状态置为已通过并提前返回",
+      "targets": [
+        "xhy_practitioner_apply"
+      ],
+      "outcome": "无需审批时申请立即生效，接口返回业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L416"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L172 else !(applyId != null && applyId > 0) 成立时触发",
+      "action": "startProcess 经 ProcessApplicationService.start 调 processMapper.insertSelective(process) 插入 xhy_process，并由 ProcessLogSupport 写 xhy_process_log",
+      "targets": [
+        "xhy_process",
+        "xhy_process_log"
+      ],
+      "outcome": "流程实例与流程日志落库，接口返回业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发",
+      "action": "流程节点回调 ProjectDeclareProcessCallback 调 DeclareClient.getRecordById 远程读取申报记录（/admin/declaration/server/getRecordById）",
+      "targets": [
+        "DeclareClient.getRecordById",
+        "xhy-declare"
+      ],
+      "outcome": "跨服务读取 xhy-declare 申报记录用于流程回调处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_apply",
+      "detail": "practitionerApplyMapper.insertSelective/updateByPrimaryKeySelective 插入或更新离职申请",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L609",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L619"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective/updateByPrimaryKeySelective/updateByExampleSelective 创建并推进流程实例",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写流程操作日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner",
+      "detail": "practitionerMapper.insertSelective/updateByPrimaryKeySelective/resetAuditStatus 保存从业主体与审核状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L465-L473"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_registration",
+      "detail": "registrationMapper.updateByPrimaryKeySelective/insertSelective 注销或变更从业登记",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L492",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L685"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_actor_type_ref",
+      "detail": "actorTypeRefMapper.updateById/insertSelective 维护主体与从业类型关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L139",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L145"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/upsertSingleFieldAnswer 写表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_equipment",
+      "detail": "equipmentMapper.insertSelective/batchUpdateSelective 保存仪器设备",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L177",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L144"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.insertSelective/updateByPrimaryKeySelective 同步从业人员账号与单位字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.insertSelective/updateByPrimaryKeySelective 保存单位信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "companyContentMapper.insertSelective/updateByPrimaryKeySelective 保存单位内容",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L114"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys 批量新增会员行业",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "noRuleMapper.incrCurrentValue/certNoMapper.batchUpdateSelective 递增编号规则",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue/incrTagCurrentValue/incrBranchCurrentValue/insertSelective 递增编号配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "流程回调 ProjectDeclareProcessCallback 远程读取申报记录，targetApp=xhy-declare",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "PractitionerApplyServiceImpl#submitDepartApply/reSubmitDepartApply",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖申请、表单与流程写入；编号分配使用 REQUIRES_NEW 独立事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L134",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher/UserPersonInfoSyncEvent",
+      "detail": "流程终止发布 approved/rejected 事件，用户信息同步发布 UserPersonInfoSyncEvent",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 表单选项计数",
+      "detail": "redisUtil.get/incr 读写表单选项计数缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "applyId 与 applyTemplateId 均未传或 <=0",
+      "result": "返回 HTTP 200、业务码 509（PRACTITIONER_APPLY_UPGRADE_MSG），不进入业务逻辑",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L169-L171"
+      ]
+    },
+    {
+      "condition": "dto、applyId 或 applyTemplateId 参数类型转换/绑定失败",
+      "result": "返回 HTTP 200、业务码 445（GlobeExceptionHandler 处理 MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser/@LoginInfo 上下文注入缺失（未登录或解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（GlobeExceptionHandler 捕获 NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "重提时申请记录不存在/已删除、非本人申请、类型不匹配或非处理中状态",
+      "result": "返回 HTTP 200、业务码 447（提示“申请记录不存在！”等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L648-L651"
+      ]
+    },
+    {
+      "condition": "从业类型不存在或已变更，或该从业类型未开启登记",
+      "result": "返回 HTTP 200、业务码 447（“从业类型已变更，请返回后重新发起！”/“该从业类型未开启登记！”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L261",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L778"
+      ]
+    },
+    {
+      "condition": "离职时间未传或早于当前登记时间，或当前申请人/当前登记已有处理中申请",
+      "result": "返回 HTTP 200、业务码 447（“离职时间不能为空！”/“离职时间不能早于登记时间！”/“当前已有处理中申请，请勿重复提交！”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L225-L228",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L704-L710"
+      ]
+    },
+    {
+      "condition": "重提时申请尚未发起流程、流程不存在或流程不在开始节点",
+      "result": "返回 HTTP 200、业务码 447（“申请尚未发起流程，无法重新提交！”等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L623-L628"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "saveApplyAnswers/updateApplyForResubmit/restartApplyProcess 源码切片被截断，内部写入细节依静态事实推断。",
+    "闭包截断（sourceSlices 24/300、pendingMethods 20），审批回调对 xhy_practitioner 等表的写入时序可能不完备。",
+    "listByUserId/listByOldRegistrationId 为动态 SQL，实际过滤条件依赖运行时参数。",
+    "免审生效（finishApply）与登记、设备落库的先后关系未能由切片确认。",
+    "DeclareClient.getRecordById 仅在流程配置了项目申报节点时触发，依赖运行时流程定义。",
+    "编号规则分配使用 REQUIRES_NEW 独立事务，最终一致性依赖数据库隔离级别。"
+  ]
+}

@@ -106,6 +106,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（6 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -120,7 +121,46 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /server/process/stop 由管理员手动终止流程：该接口在安全链白名单中完全跳过认证，请求体经 RequestBodyFilter 缓存。adminTerminate 在事务内校验 processId、租户与流程状态，处理特殊终止补日志、查 END 节点并写结束日志 xhy_process_log，随后 finishManually 条件更新 xhy_process 终态，并按通过/驳回发布事件。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | ProcessServer 接收 @Validated ProcessAuditDto，调用 processService.adminTerminate(processAuditDto, dto.getUserId()) 后固定返回 1 | ProcessServer#stop | 终止成功后 HTTP 200 返回 1 | `xhy-api/src/main/java/com/shy/server/ProcessServer.java#L196-L200` |
+| 2 | 无条件（前置校验通过后执行） | 断言 processId 非空后 processInstanceSupport.findProcessById 调用 processMapper.selectByPrimaryKey(processId) 读取流程 | xhy_process | 流程为空抛 447「流程不存在！」；dto.shId 与流程 shId 不一致同样抛 447 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L195-L199`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L52` |
+| 3 | 无条件（前置校验通过后执行） | ProcessStatusGuard.requireAuditing 校验流程仍为 AUDITING；随后回填 dto.shId 并校验操作人非空 | xhy_process, ProcessStatusGuard | 非审核中抛 447「流程已结束，不能重复终止！」；无操作人抛 447「请输入操作人信息」 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L200-L205`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L31-L34` |
+| 4 | 仅在 auditStatus==1 且流程类型为 MEMBER_APPLY/OFFER_APPLY、模板存在 OFFER_AUDIT 节点时触发 | dealSpecialStop 构造任职审核日志，经 processLogSupport.addAuditLog 调用 processLogMapper.insertSelective(processLog) 补写日志 | xhy_process_log, xhy_process_node | 额外插入一条「手动结束流程，自动通过」的任职审核日志 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L224-L240`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40` |
+| 5 | 无条件（前置校验通过后执行） | 按 shId+templateId+END 查结束节点：processTemplateService.findNodesByTemplateIdAndNodeType → processNodeMapper.selectByExampleLimitOne(example) | xhy_process_node | 得到结束节点 endNode（可能为 null） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L209-L210`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1418` |
+| 6 | 无条件（前置校验通过后执行） | genProcessLog 写结束审核日志（auditStatus==1 记 1，否则记 -2），processLogMapper.insertSelective(processLog) | xhy_process_log | 结束审核日志落库 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L212-L214`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40` |
+| 7 | 仅在 L73 if (expectedNodeId == null) 成立时触发 | transitProcess 在 expectedNodeId 为空时调用 processMapper.updateByPrimaryKeySelective(process) 更新流程终态 | xhy_process | 按主键选择性更新流程行，返回是否更新成功 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75` |
+| 8 | 无条件（前置校验通过后执行） | applyState 设置终态（APPROVE 或 CANCEL）、结束节点并清空待办人，processMapper.updateByExampleSelective(update,example) 条件落库 | xhy_process | 流程结束；条件更新失败抛 447「流程已被他人处理，请刷新后重试！」 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L73-L85`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93` |
+| 9 | 在 approved=true 时发布通过事件，否则发布驳回事件 | eventPublisher.publishEvent(ctx.toApprovedEvent(...) 或 ctx.toRejectedEvent(...))，sendMessage 取结束节点配置 | ApplicationEventPublisher | 发布 ProcessApprovedEvent / ProcessRejectedEvent，触发业务回调、通知与抄送 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L66-L70` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_process`：applyState 经 transitProcess 使用 processMapper.updateByPrimaryKeySelective / processMapper.updateByExampleSelective 写流程终态（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93`）
+- **db_write** `xhy_process_log`：processLogMapper.insertSelective(processLog) 写结束日志及特殊终止补写的任职审核日志（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40`）
+- **transaction** `ProcessAuditServiceImpl.adminTerminate / ProcessApplicationService.adminTerminate`：@Transactional(rollbackFor=Exception.class) 覆盖结束日志、终态更新与事件发布（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L55`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L193`）
+- **event** `ApplicationEventPublisher`：按 approved 发布 ProcessApprovedEvent 或 ProcessRejectedEvent（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L68`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 processId 为空 → 返回 HTTP 200、业务码 447，提示「流程ID不能为空」（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L195`）
+- 按 processId 查询不到流程 → 返回 HTTP 200、业务码 447，提示「流程不存在！」（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L197-L198`）
+- 传入的 shId 与流程所属机构不一致 → 返回 HTTP 200、业务码 447，提示「流程不存在！」（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L199`）
+- 流程已结束（状态非 AUDITING） → 返回 HTTP 200、业务码 447，提示「流程已结束，不能重复终止！」（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L201`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L31-L34`）
+- operatorUserId 与 dto.userId 均为空 → 返回 HTTP 200、业务码 447，提示「请输入操作人信息」（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L204-L205`）
+- 并发终止导致 applyState 内条件更新失败（transitProcess 返回 false） → 返回 HTTP 200、业务码 447，提示「流程已被他人处理，请刷新后重试！」（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L83-L84`）
+- 序列号生成检测到系统时钟回拨（nowTime < lastStamp） → 返回 HTTP 200，抛 RuntimeException「Clock moved backwards. Refusing to generate id」（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ProcessTerminationService 中 finishManually/applyState 以外的结束分支（如 finishFromPipeline）不在本接口调用链内。
+- 事件监听方（业务回调、通知、抄送）不在本接口闭包内，实际副作用未静态确认。
+- MyBatis 动态 SQL 与慢 SQL 日志属全局横切，具体 SQL 未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

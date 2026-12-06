@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -81,7 +81,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端收纳盒上下线接口（POST /admin/homeIcon/box/online）。需通过请求签名防重放、Bearer 令牌与 /admin 主体校验，并由 @RequestShId 注入租户 shId。控制器仅用 boxId、shId、online 组装 ZpMinaBox 交给服务层：先按 boxId+shId 查询校验 zp_mina_box 存在（不存在/已删除抛 447），再覆盖 shId、设置 update_time 后执行 updateByPrimaryKeySelective 更新 online，最后返回成功；无事务、无远程调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 POST /admin/homeIcon/box/online：签名与防重放、Bearer 令牌、/admin 主体校验通过后，绑定必填参数 boxId、online 并注入 @RequestShId 的 shId；new ZpMinaBox 仅设置 id、shId、online。 | boxId, online, shId | 构造出只含 id、shId、online 的待更新实体 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeIconController.java#L184-L193`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 调用 updateBox(box,shId) 内先执行 requireBox(box.getId(),shId)，即 boxMapper.selectByPrimaryKeyWithTenant(boxId,shId) 按租户查询 zp_mina_box 并校验未删除。 | zp_mina_box | 存在则继续；为空或 deleted=true 抛 ValidateException「未找到收纳盒！」 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/MinaBoxServiceImpl.java#L42-L47`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/MinaBoxServiceImpl.java#L155-L161` |
+| 3 | 无条件（前置校验通过后执行） | 覆盖 box.setShId(shId) 后调用 updateBox(box)：设置 updateTime=new Date()，执行 boxMapper.updateByPrimaryKeySelective(box) 更新 zp_mina_box 的 online 字段。 | zp_mina_box | 收纳盒上下线状态与 update_time 落库 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/MinaBoxServiceImpl.java#L45`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/MinaBoxServiceImpl.java#L49-L53` |
+| 4 | 无条件（前置校验通过后执行） | 控制器调用 ResponseUtil.ok() 组装响应，无业务数据体。 | 响应体 | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeIconController.java#L191-L192`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_mina_box`：boxMapper.updateByPrimaryKeySelective(box) 按主键选择性更新 zp_mina_box 的 online 与 update_time（前置 selectByPrimaryKeyWithTenant 校验存在）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/MinaBoxServiceImpl.java#L52`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 boxId 或 online → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- boxId 非整数或 online 非布尔值导致参数解析/类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（未登录或租户身份缺失） → 返回 HTTP 200、业务码 426（NoAuthorityException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- boxId 对应收纳盒不存在、不属于当前租户或已逻辑删除 → 返回 HTTP 200、业务码 447，提示「未找到收纳盒！」（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/MinaBoxServiceImpl.java#L158`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 仅更新非空字段，具体 SET 列由 Mapper 动态 SQL 决定。
+- online 传空白串时由非 String 参数解析器转 null，随后是否映射为 443/445 取决于解析器实现。
+- 服务层未声明事务，存在性校验与更新之间无原子性保证。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

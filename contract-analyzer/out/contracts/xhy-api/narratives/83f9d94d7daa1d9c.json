@@ -1,0 +1,307 @@
+{
+  "summary": "管理端导入任职接口，需 admin_required 鉴权（Bearer 令牌 + 管理端主体校验）并遵守请求签名、@RequestShId 租户注入等横切规则。流程先用 Redis tryLock 对同租户导入串行化（抢锁失败返回 456），再从 Redis 读取 filePath 预检缓存（缺失或损坏抛 447），查询用户与已有任职后分流新增/更新，生成任职编号并批量写 xhy_member_offer，同步写 xhy_form_answer 答案及 xhy_no_rule、xhy_no_job_level_config 编号计数，最后删除缓存并返回导入条数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 offerImport 注入 shId 与 filePath，以 Constants.CONTRIBUTE_LOCK + “:OFFER_IMPORT:” + shId 为 key 执行 redisUtil.tryLock(key, 180000) 抢锁，失败返回 456；finally 中 redisUtil.del(key) 释放锁。",
+      "targets": [
+        "Redis 任职导入锁 key"
+      ],
+      "outcome": "抢锁成功进入业务层；未抢到返回 HTTP 200、业务码 456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L56-L69",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.get(filePath) 读取预检缓存：为 null 抛 ValidateException(“请重新上传excel文件！”)；非空则 JSON.parseArray 反序列化为 List<MemberFullInfoDto>，解析失败抛 ValidateException(“导入预检数据已损坏…”)。",
+      "targets": [
+        "Redis key filePath"
+      ],
+      "outcome": "得到 importData，或抛 HTTP 200、业务码 447 的业务异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1027-L1040",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1036"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userService.getByMobiles(shId, mobiles) 查已有用户生成手机号→userId 映射（缺号用 SequenceUtils.getLongSequence 预生成）；memberOfferService.getByUserIds → memberOfferMapper.selectByExample 查 xhy_member_offer 并按 branchId/userId 分组。",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "得到已有用户映射 existMobileMap 与已有任职映射 existPmuMap",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1045-L1066",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L51"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "dealUser 按手机号是否已存在分流：doInWriteBatches(addUsers, userService::batchInsert) 与 doInWriteBatches(updateUsers, userService::batchUpdate) 批量新增/更新用户数据。",
+      "targets": [
+        "用户数据（XhyUser）"
+      ],
+      "outcome": "导入行用户信息被新建或更新，userId 回填到 UserFormDto",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L543-L571",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1067"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberBranchService.getBranchMap(shId, true) → chamberBranchMapper.selectByExample 读 zp_chamber_branch 生成分会 id→名称映射。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "得到 branchMap，供自定义字段值处理时解析分会名",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1069",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L332"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L357 if (needChamberName) 成立时触发",
+      "action": "chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，按 shortName/name 取总会名称并写入映射 key=0。",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "branchMap 的 0 号项为总会名称；本接口传入 needChamberName=true 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L351-L366"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历 importData 组装 XhyMemberOffer（设置 shId、memberId=linkId、userId、jobId；新记录用 SequenceUtils.getLongSequence 生成 id），按已有映射命中 linkId 与否分流 addOffers / updateOffers。",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "得到待新增 addOffers 与待更新 updateOffers 两个集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1071-L1099",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1101 if (!addOffers.isEmpty()) 成立且任职缺少 memberNo 时触发；编号规则按 L401 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType()))、L408/L415/L422 递增分支执行",
+      "action": "offerNoGenerateService.generateNo 生成任职编号：noRuleMapper.incrCurrentValue / noJobLevelConfigMapper.incrJobLevelCurrentValue / incrTagCurrentValue / incrBranchCurrentValue 递增 xhy_no_rule 与 xhy_no_job_level_config，并回写编号片段 certNoMapper.batchUpdateSelective。",
+      "targets": [
+        "xhy_no_rule",
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "新任职获得编号；生成失败仅 log.warn 跳过不阻断整批",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L770-L786",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52-L58"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1101 if (!addOffers.isEmpty()) 成立时触发",
+      "action": "memberOfferService.batchInsert(addOffers) → memberOfferMapper.batchInsertSelectiveWithoutGeneratedKeys(addOffers) 批量写入 xhy_member_offer。",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "全部新增任职落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1101-L1105",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L787"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1101 if (!addOffers.isEmpty()) 成立时触发；答案写入按 L3738 if (exist == null) 插入、L3738 else !(exist == null) 更新",
+      "action": "addOffers.forEach(e -> offerNoGenerateService.saveNoAnswer(shId, e.getId(), e.getMemberNo())) 把任职编号写入字段池答案 xhy_form_answer（answerMapper.insertSelective / updateByPrimaryKeySelective，另含批量 insert/update）。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "新增任职的编号同步写入表单答案，保证列表与表单一致",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1104",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3738-L3749"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L1106 if (!updateOffers.isEmpty()) 成立时触发",
+      "action": "memberOfferService.batchUpdate(updateOffers) → memberOfferMapper.batchUpdateSelective(updateOffers) 更新 xhy_member_offer。",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "已存在的任职记录被更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1106-L1108",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L790-L796"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "doUpdateMemberFieldValue 处理自定义字段值：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)、answerMapper.batchUpdateSelective(updateList) 批量写 xhy_form_answer，并按需 redisUtil.get/incr 更新字段选项计数。",
+      "targets": [
+        "xhy_form_answer",
+        "Redis 选项计数"
+      ],
+      "outcome": "自定义字段答案批量落库，选项计数缓存同步增减",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1110-L1111",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456-L3572"
+      ]
+    },
+    {
+      "order": 13,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.del(filePath) 删除预检缓存，返回 importData.size()；控制器 return ResponseUtil.ok(offerImport)。",
+      "targets": [
+        "Redis key filePath",
+        "导入条数"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，body 为导入条数",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1113-L1115",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.batchInsertSelectiveWithoutGeneratedKeys(addOffers)（仅在 L1101 if (!addOffers.isEmpty()) 分支）与 memberOfferMapper.batchUpdateSelective(updateOffers)（仅在 L1106 if (!updateOffers.isEmpty()) 分支）批量新增/更新任职",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L787",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L795"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.insertSelective(formAnswer)/updateByPrimaryKeySelective(exist)（L3738 分支）与 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)/batchUpdateSelective(updateList) 写入任职编号与自定义字段答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742-L3749",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "noRuleMapper.incrCurrentValue(ruleId,inc)（仅在 L401 分支）与 certNoMapper.batchUpdateSelective(noBo.getAllFragments())（仅在 L446 if (!noBo.getAllFragments().isEmpty()) 分支）递增/回写编号规则",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.insertSelective(config)（仅在 L84 if (config == null) 分支）与 incrJobLevelCurrentValue/incrTagCurrentValue/incrBranchCurrentValue（L408/L415/L422 递增分支）维护编号计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "xhy_form_answer / xhy_no_rule 等事务边界",
+      "detail": "batchUpsertAnswer 的 @Transactional(rollbackFor=Exception.class) 与 XhyNoRuleAllocator 四个 REQUIRES_NEW 事务（allocate、allocateJobLevelNo、allocateTagNo、allocateBranchNo）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3582",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 任职导入锁与预检缓存",
+      "detail": "redisUtil.tryLock(key,180000)/del(key) 保证同租户导入串行；redisUtil.get(filePath) 读缓存、del(filePath) 处理完删除；另对字段选项计数执行 get/incr",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L60-L67",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1029"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "用户数据（XhyUser）",
+      "detail": "dealUser 通过 userService::batchInsert 与 userService::batchUpdate 批量新增/更新用户；该表未登记在 staticFacts.tablesWritten",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L569-L570"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同租户已有导入任务持锁（redisUtil.tryLock 返回 false）",
+      "result": "HTTP 200、业务码 456，提示“系统处理中，请稍后再试！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L59-L62"
+      ]
+    },
+    {
+      "condition": "Redis 中不存在 filePath 预检缓存",
+      "result": "抛 ValidateException → HTTP 200、业务码 447，提示“请重新上传excel文件！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1038-L1039",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "预检缓存 JSON 反序列化失败（残留 $ref 等）",
+      "result": "抛 ValidateException → HTTP 200、业务码 447，提示导入预检数据已损坏",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L1034-L1036"
+      ]
+    },
+    {
+      "condition": "自动生成的任职编号在库中已存在（existsOfferNo 命中）",
+      "result": "抛 ValidateException → HTTP 200、业务码 447，提示“任职编号:{}已存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L365-L366"
+      ]
+    },
+    {
+      "condition": "连续 N 个候选任职编号均被占用（availableNo == null）",
+      "result": "抛 ValidateException → HTTP 200、业务码 447，提示检查编号规则或手动占用情况",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L484-L486"
+      ]
+    },
+    {
+      "condition": "未配置可递增的编号规则片段（change 为空）",
+      "result": "抛 ValidateException → HTTP 200、业务码 447，提示“请先设置可递增的编号规则！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L339-L340"
+      ]
+    },
+    {
+      "condition": "表单选项计数写满（diff < 0 时计数校验不通过）",
+      "result": "AssertUtils.error 抛出 → HTTP 200、业务码 447，提示“选项：{}，数量已满！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 filePath",
+      "result": "返回 HTTP 200、业务码 443；@RequestShId 注入失败时为 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "saveNoAnswer 与 doUpdateMemberFieldValue 的内部实现被截断，写答案的具体表与分支需运行期确认",
+    "用户数据经 userService 方法引用写入，xhy_user 表未登记在 staticFacts.tablesWritten",
+    "SequenceUtils 雪花 ID 的 appId、时间回拨等运行期参数静态不可见",
+    "任职编号生成失败被 catch 仅 warn 跳过，是否影响后续答案写入无法静态判定",
+    "xhy_form_answer 的批量写与逐条写分别由哪条调用链触发，切片不足以完全区分"
+  ]
+}

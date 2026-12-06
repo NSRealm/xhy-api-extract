@@ -51,8 +51,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -78,7 +78,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除表决结果接口（GET /admin/vote/{id}/deleteVoteUser）。admin_required + @RequestShId：登录租户非空时按 id+租户读取 zp_vote_user 校验结果存在且未删除，随后 voteUserMapper.logicDeleteById(id) 逻辑删除该表决结果；shId 为空则跳过归属校验直接删除，无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 接收 @PathVariable("id") Long id 与 @RequestShId Integer shId，调用 voteService.deleteVoteUser(id, shId)。 | AdminVoteController.deleteVoteUser, VoteServiceImpl.deleteVoteUser | 进入服务层表决结果归属校验与逻辑删除流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L209-L214` |
+| 2 | 仅在 L1015 if (shId != null) 时触发 | voteUserMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 zp_vote_user，结果为空或 deleted=true 时抛 ValidateException("表决结果不存在！")。 | zp_vote_user, voteUserMapper.selectByPrimaryKeyWithTenant | 校验通过继续删除；不存在或已删除返回业务码 447 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1015-L1019` |
+| 3 | 无条件（shId 为空跳过校验或归属校验通过后执行） | voteUserMapper.logicDeleteById(id) 对 zp_vote_user 指定主键记录做逻辑删除。 | zp_vote_user, voteUserMapper.logicDeleteById | 表决结果记录被逻辑删除（deleted 置位），物理数据保留 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1021` |
+| 4 | 无条件（流程无异常时执行） | 控制器返回 ResponseUtil.ok()，HTTP 200、业务码 0。 | ResponseUtil.ok | HTTP 200，业务码 0 | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_vote_user`：voteUserMapper.logicDeleteById(id) 逻辑删除指定表决结果记录（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1021`）
+
+### 5.3 边界条件与异常分支
+
+- shId 为空（内部旧调用/免登直连） → 跳过归属校验，直接对 zp_vote_user 做逻辑删除并返回业务码 0（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1015-L1021`）
+- 表决结果不存在或 deleted=true → 返回 HTTP 200、业务码 447（表决结果不存在！）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1018`）
+- id 路径参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 租户上下文注入失败（@RequestShId 抛 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- logicDeleteById 的底层 SQL 与是否附带 updateTime 等字段未在切片中展示。
+- deleteVoteUser 无 @Transactional，归属校验与逻辑删除之间无显式事务保护。
+- shId 为空时的免登/内网调用来源由 InnerAccessAuthFilter 决定，其具体判定未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

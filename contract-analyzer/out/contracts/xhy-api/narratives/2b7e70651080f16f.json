@@ -1,0 +1,413 @@
+{
+  "summary": "管理端从专委会活动台账创建正式活动的接口（/admin/committeeActivity/activityCreate），返回新建活动 id。仅总会身份且租户一致可调用（assertHq/assertSameShId，失败返回 426），请求体以 @Validated CommitteeActivityCreateBo 校验。核心流程：读台账并校验未关联活动→按主题锁定模板与类别→addActivityWithAgenda 批量落库活动/报名/议程/表单等 18 张表→条件回写台账关联，全程 @Transactional 回滚。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求通过认证与签名校验后执行）",
+      "action": "控制器 activityCreate 接收 @Validated CommitteeActivityCreateBo 与 @LoginInfo XhyPrincipal，以 principal.getShId()/getUserId()/getUsername() 调 committeeActivityService.createActivity，ResponseUtil.ok 包装返回",
+      "targets": [
+        "AdminCommitteeActivityController.activityCreate",
+        "committeeActivityService.createActivity"
+      ],
+      "outcome": "进入服务层；请求体校验失败由 GlobeExceptionHandler 映射 443/445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityController.java#L131-L135"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务方法后先执行）",
+      "action": "permissionChecker.currentPrincipal() 取登录主体，assertSameShId(currentShId(principal), shId) 校验租户一致，assertHq 校验仅总会，再 AssertUtils.notNull(bo,「入参」)",
+      "targets": [
+        "StagePermissionChecker.currentPrincipal",
+        "assertSameShId",
+        "assertHq"
+      ],
+      "outcome": "任一校验失败抛 NoAuthorityException（业务码 426）；bo 为空抛 ValidateException（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L419-L422",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L96-L104"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（权限校验通过后执行）",
+      "action": "getActivity：AssertUtils.notNull(activityId)、committeeActivityMapper.selectByPrimaryKey(activityId) 读 xhy_committee_activity，校验未删除且归属同租户；activity.getActivityId()!=null 抛 447「该申请已创建活动」",
+      "targets": [
+        "xhy_committee_activity",
+        "committeeActivityMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到待关联的台账记录；已被关联时业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1123-L1127",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L423-L425"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（台账校验通过后执行）",
+      "action": "考级活动直接 447 拒绝；经 topicService.getTopicOfTenant 读 xhy_committee_activity_topic，再经 resolveTopicTemplate 读 xhy_activity_setting_template，模板失效或活动类别与模板锁定类别不符抛 447",
+      "targets": [
+        "xhy_committee_activity_topic",
+        "xhy_activity_setting_template"
+      ],
+      "outcome": "确定模板锁定的活动类别与设置快照；异常分支返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L427-L439",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1016-L1019"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 XhyActivity（标题/类别/起止时间/地点/分类/人数/toArticleHtml 介绍），叠加平台默认值与模板 settings 覆盖，publishStatus=0、branchId 取台账，最后 assertCreateActivityValid 校验必填项与时间口径",
+      "targets": [
+        "XhyActivity",
+        "assertCreateActivityValid"
+      ],
+      "outcome": "实体与默认值就绪；校验不通过抛 ValidateException（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L441-L526",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L917"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）；仅在 L1253 if (oldId != null) 时额外复制原活动报名信息",
+      "action": "activityService.addActivityWithAgenda 内 activityMapper.insertSelective(activity) 写 xhy_activity 并 updateByPrimaryKeySelective 回写；addSignUpInfo 内 signUpInfoMapper.insertSelective 写 xhy_sign_up_info",
+      "targets": [
+        "xhy_activity",
+        "xhy_sign_up_info",
+        "activityMapper.insertSelective"
+      ],
+      "outcome": "活动主记录与报名信息落库，产生新活动主键",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1205",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1272"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1212 if (activity.getOrganizersConfigs() != null && !activity.getOrganizersConfigs().isEmpty()) 与 L1613 if (activity.getFeeList() != null && !activity.getFeeList().isEmpty()) 与 L1516 if (groupList != null && !groupList.isEmpty()) 各自成立时触发",
+      "action": "organizersConfigMapper.batchInsertSelective 写 zp_activity_organizers_config；feeMapper.batchInsertSelectiveWithoutGeneratedKeys 写 xhy_sign_up_fee；groupMapper.batchInsertSelectiveWithoutGeneratedKeys 写 xhy_sign_up_group",
+      "targets": [
+        "zp_activity_organizers_config",
+        "xhy_sign_up_fee",
+        "xhy_sign_up_group"
+      ],
+      "outcome": "组织者配置、报名费、报名分组按入参分支批量插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityOrganizersConfigServiceImpl.java#L38",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1625"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1473 if (CommonUtil.isNotBlank(activity.getDisclaimer()) || CommonUtil.isNotBlank(activity.getRegistrationNot...)、L1472 else !(activityInfo == null)、L1600 if (agendaList != null && !agendaList.isEmpty())、L1579 if (activity.getActivityLive() != null)、L1571 if (tencentMeeting != null) 各自成立时触发",
+      "action": "saveOrUpdateDisclaimer 写 xhy_activity_info（insertSelective/updateDisclaimerAndNotice）；activityAgendaMapper 批量写 zp_activity_agenda；activityLiveMapper/tencentMeetingMapper.insertSelective 写 zp_activity_live、zp_tencent_meeting",
+      "targets": [
+        "xhy_activity_info",
+        "zp_activity_agenda",
+        "zp_activity_live"
+      ],
+      "outcome": "免责声明/须知、议程、直播、腾讯会议配置按分支分别落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1485",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L411"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1551 if (existJumpSetting == null)、L1551 else !(existJumpSetting == null)、L58 if (exist == null)、L58 else !(exist == null)、L65 if (setting.getCompanyDiscount() == null) 各自成立时触发；zp_activity_resource 批量插入无条件（前置校验通过后执行）",
+      "action": "activityJumpMapper insertSelective/updateByPrimaryKeySelective 写 zp_activity_jump；activityResourceMapper.batchInsertSelective 写 zp_activity_resource；settingMapper 三方法写 zp_pay_invoice_setting",
+      "targets": [
+        "zp_activity_jump",
+        "zp_activity_resource",
+        "zp_pay_invoice_setting"
+      ],
+      "outcome": "跳转设置按存在与否插入或更新、资源落库、发票设置新增/更新/清空公司折扣",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1554",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L60"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 与 L214 if (!pageList.isEmpty()) 成立时触发；xhy_form 主记录插入无条件（前置校验通过后执行）",
+      "action": "formMapper.insertSelective 写 xhy_form；fieldMapper.batchInsertSelectiveWithoutGeneratedKeys 写 xhy_form_field；pageMapper.batchInsertSelectiveWithoutGeneratedKeys 写 xhy_form_page",
+      "targets": [
+        "xhy_form",
+        "xhy_form_field",
+        "xhy_form_page"
+      ],
+      "outcome": "报名表单主记录、字段与页面按模板复制落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L596 if (userPointEnum != null)、L607 if (relation == null)、L613 if (!relation.getPointRuleId().equals(pointRuleId))、L244 if (activity.getId() != null) 各自成立时触发",
+      "action": "pointRelationMapper.clearPointRelation/insertSelective/updateByPrimaryKeySelective 维护 xhy_point_relation；homeIconMapper.batchInsertSelective 写 xhy_home_icon 复制工具栏图标",
+      "targets": [
+        "xhy_point_relation",
+        "xhy_home_icon"
+      ],
+      "outcome": "积分规则关联与首页工具栏图标按分支写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L276"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "committeeActivityMapper.linkActivity(shId, activity.getId(), (long)newActivityId) 条件更新 xhy_committee_activity 回写活动关联；linked==0 抛 447 使事务回滚，log.info 记录后返回新活动 id",
+      "targets": [
+        "xhy_committee_activity",
+        "committeeActivityMapper.linkActivity"
+      ],
+      "outcome": "成功返回新建活动 id（HTTP 200、业务码 0）；重复关联时 447 且整事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L530-L535"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_committee_activity",
+      "detail": "committeeActivityMapper.linkActivity(shId,activity.getId(),(long)newActivityId) 条件回写台账关联，影响 0 行即抛 447 回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L531"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_activity",
+      "detail": "activityMapper.insertSelective(activity) 建活动主记录，随后 updateByPrimaryKeySelective(activity) 回写",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1205",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1239"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_activity_info",
+      "detail": "activityInfoMapper.insertSelective(activityInfo) 与 updateDisclaimerAndNotice(activityInfo.getId(), ...) 保存免责声明/报名须知",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1485",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1489"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_info",
+      "detail": "signUpInfoMapper.insertSelective(signUpInfo) 初始化报名信息；oldId 分支读旧记录后再 insertSelective 复制原报名配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1272",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1300"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_fee",
+      "detail": "feeMapper.batchInsertSelectiveWithoutGeneratedKeys(activity.getFeeList()) 批量写报名费",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1625"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_group",
+      "detail": "groupMapper.batchInsertSelectiveWithoutGeneratedKeys(groupList) 批量写报名分组",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1525"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_organizers_config",
+      "detail": "organizersConfigMapper.batchInsertSelective(configs) 批量写活动组织者配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityOrganizersConfigServiceImpl.java#L38"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_agenda",
+      "detail": "activityAgendaMapper.batchInsertSelectiveWithoutGeneratedKeys(agendaList) 批量写活动议程",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L411"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_live",
+      "detail": "activityLiveMapper.insertSelective(activityLive) 写活动直播配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1585"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_tencent_meeting",
+      "detail": "tencentMeetingMapper.insertSelective(meeting) 写腾讯会议配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/TencentMeetingServiceImpl.java#L71"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_jump",
+      "detail": "activityJumpMapper.insertSelective(activityJump) 或 updateByPrimaryKeySelective(activityJump) 保存跳转设置",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1554",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1558"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_resource",
+      "detail": "activityResourceMapper.batchInsertSelective(resourceList) 初始化活动资源",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L582"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_pay_invoice_setting",
+      "detail": "settingMapper.insertSelective/updateByPrimaryKeySelective 新增或更新发票设置，settingMapper.clearCompanyDiscount(exist.getId()) 清空公司折扣",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L60",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L66"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "formMapper.insertSelective(form) 复制/初始化报名表单主记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写表单字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量写表单页面",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "pointRelationMapper.clearPointRelation/insertSelective/updateByPrimaryKeySelective 维护积分规则与主体的关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_home_icon",
+      "detail": "homeIconMapper.batchInsertSelective(targetList) 复制首页工具栏图标",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L276"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CommitteeActivityServiceImpl.createActivity / ActivityServiceImpl.addActivityWithAgenda",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖活动创建、各初始化写入与台账关联回写，任一步异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L417",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1186"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "WxCodeGenEvent（applicationContext.publishEvent）",
+      "detail": "活动创建后发布微信码生成事件，由监听器生成活动小程序码",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1243"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体 bo 为空（AssertUtils.notNull(bo,「入参」)）",
+      "result": "返回 HTTP 200、业务码 447（ValidateException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L422"
+      ]
+    },
+    {
+      "condition": "台账活动已关联活动（activity.getActivityId()!=null），或 linkActivity 条件更新影响 0 行",
+      "result": "返回 HTTP 200、业务码 447「该申请已创建活动」，整个事务回滚不留下无主活动",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L425",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L532"
+      ]
+    },
+    {
+      "condition": "bo.activityType 为考级活动（ActivityTypeEnum.LEVEL_EXAMINATION）",
+      "result": "返回 HTTP 200、业务码 447，提示需在活动管理中单独配置跳转，不支持从台账直接创建",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L428"
+      ]
+    },
+    {
+      "condition": "台账活动已删除、不存在，或数据 shId 与登录 shId 不一致",
+      "result": "删除/不存在返回 447「活动不存在或已被删除」；跨租户由 assertSameShId 抛 NoAuthorityException 返回业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1126",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L102"
+      ]
+    },
+    {
+      "condition": "非总会身份调用（assertHq 不通过）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L92"
+      ]
+    },
+    {
+      "condition": "主题关联的活动模板已失效（resolveTopicTemplate 取不到模板但主题仍存 settingTemplateId）",
+      "result": "返回 HTTP 200、业务码 447，提示到活动台账主题里重新选择活动模板",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1018"
+      ]
+    },
+    {
+      "condition": "请求活动类别与主题模板锁定的活动类别不一致（L436 if (settingTemplate != null) 分支）",
+      "result": "返回 HTTP 200、业务码 447，提示活动类别须为模板类别",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L437"
+      ]
+    },
+    {
+      "condition": "assertCreateActivityValid 校验不通过（标题/类型/分类/起止时间/地点/报名方式/报名时间/人数不合法）",
+      "result": "返回 HTTP 200、业务码 447（如「请填写活动起止时间！」「活动开始时间不能晚于结束时间」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L917"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "addActivityWithAgenda 及下属初始化方法源码被预算截断，各子写入的确切相对执行顺序按 dbOps 归类呈现。",
+    "assertCreateActivityValid 与 toArticleHtml 源码被截断，具体校验顺序与 HTML 转换细节按 businessThrows 片段推断。",
+    "xhy_form/point/home_icon 等写入由下层服务在何种业务条件下触发依赖未展开代码，条件取自 dbOps branch 字段。",
+    "xhy-common 的 Redis 会话与请求签名校验属框架层，digest 未完整展开其报错细节。",
+    "活动模板 settings 的完整 JSON 结构未展开，模板覆盖项仅按源码显式读取的键说明。"
+  ]
+}

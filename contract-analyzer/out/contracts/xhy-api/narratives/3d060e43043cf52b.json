@@ -1,0 +1,193 @@
+{
+  "summary": "管理端打印图片接口 POST /admin/fddPrint/printImage：需管理端 Bearer 令牌认证与主体校验，另有内网免登、请求签名等横切。流程为按 shId 取打印机 ID（缓存未命中查 xhy_fdd_printer 并校验开通）、读 Redis 分享码、下载图片转 jpg 后 GZip+Base64、组装 PrintReq 加签调用峰达达开放接口。副作用为查询、Redis 读、缓存写入与外部 HTTP 调用，无写库、无事务、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（管理端鉴权、签名等横切校验在进入控制器前完成后执行）",
+      "action": "接收 POST /admin/fddPrint/printImage，绑定必填参数 shId、imagePath，调用 printService.printImage 后返回 ResponseUtil.ok()",
+      "targets": [
+        "FddPrintController#printImage"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/controller/FddPrintController.java#L40-L45",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getPrinterId(shId)，先读进程内缓存 PRINTER_ID_CACHE.get(shId) 取 printerId",
+      "targets": [
+        "PRINTER_ID_CACHE"
+      ],
+      "outcome": "命中则跳过查库与开通校验",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/PrintServiceImpl.java#L101-L112"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L103 if (StringUtils.isBlank(printerId)) 时触发",
+      "action": "缓存未命中时调用 getByShId(shId,true)，执行 fddPrinterMapper.selectByExampleLimitOne(example) 查询 xhy_fdd_printer（shId 且 deleted=0）",
+      "targets": [
+        "xhy_fdd_printer"
+      ],
+      "outcome": "最多返回一条记录，可能为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/XhyFddPrinterServiceImpl.java#L23"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L103 if (StringUtils.isBlank(printerId)) 时触发",
+      "action": "getByShId 校验 printer 非空且 open 为 true，否则抛 ValidateException；通过后 printerId 回填 PRINTER_ID_CACHE",
+      "targets": [
+        "PRINTER_ID_CACHE"
+      ],
+      "outcome": "未开通时返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/XhyFddPrinterServiceImpl.java#L26"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 redisUtil.get(FDD_SHARE_CODE + shId) 读取分享码，null 时按空串处理",
+      "targets": [
+        "Redis FDD_SHARE_CODE+shId"
+      ],
+      "outcome": "得到 shareCode（可为空）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/PrintServiceImpl.java#L69"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getImage(imgPath)：getFileBytesFromUrl 下载图片，ImageIO 转 jpg，GZipUtil.gZip 压缩并 Base64 编码",
+      "targets": [
+        "COSClientUtils#getFileBytesFromUrl",
+        "GZipUtil#gZip"
+      ],
+      "outcome": "得到 Base64 压缩图片串",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/PrintServiceImpl.java#L120-L130"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "sendHttpRequest 内调用 getConfig(shId) 取 FddApiConfig；COMMON_DATA_CACHE 未命中时 getByShId(shId,true) 再查 xhy_fdd_printer 并缓存",
+      "targets": [
+        "COMMON_DATA_CACHE",
+        "xhy_fdd_printer"
+      ],
+      "outcome": "得到 appId/appSecret 配置",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/RequestServiceImpl.java#L87-L100"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 PrintReq 与 PrintDataDto(printType=IMAGE) 并 JSONUtil.toJsonStr 得 bizData，SignUtil.makeSign 签名后 HttpRequest.post 调用峰达达 /print，超时 10s；result==null 抛错",
+      "targets": [
+        "峰达达 /print",
+        "SignUtil#makeSign"
+      ],
+      "outcome": "得到 HTTP 响应体，空响应返回 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/PrintServiceImpl.java#L66-L81",
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/RequestServiceImpl.java#L34-L65"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "解析 BaseApiResponse：code==200 返回 data，否则 throwErrorCode 按 40003/40004/40005/40006/其它码抛 ValidateException",
+      "targets": [
+        "RequestServiceImpl#throwErrorCode"
+      ],
+      "outcome": "控制器返回 ok；失败抛业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/RequestServiceImpl.java#L67-L85"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis FDD_SHARE_CODE + shId",
+      "detail": "redisUtil.get 读取分享码（redisTemplate.opsForValue().get），仅读不写",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/PrintServiceImpl.java#L69"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "PRINTER_ID_CACHE、COMMON_DATA_CACHE",
+      "detail": "未命中时写入 printerId 与 FddApiConfig",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/PrintServiceImpl.java#L101-L112"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "峰达达开放接口 httpAddress + /print",
+      "detail": "HttpRequest.post 发起 HTTP 调用，带 sign 头，超时 10000ms",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/RequestServiceImpl.java#L34-L65"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 imagePath",
+      "result": "HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定校验失败",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "L25 分支：printer 为空或 open 非 true",
+      "result": "HTTP 200、业务码 447，提示未开通打印服务",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/XhyFddPrinterServiceImpl.java#L26"
+      ]
+    },
+    {
+      "condition": "L571 分支：imagePath 为空白串",
+      "result": "HTTP 200、业务码 447，提示获取图片字节数组失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L572"
+      ]
+    },
+    {
+      "condition": "峰达达返回空响应体（result == null）",
+      "result": "HTTP 200、业务码 447，提示网络开小差了",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/RequestServiceImpl.java#L55"
+      ]
+    },
+    {
+      "condition": "峰达达返回 40003/40004/40005/40006 或其它非 200 码",
+      "result": "HTTP 200、业务码 447，按码提示离线/未授权/绑定断开/系统错误等",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/third/fddprint/service/impl/RequestServiceImpl.java#L71"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "PRINTER_ID_CACHE、COMMON_DATA_CACHE 的实现与过期策略未展示，缓存一致性无法判定",
+    "峰达达地址 httpAddress 与 PRINT API 路径来自外部配置，无法静态确定",
+    "printImage 声明 throws IOException，其全局异常映射未给出，响应形态不确定"
+  ]
+}

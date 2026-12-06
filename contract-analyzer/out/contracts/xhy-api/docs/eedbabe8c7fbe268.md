@@ -62,8 +62,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）或参数绑定/@Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（17 处） |
 
@@ -96,7 +96,46 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：合成模板签署的承诺书 PDF（POST /mms/form/signCompose），需 Bearer 令牌认证与请求签名校验，入参为 @RequestParam shId、@RequestBody FormSignComposeDto 与 @RequestUser userId。流程为校验字段存在且为模板签署、校验签名图归属当前用户、下载并白名单清洗承诺书模板、把签名图与模板图片转 data URI 后渲染 PDF，最终上传对象存储返回 PDF 地址；无写库、无事务、无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AssertUtils.error(dto == null \|\| dto.getFormId() == null \|\| dto.getFieldId() == null,"参数错误") 校验请求体必填字段 | FormSignComposeDto | 参数完整时继续加载字段 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L69` |
+| 2 | 无条件（前置校验通过后执行） | loadSignField 调用 formService.getFieldById，执行 fieldMapper.selectByExampleLimitOne(example) 按 id+shId 查询 xhy_form_field，并校验字段存在且属于模板签署类型 | xhy_form_field | 取得模板签署字段配置 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L149-L151`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3480` |
+| 3 | 无条件（前置校验通过后执行） | isOwnedSignatureUrl 校验签名地址为 https 可信存储域且路径含 /shy/{shId}/sign/{userId}/ 或 /shy/{shId}/activity/{userId}/，否则抛“签名文件无效” | 签名图 URL | 签名文件归属当前用户才继续合成 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L74`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L159-L166` |
+| 4 | 无条件（前置校验通过后执行） | readSanitizedTemplate 读取 field.formParamLimit.signTemplateUrl，校验可信存储地址后调用 cosClientUtils.getFileBytesFromUrl 下载模板并用 Jsoup 白名单 sanitize | 承诺书模板 HTML | 得到清洗后的模板 HTML 片段 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L136-L144` |
+| 5 | 无条件（前置校验通过后执行） | Jsoup 解析模板片段并选中签名区，AssertUtils.error(signers.size() != 1,"承诺书模板签名区配置错误") 要求签名区唯一 | 签名区节点 | 签名区唯一时进入图片内联 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L76-L80` |
+| 6 | 无条件（前置校验通过后执行） | signers.first().attr("src", toDataUri(signatureUrl, totalImageBytes)) 设置签名图，embedTemplateImages 把模板内图片逐一 toDataUri（单图 10MB、合计 30MB 上限） | 签名图 data URI, 模板图片 data URI | 模板中所有图片内联为 data URI，PDF 渲染不依赖网络取图 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L83-L85`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L186-L191` |
+| 7 | 无条件（前置校验通过后执行） | buildPdfHtml 包裹含中文字体的完整 HTML，再调用 HtmlPdfUtils.measureSimpleDocumentHeight 测高、renderSimple 渲染承诺书 PDF 字节 | PDF 字节 | 得到渲染完成的 PDF 字节数组 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L88-L92`, `xhy-common/src/main/java/com/shy/common/util/HtmlPdfUtils.java#L60-L69` |
+| 8 | 无条件（前置校验通过后执行） | cosClientUtils.uploadFile(pdfBytes, shId, CosFilePathEnum.PDF, FileSuffixEnum.PDF) 生成 shy/{shId} 目录下 PDF 文件名并上传对象存储 | COS PDF 对象 | PDF 落对象存储并得到访问地址 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L94`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120` |
+| 9 | 无条件（前置校验通过后执行） | AssertUtils.error(StringUtils.isBlank(pdfUrl),"承诺书生成失败，请重试") 校验上传结果后返回 ResponseUtil.ok(pdfUrl) | pdfUrl | HTTP 200、业务码 0，响应体为承诺书 PDF 地址 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L95-L96`, `xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L71` |
+
+### 5.2 副作用汇总
+
+- **file** `COS 对象存储承诺书 PDF`：cosClientUtils.uploadFile(pdfBytes, shId, CosFilePathEnum.PDF, FileSuffixEnum.PDF) 将合成 PDF 上传对象存储（无 DB 写入）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L94`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数（如 query 参数 shId 缺失） → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 查询参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（参数值不对）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 当前登录用户上下文注入缺失（@RequestUser 解析不到 userId） → 返回 HTTP 200、业务码 426（NoAuthorityException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- dto 为空或 formId/fieldId 为空 → 返回 HTTP 200、业务码 447，提示“参数错误”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L69`）
+- 字段不存在或字段 paramType 不是模板签署 → 返回 HTTP 200、业务码 447，提示“字段不存在”或“字段不是模板签署”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L150-L151`）
+- 字段不属于请求中的 formId → 返回 HTTP 200、业务码 447，提示“字段不属于该表单”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L71`）
+- 签名地址不可信或不在当前用户目录下 → 返回 HTTP 200、业务码 447，提示“签名文件无效”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L74`）
+- 模板未配置/模板不可信/模板图片超限/签名区数量不为 1/PDF 渲染或上传失败 → 返回 HTTP 200、业务码 447，提示“请先配置承诺书模板”“承诺书模板加载失败，请联系管理员”“承诺书模板签名区配置错误”或“承诺书生成失败，请重试”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L138-L143`, `xhy-common/src/main/java/com/shy/common/util/HtmlPdfUtils.java#L82`）
+- @Valid/@Validated 请求体或表单参数绑定校验失败（BindException/MethodArgumentNotValidException） → 返回 HTTP 200、业务码 443（GlobeExceptionHandler#L62-L66 调用 ResponseUtil.badArgument()）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- MAX_TEMPLATE_BYTES、MAX_IMAGE_BYTES、MAX_TOTAL_IMAGE_BYTES 常量值未在切片中给出
+- sanitize 的 UNSAFE_STYLE_PATTERN 与 Safelist 具体过滤规则未完全展开
+- HtmlPdfUtils.createSimpleBuilder 的字体注册与页面尺寸实现未在切片中展开
+- pdfUrl 的完整对象路径前缀由 CosFilePathEnum.PDF 决定，枚举值未展开
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

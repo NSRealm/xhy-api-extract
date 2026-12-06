@@ -1,0 +1,159 @@
+{
+  "summary": "管理端查询「抄送给我的」流程列表接口（GET /minaAdmin/process/getMyCc），page 默认 1、limit 默认 10，租户 shId 与用户 userId 分别由 @RequestShId、@RequestUser 注入。服务层经 PageHelper 分页后调用 processMapper.getMyCc 查询 xhy_process 抄送列表，再批量加载当前待办人（xhy_process/xhy_process_node/xhy_process_log）、最新审批日志 xhy_process_log、申请人会员信息（xhy_member 等），并按流程类型（OA、积分、项目申报等）批量取显示标题。接口只读；项目申报标题通过 DeclareClient.getApplySubject 远程调用 xhy-declare。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器绑定 page（默认 1）、limit（默认 10），注入 @RequestShId shId 与 @RequestUser userId，调用 processService.getMyCc(shId, userId, page, limit)，经 ProcessServiceImpl 转交 ProcessTodoServiceImpl 4 参重载（applySubject=null）",
+      "targets": ["page", "limit", "shId"],
+      "outcome": "参数类型错误由全局异常处理拦截；否则进入抄送列表查询",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminProcessController.java#L90-L96",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L258-L261"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PageHelper.startPage(page, limit) 后调 processMapper.getMyCc(shId, userId, processIds) 执行动态 SQL（foreach/if）查询 xhy_process 抄送流程列表",
+      "targets": ["xhy_process"],
+      "outcome": "得到当前用户可见的抄送流程分页列表 ProcessToDoVo",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L274-L275",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessMapper.xml#L229-L245"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L266 if (CommonUtil.isNotBlank(applySubject)) 成立时触发",
+      "action": "会员端关键词搜索分支：processMapper.findMemberCcCandidates(shId,userId) 读取 xhy_process 与 xhy_process_cc 抄送可见候选，filterMemberCandidates 按显示标题过滤出 processIds，命中为空直接返回空列表",
+      "targets": ["xhy_process", "xhy_process_cc", "processIds"],
+      "outcome": "得到搜索结果过滤后的 processIds；候选或命中超限时分别抛业务异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L266-L273",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessMapper.xml#L305-L315"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "setInfo 先调 getCurOperateUserInfo 取当前待办人：内部 processLogMapper.findNodeLogs 查 xhy_process_log，processMapper.selectByExample 读 xhy_process、processNodeMapper.selectByExample 读 xhy_process_node",
+      "targets": ["xhy_process", "xhy_process_node", "xhy_process_log"],
+      "outcome": "得到每笔流程当前节点与待办人信息，用于组装 ProcessUserBo",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L325-L329",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L120"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L331 if (CollUtil.isNotEmpty(processList)) 成立时触发",
+      "action": "listLatestLogsByProcessIds 按 shId、deleted=false、processId in 列表构建 ZPExample（createTime 倒序），processLogMapper.selectByExample(example) 读 xhy_process_log 取每笔流程最新日志，用于回填驳回备注",
+      "targets": ["xhy_process_log"],
+      "outcome": "得到每笔流程最新日志；operateStatus 为 -1/-2 时设置 rejectRemark",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L331-L334",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L516-L522"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L55 if (!users.isEmpty()) 成立时触发",
+      "action": "memberUserSpi.getByIds 批量取申请人会员信息：memberUserMapper.getMemberInfoByUserIds 读 xhy_member_user、xhy_member，并补充查询 xhy_member_offer、zp_chamber_branch、zp_job",
+      "targets": ["xhy_member_user", "xhy_member", "xhy_member_offer"],
+      "outcome": "得到 userId 到 UserBo 映射，用于回填申请人姓名、单位、手机号、岗位",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L336-L338",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L353 if (Objects.equals(processType,ProcessTypeEnum.OA_APPLY.getType())) 成立时触发",
+      "action": "oaApplyService.getTodoListMeta(shId, subjectIds) 取 OA 申请显示标题与模板名，内部 applyMapper.selectByExample 读 xhy_oa_apply、templateMapper.selectByExample 读 xhy_oa_template",
+      "targets": ["xhy_oa_apply", "xhy_oa_template"],
+      "outcome": "填充 OA 类型的 applySubject 与 processTemplateName 标题映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L353-L357",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L436"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L360 if (provider != null) 成立时触发",
+      "action": "metadataRegistry.get(processType) 取 ProcessMetadataProvider 后 provider.getApplySubject 批量取标题；积分申请读 xhy_point_apply，项目申报由 DeclareClient.getApplySubject 调用 /admin/declaration/server/getApplySubject 远程获取",
+      "targets": ["DeclareClient.getApplySubject", "xhy_point_apply"],
+      "outcome": "填充非 OA 类型（积分、项目申报等）的显示标题；provider 不存在时跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L359-L365",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L36-L38"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历 processList 回填申请人信息、applySubject 显示标题与 OA 模板名、驳回备注，并设置 processUserBo 当前待办人；结果组装为 list 与 count 返回",
+      "targets": ["ProcessToDoVo", "list", "count"],
+      "outcome": "返回 HTTP 200、业务码 0，data 含 list（抄送流程分页）与 count（总数）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L368-L384",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L278-L281"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getApplySubject (/admin/declaration/server/getApplySubject)",
+      "detail": "项目申报 MetadataProvider 通过 DeclareClient.getApplySubject 远程调用 xhy-declare 获取申报显示标题，受 provider != null 与项目申报流程类型控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L36-L38"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "关键词搜索时抄送可见候选数超过 MAX_VISIBLE_CANDIDATES",
+      "result": "返回 HTTP 200、业务码 447（MSG_VISIBLE_TOO_LARGE，拒绝截断后继续搜索）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L402-L404"
+      ]
+    },
+    {
+      "condition": "关键词搜索取某类型显示标题失败（异常被捕获）",
+      "result": "返回 HTTP 200、业务码 447（MSG_SEARCH_UNAVAILABLE，禁止返回残缺结果）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L413-L419"
+      ]
+    },
+    {
+      "condition": "关键词命中标题数超过 MAX_TITLE_HITS",
+      "result": "返回 HTTP 200、业务码 447（MSG_HITS_TOO_MANY）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L429-L430"
+      ]
+    },
+    {
+      "condition": "page/limit 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId / @RequestUser 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本路由控制器调用 4 参 getMyCc，applySubject 恒为 null，L266 关键词搜索分支在本接口实际不会进入",
+    "getCurOperateUserInfo、OaApplyServiceImpl.getTodoListMeta 与各 MetadataProvider 切片被截断，其内部读取细节未完全展开",
+    "MAX_VISIBLE_CANDIDATES、MAX_TITLE_HITS、MAX_KEYWORD_LENGTH 等常量取值未在 digest 中给出",
+    "getMyCc 与 findNodeLogs 为动态 SQL（foreach/if），具体过滤条件未完全展开"
+  ]
+}

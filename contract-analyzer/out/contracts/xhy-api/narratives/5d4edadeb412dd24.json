@@ -1,0 +1,148 @@
+{
+  "summary": "会员端提交个人基本信息接口（POST /mina/wx/my/updateBasicInfo）。会员端 /mina/** 匿名准入、Bearer 令牌可选，开发环境内网直连时按 shId 注入租户身份，并受请求签名、请求体缓存与参数校验横切。方法级事务内校验 userId/formAnswers（失败抛业务码 447），按需校验手机号占用，更新 xhy_user 并绑定单位（读 xhy_company 后再写 xhy_user），最后按全局表单配置读取 xhy_form_field 并插入或更新 xhy_form_answer；无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 updateBasicInfo 接收 @RequestBody UserFormDto dto 与 @RequestParam(\"xh_id\") shId，调用 wxMyInfoService.updateBasicInfo(shId, dto)",
+      "targets": ["WxMyInfoController.updateBasicInfo", "WxMyInfoService.updateBasicInfo"],
+      "outcome": "进入 @Transactional 服务方法；缺少 xh_id 返回 443，请求体/参数类型错误返回 445",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L251-L255"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "先校验 userId 为空则抛 \"userId不能为空！\"，再校验 formAnswers 为空则抛 \"表单信息不能为空！\"",
+      "targets": ["userFormDto"],
+      "outcome": "校验失败返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L745", "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L746"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userService.getById(userId) 经 userMapper.selectByPrimaryKey(userId) 读取当前用户记录",
+      "targets": ["xhy_user"],
+      "outcome": "得到 XhyUser 原记录（userId 为 null 时返回 null）",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L749 if (userFormDto.getMobile() != null && !Objects.equals(userFormDto.getMobile(),user.getMobile())) 成立时触发",
+      "action": "手机号变更时调用 getExistMobile(shId,mobile,userId) 经 userMapper.selectByExampleLimitOne(example) 查重；mobileOwner 非空则抛 ValidateException（手机号码已被占用）",
+      "targets": ["xhy_user"],
+      "outcome": "号码被占用返回 HTTP 200、业务码 447；未占用则继续",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L108", "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L752"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "BeanUtils.copyProperties(userFormDto, user) 并设置 id/shId/updateTime 后 userService.updateById → userMapper.updateByPrimaryKeySelective(user) 更新 xhy_user",
+      "targets": ["xhy_user"],
+      "outcome": "用户基本信息落库",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "bindingCompany → bindUserCompany：resolveCompanyId 查询 xhy_company（companyPoolMapper.selectByExampleLimitOne），再 userMapper.updateByPrimaryKeySelective(user) 写入公司名与 companyId",
+      "targets": ["xhy_company", "xhy_user"],
+      "outcome": "用户单位绑定信息落库",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L801"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取全局表单配置 formConfigMapper.selectByPrimaryKey(shId)，再按 userBasicInfoForm 与 onlyShow=true 调用 fieldMapper.selectByExample(example) 取 xhy_form_field",
+      "targets": ["xhy_global_form_config", "xhy_form_field"],
+      "outcome": "得到可见表单字段定义",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "saveUserFieldAnswer 内 getAnsByRecordIdLimitOne 再读全局配置后按 create_time desc 调用 answerMapper.selectByExampleLimitOne(example) 查已有答案",
+      "targets": ["xhy_form_answer"],
+      "outcome": "得到 exist 答案对象或 null",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L3738 if (exist == null) 成立时触发",
+      "action": "exist 为空时用 SequenceUtils.getLongSequence() 取号并 answerMapper.insertSelective(formAnswer) 插入 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "新增用户基本信息表单答案记录",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3738 else !(exist == null) 成立时触发",
+      "action": "exist 非空时 getFields 读 xhy_form_field 并 resetAnswerMapKey 后 answerMapper.updateByPrimaryKeySelective(exist) 更新 xhy_form_answer",
+      "targets": ["xhy_form_field", "xhy_form_answer"],
+      "outcome": "更新已有表单答案记录",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "按已有答案存在与否写入：exist==null 时 answerMapper.insertSelective(formAnswer)（L3742），否则读取字段重置答案键后 answerMapper.updateByPrimaryKeySelective(exist)（L3749）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.updateByPrimaryKeySelective(user) 更新基本信息（UserWriteServiceImpl#L71），bindingCompany 内再次更新公司信息（UserWriteServiceImpl#L577）",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577"]
+    },
+    {
+      "kind": "transaction",
+      "target": "WxMyInfoService.updateBasicInfo",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖用户信息、单位绑定与表单答案的整段更新，异常时整体回滚",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L743"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + 字段/选项 id",
+      "detail": "表单字段回填选项计数时，在 counterEnable 且 option 非空分支内 redisUtil.get 读取 Redis 计数（ev#1-ev#4）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userFormDto.getUserId() 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“userId不能为空！”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L745", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "userFormDto.getFormAnswers() 为空集合（CollUtil.isEmpty）",
+      "result": "返回 HTTP 200、业务码 447，提示“表单信息不能为空！”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L746", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "手机号变更且 mobileOwner != null（号码已被他人占用）",
+      "result": "返回 HTTP 200、业务码 447，提示“提交失败，手机号码已被占用！…请联系秘书处！”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L752", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "请求缺少必填参数 xh_id",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "xh_id 等参数类型无法转换或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "生成表单答案 ID 时系统时钟回拨（nowTime < lastStamp）",
+      "result": "返回 HTTP 200，抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    }
+  ],
+  "uncertainties": [
+    "formAnswer.setFormId(formConfig.getUserPool()) 与 getFields 使用 userBasicInfoForm，字段与表单 ID 的对应由全局表单配置决定。",
+    "resetAnswerMapKey 与 FormQueryServiceImpl 的答案转换源码被截断，答案合并细节无法完全确认。",
+    "bindingCompany 的 resolveCompanyId 依据公司名称匹配/新建逻辑未展开，仅静态证实读取 xhy_company。"
+  ]
+}

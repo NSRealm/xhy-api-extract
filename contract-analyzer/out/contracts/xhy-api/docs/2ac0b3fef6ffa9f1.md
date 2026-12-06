@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -295,7 +295,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：官网 PC 名录表头/详情字段接口（GET /pcWeb/expert/showDirectoryFields），白名单路径跳过认证，受 @DomainMapping 租户注入及全局频控、签名防重放约束。固定 type=3 取专家表单：读 xhy_global_form_config 得 expertForm，按 location 读 xhy_dynamic_field_show 展示配置与 xhy_form_field 字段元数据，缺失字段用 xhy_static_list_column_config 虚拟模板兜底，按 location 决定排序后返回字段列表。只读，无写库、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入服务层后执行） | getShowFieldsByType(shId,3,location) 调 getFormIdByType：getGlobalFormConfig 经 FormQueryService 的 formConfigMapper.selectByPrimaryKey 查 xhy_global_form_config，type=3 取 expertForm | xhy_global_form_config | 得到专家表单 ID | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L377-L394`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39` |
+| 2 | 无条件（表单 ID 就绪后执行） | getByFormIdAndLocation 按 shId/formId/location/deleted=false 查 xhy_dynamic_field_show（sort 排序），结果为空返回空列表 | xhy_dynamic_field_show | showList 为空时直接返回 []，不再查字段 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L205-L210`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L62-L75` |
+| 3 | 无条件（showList 非空时执行） | getFieldByIds 按 fieldId 集合查 xhy_form_field（id in、deleted=0），剔除 shId 不一致行后转 FormFieldBo 并回填 needCover/markExpired/columnWidth | xhy_form_field | 得到字段元数据列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L211-L227`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1480-L1488` |
+| 4 | 无条件（存在查不到的字段时兜底） | virtualTemplateMap 汇总各 VirtualFieldCandidateProvider；CertVirtualFieldCandidateProvider 以 listType=CERT、deleted=0 查 xhy_static_list_column_config 生成虚拟模板补回缺失字段 | xhy_static_list_column_config | 缺失字段以虚拟列模板补齐并设置 formId/shId/sort/needCover | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L229-L242`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/virtualfield/CertVirtualFieldCandidateProvider.java#L54-L88` |
+| 5 | 无条件（字段集合最终确定后执行） | location 为 2 或 4 时按 sortMap 自定义 sort 排序，否则按 pageId+sortOrder 排序，结果经 ResponseUtil.ok 包装返回 | ResponseUtil.ok | HTTP 200、业务码 0，返回字段列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L244-L253`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 location → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- location 非整数或类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- xhy_dynamic_field_show 无该表单/location 的展示配置 → 返回空字段数组（HTTP 200、业务码 0）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L207-L210`）
+- mappingShId 上下文注入缺失（如 @DomainMapping 解析抛 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- location 仅 2/4 走自定义 sort，其余取值走 pageId+sortOrder；其它业务取值的语义未静态确认。
+- 虚拟模板汇总全部 VirtualFieldCandidateProvider，除 CERT 外其它 Provider 未在闭包展开。
+- 同一 fieldId 多 location 行时按 FunctionUtils.mapMerge 保留首值，重复配置实际取舍未确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

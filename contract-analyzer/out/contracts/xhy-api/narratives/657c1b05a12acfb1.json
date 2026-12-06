@@ -1,0 +1,226 @@
+{
+  "summary": "管理端预览导入会员接口，需 admin_required 鉴权（Bearer 令牌 + 管理端主体校验）并遵守请求签名、@RequestShId 租户注入等横切规则。流程先加载协会配置、职务、专委会、行业、管理员、标签等只读字典，再用 EasyExcel 流式解析上传 Excel，依次校验行数上限、会员编号重复、个人手机号/单位名称必填唯一等规则后，把原始文件上传 COS 并把待导入数据写入 Redis 预检缓存（TTL 600 秒），最后返回预览统计。该接口不写数据库、无事务、无跨服务调用，校验失败返回业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 preview 注入 shId 并接收 branchId（默认 0）、memberType、startRow（默认 2）、file，调用 memberDataImportService.fileImportPreview(file, shId, branchId, startRow, memberType)",
+      "targets": [
+        "MultipartFile file",
+        "memberType",
+        "branchId"
+      ],
+      "outcome": "进入业务层开始加载字典与解析文件",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L71-L78",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAllJobMap(shId, branchId)：chamberConfigService.getGlobalConfig(shId) → globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，非独立分会时 branchId 置 0；jobsService.findByShId(shId, branchId, 1/2) → jobMapper.selectByExample 读 zp_job 并按 type/jobName 建映射",
+      "targets": [
+        "xhy_global_config",
+        "zp_job"
+      ],
+      "outcome": "得到按职务类型分组的 jobMap，供 Excel 行解析匹配职务",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L125-L126",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L225-L236"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberBranchService.getBranchNameMap(shId) → chamberBranchMapper.selectByExample 读 zp_chamber_branch 生成专委会名→id 映射（追加“总会”→0）；classificationService.getListByType(shId, INDUSTRY, null) → classificationMapper.selectByExample 读 xhy_classification 生成行业名→id 映射",
+      "targets": [
+        "zp_chamber_branch",
+        "xhy_classification"
+      ],
+      "outcome": "得到专委会名称映射与行业分类映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L127-L130",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L434-L440"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminService.getAdminList(shId, 1) → adminMapper.selectByExample 读 xhy_admin 生成手机号→userId 映射；tagService.getTagsByShId(shId) → tagMapper.selectByExample 读 xhy_tag 生成标签名→id 映射",
+      "targets": [
+        "xhy_admin",
+        "xhy_tag"
+      ],
+      "outcome": "得到管理员与会员标签的匹配映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L131-L136",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L120-L132"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "EasyExcel.read(file.getInputStream(), new MemberImportNoModelListener(shId, list, startRow, memberType, ...MAX_IMPORT_ROWS))，设置 headRowNumber(startRow)、autoTrim、autoCloseStream 后 read.sheet().doReadSync() 解析 Excel 行为 MemberFullInfoDto",
+      "targets": [
+        "MemberImportNoModelListener"
+      ],
+      "outcome": "将文件内容解析为 list，监听器按 MAX_IMPORT_ROWS 可提前中断",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L138-L143"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "解析后 list.size() > MAX_IMPORT_ROWS 时触发",
+      "action": "抛 ValidateException(“单次最多导入 {} 条会员数据，当前 {} 条，请拆分文件后分批导入”)",
+      "targets": [
+        "导入行数"
+      ],
+      "outcome": "HTTP 200、业务码 447，导入被阻断",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L145-L148"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "统一为每行设置 memberType、branchId（缺省用请求 branchId），收集 memberNo 后 memberService.getByMemberNos(shId, branchId, memberNos) → memberMapper.selectByExample 查 xhy_member，命中则抛 ValidateException(“会员编号已存在…”)",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "无重复编号继续校验，否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L150-L168",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L710-L718"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按文件级 memberType 校验：个人会员手机号必填且文件内唯一、单位会员单位名称必填且文件内唯一；随后汇总会员本人与联系人手机号，同一手机号对应多个姓名也抛 ValidateException",
+      "targets": [
+        "手机号",
+        "单位名称"
+      ],
+      "outcome": "任一规则不满足即 HTTP 200、业务码 447 并中止",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L170-L189",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L190-L202"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 rowIndex 排序后 saveFile(file, shId) → cosClientUtils.uploadFile(原始字节, shId, CosFilePathEnum.EXCEL, extension) 上传原始 Excel；UUIDGen.getUUID() 生成 uuid 后 redisUtil.set(uuid, ImportCacheJsonUtils.toJson(merged), 600) 缓存待导入数据 600 秒",
+      "targets": [
+        "COS Excel 文件",
+        "Redis key uuid"
+      ],
+      "outcome": "文件已落 COS，预检数据写入 Redis（裁剪字段元数据、关闭循环引用检测）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L204-L211",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L821-L825"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 HashMap（allRowCount、rightRowCount、otherJobNameList、columnNameList、saveFilePath=uuid、nullRowsList、lastRow、rowIsIncorrectList、mergedRows），控制器 return ResponseUtil.ok(map)",
+      "targets": [
+        "预览统计 map",
+        "saveFilePath"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，body 为预览统计与后续导入用的 saveFilePath",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L213-L222",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L76-L78"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 原始 Excel 文件",
+      "detail": "saveFile 调用 cosClientUtils.uploadFile(file.getBytes(), shId, CosFilePathEnum.EXCEL, extension) 把上传的 Excel 原样存入 COS",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L821-L825"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 导入预检缓存 key=uuid",
+      "detail": "redisUtil.set(uuid, ImportCacheJsonUtils.toJson(merged), 600)，缓存 600 秒，key 作为 saveFilePath 返回给前端；缓存内容为裁剪后的导入行",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L209-L211"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "解析出的会员行数超过 MAX_IMPORT_ROWS",
+      "result": "HTTP 200、业务码 447，提示单次最多导入 N 条需拆分文件",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L146-L147"
+      ]
+    },
+    {
+      "condition": "文件内会员编号在库中已存在（existMemberNo 非空）",
+      "result": "HTTP 200、业务码 447，列出已存在的会员编号",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L166-L167"
+      ]
+    },
+    {
+      "condition": "个人会员手机号为空或文件内重复",
+      "result": "HTTP 200、业务码 447，提示手机号不能为空或重复（含行号）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L175-L179"
+      ]
+    },
+    {
+      "condition": "单位会员单位名称为空或文件内重复",
+      "result": "HTTP 200、业务码 447，提示必须填写单位名称或单位名称重复",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L182-L186"
+      ]
+    },
+    {
+      "condition": "同一手机号对应多个姓名（会员本人与联系人合并校验）",
+      "result": "HTTP 200、业务码 447，提示手机号对应多个姓名需整理后重新导入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L198-L199"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数（memberType、file）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（branchId/memberType/startRow 非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入失败（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "MemberImportNoModelListener 内部列解析、错误行收集与 MAX_IMPORT_ROWS 提前中断细节被截断",
+    "MAX_IMPORT_ROWS 具体数值依赖常量配置，静态未给出",
+    "分类/职务/分会等查询的重载实现与 setUserInfo 被截断，具体 SQL 条件不可见",
+    "IOException、IllegalAccessException 的全局响应映射未在 digest 中给出"
+  ]
+}

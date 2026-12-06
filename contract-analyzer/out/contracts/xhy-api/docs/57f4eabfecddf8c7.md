@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -304,7 +304,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：mms 端工具箱列表查询接口（GET /mms/homeIcon/list，MmsChamberController）。需 Bearer 令牌认证，并受开发环境内网直连免登、请求签名、非 String 空白串转 null 与慢 SQL 监控等横切规则约束。按 shId、deleted=0 构造条件，location 非空时按位置过滤、为空时排除活动工具栏(3)与活动模板工具栏(8)，subjectId 非空时追加过滤，按 sort_order 排序后读取 xhy_home_icon 并以 ResponseUtil.ok 返回；只读无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器并完成鉴权、参数绑定后执行） | 完成 Bearer 令牌鉴权后绑定参数：shId 必填，location 缺省为 1，subjectId 可选 | shId, location, subjectId | 缺少 shId 时全局异常处理返回业务码 443，参数类型错误返回 445 | `xhy-api/src/main/java/com/shy/mms/controller/MmsChamberController.java#L65-L72`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置参数校验通过后执行） | 构造 ZPExample 条件：shId 相等、deleted=0；location 非空时 andEqualTo(location)，为空时 andNotEqualTo 排除活动工具栏与活动模板工具栏 | xhy_home_icon, ZPExample | 得到工具栏查询条件 criteria | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L50-L60` |
+| 3 | 无条件（查询条件构造完成后执行） | subjectId 非空时追加 andEqualTo(subjectId)，并 setOrderByClause("sort_order") 设置排序 | xhy_home_icon, subjectId | 查询条件与排序最终确定 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L61-L64` |
+| 4 | 无条件（查询条件构造完成后执行） | homeIconMapper.selectByExample(example) 查询 xhy_home_icon 工具栏列表 | xhy_home_icon | 返回按 sort_order 排序的工具栏记录列表 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L65` |
+| 5 | 无条件（查询返回后执行） | ResponseUtil.ok(...) 包装列表结果返回 | 响应体 | HTTP 200、业务码 0，data 为工具栏列表 | `xhy-api/src/main/java/com/shy/mms/controller/MmsChamberController.java#L71`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/location/subjectId 参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- location 缺省为 1，若显式传空白串会被非 String 空白串转 null 解析器转成 null，从而进入排除活动工具栏(3)与活动模板工具栏(8)的分支。
+- xhy_home_icon 中 location 取 3/8 之外值以及 sort_order 重复时的最终顺序未在摘要中说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -102,7 +102,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端新增专家类型并关联一个人员类型：POST /admin/expertApplyType/add。需管理端 Bearer 会话与 /admin 主体类型校验，shId 取 @LoginInfo 登录主体（请求体中的 shId 不参与业务）。依次校验类型名称非空、人员类型有效且为人员类型、人员类型与名称均不重复，最后 insertSelective 写入 xhy_expert_apply_type 并返回新记录 id，方法带 @Transactional(rollbackFor=Exception.class)。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AssertUtils.error(StringUtils.isBlank(typeName),"请填写专家类型名称") 校验专家类型名称非空 | xhy_expert_apply_type | 名称为空时返回 HTTP 200、业务码 447；非空继续校验人员类型 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L92` |
+| 2 | 无条件（前置校验通过后执行） | checkActorType 调用 actorTypeService.getById(actorTypeId) 经 actorTypeMapper.selectByPrimaryKey(typeId) 读 xhy_actor_type，校验非默认类型、存在且属本协会、subjectType 为人员类型 | xhy_actor_type | 不满足分别返回 447：请选择人员类型/人员类型不存在/只能关联人员类型 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L345`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L347` |
+| 3 | 无条件（前置校验通过后执行） | selectList(shId,null) 以 expertApplyTypeMapper.selectByExample 读 xhy_expert_apply_type（deleted=0），校验 actorTypeId 与 trim 后名称在现有类型中均唯一 | xhy_expert_apply_type | 人员类型或名称重复时返回 447（该人员类型已存在专家类型/该专家类型名称已存在） | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L97`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L359` |
+| 4 | 无条件（校验通过后执行，事务内） | expertApplyTypeMapper.insertSelective(applyType) 写入 xhy_expert_apply_type：shId、actorTypeId、trimmedName、enable=true、sortOrder=当前最大+1、deleted=false 与创建/更新时间 | xhy_expert_apply_type | 返回新记录 id（HTTP 200、业务码 0），insert 失败整体回滚 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L116`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L90` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_expert_apply_type`：expertApplyTypeMapper.insertSelective(applyType) 新增专家类型记录（唯一一处写库）（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L116`）
+- **transaction** `ExpertApplyTypeServiceImpl.add`：@Transactional(rollbackFor=Exception.class) 包住新增类型流程（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L90`）
+
+### 5.3 边界条件与异常分支
+
+- 专家类型名称为空 → 返回 HTTP 200、业务码 447，提示“请填写专家类型名称”（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L92`）
+- actorTypeId 为空或等于默认专家类型 0 → 返回 HTTP 200、业务码 447，提示“请选择人员类型”（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L345`）
+- 人员类型不存在或不属于当前协会 → 返回 HTTP 200、业务码 447，提示“人员类型不存在！”（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L347`）
+- 关联的人员类型 subjectType 不是 1（非人员类型） → 返回 HTTP 200、业务码 447，提示“只能关联人员类型！”（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L348`）
+- 该人员类型已存在专家类型 → 返回 HTTP 200、业务码 447，提示“该人员类型已存在专家类型，请勿重复添加！”（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L97`）
+- 专家类型名称重复 → 返回 HTTP 200、业务码 447，提示“该专家类型名称已存在，请换一个名称！”（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L101`）
+- 登录上下文注入缺失（@LoginInfo 抛 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyExpertApplyType 是否实现 TenantShIdBody 未展示；请求体 shId 即使被覆盖也不影响本接口（控制器只用登录主体 shId）。
+- insertSelective 后未回读记录，返回的 id 依赖自增主键回填。
+- selectList 仅按 shId 读取未删除记录，名称查重针对的是全部未删除类型（含停用）。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

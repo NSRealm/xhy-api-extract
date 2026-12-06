@@ -1,0 +1,216 @@
+{
+  "summary": "管理端获取专家导入模板接口：GET /admin/expert/excelTemplate，按可选 actorTypeId 生成专家导入 Excel 模板并上传 COS 返回临时链接。需 admin_required 鉴权（Bearer 会话 + 管理端主体校验）、@RequestShId 注入租户 shId、@Idempotent 并发防重；先读 xhy_global_form_config 与 xhy_expert_apply_type 确定专家表单与类型，再装配 xhy_form_page/xhy_form_field/xhy_form_answer（另有分支读取 xhy_apply_field）生成两行表头，经 ExcelUtils 写 xlsx 后上传 COS；全程只读库、不写库。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端鉴权通过后，@RequestShId 注入租户 shId，绑定可选查询参数 actorTypeId；@Idempotent 幂等切面加锁防并发重复生成。",
+      "targets": [
+        "GET /admin/expert/excelTemplate"
+      ],
+      "outcome": "鉴权/幂等校验通过进入业务逻辑；上下文缺失或鉴权失败按全局异常返回",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L134-L140",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildImportTypeContext：actorTypeId 为空时取 DEFAULT_ACTOR_TYPE_ID；调 formService.getGlobalFormConfig(shId) 经 formConfigMapper.selectByPrimaryKey 读 xhy_global_form_config 取专家表单 id。",
+      "targets": [
+        "xhy_global_form_config"
+      ],
+      "outcome": "配置正常继续；globalFormConfig 或 expertForm 为空抛 447“未配置专家表单，无法导入专家！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertImportExportServiceImpl.java#L113-L116",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L36-L38"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L119 if (ExpertApplyTypeService.DEFAULT_ACTOR_TYPE_ID.equals(type)) 成立时触发",
+      "action": "默认类型分支调 expertApplyTypeService.getList → expertApplyTypeMapper.selectByExample 读 xhy_expert_apply_type，取默认类型的 typeName，缺失回落“默认专家”。",
+      "targets": [
+        "xhy_expert_apply_type"
+      ],
+      "outcome": "得到模板类型名；该分支无业务异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertImportExportServiceImpl.java#L119-L125",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L351-L359"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L119 else !(ExpertApplyTypeService.DEFAULT_ACTOR_TYPE_ID.equals(type)) 成立时触发",
+      "action": "非默认类型分支同样调 getList → expertApplyTypeMapper.selectByExample 读 xhy_expert_apply_type 查 typeRow，为空抛 447“专家类型不存在，请刷新后重试！”。",
+      "targets": [
+        "xhy_expert_apply_type"
+      ],
+      "outcome": "查到类型则取 typeName 继续，否则返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertImportExportServiceImpl.java#L126-L132",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L351-L359"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getPagesWithAnswer(shId, expertForm, null, false, false) 读 xhy_form_page、xhy_form_field 与 xhy_form_answer 装配表单页与字段，页为空时补默认页。",
+      "targets": [
+        "xhy_form_page",
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "得到按页分组的字段列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1620-L1625",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1654 if (isApply) 成立时触发",
+      "action": "dealPageFieldMap 中 applyFieldMapper.selectByExample 读 xhy_apply_field 补充申请字段；本接口 getPagesWithAnswer 传 isApply=false，该读取分支不进入。",
+      "targets": [
+        "xhy_apply_field"
+      ],
+      "outcome": "仅申请场景会附加申请字段，模板生成不读取",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2236"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L168 if (userPool != null && userId != null && userId > 0) 成立时触发",
+      "action": "getAnsByRecordId 中 answerMapper.selectByExample 按用户池/用户读 xhy_form_answer 答案；本接口 recordId 为空且未传 userId，该分支不进入。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "仅用户维度查询会限定答案，模板生成不带答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L69"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L138 if (typeFormId != null) 成立时触发",
+      "action": "expertApplyTypeService.getTypeFormId 按 actorTypeId 读 xhy_actor_type（非默认类型），typeFormId 非空时 ExpertApplyTypeSupport.replacePersonPage 用人员类型资料字段整页替换个人信息页。",
+      "targets": [
+        "xhy_actor_type"
+      ],
+      "outcome": "字段属性重复时抛 447；否则模板列按专家类型资料字段生成",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertImportExportServiceImpl.java#L137-L140",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeServiceImpl.java#L72-L80"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "genImportTemplateByPages 过滤空字段名/上传类/子表单字段，生成两行表头（页名+字段名）并标红必填列，经 ExcelUtils.writeExcel 生成 xlsx 字节后 cosClientUtils.uploadTmpFile 上传 COS 临时目录。",
+      "targets": [
+        "Excel 工作簿",
+        "COS 临时文件"
+      ],
+      "outcome": "得到模板的 COS 访问地址字符串",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2415-L2469",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1165-L1169"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器用 ResponseUtil.ok(excelTemplate) 包装模板地址返回。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为模板 URL 字符串",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L138-L139",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 临时文件 shy/tmp{yyyyMMdd}{EXCEL 路径}{timestamp}.xlsx",
+      "detail": "cosClientUtils.uploadTmpFile(bytes, CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX) 上传生成的导入模板并返回外链",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1165-L1169",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2470"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "@Idempotent 并发防重幂等锁",
+      "detail": "控制器方法上的 @Idempotent 由 IdempotentAspect 加锁并在结束时释放，重复请求可被拒绝",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64",
+        "xhy-common/src/main/java/com/shy/common/annotation/Idempotent.java#L28-L48"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "Redis 字段选项计数",
+      "detail": "读取字段选项计数缓存 redisUtil.get(Constants.FIELD_OPTION_COUNT + e.getId() + \":\" + a.getId())，仅在字段启用计数且配置选项时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "globalFormConfig == null 或 globalFormConfig.getExpertForm() == null（协会未配置专家表单）",
+      "result": "HTTP 200、业务码 447，ValidateException“未配置专家表单，无法导入专家！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertImportExportServiceImpl.java#L115-L116"
+      ]
+    },
+    {
+      "condition": "仅在 L119 else !(ExpertApplyTypeService.DEFAULT_ACTOR_TYPE_ID.equals(type)) 成立时触发：按 actorTypeId 查不到专家类型记录",
+      "result": "HTTP 200、业务码 447，“专家类型不存在，请刷新后重试！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertImportExportServiceImpl.java#L129-L130"
+      ]
+    },
+    {
+      "condition": "仅在 L229 if (!duplicated.isEmpty()) 成立时触发：类型资料字段存在重复属性",
+      "result": "HTTP 200、业务码 447，提示先到人员类型字段管理处理重复属性",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/support/ExpertApplyTypeSupport.java#L229-L230"
+      ]
+    },
+    {
+      "condition": "仅在 L113 if (needHead && headers == null && clazz == null) 成立时触发：未生成任何表头数据",
+      "result": "HTTP 200、业务码 447，ValidateException“excel表头数据不能为空！”",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114"
+      ]
+    },
+    {
+      "condition": "actorTypeId 参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "replacePersonPage、loadTypeFields、checkFieldPropertyUnique 源码被截断，类型资料页替换细节不可见。",
+    "COS 上传的域名、bucket 与临时目录前缀由外部配置及 DateUtils 决定，静态未展开。",
+    "@Idempotent 的幂等键生成与去重窗口依赖 IdempotentKeyUtil，切片未展开。",
+    "COS 上传失败时的异常映射与返回体未在切片中体现。"
+  ]
+}

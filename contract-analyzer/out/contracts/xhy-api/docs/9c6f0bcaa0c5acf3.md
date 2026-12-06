@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -86,7 +86,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端活动报名统计：GET /admin/activity_user/number，按 activityId 汇总报名、签到、签退、抽签、取消人数及单位数。需管理端 Bearer 令牌与管理端主体校验，并经请求签名拦截器；shId 由 @RequestShId 注入，activityId 必填。链路先按 subjectId+shId 读取报名配置（xhy_sign_up_info，缺失抛 447），再依次执行 7 个 xhy_sign_up_user/xhy_sign_up_request 聚合查询并组装统计 Map，全程只读。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 getNumber 绑定 @RequestShId shId 与必填 @RequestParam activityId，调用 activityUserService.getNum(shId,activityId) | shId, activityId | 缺少 activityId 返回 HTTP 200、业务码 443；类型转换失败 445；上下文注入缺失 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L147-L151`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66` |
+| 2 | 无条件（前置校验通过后执行） | getNum 先 signUpInfoService.getSignUpInfoBySubjectIdAndShId(shId,activityId.longValue())，执行 signUpInfoMapper.selectByExampleLimitOne 读报名配置并取其 id | xhy_sign_up_info | 查不到时 AssertUtils.error 抛 ValidateException“未找到报名配置！”，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L807-L809`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L446-L455` |
+| 3 | 无条件（前置校验通过后执行） | signUpUserService.getRegistrationNum 与 getRegistrationCompanyNum 分别执行 signUpUserMapper.getRegistrationNum(shId,suId)、signUpUserMapper.getRegistrationCompanyNum(shId,suId) | xhy_sign_up_user | 得到 registrationNum（报名人数）与 registrationCompanyNum（报名单位数） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L810-L811`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L412-L420` |
+| 4 | 无条件（前置校验通过后执行） | getCheckCompanyCount、getCheckCount(shId,suId,false)、getCheckOutCount 分别执行 signUpUserMapper.getCheckCompanyCount、findCheckedUserNum、findCheckOutUserNum 统计签到单位、签到人数与签退人数 | xhy_sign_up_user | 得到 checkCompanyCount、checkNum、checkOutNum 三个计数；isMember 传 false | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L812-L814`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L60-L86` |
+| 5 | 无条件（前置校验通过后执行） | getDrawCount 执行 selectCountByExample 统计 registrationStatus>=1 且 drawNo>0 的人数；getCancelUserCount 执行 signUpUserMapper.getCancelUserCount 统计取消人数 | xhy_sign_up_user, xhy_sign_up_request | 得到 drawCount 与 cancelUserCount；取消口径由 XML L205-213 的关联条件决定 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L815-L816`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2261-L2268` |
+| 6 | 无条件（前置校验通过后执行） | 把 7 个聚合结果放入 HashMap，控制器 ResponseUtil.ok(map) 返回统计结果 | registrationNum, checkNum, cancelUserCount | 返回 HTTP 200、业务码 0，body 含 registrationNum、registrationCompanyNum、checkNum、checkOutNum、drawCount、cancelUserCount、checkCompanyCount | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L818-L828`, `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L149-L150` |
+
+### 5.3 边界条件与异常分支
+
+- subjectId+shId 无有效报名配置 → 返回 HTTP 200、业务码 447，提示“未找到报名配置！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L453`）
+- 缺少必填查询参数 activityId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- activityId 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（未登录或主体类型不符） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 活动下没有任何报名记录 → 各聚合查询 COUNT 返回 0，接口仍返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L810-L816`）
+- 报名人 drawNo<=0 或 registrationStatus<1 → 不计入 drawCount；统计结果仍为 HTTP 200、业务码 0（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2264-L2266`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- findCheckedUserNum/findCheckOutUserNum 的 XML if（isMember）分支口径未逐字段核对，本次调用固定传 isMember=false。
+- getCancelUserCount 关联 xhy_sign_up_request 的取消状态过滤口径未在切片中展开。
+- registrationStatus 与 drawNo 的枚举语义未静态确认，抽签人数口径按 SQL 条件推断。
+- 7 个统计为独立查询且无事务，并发写入时各计数可能不一致。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

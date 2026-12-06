@@ -1,0 +1,141 @@
+{
+  "summary": "管理端初始化模板指标接口（GET /admin/honesty/initIndicators），需管理端 Bearer 令牌或开发环境内网免登，并通过请求签名校验与 @RequestShId 注入租户 shId。先用 redisUtil.tryLock(\"INIT_INDICATORS:\"+shId,300000) 抢占 Redis 锁，加锁成功且本租户无一级指标时，从模板租户 shId=0 逐级复制指标并分批 batchInsertSelective 写入 zp_honesty_assess_indicator，重建父子 id 映射，最后统一返回成功；无事务、无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 redisUtil.tryLock(\"INIT_INDICATORS:\" + shId, 300 * 1000)，内部 redisTemplate.opsForValue().setIfAbsent(key,1,timeout,MILLISECONDS) 写锁并将连接 finally 解绑",
+      "targets": ["Redis 键 INIT_INDICATORS:<shId>"],
+      "outcome": "抢锁成功返回 true；Redis 异常被 catch 返回 false",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L642",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminHonestyController.java#L37"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L37 if (redisUtil.tryLock(\"INIT_INDICATORS:\" + shId,300 * 1000)) 成立时触发",
+      "action": "调用 honestyAssessService.initIndicators(shId) 进入初始化流程",
+      "targets": ["HonestyAssessService.initIndicators"],
+      "outcome": "加锁失败则跳过初始化",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminHonestyController.java#L37-L40"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L37 if (redisUtil.tryLock(\"INIT_INDICATORS:\" + shId,300 * 1000)) 成立时触发",
+      "action": "调用 getIndByShIdAndLevel(shId,1,false)，内部 indicatorMapper.select 读取 zp_honesty_assess_indicator 判断本租户是否已有一级指标，非空直接 return",
+      "targets": ["zp_honesty_assess_indicator"],
+      "outcome": "已初始化则不再复制模板",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L455-L460",
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L199-L207"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L37 if (redisUtil.tryLock(\"INIT_INDICATORS:\" + shId,300 * 1000)) 成立时触发",
+      "action": "读取模板一级指标（shId=0），改写 shId 与 templateId、清空 id 后 indicatorMapper.batchInsertSelective(temp1) 写入 zp_honesty_assess_indicator",
+      "targets": ["zp_honesty_assess_indicator"],
+      "outcome": "当前租户一级指标落库",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L462-L470"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L37 if (redisUtil.tryLock(\"INIT_INDICATORS:\" + shId,300 * 1000)) 成立时触发",
+      "action": "重新查询本租户一级指标，构建 templateId→新 id 的 level1Map",
+      "targets": ["level1Map"],
+      "outcome": "得到一级指标 ID 映射",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L472-L473"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L37 if (redisUtil.tryLock(\"INIT_INDICATORS:\" + shId,300 * 1000)) 成立时触发",
+      "action": "读取模板二级指标并调用 exchangeTempInd，按 level1Map 重写 parentId 后 indicatorMapper.batchInsertSelective(temp2) 写入 zp_honesty_assess_indicator",
+      "targets": ["zp_honesty_assess_indicator"],
+      "outcome": "当前租户二级指标落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L475-L476",
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L485-L494"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L37 if (redisUtil.tryLock(\"INIT_INDICATORS:\" + shId,300 * 1000)) 成立时触发",
+      "action": "重新查询二级指标建立 level2Map，再对模板三级指标调用 exchangeTempInd（内部再次 indicatorMapper.batchInsertSelective 写入 zp_honesty_assess_indicator）",
+      "targets": ["zp_honesty_assess_indicator"],
+      "outcome": "当前租户三级指标落库，初始化完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L478-L483",
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L494"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 返回 ResponseUtil.ok()",
+      "targets": ["响应体"],
+      "outcome": "无论是否抢锁成功均返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminHonestyController.java#L40"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_honesty_assess_indicator",
+      "detail": "indicatorMapper.batchInsertSelective(temp1) 与 exchangeTempInd 内 indicatorMapper.batchInsertSelective(temp2) 分批向 zp_honesty_assess_indicator 插入复制出的三级指标（三级复制复用 L494 同一插入语句）",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L470",
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L494"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "INIT_INDICATORS:<shId>",
+      "detail": "redisUtil.tryLock 通过 redisTemplate.opsForValue().setIfAbsent 写入值 1，TTL 300 秒，未显式释放；异常时 catch 返回 false",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L642"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "抢锁失败或 Redis 调用异常（tryLock 返回 false）",
+      "result": "跳过初始化但接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L642",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminHonestyController.java#L37-L40"
+      ]
+    },
+    {
+      "condition": "本租户已存在一级指标",
+      "result": "直接 return，不重复复制模板，接口返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L457-L460"]
+    },
+    {
+      "condition": "锁键 INIT_INDICATORS:<shId> 仍在 300 秒有效期内（并发/重复请求）",
+      "result": "setIfAbsent 失败返回 false，跳过初始化并返回成功，需等 TTL 过期后重试",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminHonestyController.java#L37",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L637"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "模板库 shId=0 无一级指标",
+      "result": "temp1 为空，batchInsertSelective 无实际行；后续 level1Map 为空，二级指标 parentId 可能被置为 null",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L462-L476"]
+    }
+  ],
+  "uncertainties": [
+    "三级指标复制复用 L494 同一条 batchInsertSelective，dbOps 未单列，实际写入条数依赖模板数据。",
+    "batchInsertSelective 的 XML、批量大小与 id 生成方式未展开。",
+    "初始化方法无 @Transactional，中途失败可能留下不完整的指标层级。",
+    "锁无显式 unlock，仅依赖 300 秒 TTL，失败重试语义未定义。",
+    "模板指标以 shId=0 标识的约定为静态推断。"
+  ]
+}

@@ -1,0 +1,744 @@
+{
+  "summary": "管理端发起终评议事表决的写接口（xhy-declare-service，POST /admin/declaration/finalVote/launch）。请求需管理端令牌认证、请求体缓存、签名防重放校验与 @RequestShId 注入，控制器用登录租户 shId 覆盖 dto.shId。launch 方法带 @Transactional(rollbackFor=Exception.class)：先校验 orgId、用 FOR UPDATE 锁定申报、加载筛选命中的申报记录（期间跨服务查询流程/表单/企业与用户数据），调用 VoteClient.finalCommentLaunch 创建远端独立表决分组，再失活旧活跃记录、save 新 xhy_project_node_vote 关联、批量写入 xhy_declare_vote_record_ref、发布 ElectionArchiveEvent 异步归档事件并返回新 voteGroupId；本地写入或事件发布抛出 RuntimeException 时补偿删除远端分组并回滚事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器方法后执行）",
+      "action": "接收 POST /admin/declaration/finalVote/launch，以 @RequestBody @Validated 绑定 FinalVoteLaunchDto dto，并通过 @RequestShId 注入登录租户 shId；请求进入前经过管理端令牌认证、请求体缓存过滤器与请求签名防重放校验，随后执行 dto.setShId(shId) 以登录上下文覆盖租户",
+      "targets": [
+        "FinalVoteLaunchDto dto",
+        "shId"
+      ],
+      "outcome": "参数绑定与横切校验通过，租户以登录上下文为准进入 service.launch",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminFinalCommentVoteController.java#L41-L46",
+        "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L19-L80",
+        "xhy-declare-service/src/main/java/com/declare/config/web/WebMvcConfig.java#L36",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L183 dto.getOrgId() == null || dto.getOrgId() <= 0 成立时触发",
+      "action": "AssertUtils.error 校验投票人分组，未选择分组时抛出 ValidateException(\"请选择投票人分组\")",
+      "targets": [
+        "dto.orgId",
+        "ValidateException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，errmsg=请选择投票人分组",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L183",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（orgId 校验通过后执行）",
+      "action": "调用 projectDeclarationMapper.lockById(shId, declareId)，以 SELECT id FROM xhy_project_declaration WHERE id=#{id} AND sh_id=#{shId} AND deleted=0 FOR UPDATE 对申报发布记录加行锁并查询",
+      "targets": [
+        "xhy_project_declaration",
+        "projectDeclarationMapper.lockById"
+      ],
+      "outcome": "返回被锁定的申报 id，不存在时为 null",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/mapper/XhyProjectDeclarationMapper.java#L18-L19",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L184"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L184 projectDeclarationMapper.lockById(dto.getShId(),dto.getDeclareId()) == null 成立时触发",
+      "action": "锁定的申报记录不存在时抛出 ValidateException(\"申报发布不存在\")",
+      "targets": [
+        "ValidateException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，errmsg=申报发布不存在",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L184-L185"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（行锁校验通过后执行）",
+      "action": "调用 loadAllMatchedRecords(dto) 加载本次发起需要纳入表决的申报记录；其中 mergeSearch 把 shId、declareId、finalNodeId 写入 RecordSearchDto，并设置 page=1、size=MAX_LAUNCH_ROWS、checkSortField",
+      "targets": [
+        "loadAllMatchedRecords",
+        "RecordSearchDto"
+      ],
+      "outcome": "得到带分页上限的筛选条件 q",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L187",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L475-L481",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L523-L529"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（筛选条件合并完成后执行）",
+      "action": "调用 projectDeclarationService.getRecordPage(q) 分页检索申报记录，底层 projectDeclareRecordMapper.selectRecordPage 以 choose/foreach/if 动态 SQL 联表读取 xhy_project_declare_record、xhy_project_declaration_result_log、xhy_project_declaration_result_type、xhy_project_declare_record_company、xhy_expert_review_round",
+      "targets": [
+        "xhy_project_declare_record",
+        "xhy_project_declaration_result_log",
+        "xhy_project_declaration_result_type",
+        "xhy_project_declare_record_company",
+        "xhy_expert_review_round",
+        "projectDeclarationService.getRecordPage"
+      ],
+      "outcome": "返回 XhyPage<XhyProjectDeclareRecordBo> 分页记录",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L482",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L83",
+        "xhy-declare-service/src/main/java/com/declare/mapper/xml/XhyProjectDeclareRecordMapper.xml#L238-246"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1384 if (CollUtil.isNotEmpty(auditCompanyIds)) 成立时触发",
+      "action": "getRecordPage 装配申报记录期间调用 apiClient.getCompanyByIds(shId, auditCompanyIds) 跨服务查询申报企业信息",
+      "targets": [
+        "ApiClient.getCompanyByIds (/server/company/getCompanyByIds)"
+      ],
+      "outcome": "返回企业信息用于申报记录企业名称装配",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1385"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1379 if (CommonUtil.collectionIsNotNull(recordPage.getRecords())) 成立时触发",
+      "action": "getRecordPage 装配记录期间调用 formClient.getFieldAnswers(shId, projectDeclaration.getFormId(), recordIds) 跨服务批量查询表单字段答案",
+      "targets": [
+        "FormClient.getFieldAnswers (/server/form/getFieldAnswers)"
+      ],
+      "outcome": "返回表单字段答案用于申报记录字段装配",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1393"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1496 if (recordSearchDto.getSearchNodeId() != null) 成立时触发",
+      "action": "buildSearchCondition 中调用 processClient.getProcessIdsByNodeId(shId, recordSearchDto.getSearchNodeId(), recordSearchDto.getDeclarationId()) 跨服务查询节点下的流程 id 集合",
+      "targets": [
+        "ProcessClient.getProcessIdsByNodeId (/server/process/getProcessIdsByNodeId)"
+      ],
+      "outcome": "返回流程 id 集合作为记录筛选条件",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1498"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1548 if (CollUtil.isNotEmpty(recordSearchDto.getSearchCondition())) 成立时触发",
+      "action": "调用 formClient.searchRecord(formSearchBo) 跨服务按表单检索条件查询记录 id",
+      "targets": [
+        "FormClient.searchRecord (/server/form/searchRecord)"
+      ],
+      "outcome": "返回命中的记录 id 集合作为 in 条件",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1554"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L1604 if (CommonUtil.collectionIsNotNull(processIds)) 成立时触发",
+      "action": "调用 processClient.getCurOperateUserInfo(ProcessIdsQueryDto) 跨服务查询申报流程当前操作人",
+      "targets": [
+        "ProcessClient.getCurOperateUserInfo (/server/process/getCurOperateUserInfo)"
+      ],
+      "outcome": "返回 processId→当前操作人映射",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1605"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L644 if (CollUtil.isNotEmpty(submissions)) 成立时触发",
+      "action": "调用 userClient.getByIds(shId, userIds) 跨服务查询人员信息",
+      "targets": [
+        "UserClient.getByIds (/server/user/getByIds)"
+      ],
+      "outcome": "返回 userId→用户信息映射",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L646"
+      ]
+    },
+    {
+      "order": 13,
+      "condition": "仅在 L627 if (CollUtil.isNotEmpty(groupIds)) 成立时触发",
+      "action": "调用 processClient.getGroupUsersByGroupIds(queryDto) 跨服务查询评审分组用户",
+      "targets": [
+        "ProcessClient.getGroupUsersByGroupIds (/server/process/getGroupUsersByGroupIds)"
+      ],
+      "outcome": "返回分组用户信息用于记录装配",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L629"
+      ]
+    },
+    {
+      "order": 14,
+      "condition": "仅在 L1414 if (Boolean.TRUE.equals(projectDeclaration.getEnableMerge())) 成立时触发",
+      "action": "记录装配期间调用 projectDeclareRecordCompanyDao.getNameMapByRecordIds(shId, subRecordIds) 按批次查询 xhy_project_declare_record_company 企业信息并合并名称",
+      "targets": [
+        "xhy_project_declare_record_company",
+        "getNameMapByRecordIds"
+      ],
+      "outcome": "返回 recordId→企业名称映射",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1447"
+      ]
+    },
+    {
+      "order": 15,
+      "condition": "仅在 L1414 if (Boolean.TRUE.equals(projectDeclaration.getEnableMerge())) 成立时触发",
+      "action": "合并展示场景下通过 baseMapper.selectList(queryWrapper) 按 shId、recordId in 条件读取 xhy_project_declare_record 子记录",
+      "targets": [
+        "xhy_project_declare_record",
+        "baseMapper.selectList"
+      ],
+      "outcome": "返回申报子记录列表用于合并",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L64"
+      ]
+    },
+    {
+      "order": 16,
+      "condition": "仅在 L140 if (nodeId == null) 成立时触发",
+      "action": "未指定节点时调用 recordDao.findByIds(recordIds) 批量查询 xhy_project_declare_record 申报记录",
+      "targets": [
+        "xhy_project_declare_record",
+        "recordDao.findByIds"
+      ],
+      "outcome": "返回记录 id→申报记录映射",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectResultTypeServiceImpl.java#L141"
+      ]
+    },
+    {
+      "order": 17,
+      "condition": "仅在 L140 if (nodeId == null) 成立时触发",
+      "action": "未指定节点时调用 projectDeclarationResultTypeDao.findByIds(typeIds) 批量查询 xhy_project_declaration_result_type 结果类型",
+      "targets": [
+        "xhy_project_declaration_result_type",
+        "projectDeclarationResultTypeDao.findByIds"
+      ],
+      "outcome": "返回结果类型映射",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectResultTypeServiceImpl.java#L143"
+      ]
+    },
+    {
+      "order": 18,
+      "condition": "仅在 L1379 if (CommonUtil.collectionIsNotNull(recordPage.getRecords())) 成立时触发",
+      "action": "记录装配期间通过 reviewRoundDao.getLambdaQueryWrapper() 构造条件并 reviewRoundDao.selectList(wrapper) 查询 xhy_expert_review_round 评审轮次",
+      "targets": [
+        "xhy_expert_review_round",
+        "reviewRoundDao.selectList"
+      ],
+      "outcome": "返回记录维度的评审轮次列表",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L314-L317"
+      ]
+    },
+    {
+      "order": 19,
+      "condition": "仅在 L1379 if (CommonUtil.collectionIsNotNull(recordPage.getRecords())) 成立时触发",
+      "action": "调用 baseMapper.getByRecordIds(shId, recordIds) 按记录 id 批量查询专家组申报记录（联表读取 xhy_project_expert_group_record 与 xhy_project_expert_group）",
+      "targets": [
+        "xhy_project_expert_group_record",
+        "xhy_project_expert_group",
+        "baseMapper.getByRecordIds"
+      ],
+      "outcome": "返回记录 id→专家组申报信息映射",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectExpertGroupRecordDaoImpl.java#L85",
+        "xhy-declare-service/src/main/java/com/declare/mapper/xml/XhyProjectExpertGroupRecordMapper.xml#L65-75"
+      ]
+    },
+    {
+      "order": 20,
+      "condition": "仅在 L1379 if (CommonUtil.collectionIsNotNull(recordPage.getRecords())) 成立时触发",
+      "action": "记录装配期间通过 baseMapper.selectList(queryWrapper) 按 shId、roundId in 条件读取 xhy_expert_review_submission 专家评审提交记录",
+      "targets": [
+        "xhy_expert_review_submission",
+        "baseMapper.selectList"
+      ],
+      "outcome": "返回 roundId→提交记录映射",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L64"
+      ]
+    },
+    {
+      "order": 21,
+      "condition": "仅在 L1533 if (recordSearchDto.getExpertGroupId() != null) 成立时触发",
+      "action": "按专家组筛选时通过 baseMapper.selectList(queryWrapper) 查询 xhy_project_expert_group_record 专家组申报记录",
+      "targets": [
+        "xhy_project_expert_group_record",
+        "baseMapper.selectList"
+      ],
+      "outcome": "返回指定专家组下的申报记录用于筛选",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L64"
+      ]
+    },
+    {
+      "order": 22,
+      "condition": "仅在 L484 totalRow > MAX_LAUNCH_ROWS 成立时触发",
+      "action": "AssertUtils.error 校验本次筛选命中条数不超过单次发起上限 MAX_LAUNCH_ROWS，超出时抛出 ValidateException(\"当前筛选下单次发起表决至多支持 \" + MAX_LAUNCH_ROWS + \" 条申报，请收窄筛选后再试\")",
+      "targets": [
+        "MAX_LAUNCH_ROWS",
+        "ValidateException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，提示收窄筛选范围",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L483-L485"
+      ]
+    },
+    {
+      "order": 23,
+      "condition": "仅在 L487 CollUtil.isEmpty(list) 成立时触发",
+      "action": "筛选结果为空时 AssertUtils.error 抛出 ValidateException(\"当前筛选下无可用申报记录，无法发起表决\")",
+      "targets": [
+        "allRecords",
+        "ValidateException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，errmsg=当前筛选下无可用申报记录，无法发起表决",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L486-L487"
+      ]
+    },
+    {
+      "order": 24,
+      "condition": "无条件（记录非空后执行）",
+      "action": "调用 sortRecordsByResultTypeOrder(list, shId, declareId, processNodeId) 按结果类型顺序重排本次要发起表决的申报记录（该方法源码在摘要中被截断）",
+      "targets": [
+        "allRecords",
+        "sortRecordsByResultTypeOrder"
+      ],
+      "outcome": "返回排序后的 allRecords",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L488",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L492-L521"
+      ]
+    },
+    {
+      "order": 25,
+      "condition": "无条件（匹配记录加载完成后执行）",
+      "action": "调用 projectDeclarationDao.getById(dto.getDeclareId()) 查询 xhy_project_declaration 申报发布记录 declaration",
+      "targets": [
+        "xhy_project_declaration",
+        "projectDeclarationDao.getById"
+      ],
+      "outcome": "返回申报发布记录 declaration（可能为 null）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L189"
+      ]
+    },
+    {
+      "order": 26,
+      "condition": "仅在 L190 declaration == null 成立时触发",
+      "action": "申报发布记录不存在时 AssertUtils.error 抛出 ValidateException(\"申报发布不存在\")",
+      "targets": [
+        "ValidateException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，errmsg=申报发布不存在",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L190"
+      ]
+    },
+    {
+      "order": 27,
+      "condition": "无条件（申报读取成功后执行）",
+      "action": "调用 nodeVoteDao.listProjectElections(dto.getShId(), dto.getDeclareId(), dto.getProcessNodeId(), 0L, null) 查询 xhy_project_node_vote 中 voteType=2 的差额选举记录，并按 active=true 过滤得到 differenceElections",
+      "targets": [
+        "xhy_project_node_vote",
+        "nodeVoteDao.listProjectElections"
+      ],
+      "outcome": "得到待归档的旧差额选举记录列表 differenceElections（可能为空）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L192-L194",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectNodeVoteDaoImpl.java#L88-L100"
+      ]
+    },
+    {
+      "order": 28,
+      "condition": "无条件（差额选举读取后执行）",
+      "action": "组装 FinalCommentVoteLaunchReq：设置 shId、orgId、userGroupId、startTime、endTime、noAbstain、handSigned、needVoteNote、passLimitMin、passLimitMax，groupName 为空时调用 buildGroupName(declaration.getTitle(), processNodeId, shId) 生成",
+      "targets": [
+        "FinalCommentVoteLaunchReq"
+      ],
+      "outcome": "得到远端创建表决分组所需的请求对象 req",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L195-L209"
+      ]
+    },
+    {
+      "order": 29,
+      "condition": "无条件（buildGroupName 被调用且前置校验通过后执行）",
+      "action": "buildGroupName 中调用 processClient.getNodeByNodeId(processNodeId) 跨服务查询流程节点",
+      "targets": [
+        "ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)"
+      ],
+      "outcome": "返回流程节点 node（可能为 null）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L531-L533"
+      ]
+    },
+    {
+      "order": 30,
+      "condition": "仅在 L534 node == null 成立时触发",
+      "action": "流程节点不存在时 AssertUtils.error 抛出 ValidateException(\"流程节点不存在\")",
+      "targets": [
+        "ValidateException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，errmsg=流程节点不存在",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L534"
+      ]
+    },
+    {
+      "order": 31,
+      "condition": "仅在 L535 if (node.getShId() != null && shId != null) 成立时触发",
+      "action": "节点存在 shId 时 AssertUtils.error 校验 !Objects.equals(node.getShId(),shId)，不匹配则抛出 ValidateException(\"流程节点与申报不匹配\")",
+      "targets": [
+        "node.shId",
+        "ValidateException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，errmsg=流程节点与申报不匹配",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L535-L536"
+      ]
+    },
+    {
+      "order": 32,
+      "condition": "无条件（分组名确定后执行）",
+      "action": "遍历 allRecords 组装 FinalCommentVoteRecordDto 列表：recordId=bo.getId()、title=buildVoteTitle(bo)、resultTypeIdSnapshot=bo.getResultTypeId()、resultTypeNameSnapshot=bo.getDeclareResult()",
+      "targets": [
+        "FinalCommentVoteRecordDto",
+        "buildVoteTitle"
+      ],
+      "outcome": "得到要提交给远端创建的表决事项记录列表 records",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L210-L219",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L542-L544"
+      ]
+    },
+    {
+      "order": 33,
+      "condition": "无条件（前置校验通过且请求组装完成后执行）",
+      "action": "调用 voteClient.finalCommentLaunch(req) 跨服务在 xhy-api 创建独立的终评表决分组及投票项，返回 FinalCommentVoteGroupDto result",
+      "targets": [
+        "VoteClient.finalCommentLaunch (/server/vote/finalComment/launch)"
+      ],
+      "outcome": "返回远端新创建的表决分组 result（含 voteGroupId 与 createdVotes）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L220"
+      ]
+    },
+    {
+      "order": 34,
+      "condition": "仅在 L221 result == null || result.getId() == null 成立时触发",
+      "action": "远端未返回有效分组 id 时 AssertUtils.error 抛出 ValidateException(\"发起表决失败\")",
+      "targets": [
+        "result.id",
+        "ValidateException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，errmsg=发起表决失败",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L221"
+      ]
+    },
+    {
+      "order": 35,
+      "condition": "无条件（远端表决分组创建成功后执行）",
+      "action": "调用 nodeVoteDao.deactivate(dto.getShId(), dto.getDeclareId(), dto.getProcessNodeId(), null)，通过 update(update, wrapper) 把 xhy_project_node_vote 中该申报+节点下 active=true 的记录置为 active=false",
+      "targets": [
+        "xhy_project_node_vote",
+        "nodeVoteDao.deactivate"
+      ],
+      "outcome": "旧的活跃表决关联记录失活",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L234",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectNodeVoteDaoImpl.java#L111-L122"
+      ]
+    },
+    {
+      "order": 36,
+      "condition": "无条件（旧活跃记录失活后执行）",
+      "action": "调用 nodeVoteDao.save(nodeVote) 向 xhy_project_node_vote 插入新的申报→表决分组关联记录（voteGroupId=result.getId()、expertGroupId=dto.getOrgId()、voteType=1、active=true、historyId=0，id 由 SequenceUtils.getLongSequence() 生成）",
+      "targets": [
+        "xhy_project_node_vote",
+        "nodeVoteDao.save"
+      ],
+      "outcome": "保存申报与表决关联记录成功（为远端表决分组建立本地映射）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L223-L235",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125"
+      ]
+    },
+    {
+      "order": 37,
+      "condition": "仅在 L70 if (CommonUtil.collectionIsNotNull(list)) 成立时触发",
+      "action": "调用 declareVoteRecordRefDao.batchInsertFromCreatedVotes(shId, result.getId(), result.getCreatedVotes()) 组装 XhyDeclareVoteRecordRef 列表并 batchInsert → saveBatch(poList, 1000) 批量插入 xhy_declare_vote_record_ref（跳过 voteId 为空的项）",
+      "targets": [
+        "xhy_declare_vote_record_ref",
+        "declareVoteRecordRefDao.batchInsertFromCreatedVotes"
+      ],
+      "outcome": "申报记录与远端投票项的映射快照写入 xhy_declare_vote_record_ref",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L236",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyDeclareVoteRecordRefDaoImpl.java#L78-L102",
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L68-L74"
+      ]
+    },
+    {
+      "order": 38,
+      "condition": "无条件（关联数据写入后执行）",
+      "action": "调用 eventPublisher.publishEvent(new ElectionArchiveEvent(...)) 发布旧差额选举归档事件（携带 shId 与 differenceElections 的 electionId 列表），由 DeclareAsyncListener 在本地事务提交后异步归档",
+      "targets": [
+        "ElectionArchiveEvent",
+        "ApplicationEventPublisher.publishEvent"
+      ],
+      "outcome": "发布归档事件，旧差额选举的归档在事务提交后异步执行",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L237-L241"
+      ]
+    },
+    {
+      "order": 39,
+      "condition": "仅在 try 块内抛出 RuntimeException 时触发",
+      "action": "catch (RuntimeException ex) 中调用 voteClient.finalCommentDelete(dto.getShId(), result.getId()) 补偿删除远端已创建的表决分组（补偿失败忽略异常），随后 throw ex 保留原异常以触发本地事务回滚",
+      "targets": [
+        "VoteClient.finalCommentDelete (/server/vote/finalComment/delete)"
+      ],
+      "outcome": "远端分组被补偿删除，原 RuntimeException 继续向上抛出并触发 @Transactional 回滚",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L242-L248"
+      ]
+    },
+    {
+      "order": 40,
+      "condition": "无条件（事务提交后执行）",
+      "action": "返回 result.getId()，控制器以 ResponseUtil.ok(...) 包装返回新创建的 voteGroupId",
+      "targets": [
+        "voteGroupId",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为新创建的 voteGroupId",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L250",
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminFinalCommentVoteController.java#L45-L46",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_project_node_vote",
+      "detail": "nodeVoteDao.save(nodeVote) 向 xhy_project_node_vote 插入申报→表决分组关联记录（callSite FinalCommentVoteServiceImpl.java#L235）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L235"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_project_node_vote",
+      "detail": "nodeVoteDao.deactivate → update(update,wrapper) 把 xhy_project_node_vote 中既有 active 记录更新为 active=false（callSite XhyProjectNodeVoteDaoImpl.java#L121）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectNodeVoteDaoImpl.java#L121"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_declare_vote_record_ref",
+      "detail": "declareVoteRecordRefDao.batchInsertFromCreatedVotes → XhyBaseDaoImpl.batchInsert → saveBatch(poList,1000) 批量插入 xhy_declare_vote_record_ref（branch=L70 if (CommonUtil.collectionIsNotNull(list))，callSite XhyBaseDaoImpl.java#L72）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L68-L74"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "VoteClient.finalCommentLaunch (/server/vote/finalComment/launch)",
+      "detail": "voteClient.finalCommentLaunch(req) 在 xhy-api 创建终评表决分组，跨服务目标 xhy-api（callSite FinalCommentVoteServiceImpl.java#L220）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L220"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "VoteClient.finalCommentDelete (/server/vote/finalComment/delete)",
+      "detail": "补偿删除远端表决分组 voteClient.finalCommentDelete(shId, groupId)，跨服务目标 xhy-api（callSite FinalCommentVoteServiceImpl.java#L244）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L244"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)",
+      "detail": "processClient.getNodeByNodeId(processNodeId) 查询流程节点，跨服务目标 xhy-api（callSite FinalCommentVoteServiceImpl.java#L533）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L533"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ApiClient.getCompanyByIds (/server/company/getCompanyByIds)",
+      "detail": "apiClient.getCompanyByIds(shId, auditCompanyIds) 查询申报企业信息，跨服务目标 xhy-api（callSite ProjectDeclarationServiceImpl.java#L1385，branch=L1384 if (CollUtil.isNotEmpty(auditCompanyIds))）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1385"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.getFieldAnswers (/server/form/getFieldAnswers)",
+      "detail": "formClient.getFieldAnswers(shId, formId, recordIds) 查询表单字段答案，跨服务目标 xhy-api（callSite ProjectDeclarationServiceImpl.java#L1393，branch=L1379 if (CommonUtil.collectionIsNotNull(recordPage.getRecords()))）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1393"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getProcessIdsByNodeId (/server/process/getProcessIdsByNodeId)",
+      "detail": "processClient.getProcessIdsByNodeId(shId, searchNodeId, declarationId) 查询节点下流程 id，跨服务目标 xhy-api（callSite ProjectDeclarationServiceImpl.java#L1498，branch=L1496 if (recordSearchDto.getSearchNodeId() != null)）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1498"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.searchRecord (/server/form/searchRecord)",
+      "detail": "formClient.searchRecord(formSearchBo) 按表单检索条件过滤记录，跨服务目标 xhy-api（callSite ProjectDeclarationServiceImpl.java#L1554，branch=L1548 if (CollUtil.isNotEmpty(recordSearchDto.getSearchCondition()))）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1554"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getCurOperateUserInfo (/server/process/getCurOperateUserInfo)",
+      "detail": "processClient.getCurOperateUserInfo(ProcessIdsQueryDto) 查询流程当前操作人，跨服务目标 xhy-api（callSite ProjectDeclarationServiceImpl.java#L1605，branch=L1604 if (CommonUtil.collectionIsNotNull(processIds))）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L1605"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "UserClient.getByIds (/server/user/getByIds)",
+      "detail": "userClient.getByIds(shId, userIds) 查询人员信息，跨服务目标 xhy-api（callSite ExpertReviewRoundServiceImpl.java#L646，branch=L644 if (CollUtil.isNotEmpty(submissions))）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L646"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getGroupUsersByGroupIds (/server/process/getGroupUsersByGroupIds)",
+      "detail": "processClient.getGroupUsersByGroupIds(queryDto) 查询评审分组用户，跨服务目标 xhy-api（callSite ExpertReviewRoundServiceImpl.java#L629，branch=L627 if (CollUtil.isNotEmpty(groupIds))）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L629"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FinalCommentVoteServiceImpl.launch",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹 launch 全过程，本地写库或事件发布抛出异常时回滚本次事务",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L181"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ElectionArchiveEvent",
+      "detail": "eventPublisher.publishEvent 发布 ElectionArchiveEvent，由 DeclareAsyncListener 在本地事务提交后异步归档旧差额选举（callSite FinalCommentVoteServiceImpl.java#L239）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L239-L241"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "dto.orgId 为 null 或 <= 0（未选择投票人分组）",
+      "result": "返回 HTTP 200、业务码 447，errmsg=请选择投票人分组",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L183"
+      ]
+    },
+    {
+      "condition": "申报发布不存在（lockById 返回 null）",
+      "result": "返回 HTTP 200、业务码 447，errmsg=申报发布不存在",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L184-L185"
+      ]
+    },
+    {
+      "condition": "getById 查询到的申报发布记录为 null",
+      "result": "返回 HTTP 200、业务码 447，errmsg=申报发布不存在",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L190"
+      ]
+    },
+    {
+      "condition": "筛选命中条数超过 MAX_LAUNCH_ROWS 上限",
+      "result": "返回 HTTP 200、业务码 447，errmsg=当前筛选下单次发起表决至多支持 MAX_LAUNCH_ROWS 条申报，请收窄筛选后再试",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L484-L485"
+      ]
+    },
+    {
+      "condition": "筛选结果为空（无可用申报记录）",
+      "result": "返回 HTTP 200、业务码 447，errmsg=当前筛选下无可用申报记录，无法发起表决",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L487"
+      ]
+    },
+    {
+      "condition": "远端创建表决分组失败或返回结果缺少分组 id",
+      "result": "返回 HTTP 200、业务码 447，errmsg=发起表决失败",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L221"
+      ]
+    },
+    {
+      "condition": "流程节点不存在（processClient.getNodeByNodeId 返回 null）",
+      "result": "返回 HTTP 200、业务码 447，errmsg=流程节点不存在",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L534"
+      ]
+    },
+    {
+      "condition": "流程节点 shId 与当前登录租户不匹配（node.getShId() 与 shId 均非空且不相等）",
+      "result": "返回 HTTP 200、业务码 447，errmsg=流程节点与申报不匹配",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L536"
+      ]
+    },
+    {
+      "condition": "本地写库（save/saveBatch/update）或事件发布期间抛出 RuntimeException",
+      "result": "先补偿调用 VoteClient.finalCommentDelete 删除远端表决分组（忽略补偿失败），再继续抛出原异常并回滚本地事务；该 RuntimeException 的 HTTP/业务码映射未在 digest 的 responses 中给出",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/FinalCommentVoteServiceImpl.java#L242-L249"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 生成 id 时检测到时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，导致发起表决失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法注入登录租户（登录上下文缺失、无访问权限）",
+      "result": "返回 HTTP 200、业务码 426，errmsg=无访问权限！",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getRecordPage、buildSearchCondition、sortRecordsByResultTypeOrder 等方法源码在摘要中被截断（仅保留 24/50 个方法），深度装配中的 7 条 Feign 与多条读取分支的精确触发位置只能依据静态闭包 callSite 判定，步骤 7-21 的先后顺序按源码行号与调用层级推断而非逐行确认。",
+    "catch (RuntimeException ex) 只捕获 try 范围内的 RuntimeException，事件由 ApplicationEventPublisher 发布并由 DeclareAsyncListener 在事务提交后异步消费，异步归档的最终结果不在本接口同步返回内。",
+    "MAX_LAUNCH_ROWS 的具体数值未在 digest 中给出；loadAllMatchedRecords 先按该上限取页再校验 totalRow，恰好等于上限时的边界行为依赖常量取值。",
+    "远端 finalCommentLaunch 返回的 createdVotes 结构与 batchInsertFromCreatedVotes 的跳过条件（voteId 为空跳过）决定最终写入 xhy_declare_vote_record_ref 的条数，远端返回内容不在本服务静态事实内。",
+    "dto 中除 digest 出现字段外的请求字段（如契约声明的 relaunch）在 launch 源码切片中未见处理逻辑，无法判定其行为。"
+  ]
+}

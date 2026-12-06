@@ -57,8 +57,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（10 处） |
 
@@ -84,7 +84,49 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端回复咨询接口：POST /mina/member/service/reply，绑定必填 id、reply、可选 answerPics 与 @RequestUser 注入的当前用户，并带 @Idempotent 幂等锁；/mina/** 会员端匿名/租户鉴权、全局 IP+URI 频控与请求签名等横切规则生效。服务层按主键读取咨询记录与服务窗口，依接待类型校验回复权限，追加一条问答后更新 zp_member_consult，再生成微信小程序短链并异步推送订阅消息（落库 xhy_user_message）。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 接收并绑定 id、reply 必填参数、answerPics 可选图片列表，以及 @RequestUser 注入的 userId | POST /mina/member/service/reply, @RequestParam id/reply/answerPics, @RequestUser userId | 参数进入服务层；缺少必填参数或类型错误由全局异常处理返回 443/445 | `xhy-api/src/main/java/com/shy/wx/controller/WxMemberServiceController.java#L64-L74` |
+| 2 | 无条件（前置校验通过后执行） | memberConsultMapper.selectByPrimaryKey(id) 读取咨询记录（shId 非空时用 selectByPrimaryKeyWithTenant），checkConsultExists 校验存在且未删除 | zp_member_consult | 记录为 null 或 deleted=true 时返回 447“咨询记录不存在！”，否则继续 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L490`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L579-L581` |
+| 3 | 无条件（前置校验通过后执行） | memberServiceMapper.selectByPrimaryKey(consult.getServiceId()) 读取服务窗口 zp_member_service 并校验其存在 | zp_member_service | 窗口为空时返回 447“服务窗口不存在，请确认提交信息是否正确！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L495`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L496` |
+| 4 | 仅在 L600 if (Objects.equals(receptionistType,2)) 成立时触发 | memberProcessGroupReadSpi.findGroupUserSubjectIds 查询用户组用户 xhy_process_group_user，replyUserId 不在组内则拒绝 | xhy_process_group_user | 非组内处理人返回 447“当前咨询已不归您处理！” | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L321`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L602` |
+| 5 | 仅在 L605 if (Objects.equals(receptionistType,3)) 成立时触发 | MemberUserService.getCompanyContactUser 查询单位接待用户与单位会员联系人，replyUserId 不在联系人集合则拒绝 | xhy_user、xhy_member 联系人集合 | 非单位联系人返回 447“当前咨询已不归您处理！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L438-L460`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L607` |
+| 6 | 无条件（前置校验通过后执行） | 读取 consult.questionAndAnswerList，为空抛错；answer 为空时回填 reply，并设置 status=1、replyTime、updateTime、viewed=false，再追加一条 QuestionAndAnswerBo | zp_member_consult.questionAndAnswerList, QuestionAndAnswerBo | 问答列表准备就绪；为空时返回 447“该咨询记录不存在，请确认信息是否正确！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L486-L541`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L501` |
+| 7 | 仅在 L515 if (replyUserId != null) 成立时触发 | userService.getById(replyUserId) 读取回复人 xhy_user，接待类型为 3 时取 companyName，否则取 username 作为 replyUserName | xhy_user, QuestionAndAnswerBo.replyUserName | 回复人姓名写入问答记录；用户不存在时姓名可能为空 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L486-L541` |
+| 8 | 无条件（前置校验通过后执行） | memberConsultMapper.updateByExampleSelective(consult,example) 按 id+shId+deleted=false 更新 zp_member_consult，影响行数不为 1 则拒绝 | zp_member_consult | 回复内容、状态、回复时间落库；行数≠1 返回 447“咨询记录已变化，请刷新后重试！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L587`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L583-L589` |
+| 9 | 无条件（前置校验通过后执行） | shortLinkService.getDefaultLink 读取 zp_chamber，并调用 WxQrCodeUtil.genUrl 请求微信 generate_urllink 生成小程序短链（access_token 走 Redis 缓存） | zp_chamber, 微信 api.weixin.qq.com/wxa/generate_urllink, Redis MINA_TOKEN+appId | 得到小程序 URL Link 作为消息跳转链接 messageLink | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ShortLinkServiceImpl.java#L34-L38`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L106-L125` |
+| 10 | 无条件（前置校验通过后执行） | subscribeTemplateService.push(shId,userId,consultId,MEMBER_CONSULT_NOTICE,link) 以 @Async 异步推送咨询回复订阅消息 | subscribeTemplateService.push, SystemMessageTypeEnum.MEMBER_CONSULT_NOTICE | 返回 CompletableFuture，通知在异步线程发送，结果不影响本次接口返回 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L84-L88` |
+| 11 | 仅在 L151 if (messageType != null) 成立时触发 | userMessageMapper.insertSelective(message) 写入 xhy_user_message 站内订阅消息（异步 push 内部） | xhy_user_message | 站内消息落库；userId 对应用户不存在时 push 记录日志并跳过 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L90-L102` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_consult`：memberConsultMapper.updateByExampleSelective(consult,example) 按 id+shId+deleted=false 更新回复内容、状态、回复时间等，影响行数≠1 抛 447（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L587`）
+- **db_write** `xhy_user_message`：userMessageMapper.insertSelective(message) 在异步订阅消息推送中写入站内消息，受 branch L151 if (messageType != null) 控制（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164`）
+- **event** `subscribeTemplateService.push (MEMBER_CONSULT_NOTICE)`：@Async 异步推送咨询回复订阅消息，内部读取订阅模板配置并落库站内消息（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85`）
+- **redis** `Redis key Constants.MINA_TOKEN + appId`：生成微信小程序 URL Link 前读取并缓存微信 access_token（set 缓存 7000 秒）（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id 或 reply（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（如 id 非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 咨询记录不存在或 deleted=true → 返回 HTTP 200、业务码 447“咨询记录不存在！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L580`）
+- 咨询记录关联的服务窗口不存在 → 返回 HTTP 200、业务码 447“服务窗口不存在，请确认提交信息是否正确！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L496`）
+- 咨询记录的问答列表为空 → 返回 HTTP 200、业务码 447“该咨询记录不存在，请确认信息是否正确！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L501`）
+- 回复人不在当前处理人范围（接待类型 1/4 的 receiverId 不符、类型 2 不在用户组、类型 3 非单位联系人） → 返回 HTTP 200、业务码 447“当前咨询已不归您处理！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L597`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L602`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L607`）
+- 更新咨询记录时影响行数≠1（记录被并发修改或已删除） → 返回 HTTP 200、业务码 447“咨询记录已变化，请刷新后重试！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L588`）
+- 接待类型 3 时单位不存在或单位下无会员信息 → 返回 HTTP 200、业务码 447“未找到单位信息！”或“未找到单位的会员信息！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L442`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L451`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- SubscribeTemplateServiceImpl.push 内部模板配置查询与消息落库分支（L108-L171）源码被截断，仅能确认 insertSelective 调用点
+- 微信 access_token 获取与 generate_urllink HTTP 调用的失败处理位于被截断的 WxQrCodeUtil 方法中，失败异常映射未静态确认
+- @Idempotent 幂等锁的键构成、过期时间与重复请求返回码由切面实现，digest 未展开
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

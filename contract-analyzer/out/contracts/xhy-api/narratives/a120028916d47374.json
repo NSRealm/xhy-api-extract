@@ -1,0 +1,256 @@
+{
+  "summary": "会员端参与继续教育考试并获取考卷接口。请求经 /mina/** 匿名准入、Bearer 令牌与请求签名等横切校验，shId、educationId、examinationType 必填、paperId 可选，userId 由 @RequestUser 注入；先校验继续教育详情、最近报名、套餐与费用，再在 @Transactional 中校验用户、考试与参与次数：新答卷分支写 zp_examination_result 与 xhy_questionnaire_answer 并设置 Redis 计时，续考分支复用原答卷，最终返回题目列表（correctOptions 置空）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestParam shId、educationId、examinationType、paperId 及 @RequestUser 注入的 userId，完成必填与类型绑定",
+      "targets": [
+        "shId",
+        "educationId",
+        "examinationType"
+      ],
+      "outcome": "参数就绪进入业务处理；缺失 443、类型错误 445、userId 注入缺失 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxContinueEducationController.java#L97-L98"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取继续教育详情与报名配置：continueEducationMapper.selectByExampleLimitOne 查 xhy_continue_education，signUpInfoMapper.selectByExampleLimitOne 查 xhy_sign_up_info，缺失分别抛 447",
+      "targets": [
+        "xhy_continue_education",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "得到继续教育详情及报名配置（signUpInfo）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L99-L104",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81-L84"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getUserLastSignUp 查询 xhy_sign_up_user（先取有效报名，再按 registration_time desc 取最新），为空或 registrationStatus != 1 抛 BizException",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "得到最近一条报名记录；未报名成功返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L458-L461",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L131-L135"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getTrainingPackage 校验报名人与费用：读 xhy_sign_up_user、xhy_sign_user_fee/xhy_sign_up_fee、xhy_training_package，任一步缺失抛 447 并取 examinationId",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_sign_up_fee",
+        "xhy_training_package"
+      ],
+      "outcome": "校验通过后得到套餐对应的考试 ID",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L442-L447",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L484-L486"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional partakeExamination：读 xhy_user、zp_examination 并校验考试属于当前商会、examinationType 合法、试卷来源考试未下线且开关开启，违规抛 447",
+      "targets": [
+        "xhy_user",
+        "zp_examination"
+      ],
+      "outcome": "用户与考试校验通过后重写 shId 为当前用户商会",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2114-L2126",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L261-L263"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "前置校验通过后按考试类型进入参与次数与时间校验分支（L1325/L1335/L1340）",
+      "action": "validIfNecessary 读取 zp_examination_result 计数与 xhy_examination_resit 记录，校验考试时间、正式次数、模拟次数与当日次数上限",
+      "targets": [
+        "zp_examination_result",
+        "xhy_examination_resit"
+      ],
+      "outcome": "超时、次数达上限或当日次数超限时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1332-L1343"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getLastExamResult 调用 examinationResultMapper.selectByExampleLimitOne 读取最近一次答卷 zp_examination_result",
+      "targets": [
+        "zp_examination_result"
+      ],
+      "outcome": "得到最近答卷或 null，决定新答卷/续考分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1491"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L2136 if (lastExamResult == null || lastExamResult.getCommited()) 成立时触发",
+      "action": "resolveStartPaperId 选卷并抽题（或读取固定试卷题目），addExaminationResult 调用 examinationResultMapper.insertSelective(examinationResult) 写入 zp_examination_result",
+      "targets": [
+        "zp_examination_result"
+      ],
+      "outcome": "新建一条未交卷的考试记录并作为本次答卷",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2136-L2142",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2602"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L2136 if (lastExamResult == null || lastExamResult.getCommited()) 成立时触发",
+      "action": "addResultQuestions 调用 questionnaireAnswerMapper.insertSelective(questionnaireAnswer) 写入 xhy_questionnaire_answer，并在 endTime 非空时以 redisUtil.set 设置答卷计时",
+      "targets": [
+        "xhy_questionnaire_answer",
+        "Constants.EXAMINATION_RESULT_TIMER"
+      ],
+      "outcome": "答卷题目预写入库；有截止时间时写入 Redis 计时键",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2586",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2144-L2147"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L2136 else !(lastExamResult == null || lastExamResult.getCommited()) 成立时触发",
+      "action": "续考复用原答卷：校验传入 paperId 与已选试卷一致（否则抛 447），getExaminationQuestionsWithResult 读取已答题目",
+      "targets": [
+        "zp_examination_result",
+        "xhy_questionnaire_answer"
+      ],
+      "outcome": "返回原答卷题目，按原答卷 createTime 计算结束时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2150-L2158"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "清空 correctOptions，examPaperMapper 读取试卷标题，填充 resultId/paperId/endTime/preventLeave 后返回 ExaminationResultDto",
+      "targets": [
+        "ExaminationResultDto",
+        "zp_exam_paper"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的考卷数据（不含正确答案）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2160-L2168",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L93"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_examination_result",
+      "detail": "examinationResultMapper.insertSelective(examinationResult) 新增考试答卷（addExaminationResult），仅在 L2136 if (lastExamResult == null || lastExamResult.getCommited()) 分支执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2602"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_questionnaire_answer",
+      "detail": "questionnaireAnswerMapper.insertSelective(questionnaireAnswer) 批量写入题目答案（addResultQuestions），同一 L2136 分支执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2586"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExaminationServiceImpl#partakeExamination",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，覆盖答卷与答案写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2111"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.EXAMINATION_RESULT_TIMER、Constants.RACE_TIME",
+      "detail": "redisUtil.set 写入答卷计时键与答题计时键（分别在 endTime 非空分支与 needTimer 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2147",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2939"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId、educationId 或 examinationType",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型无法转换（如 paperId 非数字）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "userId 上下文注入缺失（@RequestUser 解析失败）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "继续教育详情不存在，或按 subjectId+type=5 未找到报名配置",
+      "result": "返回 HTTP 200、业务码 447（未找到详情信息！/ 参数错误-223）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L100",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L83"
+      ]
+    },
+    {
+      "condition": "最近报名记录为空或 registrationStatus != 1",
+      "result": "返回 HTTP 200、业务码 447（您尚未报名成功，无法参与考试！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L458-L461"
+      ]
+    },
+    {
+      "condition": "报名人不匹配、报名费用列表为空或未找到套餐",
+      "result": "返回 HTTP 200、业务码 447（未找到报名信息！/ 未找到报名费用！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L443-L445"
+      ]
+    },
+    {
+      "condition": "用户不存在、考试不属于当前商会、examinationType 非法、考试已下线或暂未开放",
+      "result": "返回 HTTP 200、业务码 447（对应校验文案）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2116-L2125"
+      ]
+    },
+    {
+      "condition": "考试时间已结束、正式/模拟参与次数达上限或当日次数超限",
+      "result": "返回 HTTP 200、业务码 447（考试时间已结束！/ 次数已达上限等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1332-L1343"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "下层 getQuestionRandom、addExaminationResult、addResultQuestions、getEndTime 的源码切片被预算截断，抽题算法与答卷字段赋值细节未完整展示。",
+    "Redis 计时键的有效期取自 examination.getTimeLimit() 换算，其配置来源与过期行为未在静态事实中给出。",
+    "addExaminationResult 内部具体写入字段与默认值未能从静态切片确认。"
+  ]
+}

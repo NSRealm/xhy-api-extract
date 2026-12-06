@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -277,7 +277,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端专家详情查询接口（GET /admin/expert/expertDetail），需 Bearer 令牌、管理端主体类型校验与请求签名，@RequestShId 注入当前租户 shId、@RequestParam 注入 expertId。请求在 @Transactional(rollbackFor=Exception.class) 内按租户读取专家信息，再读取全局表单配置、页签、字段与答案组装页签；对历史审核通过但未复制子表单答案的专家从关联申请记录补全并批量写 xhy_form_answer，最后按专家类型替换个人信息页字段，返回 ExpertFormInfo（formPages/expertTypePages）。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @RequestShId shId 与 @RequestParam Long expertId，调用 expertService.expertDetail(shId, expertId)，结果经 ResponseUtil.ok 返回。 | AdminExpertController#getExpertDetail, ResponseUtil.ok | 返回 HTTP 200、业务码 0 的 JSON（ExpertFormInfo）。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L67-L72` |
+| 2 | 无条件（前置校验通过后执行） | 事务内调用 expertInfoMapper.selectByPrimaryKeyWithTenant(expertId, shId) 读取 zp_expert_info；为空时 AssertUtils.error 抛 447“未找到专家信息！”。 | zp_expert_info | 取到专家信息后继续组装；不存在则返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L76`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L77` |
+| 3 | 无条件（前置校验通过后执行） | 读取全局表单配置 xhy_global_form_config，以 expertForm 构造 BizFormRecordIdComposite 并调 getBizFormAnswers 读取 xhy_form_page、xhy_form_field、xhy_form_answer 组装页签。 | xhy_global_form_config, xhy_form_page, xhy_form_answer | 得到专家表单各页字段与已存答案的页签列表。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5224-L5238` |
+| 4 | 无条件（前置校验通过后执行） | repairSubFormAnswersFromApplyIfNeeded 以 shId/expertId/applyStatus=1/deleted=false 调 expertApplyMapper.selectByExampleLimitOne(example) 查 zp_expert_apply，无申请则跳过补全。 | zp_expert_apply | 存在审核通过申请时进入子表单答案检查；否则返回 false、页签不变。 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L518-L525` |
+| 5 | 仅在 L542 if (!hasAnswers) 成立时触发 | 无答案的子表单调用 formService.copyFormAnswer 从申请记录复制答案到专家记录；补全后主流程重新 getBizFormAnswers 取页签。 | xhy_form_answer, FormServiceImpl#copyFormAnswer | 子表单答案被补全，repaired=true 且重新读取页签。 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L540-L545` |
+| 6 | 仅在 L6722 if (!answerList.isEmpty()) 成立时触发 | copyFormAnswer 内副本重置 id/recordId/createTime/updateTime 后执行 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 批量写 xhy_form_answer。 | xhy_form_answer | 新复制的答案行落库到 xhy_form_answer。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6722-L6724` |
+| 7 | 无条件（前置校验通过后执行） | listExpertApplyTypes 按 userId 调 actorTypeRefService.listTypeIdsBySubject 读 xhy_actor_type_ref，再 expertApplyTypeService.getList 读 xhy_expert_apply_type 并按类型过滤。 | xhy_actor_type_ref, xhy_expert_apply_type | 得到该专家归属的专家类型；为空时 formPages 保持原专家表单页签。 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L110`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L359` |
+| 8 | 无条件（前置校验通过后执行） | 每个专家类型取 actorTypeService.getById（xhy_actor_type），用 ExpertApplyTypeSupport.replacePersonPage 替换个人信息页字段，组装 formPages 与 expertTypePages。 | xhy_actor_type, ExpertFormInfo#formPages, ExpertFormInfo#expertTypePages | 返回按专家类型分组页签的 ExpertFormInfo。 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L103-L125`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeServiceImpl.java#L77` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：copyFormAnswer 中 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 批量插入修复的子表单答案行（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6723`）
+- **transaction** `ExpertFormServiceImpl#expertDetail / FormServiceImpl#copyFormAnswer`：@Transactional(rollbackFor=Exception.class) 事务边界，异常回滚（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L74`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6708`）
+- **redis** `Redis 字段选项计数缓存`：字段启用计数且配置选项时 redisUtil.get(Constants.FIELD_OPTION_COUNT+字段id+':'+选项id) 读取选项计数（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 expertId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- expertId 参数类型转换失败（非 Long） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 按租户查不到专家（expertInfo == null） → 返回 HTTP 200、业务码 447，提示“未找到专家信息！”。（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L77`）
+- 全局配置未设置专家表单，composite.formId 为空 → 返回 HTTP 200、业务码 447，提示“表单id不能为空！”。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227`）
+- 专家类型资料字段存在重复的 fieldProperty → 返回 HTTP 200、业务码 447，提示字段重复属性。（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/support/ExpertApplyTypeSupport.java#L230`）
+- SequenceUtils 生成 id 时检测到时钟回拨（nowTime < lastStamp） → 返回 HTTP 200，抛出 RuntimeException（无业务码）。（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- buildPageFieldAnswer、replacePersonPage、copyPages 等方法源码被截断，页内字段与答案装配细节无法静态确认。
+- repairSubFormAnswersFromApplyIfNeeded 仅针对审核通过(applyStatus=1)的申请补全子表单答案，实际命中依赖存量数据。
+- FormQueryServiceImpl 中带分支的答案查询（L5279 if page.flag 为人员字段表单、L168 用户池条件）触发细节未完整展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

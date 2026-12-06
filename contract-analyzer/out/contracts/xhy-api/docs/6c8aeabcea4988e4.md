@@ -61,7 +61,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（5 处） |
 
@@ -92,7 +92,45 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端「我的待办列表」分页接口，路径 GET /minaAdmin/process/getMyTodoNew，需管理端 Bearer 令牌并通过请求签名校验与全局 IP+URI 频控。控制器以 isConsole=true 与 @LoginInfo 中的 adminBranch 调用，服务层先取管理员身份、可见用户组/部门及在任(机构,职务)对，再按申请事项、单位、审批意见、申请人等条件分页查询待办并回填事项标题与当前处理人，返回 list/count。只读无写库，特定流程类型下产生 xhy-declare Feign 查询。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 解析 page（默认 1）、limit（默认 10）及可选过滤条件，注入 @RequestShId shId 与 @LoginInfo principal，以 isConsole=true、adminBranch=principal.getAdminBranch() 调用 processService.getMyTodo。 | MinaAdminProcessController#getMyTodo | 逐层委托 ProcessServiceImpl → ProcessTodoServiceImpl.getMyTodo。 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminProcessController.java#L68-L79` |
+| 2 | 无条件（前置校验通过后执行） | adminMapper.selectByExampleLimitOne(example) 取管理员记录并确定 adminBranch；同时解析当前用户可见 operate 用户组/部门与在任(机构,职务)对（xhyMemberOfferMapper.selectByExample）。 | xhy_admin, xhy_member_offer | 得到 admin/adminBranch、operateUsers 与 offerBranchJobPairs（无任职时为 null）。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L66-L74`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberOfferReadSpiImpl.java#L224` |
+| 3 | 仅在 L139 if (processType != null \|\| isConsole) 成立时触发 | applySubject 非空时按申请类型搜索：processType 为空抛 ValidateException（请选择申请类型！），否则调用 searchApplySubject 得到 processIds。 | ProcessTodoServiceImpl#searchApplySubject | 得到 processIds；搜索无命中抛 447（未找到匹配的申请事项！）。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L138-L141`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L219-L225` |
+| 4 | 仅在 L222 if (provider != null) 成立时触发 | provider 命中后调用 DeclareClient.searchApplySubject 走 /admin/declaration/server/searchApplySubject 获取匹配申请 id。 | DeclareClient.searchApplySubject (/admin/declaration/server/searchApplySubject) | processIds 返回给上层用于待办主查询过滤。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L57`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L221-L223` |
+| 5 | 无条件（前置校验通过后执行） | PageHelper.startPage(page,limit) 后调用 processMapper.findByOperateUser(shId,operateUsers,adminBranch,processType,isConsole,...) 分页查询待办，多表关联 xhy_process/xhy_process_node/xhy_user/xhy_process_log。 | xhy_process, xhy_process_node, xhy_user | 得到 ProcessToDoVo 分页列表 processList。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L151-L155` |
+| 6 | 仅在 L331 if (CollUtil.isNotEmpty(processList)) 成立时触发 | processLogMapper.selectByExample(example)（listLatestLogsByProcessIds）取最新流程日志，operateStatus 为 -1/-2 时回填 rejectRemark。 | xhy_process_log | 最新日志按 processId 建立映射供组装使用。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L516-L522`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L378-L381` |
+| 7 | 仅在 L353 if (Objects.equals(processType,ProcessTypeEnum.OA_APPLY.getType())) 成立时触发 | OA 类型调用 oaApplyService.getTodoListMeta，经 applyMapper.selectByExample / templateMapper.selectByExample 取申请事项与模板标题。 | xhy_oa_apply, xhy_oa_template | subjectTitleMap 与 oaTemplateTitleMap 回填 applySubject、processTemplateName。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L436`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L518` |
+| 8 | 仅在 L360 if (provider != null) 成立时触发 | 非 OA 类型的 provider.getApplySubject 回填事项标题；项目申报类型触发 DeclareClient.getApplySubject 调用 /admin/declaration/server/getApplySubject。 | DeclareClient.getApplySubject (/admin/declaration/server/getApplySubject) | subjectMap 非空时合并进 subjectTitleMap。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L38`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L359-L365` |
+| 9 | 无条件（前置校验通过后执行） | map.put("list",processList)、map.put("count",(int) PageInfo.of(processList).getTotal()) 后返回，控制器以 ResponseUtil.ok 包装。 | 返回 map{list,count} | HTTP 200、业务码 0，data 为 {list,count}。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L103-L106`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminProcessController.java#L78-L79` |
+
+### 5.2 副作用汇总
+
+- **outbound_feign** `DeclareClient.searchApplySubject (/admin/declaration/server/searchApplySubject)`：按申请类型搜索申请事项时由 ProjectDeclareMetadataProvider#searchApplySubject 调用，目标服务 xhy-declare，仅 provider 命中时执行。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L57`）
+- **outbound_feign** `DeclareClient.getApplySubject (/admin/declaration/server/getApplySubject)`：组装非 OA 流程事项标题时由 ProjectDeclareMetadataProvider#getApplySubject 调用，目标服务 xhy-declare。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L38`）
+
+### 5.3 边界条件与异常分支
+
+- page/limit/processType 等非 String 参数传入非法类型或空白串时 → 返回 HTTP 200、业务码 445（参数类型转换或绑定失败）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId / @LoginInfo 上下文注入缺失（如未登录、令牌无效抛 NoAuthorityException）时 → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 仅在 L98 if (userId == 0) 成立时触发 → 返回 HTTP 200、业务码 0，data 为空 HashMap，不执行查询。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L98-L100`）
+- 仅在 L219 if (CommonUtil.isNotBlank(applySubject)) 成立且 processType 为空时触发 → 抛 ValidateException，返回 HTTP 200、业务码 447（请选择申请类型！）。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L219-L220`）
+- 仅在 L219 if (CommonUtil.isNotBlank(applySubject)) 成立且搜索后 processIds 为空时触发 → 抛 ValidateException，返回 HTTP 200、业务码 447（未找到匹配的申请事项！）。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L225`）
+- 仅在 L402 if (candidates.size() > MAX_VISIBLE_CANDIDATES) 成立时触发 → 抛 ValidateException，返回 HTTP 200、业务码 447（可见候选过多）。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L404`）
+- 仅在 L414 loadDisplaySubjectMap 抛异常时触发（catch 后统一失败） → 抛 ValidateException，返回 HTTP 200、业务码 447（搜索暂不可用）。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L419`）
+- 仅在 L429 if (hits.size() > MAX_TITLE_HITS) 成立时触发 → 抛 ValidateException，返回 HTTP 200、业务码 447（命中过多）。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L430`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 控制器固定 isConsole=true，会员端候选过滤分支（L142-L148 filterMemberCandidates/findMemberTodoCandidates）在本入口实际不可达。
+- getOperateUsers、assembleCompanyOpUsers、setInfo 等下层方法源码切片被截断，仅依据静态 dbOps 事实描述关联表。
+- @LoginInfo 主体在未登录场景的解析细节依赖 xhy-common 解析器，切片未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

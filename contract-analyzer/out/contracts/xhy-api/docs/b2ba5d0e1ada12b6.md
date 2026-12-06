@@ -63,7 +63,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（7 处） |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
+| `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -87,7 +88,50 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：增加入会申请类型（XhyMemberApplyType），POST /minaAdmin/user_apply_config/addApplyType。属管理端接口：需 Bearer 令牌会话、/minaAdmin 主体类型校验、请求签名与全局频控，body 用 @RequestBody @Validated(Valid.Create.class) 校验。流程为先按 shId+practitionerType 判重，再复制默认会员申请表单（写 xhy_form/xhy_form_page/xhy_form_field），最后按商会维护 sortOrder 写入 xhy_member_apply_type。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器后执行） | 接收 @RequestBody @Validated(Valid.Create.class) XhyMemberApplyType 并调用 userApplyConfigService.addApplyType(applyType) | XhyMemberApplyType, UserApplyConfigService.addApplyType | 参数校验通过后进入服务层新增流程 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyConfigController.java#L118-L122` |
+| 2 | 无条件（服务层先做重复校验） | checkPractitionerType 将 null practitionerType 视为 0L，执行 memberApplyTypeMapper.selectByExampleLimitOne(example) 查询 xhy_member_apply_type（shId+practitionerType+deleted=0） | xhy_member_apply_type, memberApplyTypeMapper.selectByExampleLimitOne(example) | exist 非空时抛 ValidateException（447：请勿重复添加申请类型！） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L277-L288` |
+| 3 | 无条件（重复校验通过后执行） | getMemberApplyFormId 执行 memberApplyTypeMapper.selectByExampleLimitOne(example) 读取 xhy_member_apply_type（shId+memberType+practitionerType=0+deleted=0）取默认表单 formId | xhy_member_apply_type, getMemberApplyFormId | applyType 为 null 或 formId=0 时抛 447（未找到对应会员类型的申请表单！） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L300-L309` |
+| 4 | 无条件（取得默认表单 formId 后执行） | practitionerTypeService.getTypeInfo(practitionerType) 经 configMapper.getTypeInfo(practitionerType) 读取 xhy_actor_type、xhy_practitioner_type_config、zp_cert 获取从业类型名称与表单 id | xhy_actor_type, xhy_practitioner_type_config, zp_cert | 得到 ActorTypeVo（type.getTypeName() 与 type.getFormId()） | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L89-L99`, `xhy-biz/xhy-biz-practitioner/src/main/resources/com/shy/db/dao/XhyPractitionerTypeConfigMapper.xml#L78-L102` |
+| 5 | 无条件（进入表单复制流程后执行） | doCopyForm 先执行 formMapper.selectByPrimaryKey(formId) 读取 xhy_form；formId 为空或 form 不存在均抛 447（未找到表单信息！） | xhy_form, formMapper.selectByPrimaryKey(formId) | 取得源表单（shId、pageShowStyle、title、docTemplate 等） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L365-L368`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L324-L327` |
+| 6 | 无条件（源表单校验通过后执行） | createForm 构造新 XhyForm（id 由 SequenceUtils.getLongSequence() 生成、useTo=1）并执行 formMapper.insertSelective(form) 写入 xhy_form | xhy_form, formMapper.insertSelective(form), SequenceUtils.getLongSequence() | 得到复制出的新表单 id formIdNew | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L177-L187` |
+| 7 | 无条件（新表单创建后执行） | getPageList 执行 pageMapper.selectByExample(example) 读取源表单 xhy_form_page（shId+formId+deleted=0，sort_order 排序） | xhy_form_page, pageMapper.selectByExample(example) | 得到源表单页面列表，页面 id/formId/时间被重置为副本值 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L996` |
+| 8 | 仅在 L214 if (!pageList.isEmpty()) 成立时触发 | batchInsertPage 调用 pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量写入复制后的 xhy_form_page | xhy_form_page, pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) | 新表单的页面记录批量落库（页面为空时不执行） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L212-L217` |
+| 9 | 无条件（页面复制后执行） | getFields 转发 FormQueryService.getFields，执行 fieldMapper.selectByExample(example) 读取源表单 xhy_form_field | xhy_form_field, fieldMapper.selectByExample(example) | 得到源字段列表（含子表单字段递归复制与跳题 id 重置） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L384-L400` |
+| 10 | 仅在 L207 if (!fieldList.isEmpty()) 成立时触发 | resetFields 重置字段 id/formId/pageId 后，batchInsertField 调用 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入 xhy_form_field | xhy_form_field, fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) | 复制出的字段批量落库（字段为空时不执行） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L210` |
+| 11 | 无条件（表单复制完成后执行） | getNextSortOrder 执行 memberApplyTypeMapper.selectByExampleLimitOne(example) 查询 xhy_member_apply_type（shId+deleted=0，sort_order desc,id desc）取当前最大排序号加一 | xhy_member_apply_type, getNextSortOrder | 无记录时返回 1，否则返回最大 sortOrder+1 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L245-L257` |
+| 12 | 无条件（formId 与 sortOrder 就绪后执行） | 设置 applyType 的 formId/createTime/updateTime/sortOrder 后执行 memberApplyTypeMapper.insertSelective(applyType) 写入 xhy_member_apply_type，控制器返回 ResponseUtil.ok() | xhy_member_apply_type, memberApplyTypeMapper.insertSelective(applyType) | 新增申请类型落库，HTTP 200、业务码 0 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L213-L222`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyConfigController.java#L120-L122` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_member_apply_type`：memberApplyTypeMapper.insertSelective(applyType) 新增入会申请类型记录（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L221`）
+- **db_write** `xhy_form`：formMapper.insertSelective(form) 复制生成新的申请表单（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166`）
+- **db_write** `xhy_form_page`：pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量复制表单页面，仅在 L214 if (!pageList.isEmpty()) 成立时触发（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215`）
+- **db_write** `xhy_form_field`：fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量复制表单字段，仅在 L207 if (!fieldList.isEmpty()) 成立时触发（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208`）
+- **cache** `redis:Constants.FIELD_OPTION_COUNT:*`：读取字段选项计数缓存（redisUtil.get），仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发，异常静默吞掉（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L55`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142`）
+
+### 5.3 边界条件与异常分支
+
+- 同 shId 且同 practitionerType（null 视为 0）已有未删除的申请类型 → 抛 ValidateException，返回 HTTP 200、业务码 447（请勿重复添加申请类型！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L285-L286`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- 默认会员申请类型不存在或 formId 为 0 → 返回 HTTP 200、业务码 447（未找到对应会员类型的申请表单！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L306-L307`）
+- 复制源表单 formId 为空或小于等于 0 → 返回 HTTP 200、业务码 447（未找到表单信息！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L366`）
+- 源表单按主键查询结果为 null → 返回 HTTP 200、业务码 447（未找到表单信息！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L367-L368`）
+- ID 生成时系统时钟回拨（nowTime < lastStamp） → 抛 RuntimeException（Clock moved backwards. Refusing to generate id），digest 未给出其业务码映射（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- copyForm 递归复制子表单及 resetFields 内跳题 id 重映射等细节部分切片被截断。
+- getTypeInfo 单参调用时 shId 为 null，租户归属校验 loadActorType 不生效，跨租户类型配置是否被读取不确定。
+- 表单/页面/字段复制无事务注解证据，中途失败可能存在部分落库。
+- Redis 选项计数缓存读取异常被静默吞掉，不影响主流程。
+- SequenceUtils 时钟回拨异常的 HTTP 状态与业务码映射未在 digest 中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -105,7 +149,6 @@
 | `read` (SELECT) | `xhy_form_page` | 无条件 | `pageMapper.selectByExample(example)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995` |
 | `write` (DML) | `xhy_form_page` | L214 if (!pageList.isEmpty()) | `pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215` |
 | `write` (DML) | `xhy_form_field` | L207 if (!fieldList.isEmpty()) | `fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208` |
-| `read` (SELECT) | `xhy_actor_type` | L94 if (shId != null) | `actorTypeMapper.selectByPrimaryKeyWithTenant(typeId,shId)` | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeServiceImpl.java#L87` |
 | `read` (SELECT) | `xhy_form_field` | 无条件 | `fieldMapper.selectByExample(example)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94` |
 
 **业务异常 / 校验抛出**：
@@ -116,9 +159,6 @@
 | `cn.hutool.core.exceptions.ValidateException` | `447` | - | `AssertUtils.error(applyType == null \|\| applyType.getFormId() == 0,"未找到对应会员类型的申请表单！")` | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L307` |
 | `cn.hutool.core.exceptions.ValidateException` | `447` | - | `AssertUtils.error(formId == null \|\| formId <= 0,"未找到表单信息！")` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L366` |
 | `cn.hutool.core.exceptions.ValidateException` | `447` | - | `AssertUtils.error(form == null,"未找到表单信息！")` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L368` |
-| `cn.hutool.core.exceptions.ValidateException` | `447` | L94 if (shId != null) | `AssertUtils.error(typeId == null,"类型 id 不能为空！")` | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L315` |
-| `cn.hutool.core.exceptions.ValidateException` | `447` | L94 if (shId != null) | `AssertUtils.error(shId == null,"协会 id 不能为空！")` | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L316` |
-| `cn.hutool.core.exceptions.ValidateException` | `447` | L94 if (shId != null) | `AssertUtils.error(dbType == null,"类型不存在！")` | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L319` |
 | `java.lang.RuntimeException` | `-` | L102 if (nowTime < lastStamp) | `new RuntimeException("Clock moved backwards. Refusing to generate id")` | `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103` |
 
 - **事件 / Redis / MQ 交互**：`get` (`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`); `opsForValue` (`xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142`); `unbindConnection` (`xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L144`); `getConnectionFactory` (`xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L144`)
@@ -139,7 +179,6 @@
 - `[L3 service]` `com.shy.db.service.impl.FormServiceImpl#copyForm(java.lang.Long,java.lang.String,java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L360-L363`
 - `[L4 service]` `com.shy.db.service.impl.PractitionerTypeServiceImpl#getTypeInfo(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L89-L99`
 - `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#doCopyForm(java.lang.Long,java.lang.String,java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L365-L403`
-- `[L5 service]` `com.shy.db.service.impl.PractitionerTypeServiceImpl#loadActorType(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L310-L321`（条件：`L94 if (shId != null)`）
 - `[L5 service]` `com.shy.db.service.impl.FormServiceImpl#getForm(java.lang.Long)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L324-L327`
 - `[L5 service]` `com.shy.db.service.impl.FormServiceImpl#createForm(java.lang.Integer,java.lang.Integer,java.lang.String)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168`
 - `[L5 service]` `com.shy.db.service.impl.FormServiceImpl#getPageList(java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L996`
@@ -147,9 +186,10 @@
 - `[L5 service]` `com.shy.db.service.impl.FormServiceImpl#batchInsertPage(java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L212-L217`
 - `[L5 service]` `com.shy.db.service.impl.FormServiceImpl#getFields(java.lang.Integer,java.lang.Long,java.lang.Boolean)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L226-L230`
 - `[L5 service]` `com.shy.db.service.impl.FormServiceImpl#resetFields(java.lang.Long,java.util.Map,java.util.List,java.lang.Long)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L405-L437`
+- `[L5 service]` `com.shy.db.service.impl.FormServiceImpl#resetFields(java.lang.Long,java.util.Map,java.util.List,java.lang.Long)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L405-L437`（条件：`L393 if (flag != null && flag.equals(e.getFlag()))`）
 - `[L5 service]` `com.shy.db.service.impl.FormServiceImpl#batchInsertField(java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L210`
-- `[L6 service]` `com.shy.db.service.impl.ActorTypeServiceImpl#getById(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeServiceImpl.java#L82-L90`（条件：`L94 if (shId != null)`）
 - `[L6 service]` `com.shy.db.service.impl.FormServiceImpl#buildForm(java.lang.Integer,java.lang.Integer,java.lang.String)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L177-L187`
 - `[L6 other]` `com.shy.common.util.SequenceUtils#getNowTime()` → `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L169-L171`
 - `[L6 other]` `com.shy.common.util.SequenceUtils#getNextMill()` → `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L161-L167`（条件：`L110 if (sequence == 0L)`）
 - `[L6 service]` `com.shy.db.service.impl.FormQueryServiceImpl#getFields(java.lang.Integer,java.lang.Long,java.lang.Boolean)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L75-L79`
+- `[L6 service]` `com.shy.db.service.impl.FormServiceImpl#copyForm(java.lang.Long,java.lang.String)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L439-L442`（条件：`L432 if (FormFieldTypeEnum.SUB_FORM.getCode().equals(e.getParamType()) && e.getRefForm() != null)`）

@@ -1,0 +1,268 @@
+{
+  "summary": "管理端创建每日答题考试接口（POST /admin/dailyAnswer/createExamination），要求管理端主体认证（admin_required），并叠加请求签名、@RequestShId 与请求体 shId 覆盖等横切规则。控制器与 DailyAnswerServiceImpl 将 body.shId 覆盖为登录租户并强制 type=3、bitSwitch=2，随后在 ExaminerServiceImpl 的事务中校验名称唯一、维护练习配置 xhy_exercise、写入考试主表 zp_examination 与题目设置 zp_examination_setting，独立考试分支还会初始化报名表单/费用并维护积分关系；主流程写库后发布二维码生成事件，DailyAnswerServiceImpl 返回前调用 tryGenCode 生成并落库 zp_activity_wxacode。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 createExamination 接收 @Validated(Valid.Create) @RequestBody ZpExamination 与 @RequestShId shId；DailyAnswerServiceImpl 将 body.shId 覆盖为登录租户，并强制 type=3、bitSwitch=2。",
+      "targets": ["/admin/dailyAnswer/createExamination", "ZpExamination"],
+      "outcome": "请求体 shId 不参与落库，考试类型固定为每日答题。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDailyAnswerController.java#L47-L55",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ExaminationServiceImpl.createExamination 调用 valid()：checkTitleExist 执行 examinationMapper.selectByExampleLimitOne 读 zp_examination 校验名称唯一；type=3 时跳过后续试卷/时间校验。",
+      "targets": ["zp_examination", "examinationMapper.selectByExampleLimitOne"],
+      "outcome": "重名时抛 447「考试名称已存在！」，每日答题继续落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L586-L602",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L515-L520"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L107 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 或 L109 if (exerciseEnable.getOpenExercise() != null && exerciseEnable.getOpenExercise()) 成立时触发",
+      "action": "dealExercise(examination)：已有 exerciseId 时 exerciseMapper.updateExerciseConfig 更新 xhy_exercise；否则开启练习时 exerciseMapper.insertSelective 新增 xhy_exercise 并回填 id。",
+      "targets": ["xhy_exercise", "exerciseMapper.updateExerciseConfig", "exerciseMapper.insertSelective"],
+      "outcome": "练习配置按请求体的 exerciseId/openExercise 更新或新增。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L103-L112",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1026-L1026"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "填充 createTime/updateTime，SequenceUtils.getLongSequence() 生成考试 id，preventLeave/signConfirm 默认 false，执行 examinationMapper.insertSelective(examination) 写入 zp_examination。",
+      "targets": ["zp_examination", "examinationMapper.insertSelective"],
+      "outcome": "考试主表落库并获得新 id。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1012-L1028",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1079 if (((examination.getBitSwitch() >> 1) & 1) == 1) 成立时触发",
+      "action": "saveExaminationSettings 在非固定试卷来源时，先 examinationSettingMapper.deleteByExample 删除旧 zp_examination_setting，再 examinationSettingMapper.batchInsertSelective 写入正式考试题目设置。",
+      "targets": ["zp_examination_setting", "examinationSettingMapper.batchInsertSelective"],
+      "outcome": "正式考试按题型抽题的题目设置被重建。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1073-L1086",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L663-L663"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1053 else !(oldId != null) 成立时触发；字段落库受 L207 if (!fieldList.isEmpty()) 控制、表单页落库受 L214 if (!pageList.isEmpty()) 控制",
+      "action": "考试 type==1 时 addSignUpInfo 走 formService.initForm，执行 formMapper.insertSelective 新增 xhy_form，并批量插入 xhy_form_field、xhy_form_page。",
+      "targets": ["xhy_form", "xhy_form_field", "xhy_form_page"],
+      "outcome": "初始化报名表单及字段/页面，返回新 formId。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1048-L1057",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166-L166"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过且在 type==1 独立考试分支内执行）",
+      "action": "SignUpInfoAssembler 组装 XhySignUpInfo 并设置 type=3、formId，执行 signUpInfoMapper.insertSelective(signUpInfo) 写入 xhy_sign_up_info。",
+      "targets": ["xhy_sign_up_info", "signUpInfoMapper.insertSelective"],
+      "outcome": "报名配置落库，后续费用与积分关联使用该记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1048-L1059",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1059-L1059"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L77 if (feeList != null && !feeList.isEmpty()) 成立时触发",
+      "action": "signUpFeeService.addFeeList 组装费用列表（复考费 feeType=-1 并入）后执行 feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量写入 xhy_sign_up_fee。",
+      "targets": ["xhy_sign_up_fee", "feeMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "报名费用配置落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1061-L1070",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L77-L86"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L596 if (userPointEnum != null) 成立时触发；关系缺失走 L607 if (relation == null) 插入、规则变化走 L613 if (!relation.getPointRuleId().equals(pointRuleId)) 更新",
+      "action": "type==1 时调用 userPointService.addPointRelation：先 pointRelationMapper.clearPointRelation 清除 xhy_point_relation，再 insertSelective 或 updateByPrimaryKeySelective 维护积分关系；随后 applicationContext.publishEvent(new WxCodeGenEvent(...))。",
+      "targets": ["xhy_point_relation", "WxCodeGenEvent"],
+      "outcome": "积分关系被清除并重建，二维码生成事件在事务提交后由监听器异步处理。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L601-L618",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1041-L1042"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L151 if (wxCode.getId() == null) 成立时触发（否则走 L151 else !(wxCode.getId() == null) 更新）",
+      "action": "createExamination 返回后 DailyAnswerServiceImpl 调用 wxCodeService.tryGenCode；ActivityWxacodeServiceImpl.genCode 校验参数与协会后执行 codeMapper.insertSelective 或 updateByPrimaryKeySelective 落库 zp_activity_wxacode，异常被 tryGenCode 捕获。",
+      "targets": ["zp_activity_wxacode", "ActivityWxacodeServiceImpl.genCode"],
+      "outcome": "二维码记录新增或更新；生成失败仅记日志，不影响接口返回业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L64-L70",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L162-L168"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_examination",
+      "detail": "examinationMapper.insertSelective(examination) 新增考试记录。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1028"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_exercise",
+      "detail": "exerciseMapper.updateExerciseConfig / insertSelective 更新或新增练习配置。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L73",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L65"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "pointRelationMapper.clearPointRelation / insertSelective / updateByPrimaryKeySelective 清除并维护积分关系。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_examination_setting",
+      "detail": "examinationSettingMapper.deleteByExample + batchInsertSelective 重建题目设置。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L663",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L703"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "formMapper.insertSelective(form) 新增报名表单。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量插入表单字段。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量插入表单页。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_info",
+      "detail": "signUpInfoMapper.insertSelective(signUpInfo) 新增报名配置。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1059"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_fee",
+      "detail": "feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量插入报名费用。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_wxacode",
+      "detail": "codeMapper.insertSelective / updateByPrimaryKeySelective 生成并落库二维码记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExaminationServiceImpl.createExamination",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖考试创建主流程；二维码写库方法使用 @DataSource(DataSourceType.WRITE)。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1013",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L160"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "WxCodeGenEvent",
+      "detail": "applicationContext.publishEvent(new WxCodeGenEvent(shId, WX_CODE_EXAMINATION, examinationId)) 发布二维码生成事件。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1041"]
+    },
+    {
+      "kind": "redis",
+      "target": "CommonConstants.MINA_TOKEN",
+      "detail": "WxQrCodeUtil 通过 RedisUtil 读写微信 access_token 缓存（set 7000ms），底层使用 RedisTemplate。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "独立考试（type=1）在协会内已存在同名未删除考试",
+      "result": "返回 HTTP 200、业务码 447，提示「考试名称已存在！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L600-L601"]
+    },
+    {
+      "condition": "type 非 2/3 且 bitSwitch 为空",
+      "result": "返回 HTTP 200、业务码 447，提示「请设置开启的考试类型！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L521"]
+    },
+    {
+      "condition": "开启正式/模拟考试但次数、公布方式、试卷或题库/题量设置不合法",
+      "result": "返回 HTTP 200、业务码 447（如「请设置正确的考试次数！」「请选择正式考试试卷！」）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L532-L543"]
+    },
+    {
+      "condition": "考试开始/结束时间缺失或开始时间晚于结束时间",
+      "result": "返回 HTTP 200、业务码 447，提示设置考试时间或开始不得晚于结束。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L560-L568"]
+    },
+    {
+      "condition": "题目配置题量超过题库数量或配置总分与考试总分不一致",
+      "result": "返回 HTTP 200、业务码 447，保存失败。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L631-L656"]
+    },
+    {
+      "condition": "二维码生成参数缺失或协会信息不存在",
+      "result": "genCode 抛业务码 447，但 tryGenCode 捕获后仅记录日志，接口仍返回业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L106-L117",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L162-L168"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（未登录或无租户上下文）",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 检测到系统时钟回拨",
+      "result": "返回 HTTP 200，抛出 RuntimeException「Clock moved backwards. Refusing to generate id」。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"]
+    }
+  ],
+  "uncertainties": [
+    "源码切片被截断（isPaperSource/normalizeSimulationPapers 等），固定试卷来源判定与其余设置校验细节不确定。",
+    "WxCodeGenEvent 监听器实现不在闭包内，事务提交后异步生成二维码的写入细节不确定。",
+    "本路由强制 type=3，addSignUpInfo 与积分关系等仅 type==1 分支实际不执行，但静态闭包仍计入其写库。",
+    "tryGenCode 捕获全部异常仅记日志，二维码生成失败对最终返回无影响。",
+    "xhy_exercise 的更新/新增取决于请求体 exerciseId/openExercise，前端传参约定未在切片中。"
+  ]
+}

@@ -49,8 +49,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -75,7 +75,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端设置评论是否在小程序端展示接口，POST /minaAdmin/comment/onShow；/minaAdmin 需管理员 Bearer 令牌认证（SecurityConfig L86-L95/L92），开发环境内网直连可按 shId 免登。控制器接收必填 id 与 onShow，服务层先按主键读 zp_comment 校验，再 updateByPrimaryKeySelective 更新展示状态；评论 type==1 时按 onShow 是否等于 1 发布 CommentAdviseEvent（REPLY 转弹幕 / DELETE 删弹幕）。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestParam Long id 与 @RequestParam Integer onShow，调用 commentService.onShow(id, onShow) | commentService.onShow | 进入评论展示状态服务，shId 传 null | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaCommentController.java#L25-L28`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 按主键读取 zp_comment：commentMapper.selectByPrimaryKey(id) | zp_comment, commentMapper.selectByPrimaryKey | 得到评论实体或 null，供存在性校验 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L226` |
+| 3 | 仅在 L227 if (comment == null \|\| (shId != null && !Objects.equals(comment.getShId(),shId))) 时触发 | 评论不存在或租户不匹配时抛出 ValidateException(未找到评论信息！) | zp_comment | 返回 HTTP 200、业务码 447（未找到评论信息！），不再更新 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L227-L228`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84` |
+| 4 | 无条件（前置校验通过后执行） | 设置 comment.onShow 与 updateTime 后执行 commentMapper.updateByPrimaryKeySelective(comment) 更新 zp_comment | zp_comment, commentMapper.updateByPrimaryKeySelective | 评论的小程序展示状态与更新时间被更新（selective 仅更新非空列） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L230-L232` |
+| 5 | 仅在 L234 if (onShow == 1) 时触发 | 评论 type==1 且 onShow==1 时设置 adviseTime 并发布 CommentAdviseEvent(..., Operate.REPLY) 转弹幕 | CommentAdviseEvent, applicationContext.publishEvent | 发布评论转弹幕事件，由监听方处理 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L234-L238` |
+| 6 | 仅在 L234 else !(onShow == 1) 时触发 | 评论 type==1 且 onShow!=1 时发布 CommentAdviseEvent(..., Operate.DELETE) 删除弹幕 | CommentAdviseEvent, applicationContext.publishEvent | 发布删除弹幕事件，由监听方处理 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L239-L242` |
+| 7 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() 标准成功响应 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 的 JSON 响应 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaCommentController.java#L28`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_comment`：commentMapper.updateByPrimaryKeySelective(comment) 更新 zp_comment 的 onShow/updateTime 等非空字段（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L232`）
+- **event** `CommentAdviseEvent`：comment.type==1 时按 onShow 发布 CommentAdviseEvent：onShow==1 为 Operate.REPLY 转弹幕，否则为 Operate.DELETE 删弹幕（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L237`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L241`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id 或 onShow → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 或 onShow 类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 评论不存在或 shId 与评论租户不一致 → 返回 HTTP 200、业务码 447（未找到评论信息！）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L227-L228`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- onShow 除 1 以外的取值语义未在闭包定义，else 分支统一按删除弹幕事件处理。
+- CommentAdviseEvent 监听方的下游实现未展开，弹幕侧最终效果无法静态确认。
+- updateByPrimaryKeySelective 的 SQL 列映射未在 digest 中给出，仅按源码设置字段推断更新范围。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

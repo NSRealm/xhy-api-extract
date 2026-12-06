@@ -1,0 +1,253 @@
+{
+  "summary": "会员端修改单个报名表单字段答案接口（POST /mina/wx/signUp/updateSingleFieldAns），受 /mina 匿名准入+Bearer 令牌、开发环境内网免登、请求签名防重放与 @Idempotent 幂等锁约束。流程为校验报名记录、字段与协会/表单归属、可编辑性及答案归属后，经 upsertSingleFieldAnswer 计算选项计数、得分、统计字段与跳题并更新表单答案，再同步重算报名资料快照；事务内写 xhy_form_answer、xhy_sign_up_user、xhy_user_attend 并发布 MemberModifyEvent。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 @Idempotent + @RequestBody @Validated 绑定后调用 signUpUserService.updateSingleFieldAns(fieldAnswer, true)，经 signUpUserMapper.selectByPrimaryKey(recordId) 读取 xhy_sign_up_user",
+      "targets": [
+        "WxSignUpController.updateSingleFieldAns",
+        "xhy_sign_up_user"
+      ],
+      "outcome": "报名记录为空或已删除时抛 ValidateException，返回 HTTP 200、业务码 447「未找到报名信息」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L450-L456",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L348-L350"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "fieldMapper.selectByPrimaryKey(fieldId) 读取 xhy_form_field，signUpInfoMapper.selectByPrimaryKey 读取 xhy_sign_up_info，校验字段存在、字段/报名信息与报名用户同协会，并校验 userEdit 下字段可编辑",
+      "targets": [
+        "xhy_form_field",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "字段不存在、协会不一致、字段不可编辑分别返回 HTTP 200、业务码 447（未找到字段信息/字段不属于当前协会！/该字段无法修改！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L351-L357"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L361 if (!belongsToForm && info.getFormId() != null) 成立时触发",
+      "action": "formService.getFields 经 fieldMapper.selectByExample 读取 xhy_form_field，判断字段是否属于主表单或其挂载子表单",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "仍不属于当前报名表单时抛 ValidateException，返回 HTTP 200、业务码 447「字段不属于当前报名表单！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L360-L367",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L368 if (fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "formService.getAnsByRecordId 读取 xhy_global_form_config、xhy_form_answer、xhy_form_field，校验 answerId 属于当前报名人",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_global_form_config"
+      ],
+      "outcome": "答案不属于当前报名人时抛 ValidateException，返回 HTTP 200、业务码 447「未找到当前报名人的表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L368-L374",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1219-L1227"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L4079 if (fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "answerMapper.selectByPrimaryKeyWithTenant(answerId, shId) 按答案 id+租户读取 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "answer 为空时抛 ValidateException，返回 HTTP 200、业务码 447「未找到表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4079-L4084"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L4079 else !(fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "getAnsByRecordId(formId, recordId) 经 answerMapper.selectByExample 读取 xhy_form_answer，为空时 getRootField 再读 xhy_form_field 后重查，并按 pageId 过滤页内答案",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "重查仍为空抛 447「未找到表单答案！」；页内答案数不为 1 抛 447「修改失败！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4086-L4107"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "dealOptionCounter 经 Redis get/incr 处理选项计数，dealAnswerScore 计算得分，updateStatAns 在数字框且表单存在统计字段时读取并 answerMapper.updateByPrimaryKeySelective 更新 xhy_form_answer，dealJump 处理跳题后由 answerMapper.updateByPrimaryKeySelective(answer) 更新答案",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "得分计算异常时抛 447「保存失败，计算得分异常！」；其余更新成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4118-L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（写库完成后执行）",
+      "action": "SpringUtil.publishEvent 发布 MemberModifyEvent.builder().answer(fieldAnswer).build()",
+      "targets": [
+        "MemberModifyEvent"
+      ],
+      "outcome": "事件发布后由监听方处理会员资料联动",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "refreshRegistrationProfiles 重算报名快照（读取 xhy_sign_up_info、xhy_user_attend、xhy_activity、xhy_member 等），signUpUserMapper.batchUpdateSelective(needUpdates) 批量更新 xhy_sign_up_user",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_sign_up_info",
+        "xhy_user_attend"
+      ],
+      "outcome": "报名列表快照列与表单答案保持一致",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L378-L380",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L166-L171"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L91 if (!updates.isEmpty()) 成立时触发",
+      "action": "userAttendMapper.batchUpdateSelective(updates) 批量更新 xhy_user_attend 的 companyId",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "单位变更同步到用户参与记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L91-L92"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.updateByPrimaryKeySelective(answer) 更新表单答案（主答案 FormServiceImpl#L4134、updateStatAns 统计字段重算 #L4785）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.batchUpdateSelective(needUpdates) 批量更新报名用户快照",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(updates) 更新参与记录，仅在 L91 if (!updates.isEmpty()) 成立时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L92"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpFormServiceImpl.updateSingleFieldAns / FormServiceImpl.upsertSingleFieldAnswer / SignUpFormServiceImpl.refreshRegistrationProfiles",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L346",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4074"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build())",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + fieldId + ':' + optionId",
+      "detail": "选项计数读取与增减（redisUtil.get / redisUtil.incr）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "任意业务校验或业务异常（ValidateException/BizException）",
+      "result": "返回 HTTP 200、业务码 447（GlobeExceptionHandler 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "报名记录不存在或已删除、字段不存在、协会不一致、字段不属于当前报名表单",
+      "result": "HTTP 200、业务码 447，提示未找到报名信息/未找到字段信息/字段不属于当前协会！/字段不属于当前报名表单！",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L350",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L352",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L354",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L367"
+      ]
+    },
+    {
+      "condition": "userEdit 为 true 且字段 editable 非 TRUE",
+      "result": "HTTP 200、业务码 447「该字段无法修改！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L357"
+      ]
+    },
+    {
+      "condition": "answerId 非空但不属于当前报名人，或按 answerId 取不到答案",
+      "result": "HTTP 200、业务码 447「未找到当前报名人的表单答案！」或「未找到表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L374",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4083"
+      ]
+    },
+    {
+      "condition": "无 answerId 时按表单/根字段均查不到答案，或页内答案数不为 1",
+      "result": "HTTP 200、业务码 447「未找到表单答案！」或「修改失败！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4096",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4105"
+      ]
+    },
+    {
+      "condition": "dealAnswerScore 计算得分抛异常",
+      "result": "HTTP 200、业务码 447「保存失败，计算得分异常！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4124"
+      ]
+    },
+    {
+      "condition": "选项计数变更后数量超限（diff<0 且当前计数不足）",
+      "result": "HTTP 200、业务码 447「选项：xxx，数量已满！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "digest 仅保留 24/96 个核心方法切片，refreshRegistrationProfiles、recalcStatisticsFields 等实现细节未完整展示。",
+    "选项计数与统计字段的 Redis 键结构、过期策略及并发一致性依赖 RedisUtil 实现，digest 未展开细节。",
+    "得分/统计公式解析异常由 StatFormulaUtil 抛 BizException，其 status 取值与最终错误码映射未在 digest 中给出。",
+    "refreshRegistrationProfiles 中活动类型判断（L267）与单位变更（L443）分支的数据来源未完整展示。"
+  ]
+}

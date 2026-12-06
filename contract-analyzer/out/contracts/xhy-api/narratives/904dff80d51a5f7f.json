@@ -1,0 +1,196 @@
+{
+  "summary": "管理端创建表决分组接口（POST /admin/vote/addGroup，@RequestBody @Validated XhyVoteGroup），要求管理端登录主体（Bearer 令牌 + 管理端主体类型校验），body 的 shId 由 TenantBodyShIdAdvice 用登录租户覆盖。服务层先校验赞成数区间与组织归属，再写入 xhy_vote_group；当 group.orgId 非空时构造并创建 xhy_task、批量写入 xhy_task_executor，整体由 @Transactional 包裹。任一步校验失败返回 HTTP 200、业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addGroup(group, shId) 先 group.setShId(shId) 用登录租户覆盖请求体 shId，再调用 addGroup(group) 重载进入业务逻辑",
+      "targets": [
+        "XhyVoteGroup.shId"
+      ],
+      "outcome": "后续校验与落库统一使用登录租户",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L771-L774"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "validatePassLimit(group) 校验 passLimitMin/passLimitMax：非空时必须为正整数且 min<=max，否则 AssertUtils.error 抛 ValidateException",
+      "targets": [
+        "XhyVoteGroup.passLimitMin",
+        "XhyVoteGroup.passLimitMax"
+      ],
+      "outcome": "不满足时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L928-L935"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L730 if (group.getOrgId() != null) 时触发",
+      "action": "organizationService.getById(group.getOrgId()) 经 organizationMapper.selectOneByExample(example) 读取 zp_organization（deleted=0），并校验组织必须属于当前租户",
+      "targets": [
+        "zp_organization"
+      ],
+      "outcome": "organization 非空供后续建任务；shId 为空或组织不匹配抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L731-L736",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L98"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "group.setId(SequenceUtils.getLongSequence())、group.setCreateTime(new Date())；orgId 非空时再生成 taskId 并回填，否则 taskId 置 null",
+      "targets": [
+        "XhyVoteGroup.id",
+        "XhyVoteGroup.taskId"
+      ],
+      "outcome": "分组主键、创建时间与任务主键就绪",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L739-L747"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "groupMapper.insertSelective(group) 将表决分组写入 xhy_vote_group",
+      "targets": [
+        "xhy_vote_group"
+      ],
+      "outcome": "分组落库，控制器返回 ResponseUtil.ok()（HTTP 200、业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L748",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L56-L59"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L750 if (organization != null) 时触发",
+      "action": "taskService.createTask(task) 组装 XhyTask（executeType=organization.jobType、linkType=MESSAGE_VOTE、sourceBizType 区分终评/普通）并 taskMapper.insertSelective(task) 写入 xhy_task",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "任务落库；校验失败抛 447 并随事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L93-L97",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L765"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L750 if (organization != null) 时触发",
+      "action": "resolveExecutors(task) 按 executeType 读 xhy_member/xhy_member_offer/zp_organization_job/xhy_process_group_user/zp_chamber_branch/zp_job 解析执行人，再 executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList) 批量写 xhy_task_executor",
+      "targets": [
+        "xhy_task_executor"
+      ],
+      "outcome": "执行人批量落库；解析结果为空抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L237-L238",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L260-L261"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_vote_group",
+      "detail": "新增表决分组：groupMapper.insertSelective(group)",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L748"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "taskMapper.insertSelective(task) 创建关联任务；仅在 branch L750 if (organization != null) 成立时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L97"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList) 批量插入任务执行人；仅在 branch L750 if (organization != null) 成立时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L261"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "VoteServiceImpl.addGroup / TaskServiceImpl.createTask",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹分组、任务、执行人写入，任一步失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L770",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L91"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "passLimitMin 非空且小于等于 0",
+      "result": "返回 HTTP 200、业务码 447，提示“最少赞成数必须为正整数”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L932"
+      ]
+    },
+    {
+      "condition": "passLimitMax 非空且小于等于 0",
+      "result": "返回 HTTP 200、业务码 447，提示“最多赞成数必须为正整数”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L933"
+      ]
+    },
+    {
+      "condition": "passLimitMin 大于 passLimitMax",
+      "result": "返回 HTTP 200、业务码 447，提示“最少赞成数不能大于最多赞成数”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L934-L935"
+      ]
+    },
+    {
+      "condition": "orgId 非空但 shId 为空",
+      "result": "返回 HTTP 200、业务码 447，提示“协会ID不能为空”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L731"
+      ]
+    },
+    {
+      "condition": "组织架构不存在、已删除或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示“组织架构不存在！请检查提交数据”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L734-L736"
+      ]
+    },
+    {
+      "condition": "orgId 为空导致任务 targetId 取不到",
+      "result": "返回 HTTP 200、业务码 447，提示“请选择需要完成任务的执行对象”",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L95"
+      ]
+    },
+    {
+      "condition": "按 executeType 解析执行人结果为空（组织架构/分支机构/用户组下无成员）",
+      "result": "返回 HTTP 200、业务码 447，提示“创建任务失败，执行人为空”",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L237",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L216"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨导致雪花序列号生成失败",
+      "result": "返回 HTTP 200，抛 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，由全局异常处理器兜底",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "resolveExecutors 依赖的 getMemberList/getMemberOfferList/getByBranchId/findUserByGroupId 下层源码被预算截断，只能确定分支走向与异常。",
+    "organization.getJobType() 作为任务 executeType 的取值合法性依赖组织数据，切片未枚举。",
+    "sourceBizType 终评/普通表决任务的后续消费逻辑未展开。",
+    "分组名称等业务唯一性校验未在切片中出现，重复创建行为不确定。",
+    "group 使用 @Validated，但 XhyVoteGroup 上的具体约束注解未在切片中列出。"
+  ]
+}

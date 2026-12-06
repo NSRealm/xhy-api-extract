@@ -1,0 +1,165 @@
+{
+  "summary": "内部支持工具接口（POST /server/support/fixPayStatus），路径在安全链白名单中，完全跳过认证与主体校验，用于按订单类型修复支付状态。先读取 xhy_user 校验调用者为 shId=0 且 id=9999 的内部账号（否则 447「无操作权限」），再按 payId 读取 zp_pay_notify（为空 447「未找到订单信息」）；outTradeNo 非空时更新 zp_pay_notify 的商户订单号，最后按 orderType 选择支付处理器并触发 handlerAfterNotify。方法级 @Transactional(rollbackFor=Exception.class)，无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（接口进入即执行）",
+      "action": "调用 userService.getById(userId) → userQueryService.getById → userMapper.selectByPrimaryKey(userId) 读取 xhy_user（userId 为 null 时直接返回 null）",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "返回操作用户实体或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47",
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L40-L64"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（用户查询返回后执行）",
+      "action": "校验 user 非空且 shId=0、id=9999，否则 throw new ValidateException(\"无操作权限\")",
+      "targets": [
+        "XhyUser"
+      ],
+      "outcome": "校验通过继续；否则 HTTP 200、业务码 447「无操作权限」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L47-L48"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（权限校验通过后执行）",
+      "action": "调用 payNotifyService.getById(payId) → payNotifyMapper.selectByPrimaryKey(notifyId) 读取 zp_pay_notify；notify 为空抛 new ValidateException(\"未找到订单信息\")",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "返回订单通知实体；不存在则 HTTP 200、业务码 447「未找到订单信息」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491",
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L51-L52"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L54 if (StringUtils.isNotBlank(outTradeNo)) 成立时触发",
+      "action": "设置 notify.outTradeNo 后调用 payNotifyService.updateById(notify) → payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify 并刷新 updateTime",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "订单通知的商户订单号与更新时间落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（订单信息校验通过后执行）",
+      "action": "调用 payHandlerContext.getPayHandler(notify.getOrderType()) 按 orderType（报名类统一走 signUpPayHandler）选择支付处理器；payHandler 为 null 抛 ValidateException",
+      "targets": [
+        "PayHandlerContext",
+        "AbstractPayHandler"
+      ],
+      "outcome": "返回处理器；不支持时 HTTP 200、业务码 447「当前服务不支持修复该订单类型：<orderType>」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-L49",
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L58-L60"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（处理器存在时执行）",
+      "action": "调用 payHandler.handlerAfterNotify(notify) 触发对应支付处理器的支付成功后逻辑",
+      "targets": [
+        "AbstractPayHandler.handlerAfterNotify"
+      ],
+      "outcome": "执行具体支付处理器实现（实现类不在本次切片内）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L99-L103"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（处理器执行完成后执行）",
+      "action": "返回 ResponseUtil.ok() 成功响应",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.updateByPrimaryKeySelective(payNotify) 按主键选择性更新 zp_pay_notify 的 outTradeNo 与 updateTime；仅在 outTradeNo 非空分支执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L459"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SupportToolServer#fixPayStatus / AbstractPayHandler#handlerAfterNotify",
+      "detail": "@Transactional(rollbackFor=Exception.class) 方法级事务；处理器 handlerAfterNotify 亦声明同款事务，异常时回滚",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L42",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L102"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求缺少必填参数 payId 或 userId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "payId/userId 参数类型转换失败（非整数）",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "user 为 null，或 user.shId 不为 0，或 user.id 不为 9999",
+      "result": "HTTP 200、业务码 447「无操作权限」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L48"
+      ]
+    },
+    {
+      "condition": "按 payId 未找到支付通知记录",
+      "result": "HTTP 200、业务码 447「未找到订单信息」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L52"
+      ]
+    },
+    {
+      "condition": "按 notify.orderType 在 PayHandlerContext 中找不到支付处理器",
+      "result": "HTTP 200、业务码 447「当前服务不支持修复该订单类型：<orderType>」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L60",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-L49"
+      ]
+    },
+    {
+      "condition": "outTradeNo 为空或空白",
+      "result": "跳过 zp_pay_notify 更新，直接进入处理器选择与后续处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/SupportToolServer.java#L54-L57"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "具体支付处理器实现内部的写库/事件等副作用未包含在本次静态切片中。",
+    "PayHandlerContext 的处理器注册映射与 signMap 内容未在切片中展开。",
+    "内部账号 shId=0、id=9999 为硬编码约定，其安全性无法从静态切片进一步验证。"
+  ]
+}

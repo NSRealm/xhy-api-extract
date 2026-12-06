@@ -1,0 +1,144 @@
+{
+  "summary": "管理端创建组织架构接口（POST /admin/organization/add），需 Bearer 管理员令牌、@AdminPerm(\"orgSetting.edit\") 按钮权限、请求签名校验与 @RequestShId 租户注入，请求体为 TkOrganization。服务层在 @Transactional 内先校验分会归属（越权抛 NoAuthorityException/426）、组织名称唯一性（重复抛 447），再取最大排序号后 insertSelective 写 zp_organization，jobIds 非空时遍历组装并 batchInsertSelective 批量写 zp_organization_job。无 Feign、无事件/缓存副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（管理端鉴权通过后执行）",
+      "action": "add(@RequestShId Integer shId, @RequestBody TkOrganization organization) 经 @AdminPerm(\"orgSetting.edit\") 权限切面校验后，把登录租户写入 organization.shId 并调用 organizationService.add(organization, shId)。",
+      "targets": ["POST /admin/organization/add", "AdminPerm orgSetting.edit"],
+      "outcome": "权限与租户就绪后进入事务方法 add(organization, shId)",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L179-L184",
+        "xhy-api/src/main/java/com/shy/admin/aop/AdminPermAspect.java#L36-L50"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "外层 add(organization, shId) 以登录态覆盖 shId 后调用 add(organization)，后者先执行 branchScopeGuard.assertBranch(organization.getBranchId()) 校验分会归属。",
+      "targets": ["MemberBranchScopeGuard.assertBranch"],
+      "outcome": "总会（adminBranch<=0）放行；分会管理员仅可操作本机构，否则抛 NoAuthorityException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L143-L144",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L86"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "validOrgName 以 shId+branchId+orgName+jobType+deleted=0 组装条件并执行 organizationMapper.selectByExampleLimitOne(example) 读 zp_organization 做重名校验。",
+      "targets": ["zp_organization"],
+      "outcome": "无重复继续；已有同名组织抛 ValidateException「组织架构名称已存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L145-L145",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L181-L194"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 organizationMapper.selectMaxOrgCode(shId, branchId, jobType) 读 zp_organization 取当前最大排序号，并设 organization.sortOrder = 1 + sortOrder。",
+      "targets": ["zp_organization"],
+      "outcome": "新组织获得同机构/岗位类型下递增的排序号",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L147-L149",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/TkOrganizationMapper.xml#L48-L55"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 organizationMapper.insertSelective(organization) 写入 zp_organization，事务内回填自增主键 id。",
+      "targets": ["zp_organization"],
+      "outcome": "组织记录落库，organization.getId() 可用",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L151"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 organization.getJobIds() 非空（CollUtil.isEmpty 为 false）时触发",
+      "action": "遍历 jobIds 组装 TkOrganizationJob（shId/orgId/jobId/deleted=0）后调用 organizationJobMapper.batchInsertSelective(orgJobList) 批量写入 zp_organization_job。",
+      "targets": ["zp_organization_job"],
+      "outcome": "岗位关联记录批量落库；jobIds 为空则直接返回不写该表",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L152-L170"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（事务方法返回后执行）",
+      "action": "控制器通过 ResponseUtil.ok() 返回空成功体。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，无业务数据",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L184-L185",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_organization",
+      "detail": "调用 organizationMapper.insertSelective(organization) 新增组织记录；callSite=xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L151",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L151"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_organization_job",
+      "detail": "jobIds 非空时调用 organizationJobMapper.batchInsertSelective(orgJobList) 批量新增岗位关联；callSite=xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L170",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L159-L170"]
+    },
+    {
+      "kind": "transaction",
+      "target": "OrganizationServiceImpl.add",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖外层 add(TkOrganization,Integer)（L173）与内层 add(TkOrganization)（L141）；任一步失败整体回滚两张表写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L173",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L141"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "分会管理员传入非本机构（或其他分会）的 branchId",
+      "result": "HTTP 200、业务码 426（NoAuthorityException），不写库",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L82-L84"]
+    },
+    {
+      "condition": "同 shId + branchId + orgName + jobType 下已存在未删除组织",
+      "result": "HTTP 200、业务码 447，提示「组织架构名称已存在！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L191-L194"]
+    },
+    {
+      "condition": "未携带 Authorization、token 失效或已过期",
+      "result": "抛 AuthorityExpiredException，HTTP 200；源码注释说明映射 errno 401「登录过期！」（业务码未在闭包响应分支中列出）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L44-L45",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L135"
+      ]
+    },
+    {
+      "condition": "无请求上下文（异步/定时线程）取不 HttpServletRequest",
+      "result": "抛 BizException「系统异常，未获取到请求」，HTTP 200",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L37-L38"]
+    },
+    {
+      "condition": "请求体 jobIds 为空或 null",
+      "result": "仅写 zp_organization 后直接返回成功，不写 zp_organization_job",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L152-L154"]
+    },
+    {
+      "condition": "请求体伪造 shId 指向其它协会",
+      "result": "控制器与服务层均用登录租户覆盖 shId，落库租户恒为登录租户",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L183",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L177"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "内层 add(organization) 为同类自调用，其 @Transactional 通常不生效，实际事务边界由外层 add(organization, shId) 提供。",
+    "selectMaxOrgCode 的 XML 语义（按 jobType 取最大排序号）与并发下排序号唯一性未在切片中展开。",
+    "orgJobList 批量插入的分批大小与 jobIds 去重逻辑未在切片中体现。",
+    "401 登录过期业务码未在闭包响应分支中列出，仅见于 TokenUtils 注释。",
+    "TkOrganization 其余字段（如电话、上级组织等）的写入与校验未在切片中展开。"
+  ]
+}

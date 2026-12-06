@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -80,7 +80,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端产品置顶切换接口：POST /admin/product/onTop 需管理端 Bearer 令牌与管理端主体校验（开发环境内网直连免登并按 shId 注入租户），由 @RequestParam 必填 id 与 @RequestShId 注入的 shId 定位产品。服务层按 shId 是否为空选择 productMapper.selectByPrimaryKey(id) 或按 id+sh_id 的 requireProduct 校验归属，校验通过后翻转 on_top 标记并通过 updateByPrimaryKeySelective 更新 xhy_product。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入接口后执行） | 管理端鉴权过滤器校验 Bearer 令牌与 admin 主体；AdminProductController.onTop 通过 @RequestShId 注入 shId、@RequestParam Long id 绑定必填产品 ID。 | shId, id | 参数与上下文就绪；缺参返回 443、类型错误 445、上下文缺失 426。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminProductController.java#L75-L80`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92` |
+| 2 | 无条件（参数绑定完成后执行） | shId 为空时执行 productMapper.selectByPrimaryKey(id)，否则 requireProduct 执行 productMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 xhy_product。 | xhy_product | 读不到、已软删或不属于当前协会时抛 ValidateException("产品不存在！")。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L418-L421`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L429-L433` |
+| 3 | 无条件（产品读取校验通过后执行） | 在内存对象上翻转置顶标记：product.setOnTop(!Boolean.TRUE.equals(product.getOnTop()))，切换 on_top 状态。 | xhy_product.on_top | 产品置顶状态被翻转，尚未落库。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L422` |
+| 4 | 无条件（置顶标记翻转后执行） | 调用 productMapper.updateByPrimaryKeySelective(product) 按主键选择性更新 xhy_product 的 on_top 字段。 | xhy_product | 置顶状态写入数据库，接口随后返回成功。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L423` |
+| 5 | 无条件（写库完成后执行） | 控制器 return ResponseUtil.ok() 返回统一成功响应。 | 响应体 | 返回 HTTP 200、业务码 0 的 JSON。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminProductController.java#L79`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_product`：productMapper.updateByPrimaryKeySelective(product) 选择性更新 xhy_product，写入翻转后的 on_top 及非空字段。（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L423`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 id 请求参数 → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 全局映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- id 参数类型转换失败（非数字） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 全局映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 上下文注入缺失（无登录租户） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 按 id（或 id+sh_id）查不到产品、产品已软删或不属于当前协会 → 返回 HTTP 200、业务码 447，业务信息“产品不存在！”。（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L420`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L432`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- shId 为空的分支保留会员端旧行为，按主键读取而不校验租户归属，实际调用来源无法静态确定。
+- 控制器未使用 @Validated，仅依赖 @RequestParam 必填，产品其它字段的合法性未在此接口校验。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

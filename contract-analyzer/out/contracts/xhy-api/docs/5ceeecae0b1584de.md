@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.wx.controller.WxExerciseController#info(java.lang.Integer,java.lang.Long,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/wx/controller/WxExerciseController.java#L33-L37` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：17） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：18） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 ## 2. 安全与横切策略链
@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（9 处） |
 
@@ -83,7 +83,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端 GET /mina/wx/exercise/info 查询练习信息，属 /mina/** 匿名准入叠加 Bearer 会话的接口，签名校验、空白参数转 null 与 @RequestUser 注入由公共组件处理。控制器转调 ExerciseServiceImpl#info→recordInfo：先读 xhy_exercise 校验练习存在，按来源（试卷/题库）解析题目 ID，再查未结束的 xhy_exercise_record；无未结束记录时校验开放状态与配置后新建一条记录，最终返回题目范围、已答/答对/答错题目 ID 与记录。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器绑定 shId、exerciseId 并注入 @RequestUser myUserId 后调用 exerciseService.info。 | ExerciseServiceImpl | 进入 recordInfo 处理 | `xhy-api/src/main/java/com/shy/wx/controller/WxExerciseController.java#L33-L37` |
+| 2 | 无条件（前置校验通过后执行） | exerciseMapper.selectByPrimaryKey(exerciseId) 读 xhy_exercise，为空抛“未找到练习！”。 | xhy_exercise | 练习存在才继续 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L137`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L138` |
+| 3 | 仅在 L368 if (isPaperSource(exercise)) 成立时触发 | 按 exercise.paperIds 解析试卷，ExamPaperServiceImpl#getById 执行 examPaperMapper.selectByPrimaryKey(paperId)、listQuestionIdsInPaperOrder 执行 examPaperMapper.selectByExample 与 examPaperQuestionMapper.selectByExample 读 zp_exam_paper、zp_exam_paper_question 并按 sortOrder/id 排序取卷内题目 ID。 | zp_exam_paper, zp_exam_paper_question | 得到卷内题目 ID 顺序 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L93`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L439` |
+| 4 | 练习非试卷来源（sourceType != 1）且配置了 questionnaireIds 时触发 | questionnaireService.findQuestionIdByQuestionnaireIds 执行 questionsMapper.selectByExample(example) 读 zp_questionnaire_questions（shId、questionnaireId in、deleted=false，按 id 升序）。 | zp_questionnaire_questions | 得到题库题目 ID | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2114-L2122` |
+| 5 | 无条件（前置校验通过后执行） | recordMapper.selectByExampleLimitOne(example) 读 xhy_exercise_record（userId+exerciseId、deleted=0、finishTime 为空，按 create_time desc 取一条）。 | xhy_exercise_record | 得到未结束记录或空 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L125-L132` |
+| 6 | 仅在 L142 if (record == null) 成立时触发 | startExercise 复查未结束记录后 exerciseMapper.selectByPrimaryKey(exerciseId) 再读 xhy_exercise，校验 openOn 与试卷/题库配置，SequenceUtils.getLongSequence() 生成 ID 后 recordMapper.insertSelective(record) 写 xhy_exercise_record。 | xhy_exercise_record, xhy_exercise | 新增一条进行中的练习记录 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L207`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L190` |
+| 7 | 无条件（前置校验通过后执行） | getMyExerciseQuestionIds 三次执行 questionExerciseMapper.selectByExample(example) 读 xhy_question_exercise，按 correct=true/false/null 取题目 ID，组装 allQuestionIds 等结果返回。 | xhy_question_exercise | HTTP 200、业务码 0 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L275-L289`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L134-L159` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_exercise_record`：无未结束记录时 startExercise 调用 recordMapper.insertSelective(record) 向 xhy_exercise_record 新增练习记录。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L207`）
+- **transaction** `ExerciseServiceImpl#recordInfo`：recordInfo 标注 @DataSource(DataSourceType.WRITE)，强制走写库数据源，属数据源路由副作用。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L135`）
+
+### 5.3 边界条件与异常分支
+
+- 全部校验通过（含复用未结束记录新建记录） → HTTP 200、业务码 0，返回题目范围与记录（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L137`）
+- 缺少必填参数 shId 或 exerciseId → HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- 请求参数类型转换失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestUser 等上下文注入缺失 → HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 练习不存在或已删除 → HTTP 200、业务码 447（未找到练习！）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L138`）
+- 练习未开放（openOn=false） → HTTP 200、业务码 447（暂不支持练习！）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L192`）
+- 试卷或题库未配置、选卷非法 → HTTP 200、业务码 447（请先配置练习试卷！/未配置刷题题库！）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L196`）
+- 并发下 startExercise 复查发现已有未结束记录 → HTTP 200、业务码 447（有未结束的记录，请先结束后开启新的练习！）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L189`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- shId 仅用于题目/试卷过滤，未校验与 exercise.shId 是否一致。
+- info 为查询接口但无未结束记录时会新建记录，重复调用复用同一记录的并发安全性依赖查询条件。
+- isPaperSource 仅覆盖 sourceType==1，其它来源类型一律走题库分支。
+- SequenceUtils 生成的记录 ID 在分布式部署下的唯一性依赖 appId 与时钟。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -124,6 +161,7 @@
 - `[L3 service]` `com.shy.db.service.impl.ExerciseServiceImpl#resolveQuestionIds(com.shy.db.entity.XhyExercise,java.lang.Long)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L364-L379`
 - `[L3 service]` `com.shy.db.service.impl.ExerciseServiceImpl#unfinishRecord(java.lang.Long,java.lang.Long)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L125-L132`
 - `[L3 service]` `com.shy.db.service.impl.ExerciseServiceImpl#startExercise(java.lang.Long,java.lang.Long)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L186-L209`（条件：`L142 if (record == null)`）
+- `[L3 service]` `com.shy.db.service.impl.ExerciseServiceImpl#getMyExerciseQuestionIds(java.lang.Integer,java.lang.Long,java.lang.Boolean)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L275-L289`
 - `[L3 service]` `com.shy.db.service.impl.ExerciseServiceImpl#getMyExerciseQuestionIds(java.lang.Integer,java.lang.Long,java.lang.Boolean)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L275-L289`
 - `[L4 service]` `com.shy.db.service.impl.ExerciseServiceImpl#isPaperSource(com.shy.db.entity.XhyExercise)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L332-L334`
 - `[L4 service]` `com.shy.db.service.impl.ExerciseServiceImpl#resolveExercisePaperId(com.shy.db.entity.XhyExercise,java.lang.Long)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L336-L348`（条件：`L368 if (isPaperSource(exercise))`）

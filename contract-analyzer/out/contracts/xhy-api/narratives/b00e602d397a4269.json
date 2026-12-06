@@ -1,0 +1,189 @@
+{
+  "summary": "管理端批量发证接口，admin 认证 + @Idempotent 幂等锁与请求签名校验，租户由 @RequestShId 注入。流程：查报名配置 xhy_sign_up_info → 筛选未发证报名用户 → 读 xhy_form_answer 补全证书字段 → 批量生成 zp_member_cert（含编号规则、表单答案、自动发证记录、报名用户回写与异步二维码）→ 返回本次发证数 totalNum。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入发证服务后执行）",
+      "action": "getSignUpInfoBySubjectIdAndType(educationId,signType) 经 signUpInfoMapper.selectByExampleLimitOne 查 xhy_sign_up_info",
+      "targets": ["xhy_sign_up_info", "signUpInfoMapper.selectByExampleLimitOne"],
+      "outcome": "取得 certId/certAwardCondition；未命中时抛出 ValidateException(\"参数错误-223\")",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L135", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（报名配置查询完成后执行）",
+      "action": "按 needPass/needSign 与 signUserIds 调用 signUpUserMapper.getNoMcSignUser(shId,signUpInfo.getId(),needPass,needSign,signUserIds)",
+      "targets": ["xhy_sign_up_user", "xhy_user", "zp_member_cert"],
+      "outcome": "返回待发证人员列表 BatchCreateCertBo（关联报名/用户/企业/已有证书）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L158"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（待发证人员确定后执行）",
+      "action": "getAnsByFormId 读 xhy_form_answer 与 xhy_form_field 组装 extFieldValueMap，fillPackageFieldAnswersForCert 读证书模板/费用字段",
+      "targets": ["xhy_form_answer", "xhy_form_field", "zp_cert"],
+      "outcome": "待发证人员携带报名表答案、证件快照与套餐/费用类证书字段；考试字段仅在 L177 needFillExamResult 成立时回填",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L161-L179", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2229"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1170 if (!addMc.isEmpty()) 成立时触发",
+      "action": "memberCertService.batchCreateCert 内 memberCertMapper.batchInsertSelectiveWithoutGeneratedKeys(addMc) 批量新增会员证书",
+      "targets": ["zp_member_cert", "memberCertMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "新增待出图的 zp_member_cert 记录并回填 mcId",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1171"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1173 if (!updateMc.isEmpty()) 成立时触发",
+      "action": "memberCertMapper.batchUpdateSelective(updateMc) 批量更新已存在的会员证书",
+      "targets": ["zp_member_cert", "memberCertMapper.batchUpdateSelective"],
+      "outcome": "更新已有 zp_member_cert 的证书信息",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1174"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L446 if (!noBo.getAllFragments().isEmpty()) 成立时触发",
+      "action": "证书编号片段回写：certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 更新 xhy_no_rule",
+      "targets": ["xhy_no_rule", "certNoMapper.batchUpdateSelective"],
+      "outcome": "编号规则剩余可用片段落库",
+      "evidence": ["xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L401 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType())) 成立时触发",
+      "action": "noRuleMapper.incrCurrentValue(ruleId,inc) 自增 xhy_no_rule 当前值（XhyNoRuleAllocator 的 REQUIRES_NEW 事务）",
+      "targets": ["xhy_no_rule", "noRuleMapper.incrCurrentValue"],
+      "outcome": "递增型编号规则当前值 +inc，用于生成证书编号",
+      "evidence": ["xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L408 if (Objects.equals(XhyNoEnum.INCREASE_JOB_LEVEL.getType(),rule.getType())) 成立时触发（L415/L422/L84 的岗位/标签/分支/新增配置分支同理）",
+      "action": "noJobLevelConfigMapper.incrJobLevelCurrentValue/incrTagCurrentValue/incrBranchCurrentValue 及 config==null 时 insertSelective(config)",
+      "targets": ["xhy_no_job_level_config", "noJobLevelConfigMapper.incrJobLevelCurrentValue"],
+      "outcome": "岗位/标签/分支维度编号当前值递增，缺失配置时补建",
+      "evidence": ["xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118", "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（会员证书生成流程内执行）",
+      "action": "回写 xhy_form_answer（answerMapper 批量 insert/update）、xhy_cert_auto_gen_record（autoGenRecordMapper.insertSelective(record)）与 xhy_sign_up_user（signUpUserMapper.batchUpdateSelective(needUpdates) 写 mc_id）",
+      "targets": ["xhy_form_answer", "xhy_cert_auto_gen_record", "xhy_sign_up_user"],
+      "outcome": "证书字段答案、自动发证记录与报名用户证书 id 落库",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（证书批量生成后执行；二维码在 @Async 异步线程）",
+      "action": "batchGenMcQrCode 经 @Async(\"heavyTaskExecutor\") 异步 memberCertMapper.batchUpdateSelective(memberCerts) 回写二维码；result.put(\"totalNum\",memberCerts.size()) 后返回 ResponseUtil.ok(map)",
+      "targets": ["zp_member_cert", "memberCertMapper.batchUpdateSelective", "heavyTaskExecutor"],
+      "outcome": "后台回写 zp_member_cert.qr_code；接口返回 HTTP 200、业务码 0，data.totalNum 为本次写入证书数",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1186-L1193", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L196-L197"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.batchInsertSelectiveWithoutGeneratedKeys(addMc) / batchUpdateSelective(updateMc) / batchUpdateSelective(memberCerts) 新增、更新并回写二维码",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1171", "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1193"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.batchUpdateSelective(needUpdates) 回写报名用户 mc_id",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 回写编号片段，noRuleMapper.incrCurrentValue(ruleId,inc) 自增递增型规则",
+      "evidence": ["xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447", "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_cert_auto_gen_record",
+      "detail": "autoGenRecordMapper.insertSelective(record) 写入自动发证记录",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAutoGenServiceImpl.java#L59"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 与 batchUpdateSelective(updateList) 回写证书字段答案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue/incrTagCurrentValue/incrBranchCurrentValue 与 insertSelective(config) 维护编号配置",
+      "evidence": ["xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118", "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100"]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpCertServiceImpl.batchCreateCert / MemberCertServiceImpl.batchCreateCert",
+      "detail": "外层 @Transactional(rollbackFor=Exception.class)，编号分配使用 REQUIRES_NEW 独立事务",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L131", "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1125"]
+    },
+    {
+      "kind": "event",
+      "target": "heavyTaskExecutor",
+      "detail": "memberCertService.batchGenMcQrCode 以 @Async(\"heavyTaskExecutor\") 异步出图并回写二维码",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1186"]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil（表单选项计数 / 微信 token 缓存）",
+      "detail": "表单字段选项计数缓存 get/incr 与 WxQrCodeUtil 的 MINA_TOKEN 缓存 get/set",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "按 educationId+signType 查不到报名配置（signUpInfo 为 null）",
+      "result": "返回 HTTP 200、业务码 447，业务信息「参数错误-223」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L82-L83", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "证书模板不存在（cert == null）",
+      "result": "返回 HTTP 200、业务码 447，提示「证书模板不存在」",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L307"]
+    },
+    {
+      "condition": "当前协会数据缺失（chamber == null）",
+      "result": "返回 HTTP 200、业务码 447，提示「协会数据错误！」",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1132"]
+    },
+    {
+      "condition": "证书编号规则未配置可递增片段",
+      "result": "返回 HTTP 200、业务码 447，提示「请先设置可递增的编号规则！」",
+      "evidence": ["xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"]
+    },
+    {
+      "condition": "多模板证书按 memberCertId 未找到模板",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到证书模板！」",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L849"]
+    },
+    {
+      "condition": "表单选项数量超出上限（L1294 数量已满分支）",
+      "result": "返回 HTTP 200、业务码 447，提示「选项：xxx，数量已满！」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"]
+    },
+    {
+      "condition": "缺少必填查询参数 educationId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "@RequestShId 无法注入登录租户（上下文缺失）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    }
+  ],
+  "uncertainties": [
+    "MemberCertServiceImpl.batchCreateCert 源码切片被截断，编号分配、答案回写与自动发证记录的具体顺序按 dbOps 事实推断。",
+    "getNoMcSignUser 的动态 SQL（foreach/if）未完整展示，signUserIds 为 null 时对全部报名人发证的语义依赖 XML。",
+    "继续教育 signType 下 needPass/needSign 均为 false 且 needFillExamResult 不成立，考试结果回填分支不进入。",
+    "二维码在 heavyTaskExecutor 异步线程生成，qr_code 落库时机与失败重试、部分失败的事务回滚边界无法静态确认。"
+  ]
+}

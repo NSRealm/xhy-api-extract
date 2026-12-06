@@ -1,0 +1,72 @@
+{
+  "summary": "会员端获取指定报名申请（requestId）应支付金额的接口，属 /mina 匿名准入并叠加 Bearer 或开发环境内网免登鉴权。先按主键读 xhy_sign_up_request，存在支付单（pyId>0）时读 zp_pay_notify 返回其 totalFee，否则读 xhy_sign_request_fee 汇总未删除费用行金额（为空返回 0），最后以业务码 0 返回金额。全程只读库，无写表、无 Feign、无缓存副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器即执行）",
+      "action": "接收 GET getSignUpFee 的必填 query 参数 requestId，调用 signUpUserService.getSignUpFee(requestId) 并转发 signUpFeeService.getSignUpFee",
+      "targets": ["WxSignUpController#getSignUpFee", "SignUpUserServiceImpl.getSignUpFee"],
+      "outcome": "进入报名费用服务计价；缺少 requestId 时由全局异常处理返回 443",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L379-L384", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserServiceImpl.java#L462-L465"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpRequestQuerySupport.getRequestById 用 requestMapper.selectByPrimaryKey(requestId) 读 xhy_sign_up_request，为空抛 ValidateException（未找到报名记录！）",
+      "targets": ["xhy_sign_up_request", "SignUpRequestQuerySupport.getRequestById"],
+      "outcome": "命中报名申请则继续计价；不存在返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2244-L2247", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L44-L49"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L2248 if (signUpRequest.getPyId() > 0) 成立时触发",
+      "action": "payNotifyService.getById 用 payNotifyMapper.selectByPrimaryKey(notifyId) 读 zp_pay_notify，直接取支付单 totalFee 作为应付金额",
+      "targets": ["zp_pay_notify", "PayNotifyServiceImpl.getById"],
+      "outcome": "返回支付单金额，不再查询子费用行",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2248-L2252", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L2248 if (signUpRequest.getPyId() > 0) 不成立（无支付单）时触发",
+      "action": "signUpRequestQuerySupport.getRequestFeeByRequestId 用 requestFeeMapper.selectByExample 读 xhy_sign_request_fee（requestId 且 deleted=0），流式累加 totalFee",
+      "targets": ["xhy_sign_request_fee", "SignUpRequestQuerySupport.getRequestFeeByRequestId"],
+      "outcome": "返回费用行合计金额；无费用行时 orElse 返回 BigDecimal.ZERO",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2253-L2255", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L54-L58"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（计价完成后执行）",
+      "action": "控制器用 ResponseUtil.ok 包装 BigDecimal 金额返回",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 为应付金额",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L382-L383", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 requestId",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "requestId 传入非数字，参数类型转换失败",
+      "result": "HTTP 200、业务码 445（参数类型转换或绑定失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "requestId 查不到 xhy_sign_up_request 记录",
+      "result": "抛出 ValidateException（未找到报名记录！），返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2247", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "报名申请无支付单（pyId<=0）且 xhy_sign_request_fee 无有效费用行",
+      "result": "返回 0（BigDecimal.ZERO），HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2254-L2255"]
+    }
+  ],
+  "uncertainties": [
+    "pyId>0 但 zp_pay_notify 无对应记录时 notify 未判空即调 getTotalFee，可能抛 NPE，实际响应未在 digest 覆盖",
+    "费用行合计口径依赖 xhy_sign_request_fee.deleted=0 与 totalFee 字段语义，digest 未展开"
+  ]
+}

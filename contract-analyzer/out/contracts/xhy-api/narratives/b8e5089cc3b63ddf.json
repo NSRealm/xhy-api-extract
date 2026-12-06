@@ -1,0 +1,218 @@
+{
+  "summary": "管理端导入劳务代开发放 Excel 的接口（POST /admin/invoiceAgency/importFeeList），要求 admin 鉴权（Bearer 令牌 + 管理端主体类型，开发环境内网直连按 shId 注入租户）。先用 EasyExcel 逐行解析并校验去重，随后在 CollUtil.isNotEmpty(pendingAgencies) 时事务批量保存 xhy_user 及其表单答案 xhy_form_answer，再回填 userId 与雪花 id 批量写入 xhy_invoice_agency，最终返回成功数与失败行错误列表；文件为空或全部行无效时抛业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 multipart 文件 file 与 @RequestShId 注入的 shId，经 admin 鉴权后调用 invoiceAgencyService.importFeeListFromExcel(file, shId)",
+      "targets": ["AdminInvoiceAgencyController#importFeeList", "MultipartFile file"],
+      "outcome": "进入导入服务；鉴权失败由安全过滤器/全局异常处理拦截",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminInvoiceAgencyController.java#L182-L187"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(file == null || file.isEmpty(),\"请上传文件！\") 校验上传文件非空",
+      "targets": ["MultipartFile file"],
+      "outcome": "文件为空抛 ValidateException，HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L132"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "EasyExcel.read 将 Excel 解析为 LaborAgencyFeeExcelBo 行并记录 Excel 行号，收集到 sheetRows",
+      "targets": ["LaborAgencyFeeExcelBo", "sheetRows"],
+      "outcome": "得到待处理行集合，无数据库操作",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L134-L144"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "逐行调用 buildAgencyFromImportRow 校验费用名称/姓名/手机号/身份证/发放金额>0，并做文件内手机号、身份证去重；失败行累计 errors 后继续",
+      "targets": ["buildAgencyFromImportRow", "XhyInvoiceAgency"],
+      "outcome": "有效行进入 pendingAgencies；无效行写入 result.errors 并累加 fail，不中断整体导入",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L150-L174",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L240-L266"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L175 if (CollUtil.isNotEmpty(pendingAgencies)) 时触发",
+      "action": "调用 userPoolSpi.batchUpdatePersonInfo(shId, userFormList, SYSTEM_ADMIN, true, true) 进入 UserWriteServiceImpl.batchUpdatePersonInfo（@Transactional），先读 xhy_user/xhy_company 做查重与公司匹配",
+      "targets": ["userPoolSpi.batchUpdatePersonInfo", "xhy_user", "xhy_company"],
+      "outcome": "返回与入参顺序一致的持久化用户列表；ValidateException/其他异常在调用处被捕获并累计 fail",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L180-L181",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L322"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L382 if (!toInsert.isEmpty()) 时触发",
+      "action": "执行 userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) 批量新增 xhy_user 用户（写入前 fillDefaultUserPassword 填充默认初始密码）",
+      "targets": ["xhy_user", "userMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "新增用户落库，计入事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L109-L118"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L385 if (!toUpdate.isEmpty()) 时触发",
+      "action": "执行 userMapper.batchUpdateSelective(updateUsers) 批量更新已存在用户的 xhy_user 记录",
+      "targets": ["xhy_user", "userMapper.batchUpdateSelective"],
+      "outcome": "用户信息更新落库，计入事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L126"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L125 if (!mapOnlyAnswers.isEmpty()) 时触发（其中 updateByExampleSelective 另受 L3254 if (exist.containsKey(entry.getKey())) 控制）",
+      "action": "表单答案批处理：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 新增、answerMapper.batchUpdateSelective(updateList) 更新、answerMapper.updateByExampleSelective(answer,example) 写 xhy_form_answer，并发布 UserPersonInfoSyncEvent、读写 Redis 选项计数",
+      "targets": ["xhy_form_answer", "answerMapper.batchInsertSelectiveWithoutGeneratedKeys", "UserPersonInfoSyncEvent"],
+      "outcome": "用户表单答案新增/更新落库；关联事件与缓存副作用见 sideEffects",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L175 if (CollUtil.isNotEmpty(pendingAgencies)) 时触发",
+      "action": "按序号回填 persistedUsers.get(i).getId() 并用 SequenceUtils.getLongSequence() 生成主键后，调用 invoiceAgencyMapper.batchInsertSelectiveWithoutGeneratedKeys(batchToInsert) 批量写入 xhy_invoice_agency",
+      "targets": ["xhy_invoice_agency", "invoiceAgencyMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "劳务代开发放记录批量落库，success 计入有效行数；异常被 L191-L198 捕获并累计 fail",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L182-L189"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "汇总 result 的 success/fail/errors，AssertUtils.error(result.getSuccess()+result.getFail()==0,\"未读取到有效数据行...\") 校验有有效行；controller 用 ResponseUtil.ok(result) 包装返回",
+      "targets": ["LaborAgencyImportResult", "ResponseUtil.ok"],
+      "outcome": "有有效行时 HTTP 200、业务码 0 返回导入结果；无任何有效行时抛业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L190-L201",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminInvoiceAgencyController.java#L186-L187"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_invoice_agency",
+      "detail": "invoiceAgencyMapper.batchInsertSelectiveWithoutGeneratedKeys(batchToInsert) 批量插入劳务代开发放记录（回填 userId 与雪花 id 后，受 L175 分支控制）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L189"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) 批量新增、userMapper.batchUpdateSelective(updateUsers) 批量更新用户（分别受 L382/L385 分支控制）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L126"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) / batchUpdateSelective(updateList) / updateByExampleSelective(answer,example) 写入或更新用户表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserWriteServiceImpl.batchUpdatePersonInfo",
+      "detail": "@Transactional(rollbackFor=Exception.class)：xhy_user 与 xhy_form_answer 的批量写入在同一事务内（另 FormServiceImpl.batchUpsertAnswer 亦为事务方法）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L322",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3582"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "SpringUtil.publishEvent(new UserPersonInfoSyncEvent(userFormDto,OpEnum.PERSON.getCode(),true,false)) 发布人员信息同步事件（受 L3260 if (updateUserInfo) 控制）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT",
+      "detail": "表单选项计数缓存：redisUtil.get(key) 读取、redisUtil.incr(key,diff) 自增",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "上传文件为 null 或空文件",
+      "result": "返回 HTTP 200、业务码 447，提示“请上传文件！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L132"
+      ]
+    },
+    {
+      "condition": "某行费用名称/姓名/手机号/身份证为空或发放金额为 null/<=0",
+      "result": "该行被捕获按失败计数（fail+1）并在 errors 记录“第N行：原因”，其余行继续导入，最终 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L245-L250",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L156-L162"
+      ]
+    },
+    {
+      "condition": "全部数据行均被跳过（success+fail==0）",
+      "result": "返回 HTTP 200、业务码 447，提示“未读取到有效数据行，请按导出模板填写表头与内容”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L200"
+      ]
+    },
+    {
+      "condition": "批量保存用户抛 ValidateException（如手机号/身份证重复、姓名与系统用户不一致）",
+      "result": "被 L191-L193 捕获，fail 按待处理行数累加并记录“批量保存用户失败：…”，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L191-L193",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L336"
+      ]
+    },
+    {
+      "condition": "批量保存用户或写入发放记录抛其他异常（含 L186 雪花序号生成时钟回拨 RuntimeException）",
+      "result": "被 L194-L198 捕获，fail 累加并在 errors 记录异常消息，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L194-L198",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "UserWriteServiceImpl.batchUpdatePersonInfo 下层方法源码被截断（仅保留元数据），用户查重/合并与表单答案联动的精确顺序依据静态事实推断。",
+    "EasyExcel 表头到 LaborAgencyFeeExcelBo 字段的映射由注解决定，注解内容未在切片中展示。",
+    "表单答案联动写入依赖 xhy_global_form_config 的租户动态配置（是否启用表单/字段），静态无法判定。",
+    "请求签名校验失败（SignValidInterceptor）对应的响应码未在 digest 中给出。"
+  ]
+}

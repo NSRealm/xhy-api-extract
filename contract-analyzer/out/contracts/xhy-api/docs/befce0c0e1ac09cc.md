@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -80,7 +80,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除单份表单答案：控制器先按 answerId 与登录租户 shId 校验答案归属，再对 xhy_form_answer 执行逻辑删除并返回成功。接口位于 /admin/**，要求管理端 Bearer 令牌主体，并受请求签名/防重放、@RequestShId 租户注入等横切规则约束。核心副作用是 xhy_form_answer 的一条逻辑删除 DML。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestShId 注入的 shId 与 @RequestParam answerId，执行 formService.assertAnswerTenant：answerMapper.selectByPrimaryKeyWithTenant(answerId, shId) 读取 xhy_form_answer 校验答案存在且属于当前租户 | xhy_form_answer | 查询到答案则继续；否则抛 ValidateException（HTTP 200、业务码 447，未找到表单答案！） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L345-L348` |
+| 2 | 无条件（前置校验通过后执行） | 调用 formService.deleteAnswerById(answerId)，执行 answerMapper.logicDeleteById(answerId) 对 xhy_form_answer 记录逻辑删除 | xhy_form_answer | 答案记录被标记删除，方法无返回值 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2304-L2307` |
+| 3 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() 统一成功响应体 |  | HTTP 200、业务码 0，body 无业务数据 | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L319-L325` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：answerMapper.logicDeleteById(answerId) 对 xhy_form_answer 执行逻辑删除（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2306`）
+
+### 5.3 边界条件与异常分支
+
+- 未传 answerId（必填 @RequestParam 缺失） → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- answerId 类型无法转换为 Long → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 登录上下文缺失，@RequestShId 注入失败 → 返回 HTTP 200、业务码 426（NoAuthorityException 上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 答案不存在或不属于当前租户（selectByPrimaryKeyWithTenant 返回 null） → 返回 HTTP 200、业务码 447，提示“未找到表单答案！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L347`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- answerMapper.logicDeleteById 的 Mapper XML 未展开，逻辑删除具体字段取值与是否更新 update_time 无法确定。
+- 接口未检测到事务注解，删除过程无显式回滚边界。
+- 请求签名/防重放的具体拦截顺序与放行条件由横切配置决定，digest 未展开完整过滤器链。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,204 @@
+{
+  "summary": "mms 端取消变更申请接口（POST /mms/changeApply/cancel，MmsChangeApplyController）。需 Bearer 令牌认证，并受 @Idempotent 幂等防重、@RequestUser 登录用户注入、请求体缓存与请求签名、慢 SQL 监控等横切规则约束。服务层在事务内校验申请存在、租户一致、本人提交、审核中且未缴费后，条件更新 xhy_change_apply 为取消，并同步把关联 xhy_process 置为 CANCEL 且发布 ProcessCancelledEvent。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器并完成鉴权、幂等加锁与参数绑定后执行）",
+      "action": "Bearer 令牌鉴权、@Idempotent 幂等加锁，绑定 shId/applyId，applyUserId 由 @RequestUser 注入",
+      "targets": ["shId", "applyId", "applyUserId"],
+      "outcome": "缺参返回 443、类型错误返回 445、登录上下文缺失返回 426；通过后调用 cancelApply",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsChangeApplyController.java#L108-L114",
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 cancelApply 服务方法后执行）",
+      "action": "AssertUtils.error(applyId == null,\"参数错误\") 后 getById(applyId) → changeApplyMapper.selectByExampleLimitOne 读取 xhy_change_apply（id 相等且 deleted=0）",
+      "targets": ["xhy_change_apply"],
+      "outcome": "得到申请记录 apply，不存在时为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1203-L1204",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L844-L847"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（申请记录读取后执行）",
+      "action": "依次断言：apply 非空、apply.shId 与 shId 一致、apply.applyUserId 与 userId 一致、auditStatus==0（审核中）",
+      "targets": ["XhyChangeApply"],
+      "outcome": "任一断言不满足抛 ValidateException（业务码 447），全部通过后进入缴费校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1205-L1208"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1151 if (n == null) 时触发",
+      "action": "resolveChangeApplyPayStatus：apply.pyId 非空且未命中传入 Map 时，payNotifyMapper.selectByPrimaryKey(notifyId) 读取 zp_pay_notify 判定缴费状态",
+      "targets": ["zp_pay_notify"],
+      "outcome": "记录有效且 payStatus==1 返回 1，已下单未支付返回 0，记录不存在或已删除返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1144-L1162",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（缴费状态解析完成后执行）",
+      "action": "AssertUtils.error(payStatus != null && payStatus == 1,\"已发生缴费，无法取消，请联系秘书处\")",
+      "targets": ["缴费状态"],
+      "outcome": "已缴费时抛 ValidateException（业务码 447），未缴费继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1210-L1212"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1215 if (apply.getProcessId() != null) 时触发",
+      "action": "processApplicationService.cancel(processId) 关闭流程：ProcessPipelineEngine.cancel 内 processInstanceSupport.findProcessById → processMapper.selectByPrimaryKey 读取 xhy_process",
+      "targets": ["xhy_process"],
+      "outcome": "读到流程实体；流程不存在时抛 447「流程」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L98-L100",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L51-L52"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1215 if (apply.getProcessId() != null) 时触发",
+      "action": "ProcessStatusGuard.requireAuditing 校验流程仍审核中，随后 processMapper.updateByExampleSelective(update,example) 条件更新 xhy_process 为 CANCEL，并 eventPublisher.publishEvent(ProcessCancelledEvent)",
+      "targets": ["xhy_process", "ProcessCancelledEvent"],
+      "outcome": "流程已结束时抛 447；条件更新影响行数为 0 时抛 447「流程已被他人处理，请刷新后重试！」并回滚事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L102-L112",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L87-L93"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验与流程关闭完成后执行）",
+      "action": "组装 XhyChangeApply（id=applyId、auditStatus=-2、auditRemark=申请人主动取消、updateTime），changeApplyMapper.updateByPrimaryKeySelective(update) 写 xhy_change_apply",
+      "targets": ["xhy_change_apply"],
+      "outcome": "申请状态落库为取消（-2）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1219-L1225"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（写库完成后执行）",
+      "action": "ResponseUtil.ok() 返回空成功响应",
+      "targets": ["响应体"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsChangeApplyController.java#L113",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_change_apply",
+      "detail": "changeApplyMapper.updateByPrimaryKeySelective(update)：auditStatus=-2、auditRemark=申请人主动取消、updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1225"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.updateByExampleSelective(update,example) 条件更新流程为 CANCEL（nodeId/processStatus=AUDITING/deleted=false 并发保护）；expectedNodeId==null 分支走 processMapper.updateByPrimaryKeySelective(process)",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L87-L93",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L73-L76"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional(rollbackFor=Exception.class)",
+      "detail": "ChangeApplyServiceImpl.cancelApply、ProcessApplicationService.cancel、ProcessPipelineEngine.cancel 三层事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1201",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L97"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher.publishEvent(ProcessCancelledEvent)",
+      "detail": "流程取消后发布 ProcessCancelledEvent，携带 processId/subjectId/shId/processType/applyUser",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L110-L112"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 applyId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/applyId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "apply 记录不存在或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447（变更申请不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1204-L1205",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L846-L847"
+      ]
+    },
+    {
+      "condition": "申请的 shId 与请求 shId 不一致",
+      "result": "返回 HTTP 200、业务码 447（无权操作）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1206"
+      ]
+    },
+    {
+      "condition": "申请提交人 applyUserId 与当前登录用户不一致",
+      "result": "返回 HTTP 200、业务码 447（只能取消自己提交的申请）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1207"
+      ]
+    },
+    {
+      "condition": "申请 auditStatus 为 null 或不为 0（已处理）",
+      "result": "返回 HTTP 200、业务码 447（申请已处理，无法取消）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1208"
+      ]
+    },
+    {
+      "condition": "关联缴费单 payStatus==1（已支付）",
+      "result": "返回 HTTP 200、业务码 447（已发生缴费，无法取消，请联系秘书处）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L1211-L1212"
+      ]
+    },
+    {
+      "condition": "仅在 L1215 if (apply.getProcessId() != null) 时，关联流程已结束或已被他人推进",
+      "result": "返回 HTTP 200、业务码 447（流程已结束，无法取消！/流程已被他人处理，请刷新后重试！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L32-L34",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L106-L107"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "updateByPrimaryKeySelective(process) 的 L73 expectedNodeId==null 分支是否触发，取决于取消时流程 nodeId 是否为空。",
+    "ProcessCancelledEvent 的监听方及后续业务动作不在摘要切片内，无法静态确认。",
+    "@Idempotent 幂等锁的 key 生成与 TTL 细节未完全展开，重复提交拦截窗口无法静态确定。"
+  ]
+}

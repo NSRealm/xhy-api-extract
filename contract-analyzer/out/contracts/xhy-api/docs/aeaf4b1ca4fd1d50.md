@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -80,7 +80,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除服务类型接口，POST /minaAdmin/member/service/type/delete，需 Bearer 令牌认证与 /minaAdmin 主体类型校验，并受全局限流、签名及 @RequestShId 租户注入约束。按 id 结合 shId 读取 zp_member_service_type 校验存在且未删除，通过后调用 logicDeleteById 对该表做逻辑删除。仅单表写库，无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定 @RequestShId shId 与必填 @RequestParam Integer id，调用 memberServiceService.deleteType(id, shId)。 | /minaAdmin/member/service/type/delete, id | 绑定成功进入服务层；缺 id 返回业务码 443，id 类型错误返回 445。 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaMemberServiceController.java#L93-L98`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 按 shId 是否为空选择 serviceTypeMapper.selectByPrimaryKey(id) 或 serviceTypeMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 zp_member_service_type。 | zp_member_service_type | 得到 type 记录，可能为 null。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L301-L303` |
+| 3 | 无条件（前置校验通过后执行） | 执行 AssertUtils.error(type == null \|\| Boolean.TRUE.equals(type.getDeleted()), 「服务类型不存在！」) 存在性校验。 | zp_member_service_type | 记录不存在或已逻辑删除时返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L304` |
+| 4 | 无条件（前置校验通过后执行） | 调用 serviceTypeMapper.logicDeleteById(id) 对 zp_member_service_type 执行逻辑删除。 | zp_member_service_type | 该服务类型记录被标记删除。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L305` |
+| 5 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() 空成功体。 | /minaAdmin/member/service/type/delete | 返回 HTTP 200、业务码 0 的 JSON 响应。 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaMemberServiceController.java#L97` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_service_type`：serviceTypeMapper.logicDeleteById(id) 对服务类型记录做逻辑删除更新（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L305`）
+
+### 5.3 边界条件与异常分支
+
+- 未传必填参数 id → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- id 无法转换为 Integer → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 登录上下文缺失导致 @RequestShId 注入失败 → 返回 HTTP 200、业务码 426（上下文主体缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 按 id（及 shId）未查到服务类型或该记录已逻辑删除 → 返回 HTTP 200、业务码 447「服务类型不存在！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L304`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- logicDeleteById 的具体 SQL 未在 digest 中给出，是否仅置 deleted 字段、是否有级联处理无法确认。
+- selectByPrimaryKeyWithTenant 的租户过滤条件未给出源码，无法确认跨租户访问边界。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

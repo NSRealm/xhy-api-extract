@@ -1,0 +1,110 @@
+{
+  "summary": "Node 侧拉取生图任务的内部接口：GET /server/cert/pullCertImgTask 通过 taskSource（默认 0 人工/即时，1 会员证同步）区分任务来源。该路径被安全链白名单忽略，完全跳过认证与主体校验；按来源加 Redisson 分布式锁后取一条待处理 xhy_cert_auto_gen_record，过滤出仍缺证书图片的 zp_member_cert，将记录置为进行中并返回生图 DTO。主要副作用是更新 xhy_cert_auto_gen_record 与占用/释放 Redis 锁。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "规范化 taskSource（CertAutoGenTaskSourceEnum.normalize），并用 redisUtil.getLock 获取 \"PULL_CERT_IMG_TASK:\" + source 的 RLock",
+      "targets": ["RLock PULL_CERT_IMG_TASK:{source}"],
+      "outcome": "得到按任务来源隔离的分布式锁对象",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L85-L86", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L652"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "lock.lock() 加锁后调用 certService.getCertGenTodoRecord(source)，经 certAutoGenService 执行 autoGenRecordMapper.selectByExampleLimitOne(example) 查询 xhy_cert_auto_gen_record",
+      "targets": ["xhy_cert_auto_gen_record", "CertAutoGenServiceImpl#getCertGenTodoRecord"],
+      "outcome": "取到一条 proceedStatus=0、taskSource 匹配、deleted=0 且 createTime 在近 7 天内、按 create_time 升序的第一条记录",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L88-L89", "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAutoGenServiceImpl.java#L115-L123"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（查询完成后执行）",
+      "action": "判断 certGenRecord 是否为空，为空时直接 return ResponseUtil.ok()",
+      "targets": ["待处理生图记录"],
+      "outcome": "HTTP 200、业务码 0，data 为空，无任何写库动作",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L90-L92"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 certService.getMemberCertByIds(mcIds, shId)，经 memberCertService 执行 memberCertMapper.selectByExample(example) 按 id 集合 + shId + deleted=false 查询 zp_member_cert",
+      "targets": ["zp_member_cert"],
+      "outcome": "得到属于该协会且未删除的成员证书列表",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L94", "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L567-L569"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 stream 过滤 certImg 为空的成员证书并收集 id，得到仍需生图的 memberCertIds",
+      "targets": ["mcIds"],
+      "outcome": "mcIds 只包含尚无证书图片的记录，已有图片的被过滤",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L95-L96"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将 certGenRecord.proceedStatus 置 1（进行中），调用 certService.updateCertGenRecord，经 CertAutoGenServiceImpl 执行 autoGenRecordMapper.updateByPrimaryKeySelective(certGenRecord) 更新 xhy_cert_auto_gen_record",
+      "targets": ["xhy_cert_auto_gen_record"],
+      "outcome": "任务记录被标记为进行中，避免被其它 Node 重复拉取",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L99-L100", "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAutoGenServiceImpl.java#L127-L128"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 CertAutoGenerateImgDto.builder() 组装 shId、certId、memberCertIds、recordId、taskSource 并返回 ResponseUtil.ok(generateImgDto)",
+      "targets": ["CertAutoGenerateImgDto"],
+      "outcome": "HTTP 200、业务码 0，返回待生图任务数据给 Node 服务器",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L103-L110"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（finally 中执行）",
+      "action": "在 finally 中调用 lock.unlock() 释放 Redis 分布式锁",
+      "targets": ["RLock PULL_CERT_IMG_TASK:{source}"],
+      "outcome": "锁被释放，同来源的下一次拉取可继续",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L111-L113"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_cert_auto_gen_record",
+      "detail": "autoGenRecordMapper.updateByPrimaryKeySelective(certGenRecord) 将 proceedStatus 从 0 改为 1，落库表 xhy_cert_auto_gen_record",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAutoGenServiceImpl.java#L128"]
+    },
+    {
+      "kind": "redis",
+      "target": "PULL_CERT_IMG_TASK:{source}",
+      "detail": "redisUtil.getLock -> redissonClient.getLock(key) 获取按 taskSource 隔离的分布式锁，拉取期间持有并在 finally 中 unlock",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L86", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L652"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "taskSource 参数类型无法转换为 Integer（绑定/类型转换失败）",
+      "result": "返回 HTTP 200、业务码 445（GlobeExceptionHandler 参数转换失败分支）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "没有待处理记录（certGenRecord == null）",
+      "result": "返回 HTTP 200、业务码 0 的空成功响应，不写库",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L90-L92", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    },
+    {
+      "condition": "待处理记录的 shId 为空，查询成员证书时 shId == null",
+      "result": "抛出 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L564-L565", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "多个 Node 并发拉取同一 taskSource",
+      "result": "同一来源的 Redisson 锁串行化，后到者等待；不同来源（0/1）使用不同锁 key 互不阻塞",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/CertServer.java#L86-L88"]
+    }
+  ],
+  "uncertainties": [
+    "CertAutoGenTaskSourceEnum.normalize 的非法值兜底逻辑未在切片中，非 0/1 入参的映射不确定。",
+    "Redisson 锁的等待时间与租期由全局配置决定，切片未体现。",
+    "成员证书 certImg 的多图判定仅按空白字符串过滤，业务上是否需要更多校验未知。"
+  ]
+}

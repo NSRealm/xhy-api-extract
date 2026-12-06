@@ -1,0 +1,163 @@
+{
+  "summary": "管理端修改投票项排序号接口（POST /admin/questionnaire/updateOptionSort）。需管理端登录鉴权（SecurityConfig.java#L86-L95 Bearer 令牌、#L92 admin 主体类型校验）与请求签名校验，租户由 @RequestShId 注入。流程为按登录租户校验选项归属后，在 @Transactional 事务内读取选项、校验新排序号在 1~maxSort 之间，再腾挪同题其他选项排序号并回写当前选项，全部写入 zp_questionnaire_options。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后先执行选项归属校验）",
+      "action": "调用 questionnaireService.assertOptionTenant(optionId, shId)：校验 shId 非空后执行 optionsMapper.selectByPrimaryKeyWithTenant(optionId, shId) 确认选项属于当前租户",
+      "targets": [
+        "zp_questionnaire_options"
+      ],
+      "outcome": "校验通过后继续更新排序号；shId 为空或选项不存在/不属于该租户时抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L335-L341",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L279-L288"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（租户校验通过后进入 @Transactional(rollbackFor=Exception.class) 的 updateOptionSort）",
+      "action": "执行 optionsMapper.selectByPrimaryKey(optionId) 读取选项当前排序号 oldSort，并比较 oldSort.equals(sortOrder)",
+      "targets": [
+        "zp_questionnaire_options"
+      ],
+      "outcome": "读取成功；新旧排序号相同时直接 return，不再写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1541-L1548"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（oldSort 与 sortOrder 不同后执行）",
+      "action": "调用 getMaxSort(questionId) → optionsMapper.getMaxSort(questionId) 取得最大排序号并减 1，校验 sortOrder 处于 1~maxSort 闭区间",
+      "targets": [
+        "zp_questionnaire_options"
+      ],
+      "outcome": "合法则继续；越界抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1549-L1551",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1691-L1693"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（排序号校验通过后执行）",
+      "action": "执行 optionsMapper.updateSortByDelete(options.getQuestionId(), oldSort)，把原排序位在 zp_questionnaire_options 中腾出",
+      "targets": [
+        "zp_questionnaire_options"
+      ],
+      "outcome": "原排序位释放（UPDATE 影响行数未参与判断）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1553",
+        "xhy-biz/xhy-biz-questionnaire/src/main/resources/com/shy/db/dao/TkQuestionnaireOptionsMapper.xml#L35-37"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（updateSortByDelete 之后执行）",
+      "action": "执行 optionsMapper.updateSortByAdd(options.getQuestionId(), sortOrder)，为目标排序号腾位",
+      "targets": [
+        "zp_questionnaire_options"
+      ],
+      "outcome": "目标排序位调整完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1554",
+        "xhy-biz/xhy-biz-questionnaire/src/main/resources/com/shy/db/dao/TkQuestionnaireOptionsMapper.xml#L38-40"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（两条排序位 SQL 执行后）",
+      "action": "设置 options.sortOrder=sortOrder、options.updateTime=new Date()，执行 optionsMapper.updateByPrimaryKeySelective(options) 回写当前选项",
+      "targets": [
+        "zp_questionnaire_options"
+      ],
+      "outcome": "当前选项排序号更新，事务提交；控制器返回 ResponseUtil.ok()（HTTP 200、业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1555-L1557",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L340"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_options",
+      "detail": "同一事务内三次写库：optionsMapper.updateSortByDelete(questionId, oldSort)（L1553）、optionsMapper.updateSortByAdd(questionId, sortOrder)（L1554）、optionsMapper.updateByPrimaryKeySelective(options)（L1557）更新当前选项 sortOrder/updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1553",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1557"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "QuestionnaireServiceImpl.updateOptionSort",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界覆盖选项读取、两条排序位 UPDATE 与最终回写",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1542"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 为空（L281 if (shId == null)）",
+      "result": "返回 HTTP 200、业务码 447，提示 shId不能为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L281-L282",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "选项不存在或不属于当前登录租户（L285 if (option == null)）",
+      "result": "返回 HTTP 200、业务码 447，提示 未找到选项信息！",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L285-L286",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "新排序号越界（L1550 if (sortOrder > maxSort || sortOrder < 1)）",
+      "result": "返回 HTTP 200、业务码 447，提示 排序号不合法，请输入数值在1-maxSort之间（事务回滚）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1550-L1551",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "新旧排序号相同（L1546 if (oldSort.equals(sortOrder))）",
+      "result": "方法直接 return，返回 HTTP 200、业务码 0，但无任何写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1546-L1548"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 optionId 或 sortOrder",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "optionId/sortOrder 参数类型转换失败（非整数）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（无登录租户身份）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getMaxSort 返回值减 1 作为合法上界，其 XML SQL 是否过滤 deleted/租户由运行期决定，摘要未展开。",
+    "updateSortByDelete 与 updateSortByAdd 若并发调用可能出现排序号冲突，未见显式锁或唯一约束校验。",
+    "两条排序位 UPDATE 与最终回写之间未做条件更新，最终写入是否覆盖并发变更无法静态判定。"
+  ]
+}

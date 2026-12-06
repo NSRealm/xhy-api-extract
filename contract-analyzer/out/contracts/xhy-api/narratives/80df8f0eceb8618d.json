@@ -1,0 +1,189 @@
+{
+  "summary": "会员端查询本人在协会任职会籍详情（含会费标准、员工折扣、V2 套餐价、剩余天数与剩余会费）的只读接口。路由位于 /mina/** 会员端，采用 Bearer 令牌或开发环境内网免登准入，并受请求签名与慢 SQL 监控横切约束。核心流程为查任职会籍与协会配置，命中会籍后装配会员、职务、会费与套餐价格并计算剩余费用；本接口无写库与跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberMapper.getJobMembership(memberId, shId) 联表读 xhy_member、zp_job、zp_role，得到会员职务会籍（feeType、memberModel 等）",
+      "targets": [
+        "xhy_member",
+        "zp_job",
+        "zp_role"
+      ],
+      "outcome": "返回 ZpMyJobMemShipList，未命中为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L385-L388",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L519-L542"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberConfigService.getGlobalConfig(shId) 转调 globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，取会费模式与定价开关",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "得到 memberFeeChosen、memberFeeYearDynamic、sessionYears 等配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L1110 if (jobMembership != null) 成立时触发",
+      "action": "读会员实体并按 jobId 调 memberJobQueryService.findById → jobMapper.selectByPrimaryKey(jobId) 读 zp_job，取职务标准价与 feeType",
+      "targets": [
+        "zp_job",
+        "XhyMember"
+      ],
+      "outcome": "得到 TKJob 与会员实体，供后续会费与套餐计算",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L273-L276",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1110-L1112"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1110 if (jobMembership != null) 成立时触发",
+      "action": "getMembershipFeeByMemberId 计算会费（自定义价优先）；单位员工会员在 L127 成立时经 userMapper.selectByPrimaryKey 读 xhy_user，getEmployeeFeeDiscount 另读 xhy_company_employee_permission、xhy_member_user、xhy_member",
+      "targets": [
+        "xhy_user",
+        "xhy_company_employee_permission",
+        "xhy_member_user"
+      ],
+      "outcome": "得到 memberFee、employeeDiscount 与 custom 定价标记；折扣异常时按原价、会费兜底 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L116-L136",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1080-L1093"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1110 if (jobMembership != null) 成立时触发",
+      "action": "装配 realFee/membershipFees、memberFeeAnnualStandardPrice、memberFeePricingVersion、memberFeePriceConfig 与 customFee，V2 定价时置 pricingVersion",
+      "targets": [
+        "ZpMyJobMemShipList"
+      ],
+      "outcome": "会籍展示用的会费标准字段组装完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1120-L1154"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1141 else !(Constants.isForever(member.getPayedTo())) 成立时触发",
+      "action": "buildMemberFeePriceOptions 组装按年套餐：resolveRecommendedPayYear → calcDefaultPayYearsByOffers，内部读 xhy_member_offer、zp_chamber、xhy_org_session、zp_chamber_branch、zp_job",
+      "targets": [
+        "xhy_member_offer",
+        "xhy_org_session",
+        "zp_job"
+      ],
+      "outcome": "得到 memberFeePriceOptions 与推荐缴纳年数；永久会员在此分支外直接置空列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferQueryServiceImpl.java#L87-L97",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1008-L1015"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1004 if (branchId != null && branchId > 0) 成立时触发",
+      "action": "分会任职按 branchId 调 chamberBranchMapper.selectByPrimaryKey(branchId) 读 zp_chamber_branch 取 currentSessionId",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "分会当前届 id 确定；branchId 为 0 时由 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber 提供",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L571-L577"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1110 if (jobMembership != null) 成立时触发",
+      "action": "feeType == 2 时 payYear 取 chamberSetting.getSessionYears()；memberName 由 memberDisplayNameSupport.resolveDisplayName 回填；memberModel == 2 时用 expireTime 回填 payedTo",
+      "targets": [
+        "ZpMyJobMemShipList"
+      ],
+      "outcome": "按届会费模式与展示名、到期时间字段回填完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1155-L1164"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅当 jobMembership 非空、payedTo 非永久且晚于当前时间时触发",
+      "action": "计算 remainDays 与 remainFee（memberFee × 剩余天数 / 365，2 位 HALF_EVEN 舍入）",
+      "targets": [
+        "ZpMyJobMemShipList"
+      ],
+      "outcome": "剩余天数与剩余会费写入返回对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1166-L1175"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 ResponseUtil.ok(jobMembership) 返回会籍详情对象",
+      "targets": [
+        "ZpMyJobMemShipList"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为会籍详情或 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L213"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 shId 或 memberId",
+      "result": "HTTP 200、业务码 443，由 GlobeExceptionHandler 映射 MissingServletRequestParameterException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 或 memberId 参数类型转换失败",
+      "result": "HTTP 200、业务码 445，由 GlobeExceptionHandler 映射 MethodArgumentTypeMismatchException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "memberMapper.getJobMembership 未命中任职会籍",
+      "result": "HTTP 200、业务码 0，data 为 null，不装配任何会费字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1106-L1110"
+      ]
+    },
+    {
+      "condition": "会员已缴至时间为永久（Constants.isForever 为 true）",
+      "result": "memberFeePriceOptions 置为空列表，不计算推荐年数与剩余会费",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1141-L1143"
+      ]
+    },
+    {
+      "condition": "单位员工会费折扣计算抛异常",
+      "result": "捕获后记录 warn 日志，折扣按 1（原价）继续生成套餐，接口仍返回业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1038-L1041"
+      ]
+    },
+    {
+      "condition": "单位员工按用户取会费时抛异常",
+      "result": "getMembershipFeeByMemberId 捕获异常并返回 BigDecimal.ZERO，接口仍返回业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L127-L133"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "buildMemberFeePriceOptions 的 8 参重载源码被预算截断，套餐各年限价格的具体计算口径无法静态确认。",
+    "memberDisplayNameSupport.resolveDisplayName 对单位会员的 company 查询未出现在本接口 dbOps 中，可能被截断统计。",
+    "memberQueryService.getMemberById 的底层 SQL 未在切片中展开。",
+    "chamberSetting 为 null 时 L1126 等处的解引用行为未在响应映射中体现。"
+  ]
+}

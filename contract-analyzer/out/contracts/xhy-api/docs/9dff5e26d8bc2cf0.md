@@ -54,7 +54,7 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `445` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -78,7 +78,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端供求列表查询接口（GET /minaAdmin/supplyDemand/list），需管理端 Bearer 认证，并受全局 IP+URI 频控、请求签名校验与非 String 参数空白串转 null 规则约束。先校验 shId 非空（为空返回业务码 445），再由 findByShId 按租户/关键词/类型/审核/上下线/过期状态分页查询 zp_supply_demand（tagId 非空时先查 zp_supply_demand_tag 关联），对 viewDisplay 为空的记录批量回填 viewCount 写库。最后分别统计供应与需求数量，返回 total、list、supplyCount、demandCount。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入方法即执行） | 校验 shId；为 null 时调用 ResponseUtil.badArgumentValue() 返回业务码 445，不再执行查询。 | MinaSupplyDemandController#list, shId | shId 为空返回 HTTP 200、业务码 445；非空继续查询 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L43-L45` |
+| 2 | 仅在 L119 if (tagId != null) 成立时触发 | 调用 demandTagMapper.selectByExample(tagExample) 按 shId+supplyTagId 查询 zp_supply_demand_tag 并取 supplyDemandId 集合；集合为空则直接返回空列表。 | zp_supply_demand_tag, demandTagMapper.selectByExample | 得到关联供求 id 列表用于主查询 andIn("id",...)；为空则提前返回空列表 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L119-L126`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L66` |
+| 3 | 无条件（前置校验通过后执行） | 构建 ZPExample（shId、deleted=false，按需叠加 audit/online/type/expireStatus/keyWord 条件），调用 supplyDemandMapper.selectByExample(example) 分页查询 zp_supply_demand。 | zp_supply_demand | 返回命中的供求记录列表（PageHelper 分页） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L128-L131` |
+| 4 | 仅在 L133 if (!collect.isEmpty()) 成立时触发 | 对 viewDisplay 为 null 的记录回填 viewCount，调用 supplyDemandMapper.batchUpdateSelective(collect) 批量更新 zp_supply_demand 的 view_display。 | zp_supply_demand | view_display 为空的记录被批量持久化后返回 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L134-L136` |
+| 5 | 无条件（前置校验通过后执行） | 分别调用 supplyDemandMapper.selectCountByExample(example) 统计 type=1 供应与 type=0 需求的 zp_supply_demand 数量。 | zp_supply_demand | 得到 supplyCount 与 demandCount | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L363`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L47-L48` |
+| 6 | 无条件（前置校验通过后执行） | 组装 total（PageInfo.of(demands).getTotal()）、list、supplyCount、demandCount 到 Map，调用 ResponseUtil.ok(vo) 返回。 | 响应体 Map | HTTP 200、业务码 0，返回分页供求列表与两类数量 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L50-L56`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_supply_demand`：supplyDemandMapper.batchUpdateSelective(collect) 批量回填 zp_supply_demand.view_display（仅当存在 viewDisplay 为 null 的记录）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L136`）
+- **other** `写库数据源 DataSourceType.WRITE`：findByShId 标注 @DataSource(DataSourceType.WRITE)，查询与批量更新均路由到写库数据源（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L91`）
+
+### 5.3 边界条件与异常分支
+
+- shId 参数为 null → 返回 HTTP 200、业务码 445（ResponseUtil.badArgumentValue()），不执行任何查询（`xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L43-L45`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- query 参数类型转换或绑定失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（GlobeExceptionHandler 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- tagId 非空但 zp_supply_demand_tag 无匹配记录（supplyDemandIds 为空） → findByShId 提前返回空列表；接口仍返回 HTTP 200、业务码 0，list 为空而 supplyCount/demandCount 照常统计（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L122-L124`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- batchUpdateSelective 的动态 SQL 列范围与影响行数未在切片中展开。
+- PageHelper 对 page/size 越界的处理及 PageInfo.of 的 total 计算由插件决定，未静态展示。
+- keyWord 以 %kw% 直接拼入 title/user_name like 条件，特殊字符转义行为未展示。
+- expireStatus=true 取 expireTime<=now、false 取 >=now，恰好等于当前时间的记录归属未明示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

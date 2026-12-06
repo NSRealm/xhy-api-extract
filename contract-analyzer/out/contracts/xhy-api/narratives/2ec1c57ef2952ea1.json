@@ -1,0 +1,287 @@
+{
+  "summary": "minaAdmin 管理端审核证书接口（POST，@Idempotent 幂等保护）：需 admin 主体 Bearer 鉴权、请求体缓存合并、请求签名与 @RequestUser/@RequestShId 注入。控制器封装 ProcessAuditDto 调用 processService.audit，事务内完成流程存在性/状态/权限/表单前置校验、可选表单答案落库、审核日志写入与 Pipeline 节点流转；副作用为写 xhy_form_answer、xhy_process_log、xhy_process，并可能经 DeclareClient 跨服务查询 xhy-declare 申报记录。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 certAudit 接收 processId、auditStatus 必填及 remark、curNodeId 可选，注入 userId/shId 构造 ProcessAuditDto，调用 processService.audit。",
+      "targets": [
+        "MinaCertController#certAudit",
+        "ProcessService.audit",
+        "ProcessAuditDto"
+      ],
+      "outcome": "进入 ProcessAuditServiceImpl.audit 事务入口。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaCertController.java#L43-L59",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L46-L51"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applicationService.audit → prepareAudit：processInstanceSupport.findProcessById 读取 xhy_process，并校验流程存在、租户归属与审核中状态。",
+      "targets": [
+        "ProcessInstanceSupport.findProcessById",
+        "xhy_process"
+      ],
+      "outcome": "得到流程实例；流程不存在、跨协会或非审核中时抛 447 业务异常。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L521-L528",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L51-L52"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processTemplateService.getNodeById 读取 xhy_process_node 当前节点，校验非空且非 END，再校验 curNodeId 一致性与操作人 userId 有效性。",
+      "targets": [
+        "ProcessTemplateServiceImpl.getNodeById",
+        "xhy_process_node"
+      ],
+      "outcome": "得到当前节点；节点缺失/已结束/curNodeId 不匹配/操作人无效时返回 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L530-L547",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L832-L835"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkAudit 校验节点审批时间窗与操作人候选人权限（超管免检、专家/会审节点业务侧校验），validateNodeFormSubmission 校验节点表单配置与审核表上传。",
+      "targets": [
+        "OperateUserResolverRegistry.canAudit",
+        "isOrdinaryNodeForm"
+      ],
+      "outcome": "通过则继续；审批未开始/已结束、无操作权限、表单配置变更等返回 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L449-L492",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L554-L580"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L306 if (CollUtil.isNotEmpty(dto.getPageAnswers())) 成立时触发",
+      "action": "formService.saveAnswer 保存审核表单答案，读取 xhy_form/xhy_form_page/xhy_form_field/xhy_form_answer 并回填 processLog 的 score/remark/signUrl/auditResultType。",
+      "targets": [
+        "FormService.saveAnswer",
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案处理后回填审核日志字段。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L304-L316",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3041-L3046"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3094 if (exist.containsKey(pageBo.getId())) 成立时触发",
+      "action": "按表单页分支写 xhy_form_answer：answerMapper.batchInsertSelectiveWithoutGeneratedKeys 新增、batchUpdateSelective 批量更新、updateByExampleSelective 按条件更新。",
+      "targets": [
+        "FormServiceImpl#saveAnswer",
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案新增或更新到 xhy_form_answer。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processLogSupport.addAuditLog 调用 processLogMapper.insertSelective(processLog) 写入 xhy_process_log 审核日志。",
+      "targets": [
+        "ProcessLogSupport.addAuditLog",
+        "xhy_process_log"
+      ],
+      "outcome": "新增一条审核日志记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L39-L40"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发",
+      "action": "ProjectDeclareProcessCallback.prepareAuditDto 调用 DeclareClient.getRecordById 查询 xhy-declare 申报记录（/admin/declaration/server/getRecordById）回填审批 DTO。",
+      "targets": [
+        "DeclareClient.getRecordById",
+        "/admin/declaration/server/getRecordById"
+      ],
+      "outcome": "回填申报业务信息；仅申报类流程类型走到该回调。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L53-L54"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L64 if (result.isWait()) 成立时触发",
+      "action": "ProcessInstanceSupport 内 processMapper.updateByExampleSelective(update,example) 更新 xhy_process，将流程标记为下一节点等待审批。",
+      "targets": [
+        "ProcessInstanceSupport#transitProcess",
+        "xhy_process"
+      ],
+      "outcome": "流程记录状态推进为等待。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L73 if (expectedNodeId == null) 成立时触发",
+      "action": "processMapper.updateByPrimaryKeySelective(process) 按主键更新 xhy_process（无并发节点期望时的落库路径）。",
+      "targets": [
+        "ProcessInstanceSupport#transitProcess",
+        "xhy_process"
+      ],
+      "outcome": "按主键更新流程记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "按 Pipeline 分支触发（下一节点为终止节点时发布审批结果事件，节点进入/离开满足条件时发布节点事件）",
+      "action": "eventPublisher.publishEvent 发布流程通过/驳回事件与节点进入/离开事件，通知监听方与消息发送逻辑。",
+      "targets": [
+        "ApplicationEventPublisher.publishEvent",
+        "ProcessTerminationService"
+      ],
+      "outcome": "流程事件被发布，具体发送范围由监听方与 sendMessage 参数决定。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L167-L171"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "ProcessLogSupport.addAuditLog 调用 processLogMapper.insertSelective(processLog) 新增审核日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L39-L40"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 保存审核表单答案（仅在 L3094 if (exist.containsKey(pageBo.getId())) 成立时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.updateByExampleSelective（仅在 L64 if (result.isWait()) 成立时）与 processMapper.updateByPrimaryKeySelective（仅在 L73 if (expectedNodeId == null) 成立时）推进流程节点",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "xhy-declare 申报记录查询，仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProcessAuditServiceImpl.audit / ProcessApplicationService.audit / ProcessPipelineEngine.execute",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖审核主流程，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L46"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher.publishEvent（流程通过/驳回、节点进入/离开）",
+      "detail": "终止节点发布 approved/rejected 事件，节点流转满足条件时发布 nodeEntered/nodeLeft 事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L167-L171"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil（Constants.FIELD_OPTION_COUNT 表单选项计数）",
+      "detail": "表单字段启用计数且选项有值时 redisUtil.get/incr 读写已填数量键",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 processId 或 auditStatus",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "processId/auditStatus/curNodeId 类型不合法（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录用户或租户上下文注入缺失（@RequestUser/@RequestShId 解析失败）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "流程不存在，或请求 shId 与流程归属协会不一致",
+      "result": "返回 HTTP 200、业务码 447，提示流程不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L522-L524"
+      ]
+    },
+    {
+      "condition": "流程非审核中状态，或当前节点为 END 结束节点",
+      "result": "返回 HTTP 200、业务码 447，提示流程已结束，不能再审批！",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L526",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L533-L534"
+      ]
+    },
+    {
+      "condition": "传入 curNodeId 且与流程当前节点不一致（重复提交/页面已过期）",
+      "result": "返回 HTTP 200、业务码 447，提示与流程所处节点不匹配，请检查是否重复提交！",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L543-L544"
+      ]
+    },
+    {
+      "condition": "当前节点审批时间窗未开始或已结束",
+      "result": "返回 HTTP 200、业务码 447，提示审批还未开始！或审批已结束！",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L451-L457"
+      ]
+    },
+    {
+      "condition": "操作人不在当前节点候选人内，或普通节点表单校验失败（表单配置变更、未上传审核表）",
+      "result": "返回 HTTP 200、业务码 447（没有操作权限 / 节点表单配置已变更，请刷新后重试 / 请上传审核表）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L491",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L563-L571"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "processType 到 ProcessCallbackSpi 的映射（默认 OA_APPLY）未在切片中展开，DeclareClient 是否被调用取决于流程类型。",
+    "ProcessPipelineEngine.execute 源码被截断，节点 Handler 跳转与一次性节点跳过链细节以 staticFacts 为准。",
+    "genProcessLog / saveAnswer 内部字段计算与多页多份数量限制（L3069）等错误分支未逐一枚举。",
+    "Redis 计数键由 Constants.FIELD_OPTION_COUNT 与字段、选项 id 拼接，具体格式未展开。"
+  ]
+}

@@ -1,0 +1,302 @@
+{
+  "summary": "候选记录转正为正式任职（POST /admin/memberOffer/candidate/promote，@Idempotent 并发防重）。服务在 @Transactional(rollbackFor=Exception.class) 内先按 id 查候选并校验归属、机构权限、PENDING 状态与换届状态，再经 addOfferSimple 校验人员/职务、查重与可选的会员任职上限，生成排序号与任职编号后写入 xhy_member_offer、xhy_form_answer、xhy_no_rule、xhy_no_job_level_config，最后把候选回写为 PROMOTED 并返回 offerId。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 经 @Idempotent 完成并发防重、@RequestShId 注入 shId 后调用 memberOfferCandidateService.promote(shId,id)；该方法带 @Transactional(rollbackFor=Exception.class) 开启事务。",
+      "targets": [
+        "AdminMemberOfferController#promoteCandidate",
+        "MemberOfferCandidateServiceImpl.promote"
+      ],
+      "outcome": "进入转正事务；幂等、签名、令牌由横切组件处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L388-L393",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L194"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "candidateMapper.selectByPrimaryKey(id) 读取 xhy_member_offer_candidate，并校验候选未删除、shId 属于当前协会、candidateStatus 为 PENDING，同时 branchScopeGuard.assertBranch 做机构权限收口。",
+      "targets": [
+        "xhy_member_offer_candidate",
+        "candidateMapper.selectByPrimaryKey",
+        "MemberBranchScopeGuard.assertBranch"
+      ],
+      "outcome": "不通过返回 HTTP 200、业务码 447（候选记录不存在/不属于当前协会/仅候选中记录可操作）或 426（分会越权）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L404-L410",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L86"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L454 if (branchId != null && branchId == 0) 成立时查 zp_chamber，否则按 else 分支查 zp_chamber_branch",
+      "action": "assertNotChanging 校验换届状态：总会机构用 chamberMapper.selectByPrimaryKey(shId) 查 zp_chamber，分会用 chamberBranchService.findByBranchIdAndShId 查 zp_chamber_branch。",
+      "targets": [
+        "zp_chamber",
+        "zp_chamber_branch"
+      ],
+      "outcome": "换届中返回 HTTP 200、业务码 447「换届中不可转正，请使用一键换届」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L453-L462"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addOfferSimple 校验 shId/userId/branchId/jobId 非空，再 userService.getById 查 xhy_user、jobService.findById 查 zp_job，校验人员与职务归属本协会且职务 type=2。",
+      "targets": [
+        "xhy_user",
+        "zp_job",
+        "MemberOfferServiceImpl.addOfferSimple"
+      ],
+      "outcome": "校验不通过返回 HTTP 200、业务码 447（请选择人员/任职职务/人员不属于当前协会等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L676-L687"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkExistMemberOffer 以 shId+userId+branchId+offerStatus=1+deleted=0 条件调用 memberOfferMapper.selectByExampleLimitOne 查 xhy_member_offer，已存在在任任职则抛 447。",
+      "targets": [
+        "xhy_member_offer",
+        "memberOfferMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "已有在任任职返回 HTTP 200、业务码 447「该人员已有任职」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L930-L937"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L690 if (memberId != null && memberId > 0) 成立时触发",
+      "action": "countOfferLimit(shId,memberId) 校验该会员在任任职数是否超过 maxCommitteeOffer，超限抛 447；内部以 @DataSource READ 与 REQUIRES_NEW 只读事务统计。",
+      "targets": [
+        "MemberOfferApplyQueryService.countOfferLimit"
+      ],
+      "outcome": "超限返回 HTTP 200、业务码 447「您的任职申请已达到上限，请联系秘书处」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L190-L194",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferApplyQueryServiceImpl.java#L58"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 SequenceUtils.getLongSequence 生成 offerId，getForwardCountByJobId 统计在任数得 sortOrder，再调用 memberOfferMapper.updateSortByAdd(shId,branchId,offer.getSortOrder(),1) 后移同机构同职务排序。",
+      "targets": [
+        "xhy_member_offer",
+        "memberOfferMapper.updateSortByAdd"
+      ],
+      "outcome": "新任职 sortOrder 就绪，同机构同职务在任记录排序号整体后移",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L709-L711",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L902"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L446 if (!noBo.getAllFragments().isEmpty()) 或 L401 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType()))、L408/L415/L422 按类型递增、L84 if (config == null) 等编号规则分支成立时触发",
+      "action": "调用 offerNoGenerateService.generateNo(shId,offer,null) 按 xhy_no_rule 规则生成任职编号并回写 offer.memberNo，按类型递增规则计数、批量占用编号；异常仅 warn 不阻断。",
+      "targets": [
+        "xhy_no_rule",
+        "xhy_no_job_level_config",
+        "OfferNoGenerateService.generateNo"
+      ],
+      "outcome": "offer.memberNo 被赋值（未配置规则时为 null）；编号生成失败只记日志继续转正",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L714-L719",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 memberOfferMapper.insertSelective(offer) 插入 xhy_member_offer 任职记录（雪花 ID、offerStatus=1、joinTime、memberNo、sortOrder）。",
+      "targets": [
+        "xhy_member_offer",
+        "memberOfferMapper.insertSelective"
+      ],
+      "outcome": "任职记录落库；后续异常随事务整体回滚；但 XhyNoRuleAllocator 采用 @Transactional(propagation=Propagation.REQUIRES_NEW) 独立提交编号游标，若已分配编号后主事务异常回滚，游标不会回退（重试时可能出现跳号）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L720",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52-L58"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3738 if (exist == null) 成立时插入、else !(exist == null) 成立时更新（表单答案写库分支）",
+      "action": "syncQuickOfferFormAnswer 读表单配置与机构映射，组装机构/职务答案后调用 formService.saveUserFieldAnswer(formAnswer) 写 xhy_form_answer；随后 saveNoAnswer 保存任职编号答案。",
+      "targets": [
+        "xhy_form_answer",
+        "FormService.saveUserFieldAnswer",
+        "OfferNoGenerateService.saveNoAnswer"
+      ],
+      "outcome": "任职表单答案同步写入，分支由既有答案是否存在决定",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L721-L722",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "doPromote 调用 candidateMapper.updateByPrimaryKeySelective(update) 回写候选 candidateStatus=PROMOTED、offerId、updateTime，最后返回 offerId 由 controller 包装 ResponseUtil.ok。",
+      "targets": [
+        "xhy_member_offer_candidate",
+        "candidateMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回候选转正生成的 offerId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L323-L329",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L391-L392"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer_candidate",
+      "detail": "candidateMapper.updateByPrimaryKeySelective(update) 回写候选 candidateStatus=PROMOTED、offerId、updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L323-L328"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.updateSortByAdd(shId,branchId,offer.getSortOrder(),1) 后移排序；memberOfferMapper.insertSelective(offer) 插入任职记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L711",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L720"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "formService.saveUserFieldAnswer 内 answerMapper.insertSelective(formAnswer)（exist 为空）或 answerMapper.updateByPrimaryKeySelective(exist)（exist 已存在）同步机构/职务表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "noRuleMapper.incrCurrentValue(ruleId,inc) 递增编号规则当前值；certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 批量占用已生成编号",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue / incrTagCurrentValue / incrBranchCurrentValue / insertSelective 维护按职务级别、标签、机构的编号计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L135",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberOfferCandidateServiceImpl.promote / MemberOfferServiceImpl.addOfferSimple",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界覆盖转正与新增任职，异常回滚任职、候选状态及编号占用",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L194",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L674"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "Constants.FIELD_OPTION_COUNT:{formId}:{fieldId}",
+      "detail": "表单字段读取时经 redisUtil.get 读取选项计数缓存，仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 id",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 参数类型转换失败",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "候选记录不存在/已删除，或 shId 不属于当前协会，或 candidateStatus 不是 PENDING",
+      "result": "HTTP 200、业务码 447（候选记录不存在 / 候选记录不属于当前协会 / 仅候选中记录可操作）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L405-L410"
+      ]
+    },
+    {
+      "condition": "分会管理员操作其它机构的候选（assertBranch 不通过）",
+      "result": "HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L83-L84"
+      ]
+    },
+    {
+      "condition": "任职机构或协会处于换届中（L454 分支查 zp_chamber，否则查 zp_chamber_branch 命中 CHANGING）",
+      "result": "HTTP 200、业务码 447「换届中不可转正，请使用一键换届」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L456-L461"
+      ]
+    },
+    {
+      "condition": "addOfferSimple 校验不通过（协会/人员/职务为空、人员不属于本协会、职务不存在或非任职类型）",
+      "result": "HTTP 200、业务码 447（协会信息不能为空 / 请选择人员 / 请选择任职职务 / 未找到人员信息 / 人员不属于当前协会 / 任职职务不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L676-L687"
+      ]
+    },
+    {
+      "condition": "该人员在该机构已有在任任职（offerStatus=1 命中），或会员任职数已达上限",
+      "result": "HTTP 200、业务码 447（该人员已有任职 / 您的任职申请已达到上限，请联系秘书处）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L937",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferApplyQueryServiceImpl.java#L58"
+      ]
+    },
+    {
+      "condition": "编号分配成功（XhyNoRuleAllocator#allocate 等 REQUIRES_NEW 独立事务已提交）后，后续主事务写入或校验失败",
+      "result": "主事务回滚业务表写入，但 xhy_no_rule / xhy_no_job_level_config 编号游标已独立提交不会回退，重试时可能出现跳号",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52-L58"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "saveNoAnswer 源码被预算截断，其写入的表与执行时机无法从 digest 静态确认。",
+    "编号分配各类型分支是否命中取决于 xhy_no_rule 配置，无法静态判定。",
+    "任职编号生成失败仅 warn 跳过，转正与编号占用的一致性不可静态判定。",
+    "表单答案 insert/update 取决于 exist 查询结果，对应源码切片未完整展示。",
+    "幂等锁键与过期时间由 IdempotentKeyUtil 按参数生成，具体键规则未展开。",
+    "SequenceUtils 时钟回拨抛 RuntimeException 未在已知响应分支中映射，全局处理未知。"
+  ]
+}

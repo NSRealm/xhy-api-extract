@@ -1,0 +1,149 @@
+{
+  "summary": "会员端预估单个报名用户应付金额与折扣的 POST 接口，属 /mina 匿名准入并叠加 Bearer 或开发环境内网免登鉴权。先用 wx_user_openid 读 zp_login 校验会话（openid 与登录用户不匹配返回 401，userId=0 抛 NeedLoginException），再按票种校验并与三条分支计价：补考旧页面、企业码、普通用户（含代金券抵扣）。全程只读库，无写表与 Feign；服务方法标注 @DataSource(WRITE)。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器即执行）",
+      "action": "接收 POST getSingleUserFee 的 @RequestBody SingleUserSignFeeDto、必填 wx_user_openid、@RequestUser(false) userId 与可选 minaVersion",
+      "targets": ["WxSignUpController#getSingleUserFee", "SingleUserSignFeeDto"],
+      "outcome": "参数绑定成功；缺少 wx_user_openid 返回 443，请求体或类型错误返回 445",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L321-L326"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loginService.getByOpenId 用 loginMapper.selectByExampleLimitOne 读 zp_login 校验会话：login 为空或与 userId 不一致返回 401，login.userId==0 抛 NeedLoginException",
+      "targets": ["zp_login", "LoginServiceImpl.getByOpenId"],
+      "outcome": "会话不匹配返回 HTTP 200、业务码 401；未登录用户返回业务码 426（NeedLoginException 统一包装）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L327-L334", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L97"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 login.userId/memberId 覆盖 dto，按 companyPre 与 minaVersion 版本比较设置 estimateLegacyPreCompany，调用 signUpFeeService.getSingleUserFee（@DataSource WRITE）",
+      "targets": ["signUpFeeService.getSingleUserFee", "@DataSource(DataSourceType.WRITE)"],
+      "outcome": "进入写库数据源上的只读计价流程",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L335-L342", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L226"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取 dto.multiFees 的 feeId 列表，为空时直接 new SingleUserSignFeeVo 返回空费用对象",
+      "targets": ["SingleUserSignFeeVo", "multiFees"],
+      "outcome": "无票种时返回空费用 VO，HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L229-L233"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getFeeByIds 经 feeMapper.getFeeByIdsWithTypeInfo 分批读 xhy_sign_up_fee/xhy_fee_type，validateOnlineFees 校验票种是否存在、已删除或已下线",
+      "targets": ["xhy_sign_up_fee", "xhy_fee_type"],
+      "outcome": "票种已删除或已下线时抛 BizException 返回业务错误",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L213-L221", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1255-L1269"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "normalizeSuIdFromFeeRows 用费用行 suId 校正 dto.suId（多个 suId 抛 BizException），validateBatchFeeOwnership 校验 shId/suId 归属",
+      "targets": ["xhy_sign_up_fee", "XhySignUpFee.suId"],
+      "outcome": "票种跨报名事项抛 BizException；跨协会或 suId 不符返回 447「所选票种不属于当前报名事项！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1238-L1253", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L481-L490"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpInfoQuerySupport.getSignUpInfoById 用 signUpInfoMapper.selectByPrimaryKey 读 xhy_sign_up_info；assertDirectCompanyPreviewAllowed 校验单位报名开关与审核配置",
+      "targets": ["xhy_sign_up_info", "BusinessPreCompany"],
+      "outcome": "直接单位报名未开启抛「未开启单位报名！」，审核开启抛「单位报名审核开启，请走单位预报名！」，均为 447",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L241-L256", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L434-L447"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L257 if (userInfo == null && feeMap.values().stream().allMatch(fee -> Objects.equals(fee.getFeeType(),-1))) 成立时触发",
+      "action": "补考旧页面路径：校验 userId 并重读 xhy_sign_up_info，getEffectiveUser 用 signUpUserMapper.selectByExampleLimitOne 读 xhy_sign_up_user 及 xhy_user，转 userFormDto 后 calMultiSignUpUserFee",
+      "targets": ["xhy_sign_up_user", "xhy_sign_up_info", "xhy_user"],
+      "outcome": "无 userId/报名配置/有效报名分别抛 447；命中有效报名则返回其费用",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L257-L270", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L113-L121"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L273 if (userInfo == null) 成立时触发",
+      "action": "calCompanyCodeFee：memberService.getMemberById 读 xhy_member，resolveCompanyName 读 xhy_company/xhy_member/xhy_user，再 calCompanyCodeFeeInternal 按单位价计价",
+      "targets": ["xhy_member", "xhy_company", "calCompanyCodeFeeInternal"],
+      "outcome": "返回企业码费用 VO（无用户信息时按登录人价格）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L273-L274", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1283-L1291"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L273 else !(userInfo == null) 成立时触发",
+      "action": "calMultiSignUpUserFee 计算该用户的费用与折扣后，dealVoucher 扣减代金券金额并返回 SingleUserSignFeeVo",
+      "targets": ["calMultiSignUpUserFee", "SingleUserSignFeeVo"],
+      "outcome": "返回含费用与折扣的 VO；代金券最多抵扣到 0 元",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L275-L280", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1378-L1386"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L1464 if (voucherId != null) 成立时触发",
+      "action": "getVoucherSubAmount 用 voucherMapper.selectByPrimaryKey 读 xhy_voucher 取代金券金额从 totalFee 扣减",
+      "targets": ["xhy_voucher", "VoucherServiceImpl.getById"],
+      "outcome": "代金券金额大于费用时费用置 0；控制器最终 ResponseUtil.ok 返回（业务码 0）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1462-L1472", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L65"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "other",
+      "target": "数据源路由 DataSourceType.WRITE",
+      "detail": "getSingleUserFee 标注 @DataSource(DataSourceType.WRITE)，全流程只读查询，未写任何表",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L226"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 wx_user_openid",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "openid 无对应 zp_login 记录，或与当前登录会话 userId 不一致",
+      "result": "HTTP 200、业务码 401（未授权）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L329-L330", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L79-L81"]
+    },
+    {
+      "condition": "命中的 login.userId 为 0（openid 存在但用户未登录）",
+      "result": "抛出 NeedLoginException，HTTP 200、业务码 426（登录态缺失统一包装）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L332-L333", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "所选票种不存在、已删除或已下线",
+      "result": "抛 BizException：「所选票种已删除，请重新选择！」或「所选票种已下线，请重新选择！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1262-L1266"]
+    },
+    {
+      "condition": "所选费用行归属多个不同 suId",
+      "result": "抛 BizException「所选费用不属于同一报名事项！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1249-L1250"]
+    },
+    {
+      "condition": "票种 shId 或 suId 与当前报名事项不一致",
+      "result": "HTTP 200、业务码 447，提示「所选票种不属于当前报名事项！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L487-L488"]
+    },
+    {
+      "condition": "直接单位报名时未开启单位报名，或单位报名审核开启",
+      "result": "HTTP 200、业务码 447，分别提示「未开启单位报名！」与「单位报名审核开启，请走单位预报名！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L441-L445"]
+    },
+    {
+      "condition": "补考旧页面分支（全部票种 feeType=-1 且无 userInfo）下 userId 缺失、报名配置不存在或用户无有效报名",
+      "result": "HTTP 200、业务码 447，分别提示「请先登录后补考！」「未找到当前协会的报名配置！」「未找到当前用户的有效报名！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L258-L268"]
+    }
+  ],
+  "uncertainties": [
+    "calMultiSignUpUserFee/calCompanyCodeFeeInternal 等深层计价方法源码被截断，折扣与身份价细则无法静态确认",
+    "feeMapper.getFeeByIdsWithTypeInfo 的 XML 动态条件细节未展开",
+    "companyPre 版本比较常量 LAST_MINA_VERSION_WITHOUT_PRE_COMPANY_ID 取值未在 digest 给出",
+    "NeedLoginException 对应业务码 426 系依据 responses[4] 与 GlobeExceptionHandler 证据推断"
+  ]
+}

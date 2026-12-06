@@ -1,0 +1,135 @@
+{
+  "summary": "GET /mina/wx/committeeFollow/status 查询当前会籍对指定专委会的关注状态。接口在 /mina/** 匿名准入与 Bearer 认证下，@RequestUser(false) 可选注入 userId，未登录返回 NOT_LOGIN。流程读 zp_chamber_branch 判归属与在线状态、zp_member_committee 算已关注，再按未登录/无会籍/已关注/过期/等级上限给出结论；只读不写、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 status 绑定 @RequestParam shId/branchId/myMemberId 与 @RequestUser(false) userId，按登录态分发调用 getCommitteeFollowStatus。",
+      "targets": ["WxCommitteeFollowController#status"],
+      "outcome": "缺少必填参数或类型错误返回业务码 443/445；正常进入服务。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxCommitteeFollowController.java#L55-L66"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 userId 不为空且大于 0 时触发",
+      "action": "optionalMemberId 调 userAttendService.getSelfMemberId(shId,userId,myMemberId) 解析本人会籍：读登录记录与会员并校验归属。",
+      "targets": ["userAttendService.getSelfMemberId"],
+      "outcome": "得到 memberId；无会籍（请先登录会员）时捕获 BizException 返回 null。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxCommitteeFollowController.java#L96-L105", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L232-L252"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L61 if (userId == null || userId <= 0) 成立时触发",
+      "action": "getById→chamberBranchMapper.selectByPrimaryKey 读 zp_chamber_branch，isCommittee 校验 shId 与 branchType==2。",
+      "targets": ["zp_chamber_branch", "chamberBranchMapper.selectByPrimaryKey"],
+      "outcome": "非专委会（含 branchId 不存在）时 reason=NOT_COMMITTEE 并返回。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L274-L277", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L494-L497"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 memberId 不为 null 时触发",
+      "action": "listActiveBranchIds→memberCommitteeMapper.selectByExample 读 zp_member_committee 有效关注并去重，得出 followedIds。",
+      "targets": ["zp_member_committee"],
+      "outcome": "followed=branchId 是否在 followedIds 中并写入 status.followed；memberId 为空时 followed=false。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L394-L396"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在专委会已删除或已下线时触发",
+      "action": "isOnline 判定 branch 未删除且 upline!=0，不满足则 status.setReason(OFFLINE) 直接返回。",
+      "targets": ["CommitteeFollowStatusVo"],
+      "outcome": "返回 reason=OFFLINE，不再继续后续判定。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L397-L400", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L499-L504"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L401 if (userId == null || userId <= 0) 成立时触发",
+      "action": "未登录判定 status.setReason(NOT_LOGIN) 并返回；此分支不再解析会员。",
+      "targets": ["CommitteeFollowStatusVo"],
+      "outcome": "返回 reason=NOT_LOGIN。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L401-L404"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L405 if (memberId == null) 成立时触发",
+      "action": "applyClosed(shId) 经 globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，accessMemberType 为 \"4\" 视为申请关闭。",
+      "targets": ["xhy_global_config", "globalConfigMapper.selectByPrimaryKey"],
+      "outcome": "reason=APPLY_CLOSED 或 NOT_MEMBER 并返回。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L405-L408", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 followed == true 时触发",
+      "action": "已关注直接 status.setReason(OK) 返回，保证已关注用户仍可继续取关。",
+      "targets": ["CommitteeFollowStatusVo"],
+      "outcome": "返回 reason=OK，不进入会员与上限判定。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L409-L412"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L61 if (userId == null || userId <= 0) 成立时触发",
+      "action": "getById 经 memberMapper.selectByPrimaryKey 读 xhy_member；canNewlyFollow 经 getJobMembership 读 zp_job/zp_role 校验到期与会费。",
+      "targets": ["xhy_member", "zp_job"],
+      "outcome": "会员不存在或 deleted 返回 NOT_MEMBER；过期且会费>0 返回 EXPIRED。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L114-L117", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L385-L388"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L61 if (userId == null || userId <= 0) 成立时触发",
+      "action": "resolveFollowLimit 经 jobMapper.selectByPrimaryKey(jobId) 读 zp_job 的 maxCommitteeFollow，与 followedIds.size() 比较。",
+      "targets": ["zp_job", "jobMapper.selectByPrimaryKey"],
+      "outcome": "未达上限 setCanFollow(true)、reason=OK；达上限 reason=LIMIT（上限 0 为 FORBIDDEN）后 ResponseUtil.ok 返回。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L422-L432", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L273-L276"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 shId 或 branchId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "shId、branchId 或 myMemberId 参数类型无法转换",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "userId 未登录（为空或 <=0）",
+      "result": "返回 HTTP 200、业务码 0，reason=NOT_LOGIN",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L401-L404"]
+    },
+    {
+      "condition": "branchId 不存在、不属于该 shId 或 branchType!=2",
+      "result": "返回 HTTP 200、业务码 0，reason=NOT_COMMITTEE",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L494-L497"]
+    },
+    {
+      "condition": "专委会已删除或已下线（upline==0）",
+      "result": "返回 HTTP 200、业务码 0，reason=OFFLINE",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L499-L504"]
+    },
+    {
+      "condition": "已登录但无会员会籍（memberId 为 null）",
+      "result": "返回 HTTP 200、业务码 0，reason=APPLY_CLOSED（申请关闭）或 NOT_MEMBER",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L405-L408", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"]
+    },
+    {
+      "condition": "会员不存在/已删除（reason=NOT_MEMBER）或会员 shId 与请求不一致",
+      "result": "前者返回 HTTP 200、业务码 0；后者返回业务码 447（会员信息不存在）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L413-L417", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L242"]
+    },
+    {
+      "condition": "传他人会员 id 且当前用户不属于该会员关联人员",
+      "result": "返回 HTTP 200、业务码 447（无权查看该会员动态）",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L250"]
+    }
+  ],
+  "uncertainties": [
+    "CommitteeFollowStatusVo 各 reason 常量取值与前端文案映射未在 digest 中展开。",
+    "canNewlyFollow 依赖 getJobMembership 的 XML 动态 SQL（XhyMemberMapper.xml#L519-542），细节未展开。",
+    "getSelfMemberId 下层人员类型分支（L795/L802/L823）未逐条展开。",
+    "@DataSource(WRITE) 动态数据源路由与读写分离细节未展开。",
+    "sourceSlices 截断（保留 24/26 方法），MemberUserServiceImpl 两个方法仅按静态事实推断。"
+  ]
+}

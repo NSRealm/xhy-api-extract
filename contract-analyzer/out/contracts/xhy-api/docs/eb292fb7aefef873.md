@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（8 处） |
 
@@ -323,7 +323,49 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理小程序会员服务咨询详情查询接口（GET /minaAdmin/member/service/consultDetail），需 Bearer 令牌且主体为管理端类型（/minaAdmin），叠加请求签名、频控与 @RequestShId/@RequestUser 上下文注入。流程按租户读取 zp_member_consult、zp_member_service 并校验存在性，按接待人类型校验回复人权限，读 zp_member_service_type 后填充服务/表单信息并读 xhy_user 回填咨询用户；全程只读库，无写库与 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET /minaAdmin/member/service/consultDetail：注入 @RequestShId Integer shId、绑定 @RequestParam Long id、注入 @RequestUser Long userId，并调用 memberServiceService.getConsultDetail(id, userId, shId)。 | /minaAdmin/member/service/consultDetail, id, shId | 进入服务层；参数缺失/类型错误/上下文注入失败分别走 443/445/426 全局映射 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaMemberServiceController.java#L129-L134`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92` |
+| 2 | 无条件（前置校验通过后执行） | shId 为空走 memberConsultMapper.selectByPrimaryKey(id)，否则走 memberConsultMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 zp_member_consult；记录为空或 deleted=true 抛 447 咨询记录不存在！ | zp_member_consult | 得到 consult；不存在时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1085`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1086` |
+| 3 | 无条件（前置校验通过后执行） | memberServiceMapper.selectByPrimaryKeyWithTenant(consult.getServiceId(),consult.getShId()) 读取 zp_member_service；service 为空抛 447 服务窗口不存在，请确认提交信息是否正确！ | zp_member_service | 得到服务窗口；不存在时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1088`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1089` |
+| 4 | 无条件（前置校验通过后执行） | checkConsultDetailPermission：requestUserId 为空或等于 consult.userId 时直接放行，否则进入 checkReplyPermission 按接待人类型校验回复人身份。 | consult.userId, requestUserId | 权限通过继续；失败抛 ValidateException（业务码 447） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1102-L1107` |
+| 5 | 仅在 L596 if (Objects.equals(receptionistType,1) \|\| Objects.equals(receptionistType,4)) 成立时触发 | 校验 consult.receiverId 是否等于 replyUserId（管理员/挂载主体接待）；不相等则 AssertUtils.error 抛 447 当前咨询已不归您处理！ | consult.receiverId, replyUserId | 相等放行；否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L597` |
+| 6 | 仅在 L600 if (Objects.equals(receptionistType,2)) 成立时触发 | memberProcessGroupReadSpi.findGroupUserSubjectIds 经 processTemplateService.findByGroupId 以 groupUserMapper.selectByExample(example) 读 xhy_process_group_user 取用户组 subjectId，列表为空或不含 replyUserId 抛 447 当前咨询已不归您处理！ | xhy_process_group_user | 命中放行；否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L321`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L602` |
+| 7 | 仅在 L605 if (Objects.equals(receptionistType,3)) 成立时触发 | MemberUserService.getCompanyContactUser 读取单位联系人：getCompanyUser 读 xhy_user、getByCompanyId 读 xhy_member、getByMemberIds 读 xhy_member_user/xhy_user；结果为空或不含 replyUserId 抛 447。 | xhy_user, xhy_member, xhy_member_user | 命中放行；单位/会员缺失或权限不符返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L222`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L607` |
+| 8 | 无条件（前置校验通过后执行） | serviceTypeMapper.selectByPrimaryKeyWithTenant(service.getServiceType(),service.getShId()) 读取 zp_member_service_type；serviceType 为空或 deleted=true 抛 447 服务类型不存在！ | zp_member_service_type | 得到服务类型；否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1091`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1092` |
+| 9 | 无条件（前置校验通过后执行） | fillConsultInfo 执行 fillSubmitTimeInfo 依 submitTimeConfig 计算 submitAllowed/submitUnavailableReason 并回填 serviceName/serviceLogo/receptionist 等；getReceptionist 按类型读 xhy_user 或 xhy_process_group 组名。 | ZpMemberService, xhy_user, xhy_process_group | 咨询对象填充服务窗口与提交时段信息 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1109-L1143`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1348-L1361` |
+| 10 | 仅在 L1122 if (service.getFormId() > 0) 成立时触发 | formService.getFields(shId,formId,false) 经 formQueryService 读取 xhy_form_field，字段非空设置 hasForm=true 与 questionnaireId；否则 hasForm=false。 | xhy_form_field | 回填 hasForm/questionnaireId | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94` |
+| 11 | 仅在 L1130 if (Objects.equals(service.getReceptionistType(),3)) 成立时触发 | companyService.findById 查单位后 userQueryService.getReceptionInfoByCompanyIds 以 userMapper.selectByExample(example) 读 xhy_user（reception=true）回填 companyId/companyName/receptionUserId/receptionUserName。 | xhy_user, XhyCompany | 回填单位与接待人信息 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L309` |
+| 12 | 无条件（前置校验通过后执行） | userService.getById(consult.getUserId()) 经 userQueryService 以 userMapper.selectByPrimaryKey(userId) 读 xhy_user，非空回填 username/ownAvatar；controller 用 ResponseUtil.ok(consult) 返回 HTTP 200、业务码 0。 | xhy_user, ZpMemberConsult | HTTP 200、业务码 0，data 为咨询详情 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaMemberServiceController.java#L129-L134` |
+
+### 5.2 副作用汇总
+
+- **redis** `Redis 键 FIELD_OPTION_COUNT:{fieldId}:{optionId}`：仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时通过 redisUtil.get 读取表单项选项计数缓存（只读，不写入）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 id → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 传入非整数值 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（无有效租户/登录态） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 咨询记录不存在或已删除 → 返回 HTTP 200、业务码 447，消息 咨询记录不存在！（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1087`）
+- 咨询关联的服务窗口不存在 → 返回 HTTP 200、业务码 447，消息 服务窗口不存在，请确认提交信息是否正确！（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1089`）
+- 服务窗口关联的服务类型不存在或已删除 → 返回 HTTP 200、业务码 447，消息 服务类型不存在！（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1092`）
+- 回复人不是当前咨询接待人（接待人类型 1/4、2、3 任一校验不通过） → 返回 HTTP 200、业务码 447，消息 当前咨询已不归您处理！（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L597`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L607`）
+- 单位会员联系人查询时单位或会员信息缺失 → 返回 HTTP 200、业务码 447，消息 未找到单位信息！/未找到单位的会员信息！（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L442`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L451`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- fillConsultInfo 中 companyService.findById 的单位查询实现未展开（tablesRead 未含 xhy_company），是否走缓存未知。
+- getByMemberIds（MemberUserServiceImpl#L881-L884）源码被截断，xhy_member_user/xhy_user 的动态 SQL 细节未展开。
+- memberConsultMapper.selectByPrimaryKeyWithTenant 的 XML 条件（租户隔离/deleted）未在 digest 中展开。
+- receptionistType 取 1/2/3/4 之外的值时权限校验不追加限制，是否符合预期需业务确认。
+- MemberServiceSubmitTimeConfig.parse 的时段配置格式未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,123 @@
+{
+  "summary": "管理端新增会员学时明细。需管理员 Bearer 令牌与 /admin 主体类型校验，@LoginInfo 注入登录主体并用其 shId 强制覆盖请求体租户；校验时间、学时、事项、主体及类型/年度后，按 memberId（xhy_member）或 userId（xhy_user）校验归属，生成雪花 id 插入 xhy_member_class_hour，并在同一事务内发布 TrainingStudentChangedEvent 重算累计，返回统一成功体。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@Validated(Create) 绑定 XhyMemberClassHour，@LoginInfo 注入 XhyPrincipal，以 principal.getShId() 覆盖请求体租户字段。",
+      "targets": ["XhyMemberClassHour", "XhyPrincipal"],
+      "outcome": "上下文注入缺失返回业务码 426；正常进入 addClassHour 业务校验。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberClassHourController.java#L65-L71", "xhy-common/src/main/java/com/shy/common/config/LoginInfoResolver.java#L30-L57"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "事务内断言 shId、eventTime、classHours、content 及成员主体；classHours>0；classHourType 缺省 NORMAL，并校验类型(1/2)与年度(null 或>=2000)。",
+      "targets": ["addClassHour", "TrainingTypeEnum", "ClassHourYearUtils"],
+      "outcome": "失败抛业务码 447（协会不存在/请选择时间/请填写学时/学时须大于0/请填写学时事项/主体不存在/类型不正确/年度不正确）。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L166-L179", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L281-L288"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L181 if (record.getMemberId() != null && record.getMemberId() > 0) 成立时触发",
+      "action": "memberMapper.selectByPrimaryKey 读 xhy_member，断言会员存在未删除且 shId 一致，回填 record.userId。",
+      "targets": ["xhy_member", "memberMapper.selectByPrimaryKey"],
+      "outcome": "失败抛 447「会员不存在」或「会员归属异常」。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L181-L186"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L181 else !(record.getMemberId() != null && record.getMemberId() > 0) 成立时触发",
+      "action": "userMapper.selectByPrimaryKey 读 xhy_user，断言用户存在、未删除且 shId 一致，随后置 record.memberId=null。",
+      "targets": ["xhy_user", "userMapper.selectByPrimaryKey"],
+      "outcome": "失败抛 447「用户不存在」；通过则按用户主体记录学时。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L186-L191"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "SequenceUtils 生成 id，置 deleted=false、sourceType 缺省与时间戳后 classHourMapper.insertSelective(record) 插入流水。",
+      "targets": ["xhy_member_class_hour", "classHourMapper.insertSelective"],
+      "outcome": "新增学时流水成功；时钟回拨时抛 RuntimeException 拒绝生成 id。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L193-L202", "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（插入成功后执行）",
+      "action": "eventPublisher.publishEvent(TrainingStudentChangedEvent.classHour(shId,[userId]))，事务内同步监听重算累计。",
+      "targets": ["TrainingStudentChangedEvent", "ApplicationEventPublisher"],
+      "outcome": "发布学时变更事件；监听失败时新增流水随事务回滚。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L203-L205", "xhy-common/src/main/java/com/shy/common/event/TrainingStudentChangedEvent.java#L51-L56"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "新增完成后返回 ResponseUtil.ok() 统一成功体。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberClassHourController.java#L70-L71", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_class_hour",
+      "detail": "classHourMapper.insertSelective(record) 新增一条会员学时流水",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L202"]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberClassHourServiceImpl.addClassHour",
+      "detail": "@Transactional(rollbackFor=Exception.class)：插入流水与累计重算同事务提交或回滚",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L165"]
+    },
+    {
+      "kind": "event",
+      "target": "TrainingStudentChangedEvent.CLASS_HOUR",
+      "detail": "eventPublisher.publishEvent 发布学时流水变更事件，按 userId 同步重算累计",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L204"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "登录主体 shId 为空",
+      "result": "HTTP 200、业务码 447「协会不存在」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L167"]
+    },
+    {
+      "condition": "未传 eventTime",
+      "result": "HTTP 200、业务码 447「请选择时间」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L170"]
+    },
+    {
+      "condition": "classHours 为空或小于等于 0，或 content 为空",
+      "result": "HTTP 200、业务码 447「请填写学时」/「学时须大于0」/「请填写学时事项」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L171-L173"]
+    },
+    {
+      "condition": "memberId 与 userId 均为空",
+      "result": "HTTP 200、业务码 447「主体不存在」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L174"]
+    },
+    {
+      "condition": "memberId 分支下会员不存在、已删除或不属于当前协会",
+      "result": "HTTP 200、业务码 447「会员不存在」/「会员归属异常」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L183-L184"]
+    },
+    {
+      "condition": "userId 分支下用户不存在、已删除或不属于当前协会",
+      "result": "HTTP 200、业务码 447「用户不存在」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L188-L189"]
+    },
+    {
+      "condition": "classHourType 不在 1/2 或 classHourYear 非空且小于 2000",
+      "result": "HTTP 200、业务码 447「学时类型不正确」/「学时年度不正确」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L285-L287"]
+    }
+  ],
+  "uncertainties": [
+    "@Validated(Valid.Create.class) 的具体字段约束未在 digest 展开，绑定失败的错误码未核实。",
+    "TrainingStudentChangedEvent 监听器中累计学时重算的实现未在闭包展开。",
+    "SequenceUtils 时钟回拨抛 RuntimeException 时的统一响应映射未在 digest 明确。"
+  ]
+}

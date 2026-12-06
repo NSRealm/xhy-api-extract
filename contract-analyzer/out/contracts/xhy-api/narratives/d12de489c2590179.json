@@ -1,0 +1,245 @@
+{
+  "summary": "管理端查询当前收件消息及有权处理的 OA 详情（GET /admin/message/{id}/detail）：先校验管理端登录主体、管理员等级与协会归属，再按登录租户读取本人收件消息；仅消息类型为 OA 待我审批（78）时继续读取关联 OA 申请、当前待办、申请详情与表单页/答案，返回消息、待办、申请及表单数据。全程只读无写库；申报元数据提供者条件成立时跨服务调用 xhy-declare，并可能读取 Redis 选项计数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkPrincipal(principal) 校验 principalType=ADMIN、shId>0、userId>0，主体不符抛 NoAuthorityException",
+      "targets": [
+        "XhyPrincipal"
+      ],
+      "outcome": "不通过返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L168",
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L244-L247"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminService.getByUserId 读取管理员（含 xhy_user 信息），校验 isAdmin>=1 与协会归属，平台账号按 chamber 资格复核，越权抛 NoAuthorityException",
+      "targets": [
+        "xhy_admin",
+        "xhy_user",
+        "zp_chamber"
+      ],
+      "outcome": "不通过返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L249-L263",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L76"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userMessageMapper.getAdminMessage(shId,userId,id) 按租户与本人读取消息（联表 xhy_user_message/xhy_admin/xhy_oa_apply/xhy_process），为空抛 ValidateException",
+      "targets": [
+        "xhy_user_message",
+        "xhy_oa_apply",
+        "xhy_process"
+      ],
+      "outcome": "消息不存在时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L86-L88",
+        "xhy-biz/xhy-biz-message/src/main/resources/com/shy/db/dao/XhyUserMessageMapper.xml#L50-54"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（消息读取成功后执行）",
+      "action": "toVo(message) 组装 AdminUserMessageVo，按 type 设置标签（78=OA 待我审批、65=对公转账待复核），放入 result.message",
+      "targets": [
+        "AdminUserMessageVo"
+      ],
+      "outcome": "得到消息视图，供成功响应返回",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L172",
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L224-L242"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在消息类型等于 PROCESS_AUDIT(78) 时触发",
+      "action": "oaApplyService.getByIds 按 shId 与 message.linkId 查询 OA 申请（applyMapper.selectByExample），结果为空则直接返回仅含 message 的结果",
+      "targets": [
+        "xhy_oa_apply"
+      ],
+      "outcome": "空则返回 HTTP 200、业务码 0 且仅含 message",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L173-L180",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L429-L437"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 PROCESS_AUDIT 消息且关联申请非空时触发",
+      "action": "processService.getMessageOaTodo 查询当前用户对该流程的待办，queryMyTodo 读取 xhy_process/xhy_process_node/xhy_process_log 等，processId 非法抛 ValidateException",
+      "targets": [
+        "xhy_process",
+        "xhy_process_node",
+        "xhy_process_log"
+      ],
+      "outcome": "processId 非法时返回 HTTP 200、业务码 447；待办为空或 subjectId 不一致时返回仅含 message 的结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L111-L114",
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L182-L185"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L222 if (provider != null) 成立时触发",
+      "action": "DeclareClient.searchApplySubject(Integer,String) 跨服务查询申报事项（POST /admin/declaration/server/searchApplySubject）",
+      "targets": [
+        "DeclareClient.searchApplySubject",
+        "/admin/declaration/server/searchApplySubject"
+      ],
+      "outcome": "返回申报事项列表用于流程元数据匹配，远端异常向上透传",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L57"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L360 if (provider != null) 成立时触发",
+      "action": "DeclareClient.getApplySubject(Integer,List) 跨服务批量查询申请事项（/admin/declaration/server/getApplySubject）",
+      "targets": [
+        "DeclareClient.getApplySubject",
+        "/admin/declaration/server/getApplySubject"
+      ],
+      "outcome": "返回申请事项元数据用于流程匹配，远端异常向上透传",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L38"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 todo 非空且 todo.subjectId 与 message.linkId 一致时触发",
+      "action": "oaApplyService.applyDetail 读取申请详情（applyMapper.getApplyDetail）并补充当前处理人、表单答案；流程不一致抛 ValidateException",
+      "targets": [
+        "xhy_oa_apply",
+        "xhy_form_answer"
+      ],
+      "outcome": "不一致时返回 HTTP 200、业务码 447“申请已发生变化，请刷新待办！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L186-L188",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L289-L305"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 applyDetail 返回非空且流程 ID 一致时触发",
+      "action": "loadOaForms 循环调用 formService.getPagesWithAnswer 读取表单页/字段/答案并递归子表单；字段选项计数命中时 RedisUtil.get 读取计数",
+      "targets": [
+        "xhy_form_page",
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "返回 todo、oaDetail、formPages，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L196-L222",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1603-L1617"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.searchApplySubject (/admin/declaration/server/searchApplySubject)",
+      "detail": "仅在 L222 if (provider != null) 时调用 xhy-declare 查询申报事项",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L57"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getApplySubject (/admin/declaration/server/getApplySubject)",
+      "detail": "仅在 L360 if (provider != null) 时调用 xhy-declare 批量查询申请事项",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L38"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MessageServiceImpl.getAdminMessage",
+      "detail": "@DataSource(DataSourceType.WRITE) 指定写库数据源；本接口仅执行查询，不产生写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L84"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 字段选项计数键",
+      "detail": "字段 counterEnable 且 option 非空时通过 RedisUtil.get 读取选项计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "principal 为空、非管理端主体，或 shId/userId 非法",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L245-L247"
+      ]
+    },
+    {
+      "condition": "管理员记录不存在或 isAdmin<1",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L250-L251"
+      ]
+    },
+    {
+      "condition": "管理员 shId 与登录租户不一致且不是平台账号（admin.shId!=0）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L256-L257"
+      ]
+    },
+    {
+      "condition": "平台账号跨协会时 chamber 为空或 checkAdmin 校验不通过",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L261-L262"
+      ]
+    },
+    {
+      "condition": "消息不存在或不属于当前管理员/租户",
+      "result": "返回 HTTP 200、业务码 447“消息不存在或无权访问！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L87-L88"
+      ]
+    },
+    {
+      "condition": "消息关联流程 processId 为空或<=0",
+      "result": "返回 HTTP 200、业务码 447“消息没有关联有效的 OA 流程！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L111"
+      ]
+    },
+    {
+      "condition": "申请详情与待办流程不一致（oa 为空或 processId 不同）",
+      "result": "返回 HTTP 200、业务码 447“申请已发生变化，请刷新待办！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L187-L188"
+      ]
+    },
+    {
+      "condition": "路径参数 id 缺失或类型/校验不匹配（@PathVariable @Min(1)）",
+      "result": "返回 HTTP 200，缺参业务码 443、类型转换或校验失败业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "queryMyTodo 内部大查询与待办匹配分支源码被截断，仅按静态闭包与入参推断。",
+    "申报元数据 provider 的 L222/L360 条件由待办查询内部决定，本接口是否必然触发无法静态确认。",
+    "loadOaForms 子表单递归深度与 getBizFormAnswers 实现被预算截断，每层读取细节未完全展开。",
+    "Redis 选项计数读取仅在字段 counterEnable 且 option 非空时发生，实际命中依赖表单配置。",
+    "xhy_process_group_user/xhy_member_offer 等表读取路径位于被截断的下层方法，触发条件未详查。"
+  ]
+}

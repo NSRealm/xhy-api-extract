@@ -1,0 +1,119 @@
+{
+  "summary": "管理端修改表决分组接口（POST /admin/vote/updateGroup）。admin_required：需管理端 Bearer 令牌，并经请求签名校验与 TenantBodyShIdAdvice 的登录租户覆盖。服务层先按 id+租户校验分组归属、校验赞成数区间，再在 @Transactional 内更新 xhy_vote_group；taskId 归属任务存在时同步更新 xhy_task。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 @RequestBody XhyVoteGroup group，取 TenantBodyShIdAdvice 写入的 group.getShId() 调用 voteService.updateGroup(group, shId)。",
+      "targets": ["AdminVoteController.updateGroupName", "VoteServiceImpl.updateGroup"],
+      "outcome": "进入服务层分组归属校验，暂不产生响应",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L62-L68"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（服务层入口先做归属校验）",
+      "action": "requireGroup(group.getId(), shId)：id 为空抛 447；否则按 shId 是否为空调用 groupMapper.selectByPrimaryKey(id) 或 selectByPrimaryKeyWithTenant(id,shId)。",
+      "targets": ["xhy_vote_group", "groupMapper.selectByPrimaryKey", "groupMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "分组不存在或 deleted=true 时抛 ValidateException（业务码 447），否则返回分组实体",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L143-L156"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（分组归属校验通过后执行）",
+      "action": "validatePassLimit(group) 校验 passLimitMin/passLimitMax：填值须为正整数且最少≤最多，否则 AssertUtils.error 抛 447。",
+      "targets": ["passLimitMin", "passLimitMax"],
+      "outcome": "校验通过继续；任一越界返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L924-L936"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L876 if (group.getTaskId() != null) 时触发",
+      "action": "taskService.taskDetail(group.getTaskId()) 经 taskMapper.selectByPrimaryKey(id) 读取 xhy_task，AssertUtils.error 校验任务存在且与分组同租户。",
+      "targets": ["xhy_task", "taskMapper.selectByPrimaryKey"],
+      "outcome": "任务不存在或 shId 不一致抛 ValidateException（业务码 447），否则保留 existTask",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L729-L732", "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L879"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验与任务归属校验通过后执行）",
+      "action": "group.setUpdateTime(now) 后调用 groupMapper.updateByIdWithNull(group) 更新 xhy_vote_group，XML 用动态 if/set 只写非空字段。",
+      "targets": ["xhy_vote_group", "groupMapper.updateByIdWithNull"],
+      "outcome": "分组主记录被更新，事务尚未提交",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L883-L884"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L886 if (existTask != null) 时触发",
+      "action": "组装 XhyTask（id/startTime/endTime/title/updateTime）并 taskService.updateTaskWithNull(task)，落到 taskMapper.updateByIdWithNull(task) 更新 xhy_task。",
+      "targets": ["xhy_task", "taskMapper.updateByIdWithNull"],
+      "outcome": "任务标题与起止时间同步为分组值",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L850-L858", "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L886-L893"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（事务提交且无异常时执行）",
+      "action": "控制器返回 ResponseUtil.ok()，HTTP 200、业务码 0。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200，业务码 0",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_vote_group",
+      "detail": "groupMapper.updateByIdWithNull(group) 更新分组主记录（XML 动态 if/set）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L884"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "taskMapper.updateByIdWithNull(task) 同步任务标题与起止时间（existTask != null 时）",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L857"]
+    },
+    {
+      "kind": "transaction",
+      "target": "VoteServiceImpl.updateGroup",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖 updateGroup(group,shId) 与 updateGroup(group) 两层调用",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L898", "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L869"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "group.getId() 为 null",
+      "result": "返回 HTTP 200、业务码 447（表决分组不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L148"]
+    },
+    {
+      "condition": "分组不存在或 deleted=true",
+      "result": "返回 HTTP 200、业务码 447（表决分组不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L153"]
+    },
+    {
+      "condition": "taskId 非空但任务不存在或任务 shId 与分组不一致",
+      "result": "返回 HTTP 200、业务码 447（任务不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L879"]
+    },
+    {
+      "condition": "passLimitMin 非空且 <= 0",
+      "result": "返回 HTTP 200、业务码 447（最少赞成数必须为正整数）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L932"]
+    },
+    {
+      "condition": "passLimitMax 非空且 <= 0",
+      "result": "返回 HTTP 200、业务码 447（最多赞成数必须为正整数）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L933"]
+    },
+    {
+      "condition": "passLimitMin 与 passLimitMax 均非空且 min > max",
+      "result": "返回 HTTP 200、业务码 447（最少赞成数不能大于最多赞成数）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L934"]
+    }
+  ],
+  "uncertainties": [
+    "updateByIdWithNull 依赖 XML 动态 if/set，仅更新非空字段，无法从静态切片确认置空语义。",
+    "selectByPrimaryKeyWithTenant 的租户过滤 SQL 细节未在切片中展示。",
+    "TenantBodyShIdAdvice 覆盖请求体 shId 的具体条件与 @KeepBodyShId 交互未展开。",
+    "任务同步失败时的回滚依赖外层 @Transactional，事务传播与提交细节未展开。"
+  ]
+}

@@ -1,0 +1,181 @@
+{
+  "summary": "管理小程序 ticket 登录接口（GET /minaAdmin/ticket/login），该路径位于 SecurityConfig 白名单，跳过 Spring Security 认证与主体校验，但仍叠加请求签名防重放、参数解析与全局 IP+URI 频控。流程为用 ticket 从 Redis 读取 WX_ADMIN_TICKET 映射的管理员 ID，读取 xhy_admin 校验管理员身份，再经 xhy_admin_user_role、xhy_admin_role、zp_chamber_branch 组装身份并校验管理小程序权限，最后读取 xhy_admin/xhy_user 组装主体并签发令牌。只读库与只读 Redis，无写库与 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "GET /minaAdmin/ticket/login 命中 SecurityConfig 白名单，跳过认证与主体类型校验；仍经 SignValidInterceptor 签名防重放与频控，由 @RequestParam String ticket 绑定参数。",
+      "targets": [
+        "/minaAdmin/ticket/login",
+        "ticket"
+      ],
+      "outcome": "进入 loginByTicket；缺少 ticket 返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L46"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.get(Constants.WX_ADMIN_TICKET + ticket) 从 Redis 读取 ticket 对应的管理员 ID；值为空抛 ValidateException 非法请求！",
+      "targets": [
+        "Redis WX_ADMIN_TICKET",
+        "aId"
+      ],
+      "outcome": "得到 aId；无映射时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L154",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Long.parseLong(aId.toString()) 得到 adminId 后 adminService.getById(adminId) 以 adminMapper.selectByPrimaryKey(id) 读取 xhy_admin；admin 为空或 isAdmin==0 抛 BizException(567) 当前账号非管理员，无法登陆！",
+      "targets": [
+        "xhy_admin"
+      ],
+      "outcome": "得到管理员；否则返回 HTTP 200、业务码 567",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L255",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L161"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applyMinaConsoleIdentity 调 getAdminIdentities：adminUserRoleMapper.selectByExample(example) 读 xhy_admin_user_role；为空构造总会身份，否则按 branchId 分组并经 adminRoleMapper.selectByExample(example) 读 xhy_admin_role 判定 isAdmin 等级。",
+      "targets": [
+        "xhy_admin_user_role",
+        "xhy_admin_role"
+      ],
+      "outcome": "得到身份列表 identityList",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L63",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleQueryServiceImpl.java#L37"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L269 if (normalizedBranchId > 0) 成立时触发",
+      "action": "chamberBranchReadSpi.getById 经 chamberBranchMapper.selectByPrimaryKey(id) 读取 zp_chamber_branch，回填 branchName/branchType；否则名称为总会。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "分支身份名称/类型被填充",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L276",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L261-L277"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getMinaConsoleIdentity 优先取 branchId 为空/0 的总会身份，否则取第一个；canUseMinaConsole(admin) 为 false 或 currentIdentity 为空时抛 BizException(568) 没有权限！",
+      "targets": [
+        "currentIdentity",
+        "canMinaConsole"
+      ],
+      "outcome": "选中默认身份；否则返回 HTTP 200、业务码 568",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L222-L233",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L229"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applyAdminIdentity 调 adminService.getPrincipal(admin.getId())：adminMapper.selectByPrimaryKey(id) 读 xhy_admin 并以 userMapper.selectByPrimaryKey(userId) 读 xhy_user 组装 XhyPrincipal，principal 为空抛 466；超管 shId=0 且 isAdmin>=2 时把 loginShId 写入主体，tokenGenerator.getToken 签发令牌。",
+      "targets": [
+        "xhy_admin",
+        "xhy_user",
+        "token"
+      ],
+      "outcome": "生成访问令牌并回填 admin 身份字段",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L235-L278",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L296"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "结果写 shId=admin.shId、token/admin/identityList/currentIdentity，再写 AESUtil.aesEncrypt(admin.getShId().toString()) 生成的 z-token 与 branchName（branchId>0 才有）；controller 以 ResponseUtil.ok 返回 HTTP 200、业务码 0。",
+      "targets": [
+        "/minaAdmin/ticket/login",
+        "z-token",
+        "token"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回登录结果 map",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaLoginController.java#L65-L68",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L153-L170"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 键 WX_ADMIN_TICKET:{ticket}",
+      "detail": "通过 redisUtil.get(Constants.WX_ADMIN_TICKET + ticket) 只读获取管理员 ID，本接口不写入缓存",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L154",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 ticket",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "Redis 中不存在该 ticket 映射（ticket 非法或已过期）",
+      "result": "返回 HTTP 200、业务码 447，消息 非法请求！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L156",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "ticket 对应管理员不存在或 isAdmin == 0",
+      "result": "返回 HTTP 200、业务码 567，消息 当前账号非管理员，无法登陆！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L161"
+      ]
+    },
+    {
+      "condition": "管理员 canMinaConsole 为 false，或身份列表为空取不到 currentIdentity",
+      "result": "返回 HTTP 200、业务码 568，消息 没有权限！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L229"
+      ]
+    },
+    {
+      "condition": "管理员或用户记录异常导致 getPrincipal 返回 null",
+      "result": "返回 HTTP 200、业务码 466，消息 管理员信息异常！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L256"
+      ]
+    },
+    {
+      "condition": "请求签名校验失败或 nonce 重复重放",
+      "result": "由 SignValidInterceptor 拦截并拒绝请求（digest 未给出具体状态码/业务码）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/interceptor/SignValidInterceptor.java#L29-L512",
+        "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L46"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ticket 值非数字时 Long.parseLong 抛 NumberFormatException，其全局异常映射未在 digest 中给出。",
+    "TokenGenerator.genAccessToken 实现被截断，访问令牌在 Redis 的存储键与过期策略未展开。",
+    "WX_ADMIN_TICKET 缓存 key 的写入方（ticket 下发入口）不在本 digest 范围内。",
+    "SignValidInterceptor 对白名单路径实际校验的范围（签名/时间戳/防重放）未在 digest 中逐条给出。"
+  ]
+}

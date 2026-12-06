@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（5 处） |
 
@@ -282,7 +282,43 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /admin/practitioner/certFields 为管理端获取指定从业机构的证书模板字段与已填答案。接口要求管理端 Bearer 会话、admin 主体校验与请求签名，shId 由 @RequestShId 注入。流程依次读取从业机构（校验存在与租户归属）、全局表单配置、主体关联、机构池答案与证书模板字段，多模板时解析分页 ID 后合并为 CertWithFields 返回；无写库与 Feign 副作用，仅读取 Redis 选项计数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | controller 注入 shId 后转调 practitionerService；practitionerMapper.selectByPrimaryKey(practitionerId) 读取 xhy_practitioner | xhy_practitioner | 记录不存在或已删除抛 447「从业机构不存在」，shId 不一致抛 447「无权操作该从业机构」 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPractitionerController.java#L173-L177`, `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L324-L326` |
+| 2 | 无条件（前置校验通过后执行） | formService.getGlobalFormConfig(shId) → formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config | xhy_global_form_config | 取得全局表单配置（含主体池表单 ID），异常时由全局处理器统一返回 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39` |
+| 3 | 无条件（前置校验通过后执行） | actorTypeRefService.getById(practitionerId) → actorTypeRefMapper.selectByPrimaryKey(practitionerId) 读取 xhy_actor_type_ref | xhy_actor_type_ref | 记录可能为 null，其 subjectId 作为机构池答案的 recordId | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L40-L43` |
+| 4 | 无条件（前置校验通过后执行） | answerMapper.selectByExampleLimitOne(example) 读 xhy_form_answer，fieldMapper.selectByExample(example) 取 xhy_form_field 翻译；为空抛 447「未找到机构信息」 | xhy_form_answer, xhy_form_field | 得到 FormFieldBo 列表并过滤掉 answerItems 为空的项 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L30-L39` |
+| 5 | 无条件（前置校验通过后执行） | certTemplateService.getPermitList(certId,false) → certMapper.selectByPrimaryKey(certId) 读取 zp_cert，为空抛 447「证书模板不存在」 | zp_cert | 获得模板所属租户、表单 ID、多模板标记等属性 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L302-L307` |
+| 6 | 无条件（前置校验通过后执行） | getFields(cert.getShId(),cert.getFormId(),false) → fieldMapper.selectByExample(example) 读取 xhy_form_field 字段定义 | xhy_form_field | 得到按 page_id、sort_order 排序的字段列表并回填选项计数 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98` |
+| 7 | 仅在 L324 if (Boolean.TRUE.equals(cert.getMultiTemplate())) 时触发 | getMultiTemplatePageIds 按 multiType 选策略，getSelfPageIds 内 certMapper.selectByPrimaryKey(certId) 读 zp_cert 取多模板分页 ID | zp_cert | 策略或类型枚举缺失时返回 null，仅将分页 ID 写入 multPageIds | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L324-L326`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L829-L831` |
+| 8 | 无条件（前置校验通过后执行） | 按 uniqueKey 合并 FormFieldBo 答案，FormAnswerUtils.getAnswer 生成 defaultValue，封装 CertWithFields 返回 ResponseUtil.ok | CertWithFields | HTTP 200、业务码 0，返回证书字段定义及其答案 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L339-L347`, `xhy-common/src/main/java/com/shy/common/util/FormAnswerUtils.java#L31-L38` |
+
+### 5.2 副作用汇总
+
+- **redis** `FIELD_OPTION_COUNT:{fieldId}:{optionId}`：回填表单字段选项计数时读取 Redis 缓存并写入 FormFieldOption.c，读取异常被静默吞掉（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L51`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L146`）
+
+### 5.3 边界条件与异常分支
+
+- practitionerId 对应记录不存在或 deleted=true → HTTP 200、业务码 447，消息「从业机构不存在」（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L325`）
+- practitioner.shId 与 @RequestShId 注入的 shId 不一致 → HTTP 200、业务码 447，消息「无权操作该从业机构」（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L326`）
+- 机构池表单答案查询返回 null（未找到 companyAnswer） → HTTP 200、业务码 447，消息「未找到机构信息」（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L333`）
+- certId 对应证书模板不存在 → HTTP 200、业务码 447，消息「证书模板不存在」（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L307`）
+- 多模板分支下分页解析时取不到证书模板 → HTTP 200、业务码 447，消息「未找到证书模板！」（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L849`）
+- 缺少必填查询参数 certId 或 practitionerId → HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 统一包装）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- certId 或 practitionerId 类型转换失败、参数绑定异常 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getMultiTemplatePageIds 内部分页策略（CertLevelRule/SelfRule）源码被切片截断，具体分页 ID 计算规则未静态证实。
+- zp_cert_page（defaultPageId 为空时）与 zp_cert_page_content（withContent=true）读取来自全闭包统计，本流程是否触发取决于模板配置。
+- Redis 选项计数键由 FIELD_OPTION_COUNT+字段 ID+':'+选项 ID 拼接，缓存未命中时计数回填为 null。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

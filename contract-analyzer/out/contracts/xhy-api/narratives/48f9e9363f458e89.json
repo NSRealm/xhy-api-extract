@@ -1,0 +1,282 @@
+{
+  "summary": "管理端创建培训课程（POST /admin/training/course/create）：需管理员 Bearer 令牌并通过 /admin 主体类型校验，协会与创建人取自登录主体（请求体 shId 被覆盖），开发环境内网直连可免登注入租户。课程主记录与章节先落库，非打包课程再创建报名配置、报名表单与字段、票种、积分规则关联及课程报名二维码；全过程处于 @Transactional(rollbackFor=Exception.class) 事务，任一步失败整体回滚。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器将请求体 shId 覆盖为登录主体 shId，并调用 trainingService.createCourse(course, principal.getUserId())",
+      "targets": [
+        "zp_training_course"
+      ],
+      "outcome": "进入课程创建事务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L175-L183"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 validateTrainingTypeAndYear 校验培训类型与学时年度，并调用 courseMapper.getMaxSort(shId,tagId) 读取分类当前最大排序号",
+      "targets": [
+        "zp_training_course"
+      ],
+      "outcome": "校验通过并得到 maxSort，用于计算 sortOrder=maxSort+1",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L391-L401",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1515-L1518"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "courseMapper.insertSelective(course) 写入课程主记录（补 createUserId、contentSourceId=0、id、sortOrder 与时间）",
+      "targets": [
+        "zp_training_course"
+      ],
+      "outcome": "课程主记录落库，后续分支使用生成的 course.id",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L246"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L248 if (CollUtil.isNotEmpty(course.getSections())) 成立时触发",
+      "action": "sectionMapper.batchInsertSelectiveWithoutGeneratedKeys(course.getSections()) 批量写入课程章节（补 id/courseId/shId）",
+      "targets": [
+        "xhy_training_section"
+      ],
+      "outcome": "章节记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L254"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.initForm 创建报名表单：读取 xhy_static_form_field 静态字段后 formMapper.insertSelective(form) 写入 xhy_form",
+      "targets": [
+        "xhy_form",
+        "xhy_static_form_field"
+      ],
+      "outcome": "返回 formId 并关联到报名配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L246-L254"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 成立时触发",
+      "action": "fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入报名表单字段",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "表单字段记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L210"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "validateCertAwardCondition 校验通过后 signUpInfoMapper.insertSelective(signUpInfo) 写入课程报名配置",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "报名配置（type=2）落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L286"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L77 if (feeList != null && !feeList.isEmpty()) 成立时触发",
+      "action": "signUpFeeWriteSupport.addFeeList 补 suId/id/shId/online 后 feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量写入票种",
+      "targets": [
+        "xhy_sign_up_fee"
+      ],
+      "outcome": "报名票种记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L607 if (relation == null)、L613 if (!relation.getPointRuleId().equals(pointRuleId))、L596 if (userPointEnum != null) 对应分支成立时触发",
+      "action": "addPointRelation：pointRuleId 为空时 clearPointRelation(subjectId,userPointEnum.getAutoType()) 清空，否则 findBySubjectId 查询后 insertSelective 新增或 updateByPrimaryKeySelective 更新",
+      "targets": [
+        "xhy_point_relation"
+      ],
+      "outcome": "积分规则关联被清空/新增/更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L594-L599",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L601-L618"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L151 if (wxCode.getId() == null) 或 L151 else !(wxCode.getId() == null) 成立时触发",
+      "action": "wxacodeService.genCode 生成课程报名二维码：codeMapper.insertSelective(wxCode) 新增或 updateByPrimaryKeySelective(wxCode) 更新 zp_activity_wxacode",
+      "targets": [
+        "zp_activity_wxacode"
+      ],
+      "outcome": "课程报名二维码记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_training_course",
+      "detail": "courseMapper.insertSelective(course) 写入课程主记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L246"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_training_section",
+      "detail": "sectionMapper.batchInsertSelectiveWithoutGeneratedKeys(course.getSections()) 批量写入章节",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L254"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_info",
+      "detail": "signUpInfoMapper.insertSelective(signUpInfo) 写入报名配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L286"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "pointRelationMapper.clearPointRelation / insertSelective / updateByPrimaryKeySelective 清空或写入积分规则关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L615"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "formMapper.insertSelective(form) 写入报名表单",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入表单字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_fee",
+      "detail": "feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量写入报名票种",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_wxacode",
+      "detail": "codeMapper.insertSelective(wxCode) 或 updateByPrimaryKeySelective(wxCode) 写入课程报名二维码",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "TrainingServiceImpl.createCourse 事务",
+      "detail": "@Transactional(rollbackFor=Exception.class)，课程/章节/报名/积分/二维码任一步失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L224"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "生成二维码时读取/写入微信会话 token（set 过期 7000ms）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少登录上下文（@LoginInfo 注入失败抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（GlobeExceptionHandler 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "非打包课程且 course.signUpInfo 为空",
+      "result": "返回 HTTP 200、业务码 447，提示「报名配置不能为空！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L261-L262"
+      ]
+    },
+    {
+      "condition": "trainingType 非 1/2",
+      "result": "返回 HTTP 200、业务码 447「培训类型不正确」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L395"
+      ]
+    },
+    {
+      "condition": "继续教育未选学时年度，或学时年度小于 2000",
+      "result": "返回 HTTP 200、业务码 447「继续教育请选择学时年度」/「学时年度不正确」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L397-L400"
+      ]
+    },
+    {
+      "condition": "certAwardCondition 为空或不在 0~2 范围",
+      "result": "返回 HTTP 200、业务码 447「培训自动发证条件不正确」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L404-L405"
+      ]
+    },
+    {
+      "condition": "certAwardCondition=2 但未关联有效考试（examinationId 为空或 <=0）",
+      "result": "返回 HTTP 200、业务码 447「未关联考试时不能选择考试通过后发证」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L406-L408"
+      ]
+    },
+    {
+      "condition": "二维码生成参数缺失、未找到协会信息或打卡二维码生成失败",
+      "result": "返回 HTTP 200、业务码 447（参数不能为空/未找到协会信息/打卡二维码生成失败，BizException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L106",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L148"
+      ]
+    },
+    {
+      "condition": "course.isPackage=true（打包课程）",
+      "result": "提前 return，跳过报名配置、积分关联与二维码生成，仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L257-L260"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "genCode 四参数重载实现被截断（L103-L158），微信二维码接口与 Redis token 的完整交互未能静态确认",
+    "xhy_activity/xhy_static_form_field 读取位于截断的下层方法，本次创建路径是否都会触发未完全确认",
+    "生成二维码前是否还校验活动打卡要求（isActivityCheckInRequired）依赖下层调用，未在切片展开"
+  ]
+}

@@ -1,0 +1,249 @@
+{
+  "summary": "该接口为 FormServer 的 POST /server/form/updateSingleFieldAns，用于按单字段回写表单答案并重算得分、统计与跳题答案。接口在安全链白名单 public_ignore_path 中，跳过认证与主体校验；服务方法带 @Transactional(rollbackFor=Exception.class)。流程先查 xhy_form_field、归一化日期「至今」值，再按 answerId 或 recordId+租户定位 xhy_form_answer，随后处理选项计数（Redis）、得分、统计字段与跳题，更新答案并发布 MemberModifyEvent。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 @Validated SingleFieldAnswer 请求体，调用 formService.upsertSingleFieldAnswer(fieldAnswer)，外层方法带 @Transactional(rollbackFor=Exception.class)",
+      "targets": [
+        "请求体 fieldAnswer（SingleFieldAnswer）"
+      ],
+      "outcome": "进入事务方法，最终返回 XhyFormField",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/FormServer.java#L202-L204",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5165-L5166"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 upsertSingleFieldAnswer 后执行）",
+      "action": "getFieldById(fieldAnswer.getFieldId()) 调用 fieldMapper.selectByPrimaryKey(fieldId) 读 xhy_form_field；field == null 时 AssertUtils.error(field == null, \"字段不存在\")",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "字段不存在时抛 ValidateException（447「字段不存在」），否则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5167-L5168",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3468-L3470"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（字段存在后执行）",
+      "action": "FormAnswerUtils.normalizePresentAnswers(fieldAnswer.getAnswers(), field.getParamType(), field.getFormParamLimit()) 把日期字段回传的展示文案「至今」还原为约定值",
+      "targets": [
+        "fieldAnswer.answers"
+      ],
+      "outcome": "日期答案被归一化，非日期字段不受影响",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4076-L4077",
+        "xhy-common/src/main/java/com/shy/common/util/FormAnswerUtils.java#L79-L87"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L4079 if (fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "answerMapper.selectByPrimaryKeyWithTenant(fieldAnswer.getAnswerId(), field.getShId()) 按答案 id+字段所属租户读 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "answer 为 null 时抛 ValidateException（447「未找到表单答案！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4080-L4084"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L4079 else !(fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "getAnsByRecordId(formId, recordId) 调用 answerMapper.selectByExample 读 xhy_form_answer；为空则用 getRootField 的 formId 再查，仍为空抛 447，并按 pageId 过滤答案",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "答案列表为空抛 447「未找到表单答案！」；同页答案数不为 1 抛 447「修改失败！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4086-L4107",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1267-L1271"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（answer 定位完成后执行）",
+      "action": "校验 answer == null 抛 ValidateException，随后 fieldAnswer.setRecordId(answer.getRecordId()) 回填记录 id",
+      "targets": [
+        "fieldAnswer.recordId"
+      ],
+      "outcome": "answer 为空抛 447「参数错误，未找到表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4109-L4112"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（答案定位完成后执行 dealOptionCounter；仅开启计数且 diff<0 / diff!=0 的选项分支出入 Redis）",
+      "action": "dealOptionCounter 比较新旧选项计数：diff<0 时 redisUtil.get(key) 校验余量，diff!=0 时 redisUtil.incr(key,diff) 调整 Redis 计数",
+      "targets": [
+        "Redis 选项计数键 Constants.FIELD_OPTION_COUNT:<fieldId>:<optionId>"
+      ],
+      "outcome": "余量不足抛 447「选项：xx，数量已满！」；否则 Redis 计数增减",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1282-L1308"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（选项计数处理后执行）",
+      "action": "dealAnswerScore 按选项 T-V 映射或数值答案重算 answer.score（answer.setScore 减去旧分加新分），异常包装为 ValidateException",
+      "targets": [
+        "xhy_form_answer.score"
+      ],
+      "outcome": "得分计算异常时抛 447「保存失败，计算得分异常！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4120-L4125",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4279-L4305"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（得分处理后执行 updateStatAns）",
+      "action": "updateStatAns 仅在数字框且同表单存在统计字段时：answerMapper.selectByPrimaryKeyWithTenant 读 xhy_form_answer，recalcStatisticsFields 读 xhy_form_field/xhy_form_answer 后 answerMapper.updateByPrimaryKeySelective(answer) 回写 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "统计字段重算并回写；answer 为空抛 447「未找到表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4760-L4785"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（统计字段处理后执行 dealJump 与答案更新）",
+      "action": "dealJump 对支持跳题的字段清除被取消选项的跳题答案；随后 answer.getAnswer().put(field.getAnswerMapKey(), fieldAnswer.getAnswers())、setUpdateTime，answerMapper.updateByPrimaryKeySelective(answer) 更新 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "答案更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4129-L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4139-L4157"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（答案更新完成后执行）",
+      "action": "SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build()) 发布会员变更事件，控制器返回字段对象",
+      "targets": [
+        "MemberModifyEvent",
+        "HTTP 响应 XhyFormField"
+      ],
+      "outcome": "HTTP 200 JSON body 为 XhyFormField；事件监听消费逻辑不在静态事实内",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136",
+        "xhy-api/src/main/java/com/shy/server/FormServer.java#L203-L204"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.updateByPrimaryKeySelective(answer) 两处写 xhy_form_answer：主答案更新（L4134）与统计字段重算后回写（L4785）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "com.shy.db.service.impl.FormServiceImpl#upsertSingleFieldAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖外层（SingleFieldAnswer）与内层（XhyFormField,SingleFieldAnswer）两个方法",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5165",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4074"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build()) 发布答案变更事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT:<fieldId>:<optionId>",
+      "detail": "redisUtil.get(key) 校验选项余量、redisUtil.incr(key, diff) 调整选项计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "fieldId 对应字段不存在",
+      "result": "返回 HTTP 200、业务码 447（消息「字段不存在」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5168",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "answerId 非空但按答案 id+字段租户查不到答案",
+      "result": "返回 HTTP 200、业务码 447（消息「未找到表单答案！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4082-L4083"
+      ]
+    },
+    {
+      "condition": "无 answerId 且按 formId/recordId 及引用字段 formId 均查不到答案",
+      "result": "返回 HTTP 200、业务码 447（消息「未找到表单答案！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4095-L4096"
+      ]
+    },
+    {
+      "condition": "命中答案中同 pageId 的答案记录数不为 1",
+      "result": "返回 HTTP 200、业务码 447（消息「修改失败！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4104-L4105"
+      ]
+    },
+    {
+      "condition": "最终 answer 为 null",
+      "result": "返回 HTTP 200、业务码 447（消息「参数错误，未找到表单答案！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4109-L4110"
+      ]
+    },
+    {
+      "condition": "得分计算 dealAnswerScore 抛异常",
+      "result": "返回 HTTP 200、业务码 447（消息「保存失败，计算得分异常！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4121-L4124"
+      ]
+    },
+    {
+      "condition": "选项计数余量不足（diff<0 且 Redis 计数 + diff < 0）",
+      "result": "返回 HTTP 200、业务码 447（消息「选项：xx，数量已满！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296"
+      ]
+    },
+    {
+      "condition": "统计字段重算时重新取到的 answer 为 null",
+      "result": "返回 HTTP 200、业务码 447（消息「未找到表单答案！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4774-L4775"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "normalizePresentAnswer 实体实现被截断，日期「至今」归一的具体规则未完全确认。",
+    "recalcStatisticsFields、fillSubFormAggregates、applyStatistics 源码被截断，统计字段重算细节无法确认。",
+    "dealJump 中 clearJumpAnswers 对跳题答案的具体清除方式被截断。",
+    "Redis 不可用或键缺失时选项计数降级行为未在静态事实中体现。"
+  ]
+}

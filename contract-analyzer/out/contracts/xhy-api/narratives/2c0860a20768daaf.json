@@ -1,0 +1,114 @@
+{
+  "summary": "管理端逻辑删除相册接口 POST /minaAdmin/album/{id}/delete，路径 id 必填、shId 可选；/minaAdmin 下要求管理端令牌并受全局频控、请求签名与请求体缓存约束。事务内 deleteLogic 先 selectByPrimaryKeyWithTenant 校验 zp_album 归属（不存在/已删抛 447），再 updateByPrimaryKeySelective 置 deleted=1，随后按 albumId+shId 用 updateByExampleSelective 逻辑删除 zp_album_photo，最后发布 AlbumDeleteEvent，返回 1；controller 以 -1/0 包装。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "绑定路径变量 id（必填）与可选 shId，id 为 null 时返回 ResponseUtil.badArgument()",
+      "targets": ["MinaAlbumController#delete", "id", "shId"],
+      "outcome": "id 缺失或为 null 返回 HTTP 200、业务码 443；正常则调用 albumService.deleteLogic(id,shId)",
+      "evidence": ["xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAlbumController.java#L68-L74"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional 的 deleteLogic，执行 albumMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 zp_album",
+      "targets": ["zp_album", "albumMapper.selectByPrimaryKeyWithTenant(id,shId)"],
+      "outcome": "按主键+租户 sh_id 取出相册记录 exist",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L106-L108"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L109 if (exist == null || Objects.equals(exist.getDeleted(),1)) 成立时触发",
+      "action": "抛出 ValidateException(\"相册不存在！\")",
+      "targets": ["ValidateException", "exist"],
+      "outcome": "HTTP 200、业务码 447，事务回滚，后续写库与事件不执行",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L109-L110", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 TkAlbum(id,deleted=1)，执行 albumMapper.updateByPrimaryKeySelective(album) 逻辑删除 zp_album",
+      "targets": ["zp_album", "albumMapper.updateByPrimaryKeySelective(album)"],
+      "outcome": "zp_album 对应行的 deleted 置为 1",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L112-L115"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 example(albumId=id,shId=shId)，执行 albumPhotoMapper.updateByExampleSelective(photo,example) 逻辑删除 zp_album_photo",
+      "targets": ["zp_album_photo", "albumPhotoMapper.updateByExampleSelective(photo,example)"],
+      "outcome": "该相册且该 shId 下的照片行 deleted 置为 1",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L117-L121"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 applicationContext.publishEvent(new AlbumDeleteEvent(shId,id)) 发布相册删除事件",
+      "targets": ["ApplicationEventPublisher", "AlbumDeleteEvent"],
+      "outcome": "发布领域事件，监听方处理由外部配置决定，摘要未展开",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L123"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 判断 num<1 则 ResponseUtil.fail()，否则 ResponseUtil.ok(num)",
+      "targets": ["ResponseUtil.fail", "ResponseUtil.ok"],
+      "outcome": "num<1 → HTTP 200、业务码 -1；否则 HTTP 200、业务码 0 且 body 为 1",
+      "evidence": ["xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAlbumController.java#L74-L80"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_album",
+      "detail": "albumMapper.updateByPrimaryKeySelective(album) 将表 zp_album 对应行 deleted 置为 1（逻辑删除）",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L112-L115"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_album_photo",
+      "detail": "albumPhotoMapper.updateByExampleSelective(photo,example) 将表 zp_album_photo 中该 albumId+shId 的行 deleted 置为 1",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L117-L121"]
+    },
+    {
+      "kind": "transaction",
+      "target": "AlbumServiceImpl#deleteLogic",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖 deleteLogic，相册与照片逻辑删除在同一事务",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L105"]
+    },
+    {
+      "kind": "event",
+      "target": "AlbumDeleteEvent",
+      "detail": "applicationContext.publishEvent(new AlbumDeleteEvent(shId,id)) 同步发布删除事件",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L123"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "相册不存在或已逻辑删除",
+      "result": "HTTP 200、业务码 447，原因“相册不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L109-L110", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "缺少必填路径参数 id（绑定失败）",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "id 非整数等参数类型转换失败",
+      "result": "HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "service 返回 num<1（正常路径下不会发生，静态分支保留）",
+      "result": "HTTP 200、业务码 -1（ResponseUtil.fail）",
+      "evidence": ["xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAlbumController.java#L76-L78"]
+    }
+  ],
+  "uncertainties": [
+    "shId 声明为可选 Integer 但 deleteLogic 形参为 int，缺省时的拆箱与异常映射未在摘要中展开。",
+    "AlbumDeleteEvent 的监听方及后续动作未在摘要中展开。",
+    "两处 updateBy...Selective 的具体 SQL 由 Mapper 代理或 XML 生成，摘要未展开语句。"
+  ]
+}

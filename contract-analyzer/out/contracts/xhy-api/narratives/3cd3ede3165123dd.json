@@ -1,0 +1,270 @@
+{
+  "summary": "会员端表决提交接口，经 Bearer/会员端匿名准入、请求签名防重放与 @Idempotent 幂等锁后进入 WxVoteController，控制器以登录态覆盖请求体 userId 并清空 memberId。服务层在 @Transactional 事务内读取 zp_vote、xhy_vote_group，做状态、时间、重复表决、手写签名、投票人资格与人数上限校验，随后生成 ID 写入 zp_vote_user，再按回执消息更新 xhy_user_message，必要时更新 xhy_task_executor 完成任务。无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（准入校验通过后执行）",
+      "action": "幂等锁与请求签名校验通过后进入 submit，控制器以 @RequestUser userId 覆盖请求体 userId 并置 memberId=null；addVoteUser 由 @Transactional 与 @TaskExecute 包裹",
+      "targets": [
+        "ZpVoteUser",
+        "事务"
+      ],
+      "outcome": "投票人以登录态为准，addVoteUserInternal 在同一事务内执行",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxVoteController.java#L64-L73",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L219-L224"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "voteMapper.selectByPrimaryKey(voteUser.getVoteId()) 查 zp_vote，为空抛 447；再 groupMapper.selectByPrimaryKey(vote.getGroupId()) 查 xhy_vote_group",
+      "targets": [
+        "zp_vote",
+        "xhy_vote_group"
+      ],
+      "outcome": "得到表决与表决分组，缺失时返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L236-L240"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L1164 if (memberId == null) 时触发",
+      "action": "voteUser.memberId 为空时调 getLoginMember(userId)，经 loginMapper.selectByExampleLimitOne(example) 查 zp_login 解析会员身份",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "回填 memberId；登录缺失或 userId 为 0 时抛 447 请先登录系统！",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1164-L1167",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L42"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验表决状态与分组起止时间，getVoteRecord 调 voteUserMapper.selectByExampleLimitOne(example) 查 zp_vote_user 防重复，并校验手写签名与表决意见",
+      "targets": [
+        "zp_vote_user"
+      ],
+      "outcome": "任一校验不通过抛 ValidateException，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1169-L1193",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1092-L1099"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1197 if (isActivityVoteGroup(voteGroup)) 时触发",
+      "action": "活动表决分组执行 checkActivityVoteRoster：activityTaskMapper.selectActivityIdByTask、signUpUserMapper.selectAttendeeRowsByUserIds 等核查报名参会代表资格",
+      "targets": [
+        "xhy_activity_task",
+        "xhy_sign_up_user",
+        "xhy_activity"
+      ],
+      "outcome": "非名单人员或未报名者抛 447，校验失败返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivityVoteLinkSpiImpl.java#L22",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpDelegateServiceImpl.java#L176"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1201 if (voteGroup.getOrgId() == null) 时触发",
+      "action": "未关联组织架构时调 checkIsCompanyDelegate，用 activityMapper.selectByExampleLimitOne、signUpUserMapper.selectByExampleLimitOne 校验报名单位代表",
+      "targets": [
+        "xhy_activity",
+        "xhy_sign_up_user",
+        "zp_organization_job"
+      ],
+      "outcome": "未报名或非单位指定投票人时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L81",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpDelegateServiceImpl.java#L79"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（投票人资格校验通过后执行）",
+      "action": "checkVoteLimit 调 voteMapper.selectByExample 与 voteUserMapper.selectCountByExample 统计人数，validateSinglePassLimit 校验赞成数上限",
+      "targets": [
+        "zp_vote",
+        "zp_vote_user"
+      ],
+      "outcome": "超过投票人数上限或赞成长上限时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1211-L1214",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L546-L547"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（全部前置校验通过后执行）",
+      "action": "voteUser.setId(SequenceUtils.getLongSequence()) 生成主键后调用 voteUserMapper.insertSelective(voteUser) 写入 zp_vote_user",
+      "targets": [
+        "zp_vote_user"
+      ],
+      "outcome": "表决记录落库并返回时间序列主键",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L248-L249"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（表决记录写入后执行）",
+      "action": "调 receiptMessageService.dealReceipt，用 receiptMessageMapper.selectByExampleLimitOne(example) 查 zp_receipt_message 回执消息",
+      "targets": [
+        "zp_receipt_message"
+      ],
+      "outcome": "得到回执消息记录或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L252",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L793"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L514 if (receiptMessage != null) 时触发",
+      "action": "回执命中时调 userMessageMapper.updateByExampleSelective(record,example) 更新 xhy_user_message 消息处理状态",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "消息回执状态更新为已处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L514-L515",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L447"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L255 if (voteGroup.getTaskId() != null && isAllVote(voteUser,vote)) 时触发",
+      "action": "isAllVote 调 voteMapper.selectByExample 与 voteUserMapper.selectCountByExample 统计分组表决完成情况，完成后进入任务收尾",
+      "targets": [
+        "zp_vote",
+        "zp_vote_user",
+        "xhy_task"
+      ],
+      "outcome": "分组内全部表决完成时触发任务执行人更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L542",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L277"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L332 if (Integer.valueOf(0).equals(task.getExecuteType()) || Integer.valueOf(4).equals(task.getExecuteType())...) 时触发",
+      "action": "finishVoteTaskExecutor 调 executionMapper.updateExecutorStatus(taskId,subjectId,executeUser) 更新 xhy_task_executor 执行状态",
+      "targets": [
+        "xhy_task_executor"
+      ],
+      "outcome": "任务执行人状态更新为已完成；task 为空或非终评表决时直接返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L847",
+        "xhy-biz/xhy-biz-task/src/main/resources/com/shy/db/dao/XhyTaskExecutorMapper.xml#L326-339"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_vote_user",
+      "detail": "voteUserMapper.insertSelective(voteUser) 插入表决记录（voteUser.setShId 取表决所属协会）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L249"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.updateByExampleSelective(record,example) 更新消息回执处理状态，仅在 L514 receiptMessage != null 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L514-L515"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.updateExecutorStatus(taskId,subjectId,executeUser) 更新任务执行人状态，受 L332 executeType 分支控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L847",
+        "xhy-biz/xhy-biz-task/src/main/resources/com/shy/db/dao/XhyTaskExecutorMapper.xml#L326-339"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional addVoteUser",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹 addVoteUser，将表决记录、消息回执与任务执行人更新纳入同一事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L220"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "voteUser.voteId 对应表决不存在（vote == null）",
+      "result": "HTTP 200、业务码 447；提示表决不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L237"
+      ]
+    },
+    {
+      "condition": "表决所属分组不存在（voteGroup == null）",
+      "result": "HTTP 200、业务码 447；提示表决分组不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L240"
+      ]
+    },
+    {
+      "condition": "表决状态为 0（未开始）",
+      "result": "HTTP 200、业务码 447；提示表决未开始！",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1169-L1170"
+      ]
+    },
+    {
+      "condition": "表决状态为 -1 或 2（已结束）",
+      "result": "HTTP 200、业务码 447；提示表决已结束！",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1172-L1173"
+      ]
+    },
+    {
+      "condition": "当前用户在同一表决已存在有效表决记录",
+      "result": "HTTP 200、业务码 447；提示您已参与表决，请勿重复表决！",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1184-L1186"
+      ]
+    },
+    {
+      "condition": "分组要求手写签名（handSigned=true）但 signPic 为空",
+      "result": "HTTP 200、业务码 447；提示本表决须手写签名，请先完成签名后再提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1189-L1190"
+      ]
+    },
+    {
+      "condition": "当前表决人数已达到分组投票上限（totalNum >= voteLimit）",
+      "result": "HTTP 200、业务码 447；提示当前表决人数已超过设定上限",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L599-L600"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "checkActivityVoteRoster、checkOrgVote 等投票人资格校验的下层源码切片被截断，仅按静态事实概括，未逐方法展开。",
+    "活动名单校验依赖 xhy_activity_task、xhy_sign_up_*、xhy_process_group_user 等表，具体查询条件未展开。",
+    "finishVoteTaskExecutor 中 task.sourceBizType 判定与执行人状态流转细节部分被截断，无法完全确认短路条件。",
+    "isAllVote 依赖 voteMapper.selectByExample 与 voteUserMapper.selectCountByExample 的统计口径，SQL 明细未展开。",
+    "任务消息 @TaskExecute 与回执处理失败后的补偿/重试机制未在 digest 中说明。"
+  ]
+}

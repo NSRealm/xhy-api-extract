@@ -1,0 +1,139 @@
+{
+  "summary": "POST 接口 /mina/wx/bizCard/exchangeApply 申请交换名片。会员端 /mina/** 匿名准入、Bearer 可选，userId 由 @RequestUser 上下文注入，targetId/shId 必填。核心流程先查重（已申请返回 447）并校验申请人存在（不存在 447），随后 @Async 异步发送名片交换系统消息（仅在 messageType != null 时写 xhy_user_message），再有界等待通知结果并写 xhy_biz_card_exchange，最后返回空 body 成功响应。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入业务方法后执行）",
+      "action": "调用 getExchangeExist(shId, userId, targetId)，执行 cardExchangeMapper.selectByExampleLimitOne(example) 按 userId+shId+deleted=0+targetId 查 xhy_biz_card_exchange；存在记录则 throw new ValidateException(\"您已提交过申请，请耐心等待！\")。",
+      "targets": ["xhy_biz_card_exchange"],
+      "outcome": "无重复申请则继续，否则返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L78", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L45-L47"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（查重通过后执行）",
+      "action": "调用 userService.getById(userId) → userQueryService.getById → userMapper.selectByPrimaryKey 查 xhy_user；为 null 时 throw new ValidateException(\"用户不存在！\")。",
+      "targets": ["xhy_user"],
+      "outcome": "用户存在则继续，否则返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L49-L51"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（用户校验通过后执行）",
+      "action": "用 user.getUsername() 组装 VarReplaceBo 后调用 subscribeTemplateService.push(shId, targetId, null, BIZ_CARD_EXCHANGE_APPLY, varReplaceBo, null)，该方法带 @Async 异步执行并返回 CompletableFuture。",
+      "targets": ["subscribeTemplateService.push", "SystemMessageTypeEnum"],
+      "outcome": "提交异步通知任务，返回 CompletableFuture 供有界等待",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L53-L56", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L84-L88"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（异步通知流程内执行）",
+      "action": "通知流程先 chamberReadSpi.getById(shId) 执行 tkChamberMapper.selectByPrimaryKey 查 zp_chamber，再 wxOpenReadSpi.getMpAppIdByShId 执行 zpWxMpAuthorizeMapper.selectOneByExample 查 zp_wx_mp_authorize。",
+      "targets": ["zp_chamber", "zp_wx_mp_authorize"],
+      "outcome": "得到商会信息与服务号 appId",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28", "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L50"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（通知配置查询继续执行）",
+      "action": "loginReadSpi.getByUserId 执行 loginMapper.selectByExampleLimitOne 查 zp_login；getTemplateIdByScenarioId 执行 templateMapper.selectOneByExample 查 zp_subscribe_template；随后 compositeNoticeHandler.notice(param) 派发通知。",
+      "targets": ["zp_login", "zp_subscribe_template"],
+      "outcome": "组装 NoticeParam 并派发通知，返回发送状态 status",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L42", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateConfigServiceImpl.java#L30"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L151 if (messageType != null) 成立时触发",
+      "action": "用 SequenceUtils.getLongSequence() 生成 messageId 后执行 userMessageMapper.insertSelective(message) 写入 xhy_user_message（含 userId/shId/type/subStatus/title/linkId）。",
+      "targets": ["xhy_user_message"],
+      "outcome": "新增一条系统消息记录并回传 messageId",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L151-L164"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（通知任务提交后执行）",
+      "action": "调用 NoticeFutureAwaiter.await(result, scene) 有界等待通知结果；超时、中断或执行异常均返回 null 并打 WARN，不阻断主请求。",
+      "targets": ["NoticeFutureAwaiter", "CompletableFuture"],
+      "outcome": "得到 NoticeResult 或 null（未通知成功）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L60-L61", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/notice/NoticeFutureAwaiter.java#L49-L65"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（通知等待完成后执行）",
+      "action": "构造 XhyBizCardExchange（shId/userId/targetId/createTime/updateTime/messageId）并 cardExchangeMapper.insertSelective(exchangeExist) 写入 xhy_biz_card_exchange，控制器 ResponseUtil.ok() 返回成功。",
+      "targets": ["xhy_biz_card_exchange"],
+      "outcome": "返回 HTTP 200、业务码 0（messageId 可能为 null）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L63-L71", "xhy-api/src/main/java/com/shy/wx/controller/WxBizCardController.java#L34-L36"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_biz_card_exchange",
+      "detail": "cardExchangeMapper.insertSelective(exchangeExist) 在通知等待后写入名片交换申请记录",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L71"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 在 @Async 通知流程内写入系统消息，仅在 L151 if (messageType != null) 时执行",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"]
+    },
+    {
+      "kind": "event",
+      "target": "subscribeTemplateService.push (@Async 系统消息)",
+      "detail": "名片交换申请通知异步推送，经 compositeNoticeHandler.notice 派发，并查询 zp_chamber、zp_wx_mp_authorize、zp_login、zp_subscribe_template",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L55-L56"]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil/WxQrCodeUtil MINA_TOKEN 缓存",
+      "detail": "通知链路涉及的微信开放平台 access token 缓存读写（redisUtil.get/set Constants.MINA_TOKEN+appId）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一 shId+userId+targetId 已存在未删除的交换申请记录",
+      "result": "返回 HTTP 200、业务码 447，提示您已提交过申请，请耐心等待！",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L45-L47", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    },
+    {
+      "condition": "当前 userId 在 xhy_user 中不存在",
+      "result": "返回 HTTP 200、业务码 447，提示用户不存在！",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L49-L51", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "缺少必填参数 targetId 或 shId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "targetId/shId 类型转换失败或为空值串",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@RequestUser 上下文用户注入缺失/解析失败",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "通知超时、被中断或异步执行异常",
+      "result": "NoticeFutureAwaiter.await 返回 null（仅 WARN 日志），messageId 落库为 null，主请求仍返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/notice/NoticeFutureAwaiter.java#L49-L65", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L60-L61"]
+    },
+    {
+      "condition": "异步通知抛异常（如雪花 ID 时钟回拨 RuntimeException、邮件发送失败 ValidateException）",
+      "result": "异常经 CompletableFuture 由 await 捕获，按未通知成功处理；主请求仍返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103", "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75"]
+    }
+  ],
+  "uncertainties": [
+    "SystemMessageTypeEnum、ReceiptSendTypeEnum 的枚举值与通知派发策略未在 digest 中完整给出。",
+    "getTemplateIdByScenarioId、resolveNoticeLink、CompositeNoticeHandler.notice 源码被截断，模板与短链解析细节无法确认。",
+    "通知由 @Async 线程执行，与主请求并发，push 内部查询顺序无法静态保证。",
+    "zp_wx_open_fans 仅在 mpAppId/openId/unionId 均非空的分支内查询（分支文本被截断）。",
+    "通知链路中 access token 缓存的具体 key 与过期策略由 WxQrCodeUtil 实现细节决定。"
+  ]
+}

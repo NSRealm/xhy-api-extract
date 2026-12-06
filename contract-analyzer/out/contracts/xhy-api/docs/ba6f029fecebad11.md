@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminChamberAuditController#add(com.shy.common.dto.MemberFullInfoDto)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberAuditController.java#L102-L110` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：118） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：119） |
 
 ## 2. 安全与横切策略链
 
@@ -113,6 +113,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（27 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -279,7 +280,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/118 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/119 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

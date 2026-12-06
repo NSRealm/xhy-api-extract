@@ -1,0 +1,113 @@
+{
+  "summary": "开放接口 POST /open/ai/article/pushArticle（推送新闻），属安全链白名单路径，完全跳过认证与主体校验，仅受全局 IP+URI 频控约束；appKey 为必填 @RequestParam。实现先按 appKey 查 xhy_admin 校验凭证并注入 shId/commitUser，替换正文图片为 COS 链接，正文非空时上传富文本得到 contentUrl，最后经 InfoAuditClient.pushArticle 调用 xhy-info-service 推送并返回 articleId。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（白名单路径跳过认证，全局 IP+URI 频控过滤器放行后执行）",
+      "action": "AiArticleController.pushArticle 接收 @RequestBody @Validated(Create.class) ArticleDto articleBo 与 @RequestParam String appKey，调用 adminService.getByAppKey(appKey) 按 appKey、deleted=0 查 xhy_admin",
+      "targets": ["xhy_admin", "AdminServiceImpl.getByAppKey"],
+      "outcome": "按 appKey 查得管理员记录或 null",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L61-L64",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L339-L349"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L345 if (admin == null || admin.getShId() == 0) 成立时触发",
+      "action": "抛出 BizException(\"无效凭证！\") 终止请求",
+      "targets": ["BizException"],
+      "outcome": "返回 HTTP 200、业务码 447（无效凭证）",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L344-L347"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（凭证校验通过后执行）",
+      "action": "将 admin 的 shId、userId 写入 articleBo，并调用 ArticleImgUtil.replaceImg2Cos(articleBo, wxArticleUtil) 解析正文，异步上传正文中的微信图片/视频到 COS 并替换为 COS 链接",
+      "targets": ["articleBo.shId", "ArticleImgUtil.replaceImg2Cos", "COSClientUtils.IO_POOL"],
+      "outcome": "正文内外链图片/视频被替换为 COS 地址（解析异常仅记录日志）",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L66-L69",
+        "xhy-open-api/src/main/java/com/shy/open/util/ArticleImgUtil.java#L18-L29"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L71 if (CommonUtil.isNotBlank(articleBo.getContent())) 成立时触发",
+      "action": "调用 cosClientUtils.uploadContent(content, shId) 生成 shy/{shId}/fullInput/txt/... 对象名并经 uploadFile 上传 COS，回填 contentUrl 并置 remoteUrl=null、openOuterLink=false",
+      "targets": ["COSClientUtils.uploadContent", "contentUrl"],
+      "outcome": "富文本上传 COS，得到可访问的 contentUrl",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L71-L75",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1177-L1180"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（正文处理完成后执行）",
+      "action": "调用 infoAuditClient.pushArticle(articleBo) 经 Feign 调用 xhy-info-service 的 /info/server/pushArticle 推送文章，并以 ResponseUtil.ok(articleId) 返回",
+      "targets": ["InfoAuditClient.pushArticle", "/info/server/pushArticle"],
+      "outcome": "返回 HTTP 200、业务码 0 与文章 id articleId",
+      "evidence": ["xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L76-L77"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "outbound_feign",
+      "target": "InfoAuditClient.pushArticle (/info/server/pushArticle)",
+      "detail": "跨服务调用 xhy-info-service 推送文章，返回 articleId",
+      "evidence": ["xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L76"]
+    },
+    {
+      "kind": "file",
+      "target": "腾讯云 COS（shy/{shId}/fullInput/txt/...）",
+      "detail": "uploadContent→uploadFile 上传富文本 txt 对象；replaceImg2Cos 同时上传正文图片/视频到 COS",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1177-L1180",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "appKey 查不到管理员，或管理员 shId == 0（无效凭证）",
+      "result": "抛 BizException(\"无效凭证！\")，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L346"]
+    },
+    {
+      "condition": "缺少必填 @RequestParam appKey",
+      "result": "抛 MissingServletRequestParameterException，由 GlobeExceptionHandler 返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L63",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "正文视频并行抓取等待超过 PARALLEL_WAIT_MS",
+      "result": "抛 ValidateException(\"获取视频超时，请稍后重试！\")，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1099-L1101"]
+    },
+    {
+      "condition": "视频 urlInfo 非空分支内解析/上传视频失败",
+      "result": "抛 ValidateException(\"获取视频失败，请稍后重试！\")，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1104-L1108"]
+    },
+    {
+      "condition": "replaceImg2Cos 解析或上传正文图片时抛异常",
+      "result": "异常被捕获仅记录 error 日志，接口继续执行，正文可能保留未替换的原始图片链接",
+      "evidence": ["xhy-open-api/src/main/java/com/shy/open/util/ArticleImgUtil.java#L23-L28"]
+    },
+    {
+      "condition": "COS putObject 抛 CosClientException",
+      "result": "uploadFile 捕获后返回空串，contentUrl 为空但仍继续后续推送",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L286-L295"]
+    }
+  ],
+  "uncertainties": [
+    "BizException(\"无效凭证！\") 在 businessThrows 中未标注业务码，按 responses 的 447 分支推定。",
+    "WxArticleUtil.replaceWxImg/getPublishTime 源码被截断，图片替换与发布时间解析细节未展开。",
+    "全局 IP+URI 频控的阈值与触发后的响应码未在本接口闭包中给出。",
+    "xhy-info-service 侧 /info/server/pushArticle 的实际审核与落库逻辑不在本接口闭包内。",
+    "uploadContent 上传失败仅返回空地址，contentUrl 为空对下游推送的影响需运行时确认。"
+  ]
+}

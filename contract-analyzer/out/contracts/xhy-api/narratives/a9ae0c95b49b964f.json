@@ -1,0 +1,100 @@
+{
+  "summary": "POST /mms/pay/updateTicket 供 C 端更新未完成支付单的支付凭证（payTicket）。需 Bearer 令牌登录；先按支付单归属做可见性校验（本人，或会费订单同单位会员的代缴资格），再校验支付状态仅 0/-3/-4 可改。通过后调用 payNotifyService.updatePayTicket 更新 zp_pay_notify 并以 HTTP 200、业务码 0 返回，无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireVisiblePayNotify 内 requirePrincipalShId/requirePrincipalUserId 取 shId、userId，调用 payNotifyService.getById 经 payNotifyMapper.selectByPrimaryKey 查询 zp_pay_notify 并校验未删除、协会归属",
+      "targets": ["zp_pay_notify", "XhyPrincipal"],
+      "outcome": "通过则继续；查询不到、已删除或跨协会抛 447「未找到当前用户的支付单！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L327-L345", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L338 if (!ownOrder && Objects.equals(notify.getOrderType(), OrderTypeEnum.MEMBER_FEE.getOrderType()) && notify.getMemberId() != null && notify.getMemberId() > 0) 成立时触发",
+      "action": "调用 requireMemberVisible 做会员维度鉴权：memberService.getMemberById 读会员，memberType=2 时经 getByIdWithMemberInfo 读用户/企业权限并 canPayCompanyMemberFee 判定代缴资格",
+      "targets": ["xhy_member", "xhy_user", "xhy_company_employee_permission"],
+      "outcome": "本人或具备代缴资格则放行；会员不存在抛 447「未找到会员信息！」，无资格抛 447「无权查看该会员订单！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L371-L396", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberEligibilityServiceImpl.java#L40-L64"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireEditablePayTicket 校验支付状态必须为 0/-3/-4 之一，否则 AssertUtils.error 抛业务异常",
+      "targets": ["TkPayNotify.payStatus"],
+      "outcome": "未完成状态继续；已到账/退款等状态抛 447「当前支付状态不可修改支付凭证！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L347-L357"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 payNotifyService.updatePayTicket(notifyId, null, payTicket)，经 payNotifyMapper.updateByPrimaryKeySelective 选择性更新 zp_pay_notify 的 payTicket、invoiceId、updateTime",
+      "targets": ["zp_pay_notify"],
+      "outcome": "支付凭证被更新；invoiceId 以 null 传入",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1242-L1250", "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L127-L133"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "通过 ResponseUtil.ok() 返回成功响应",
+      "targets": ["MmsPayController.updateTicket", "ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L127-L133", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.updateByPrimaryKeySelective(payNotify) 按 notifyId 更新 payTicket、invoiceId（传 null）与 updateTime",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1249"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 notifyId 或 payTicket",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 统一映射）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "notifyId 传入非整数等类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "支付单不存在、已删除或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447「未找到当前用户的支付单！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L334", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    },
+    {
+      "condition": "非本人订单且不满足会费会员维度（orderType 非会费或 memberId 为空）",
+      "result": "返回 HTTP 200、业务码 447「未找到当前用户的支付单！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L343", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    },
+    {
+      "condition": "会员记录不存在、已删除或跨协会",
+      "result": "返回 HTTP 200、业务码 447「未找到会员信息！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L381-L382", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "会员维度鉴权不通过（无该会员订单代缴资格）",
+      "result": "返回 HTTP 200、业务码 447「无权查看该会员订单！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L395", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "支付状态不属于 0/-3/-4（如已到账 1、退款 -1 等）",
+      "result": "返回 HTTP 200、业务码 447「当前支付状态不可修改支付凭证！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L354", "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L347-L357"]
+    },
+    {
+      "condition": "登录主体缺少 userId（requirePrincipalUserId 不满足）",
+      "result": "抛 NeedLoginException，返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L366", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    }
+  ],
+  "uncertainties": [
+    "requireMemberVisible 中 canPayCompanyMemberFee 依赖的多层企业/会员数据读取细节被截断，未完全展开。",
+    "会费以外的订单类型是否还有其他会员维度可见规则，digest 未体现。",
+    "updatePayTicket 传 invoiceId=null 后 MyBatis 选择性更新是否把该列置 NULL，取决于字段更新策略。"
+  ]
+}

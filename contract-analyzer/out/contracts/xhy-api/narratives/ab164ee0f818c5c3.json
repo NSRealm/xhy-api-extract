@@ -1,0 +1,186 @@
+{
+  "summary": "管理端关联用户成为单位员工接口：注入租户 shId，接收必填 userId 与 companyName，先按主键查 xhy_user 校验用户存在，再按 shId+companyName 查 xhy_company 校验单位存在，最后按主键选择性更新 xhy_user 的公司 ID、认证状态（单位名为空时回填）。全程处于 @Transactional 事务内，只写 xhy_user，无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "控制器 associateUser(@RequestShId Integer shId, @RequestParam Long userId, @RequestParam String companyName) 注入租户并完成必填参数绑定",
+      "targets": [
+        "shId",
+        "userId",
+        "companyName"
+      ],
+      "outcome": "参数绑定完成；缺参映射为业务码 443，类型错误映射为 445，上下文缺失映射为 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserManageController.java#L214-L228"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定成功后执行）",
+      "action": "UserServiceImpl.associateUser 以 @Transactional(rollbackFor=Exception.class) 开启事务并委托 userWriteService.associateUser",
+      "targets": [
+        "事务"
+      ],
+      "outcome": "进入事务边界内的关联写流程，任一步异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L237",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L236-L240"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（事务开启后执行）",
+      "action": "先读库并校验用户：userQueryService.getById(userId) 经 userMapper.selectByPrimaryKey(userId) 查询 xhy_user",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "得到 theUser；userId 为空时直接返回 null，否则返回用户记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L830 if (theUser == null) 成立时触发",
+      "action": "抛出 ValidateException(\"用户信息异常！\")，由 GlobeExceptionHandler 映射为业务码 447",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "接口返回 HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L831"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（用户校验通过后执行）",
+      "action": "再读库并校验单位：getExistByCompanyName 构建 ZPExample 后调用 companyPoolMapper.selectByExampleLimitOne(example) 按 shId、companyName、deleted=0 限 1 条查询 xhy_company",
+      "targets": [
+        "xhy_company"
+      ],
+      "outcome": "得到 exist；shId 为空或 companyName 为空白时该方法直接返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L801",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L794-L802"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L834 if (exist == null) 成立时触发",
+      "action": "抛出 ValidateException(\"关联单位不存在！\")，由 GlobeExceptionHandler 映射为业务码 447",
+      "targets": [
+        "xhy_company"
+      ],
+      "outcome": "接口返回 HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L835"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（用户与单位校验均通过后执行）",
+      "action": "组装 XhyUser：id=userId、companyId=exist.getId()、authStatus=true；仅当 theUser.companyName 为空白时 setCompanyName(companyName)",
+      "targets": [
+        "XhyUser"
+      ],
+      "outcome": "得到仅含目标更新字段的用户对象（单位名已存在时不覆盖）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L826-L845"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（目标用户对象组装完成后执行）",
+      "action": "调用 userMapper.updateByPrimaryKeySelective(user) 按主键选择性更新 xhy_user 的公司 ID、认证状态及可能的单位名",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "xhy_user 记录更新，事务提交后接口返回成功（业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L844"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.updateByPrimaryKeySelective(user) 按主键选择性更新用户公司 companyId、authStatus 与可能回填的 companyName",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L844"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserServiceImpl#associateUser / UserWriteServiceImpl#associateUser",
+      "detail": "@Transactional(rollbackFor=Exception.class) 双层事务，用户/单位校验或写库异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L237",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L827"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 userId 或 companyName",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "userId 或 companyName 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "按 userId 查不到用户（theUser == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“用户信息异常！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L831",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "按 shId+companyName 查不到未删除的单位（exist == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“关联单位不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L835",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "shId 为空或 companyName 为空白串",
+      "result": "getExistByCompanyName 提前返回 null，最终按“关联单位不存在”返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L794-L802"
+      ]
+    },
+    {
+      "condition": "目标用户原本已有非空 companyName",
+      "result": "只更新 companyId 与 authStatus=true，不覆盖用户原有单位名称；接口仍返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L826-L845"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "userMapper.updateByPrimaryKeySelective 的 XML 语句与实际更新列集合未在摘要中展示",
+    "shId 为空时 getExistByCompanyName 直接返回 null，是否应提前报参数错误未在摘要中定义",
+    "双层 @Transactional 的传播与隔离级别依赖 Spring 代理配置，摘要未展示"
+  ]
+}

@@ -47,7 +47,7 @@
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -72,7 +72,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端短链换取小程序 scheme 码接口（POST /mina/wx/getMinaSchema），受 /mina 匿名准入+Bearer 令牌、开发环境内网免登与请求签名防重放约束。先按 id 查 xhy_short_link，生产环境按客户端 IP 做 Redis 限流（60 秒窗口超过 100 次返回 456），再查 zp_chamber 取 appid/secret，调用微信 generatescheme 接口（access_token 走 Redis 缓存）后返回 scheme 与商会名。无写库、Feign 与事务副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定必填 query 参数 id 后调用 shortLinkService.getById(id)，经 shortLinkMapper.selectByPrimaryKey 读取 xhy_short_link | WxSmsController.getMinaSchema, xhy_short_link | 短链不存在时抛 ValidateException，返回 HTTP 200、业务码 447「未找到短链信息！」 | `xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L162-L166`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L89` |
+| 2 | 仅在 L170 if ("prod".equals(profile)) 成立时触发 | IpUtil.getClientIp 取客户端 IP，读 Redis 键 Constants.SMS_LINK_SCHEMA_LIMIT+ip；计数 >100 返回 456，否则为空时 set(key,1,60)、非空时 incr 并刷新原 TTL | Redis Constants.SMS_LINK_SCHEMA_LIMIT, ResponseUtil.fail(456) | 超限时直接返回 HTTP 200、业务码 456「请求过于频繁！」，不再查商会与换码 | `xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L170-L184`, `xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L22-L34` |
+| 3 | 无条件（短链校验与限流通过后执行） | chamberService.findById(link.getShId()) 经 chamberMapper.selectByPrimaryKey 读取 zp_chamber | zp_chamber | chamber 为空时返回 HTTP 200、业务码 456「请求数据不存在！」 | `xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L186-L189`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113` |
+| 4 | 无条件（短链与商会校验通过后执行） | wxQrCodeUtil.genScheme(appid, secret, pagePath, query)：getAccessToken 先读 Redis Constants.MINA_TOKEN+appId，未命中则请求 stable_token 并回写 7000 秒，再 RestTemplate 调微信 generatescheme（expire_type=1、expire_interval=15） | 微信 generatescheme, Redis Constants.MINA_TOKEN | 解析响应中的 openlink 作为 scheme；微信返回异常时 scheme 可能为空 | `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L88-L103`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L80` |
+| 5 | 无条件（scheme 生成后执行） | 组装 scheme 与 chamberName 两个字段并 ResponseUtil.ok(map) | ResponseUtil.ok | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L190-L195`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.SMS_LINK_SCHEMA_LIMIT + clientIp；Constants.MINA_TOKEN + appId`：生产环境按 IP 的 60 秒 scheme 请求计数（get/set/incr/expire）与微信 access_token 缓存（7000 秒）（`xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L173-L181`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52-L78`）
+- **other** `https://api.weixin.qq.com/wxa/generatescheme`：RestTemplate 外部调用微信开放平台生成 scheme；令牌获取另调 /cgi-bin/stable_token（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L98`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L65`）
+
+### 5.3 边界条件与异常分支
+
+- 短链 id 不存在 → 返回 HTTP 200、业务码 447「未找到短链信息！」（`xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L166`）
+- 缺少必填 query 参数 id → 返回 HTTP 200、业务码 443「参数不对」（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 生产环境同一 IP 在计数窗口内请求超过 100 次 → 返回 HTTP 200、业务码 456「请求过于频繁！」（`xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L174-L175`）
+- 短链关联的商会不存在（chamber == null） → 返回 HTTP 200、业务码 456「请求数据不存在！」（`xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L187-L188`）
+- 微信 access_token 获取失败（响应体为空或 token 为空） → 记录 error 日志并返回空 token，后续 generatescheme 可能得到空 openlink（digest 未给出对应业务码）（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L66-L76`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- applicationContext.getActiveProfiles()[0] 在无激活 profile 时可能数组越界，运行环境配置未在 digest 中给出。
+- 微信接口返回体仅解析 openlink，未做空值校验，外部失败时的实际表现无法静态确定。
+- sign.request-signature 的签名算法与放行规则未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

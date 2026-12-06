@@ -45,12 +45,41 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `-` | `empty` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 POST /admin/df/dealAnswerRepeat 按 ids 清洗 xhy_form_answer 中答案的重复选项，需管理员登录、/admin 主体校验与请求签名校验。控制器先 selectByExample 查回答案，逐条在 answer 非空时对各 key 的选项列表 stream().distinct() 去重，再 updateByPrimaryKeySelective 回写；接口返回 void、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | DateTransferController#dealAnswerRepeat 接收 @RequestParam(name="ids") List<Long>，进入答案去重处理逻辑 | DateTransferController#dealAnswerRepeat | 获得待清洗的答案 id 列表，继续执行 | `xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L57-L58` |
+| 2 | 无条件（前置校验通过后执行） | 用 ids 构造 ZPExample（andIn("id", ids)），调用 formAnswerMapper.selectByExample(example) 查询 xhy_form_answer | xhy_form_answer | 得到命中的答案记录集合 formAnswers；无命中时集合为空 | `xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L61` |
+| 3 | 仅在 L64 if (formAnswer.getAnswer() != null && formAnswer.getAnswer().size() > 0) 成立时触发 | 遍历 answer Map 每个 key 的 FormAnswerItem 列表，用 items.stream().distinct() 去重后覆盖 map 值（items 为空则跳过） | XhyFormAnswer.answer | 内存中每个问题的选项列表去除重复项 | `xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L64-L72` |
+| 4 | 仅在 L64 if (formAnswer.getAnswer() != null && formAnswer.getAnswer().size() > 0) 成立时触发 | 以 formAnswer.getId() 与去重后的 answer 构造 saveItem，调用 formAnswerMapper.updateByPrimaryKeySelective(saveItem) 更新 xhy_form_answer | xhy_form_answer | 该条答案的 answer 字段按去重结果回写；answer 为空的记录跳过不更新 | `xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L76`, `xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L64` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：formAnswerMapper.updateByPrimaryKeySelective(saveItem) 逐条按主键更新 answer 字段；仅在 L64 if (formAnswer.getAnswer() != null && formAnswer.getAnswer().size() > 0) 成立时执行（`xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L76`, `xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L64`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少 ids 请求参数 → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- ids 中元素不是合法 Long（类型转换失败） → 返回 HTTP 200、业务码 445（TypeMismatch 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- ids 未命中任何 xhy_form_answer 记录 → 查询结果为空集合，循环不执行，不产生写库；HTTP 200 且无响应体（`xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L61`）
+- 某条答案的 answer 为空或 size 为 0 → 跳过该记录的去重与更新，不写库；其余记录继续处理（`xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L64`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyFormAnswer.answer 的 JSON/TypeHandler 持久化细节未在 digest 源码切片中展开
+- 接口返回 void 且无统一包装，成功时响应体形态未在 digest 中给出
+- ids 为空列表时 andIn 生成的 SQL 行为未静态判定
+- 无事务保护，循环更新中途异常时已更新的记录不会回滚
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

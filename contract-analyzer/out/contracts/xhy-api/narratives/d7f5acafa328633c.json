@@ -1,0 +1,92 @@
+{
+  "summary": "会员端获取微信授权手机号：GET /mina/wx/user/getMobileByCode，需 shId 与 code。/mina/** 匿名准入，Bearer 令牌或开发环境内网免登，并经请求签名校验。流程读 zp_chamber 取租户小程序 appid/secret，取（或回源并缓存 7000 秒）微信 access_token 后调用微信手机号接口换取手机号返回；无写库、无跨服务 Feign，仅 Redis 缓存与外部微信 HTTP 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（控制器入口）",
+      "action": "WxUserController.getMobile 接收 shId、code，先 chamberService.findById(shId)，再 WXUtils.getPhoneNumber(code, chamber.getAppid(), chamber.getSecret(), wxQrCodeUtil)。",
+      "targets": ["WxUserController#getMobile", "WXUtils.getPhoneNumber"],
+      "outcome": "得到手机号后经 ResponseUtil.ok 返回。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L249-L254"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（调用微信前首先执行）",
+      "action": "chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，取该租户小程序 appid 与 secret。",
+      "targets": ["zp_chamber", "ChamberServiceImpl#findById"],
+      "outcome": "得到 TkChamber（可能为 null，控制器未判空）。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"]
+    },
+    {
+      "order": 3,
+      "condition": "当 redisUtil.get(Constants.MINA_TOKEN + appId) 未命中缓存时回源，命中时直接复用缓存令牌",
+      "action": "WxQrCodeUtil.getAccessToken：缓存命中直接返回；未命中则 restTemplate.postForEntity 调微信 stable_token 换 access_token，再 redisUtil.set(Constants.MINA_TOKEN + appId, token, 7000) 写缓存。",
+      "targets": ["Constants.MINA_TOKEN + appId", "https://api.weixin.qq.com/cgi-bin/stable_token"],
+      "outcome": "得到 accessToken；appId 为空或换取失败时返回空串。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L55", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57-L78"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（拿到 accessToken 后执行）",
+      "action": "HttpRequest.post(String.format(GET_USER_PHONE_NUMBER, accessToken)) 以 code 为请求体、SHORT_API_MS 超时调用微信手机号接口。",
+      "targets": ["GET_USER_PHONE_NUMBER", "HttpRequest.post"],
+      "outcome": "得到微信响应字符串 res。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WXUtils.java#L101-L103"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（微信响应返回后执行）",
+      "action": "res 为 null 抛 ValidateException(\"获取用户授权手机号失败！\")；errcode != 0 抛 ValidateException(errmsg)；成功取 phone_info.phoneNumber 返回。",
+      "targets": ["WXUtils.getPhoneNumber", "ValidateException"],
+      "outcome": "成功返回 HTTP 200、业务码 0，data 为手机号；异常时业务码 447。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WXUtils.java#L105-L113", "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L254"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "getAccessToken 回源成功后 redisUtil.set(Constants.MINA_TOKEN + appId, token, 7000) 缓存微信 access_token。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52"]
+    },
+    {
+      "kind": "other",
+      "target": "https://api.weixin.qq.com",
+      "detail": "外部 HTTP 调用：stable_token 换取 access_token，以及 getuserphonenumber 换取手机号（非跨服务 Feign）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57-L65", "xhy-common/src/main/java/com/shy/common/util/WXUtils.java#L102-L103"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "微信手机号接口返回 null（res == null）",
+      "result": "返回 HTTP 200、业务码 447，提示 获取用户授权手机号失败！",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WXUtils.java#L105-L106"]
+    },
+    {
+      "condition": "微信返回 errcode != 0（含 access_token 无效等）",
+      "result": "返回 HTTP 200、业务码 447，提示微信返回的 errmsg。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WXUtils.java#L108-L110"]
+    },
+    {
+      "condition": "缺少 shId 或 code 查询参数",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "shId 类型转换失败（非整数）",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "appId 为空或令牌换取失败",
+      "result": "getAccessToken 返回空串（仅记录错误日志），随后手机号接口返回 errcode，最终业务码 447。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L48-L50", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L67-L76"]
+    }
+  ],
+  "uncertainties": [
+    "zp_chamber 记录不存在时对 chamber.getAppid() 的空指针行为未在 digest 中定义。",
+    "HttpTimeout.SHORT_API_MS 的具体毫秒值未在切片中展示。",
+    "微信 stable_token 与 getuserphonenumber 的完整返回结构与错误码由外部服务决定。",
+    "access_token 缓存时长 7000 按 RedisUtil.set 实现为秒，未单独校验。"
+  ]
+}

@@ -1,0 +1,218 @@
+{
+  "summary": "会员端 POST /mina/wx/signUp/companyPre/cancel 取消单位预报名：按 preId 加锁读取预报名记录，校验记录归属当前登录用户且状态仍为 PENDING 后，把 xhy_sign_up_request_pre 条件更新为 CANCELLED、同步把 xhy_sign_up_user 置为取消，并释放该报名人员已核销的代金券（改 xhy_voucher_record 并恢复 xhy_voucher 使用次数）。接口属 /mina/** 匿名准入+Bearer 令牌，@RequestUser 注入登录 userId；服务层 @Transactional(rollbackFor=Exception.class)，券释放为嵌套事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "@RequestUser 注入当前登录 userId、@RequestParam 绑定必填 preId 后调用 signUpRequestPreService.cancelCompanyPre(preId, userId)。",
+      "targets": [
+        "preId",
+        "userId"
+      ],
+      "outcome": "参数与上下文齐全则进入服务事务；缺参返回 443、类型错误返回 445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L246-L251"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（事务开始后执行）",
+      "action": "requestPreMapper.selectByIdForUpdate(preId) 加锁读取 xhy_sign_up_request_pre；记录为空或 deleted 为真抛 ValidateException（预报名记录不存在！）。",
+      "targets": [
+        "xhy_sign_up_request_pre"
+      ],
+      "outcome": "读到预报名记录继续；不存在返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L190",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpRequestPreMapper.xml#L60-66"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（预报名记录读取成功后执行）",
+      "action": "校验 pre.userId 与登录 userId 一致（否则抛 ValidateException 无操作权限！），并校验 pre.status 为 PENDING（否则抛 ValidateException 当前状态不可取消！）。",
+      "targets": [
+        "xhy_sign_up_request_pre"
+      ],
+      "outcome": "归属与状态校验通过继续；否则 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L195",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L198"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（归属与状态校验通过后执行）",
+      "action": "requestPreMapper.updateStatusByIdAndStatus(preId, PENDING, CANCELLED, ...) 更新 xhy_sign_up_request_pre；updated != 1 抛 ValidateException（预报名状态已变化，请刷新后重试！）。",
+      "targets": [
+        "xhy_sign_up_request_pre"
+      ],
+      "outcome": "预报名状态置为 CANCELLED；并发状态变化返回 447 并回滚。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L201",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpRequestPreMapper.xml#L80-101"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（预报名状态更新成功后执行）",
+      "action": "signUpUserMapper.updateByPrimaryKeySelective(updateUser) 更新 xhy_sign_up_user，把 registrationStatus 置为 CANCEL 并写 updateTime。",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "报名人员状态同步为已取消。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L212"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（报名人员状态更新后执行）",
+      "action": "voucherSpi.releaseVoucherBySignUsers 内 voucherRecordMapper.selectByExample 读 xhy_voucher_record 中 USED 记录；无记录直接返回，有则逐条 voucherRecordMapper.updateByExampleSelective(update,cas) 条件置为 CANCELLED，CAS 失败跳过。",
+      "targets": [
+        "xhy_voucher_record"
+      ],
+      "outcome": "已核销券记录置为取消；无已核销记录时静默跳过。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L451",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L466"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L470 if (recoverNum > 0 && record.getVoucherId() != null) 成立时触发",
+      "action": "recoverVoucherQuantity(record.getVoucherId(), recoverNum) → voucherMapper.recoverVoucherQuantity(voucherId,recoverNum) 恢复 xhy_voucher 的可用数量。",
+      "targets": [
+        "xhy_voucher"
+      ],
+      "outcome": "代金券剩余次数按核销数量恢复；条件不满足不恢复。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L594",
+        "xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyVoucherMapper.xml#L61-67"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（服务调用完成后执行）",
+      "action": "控制器返回 ResponseUtil.ok()，无额外数据体。",
+      "targets": [
+        "取消结果"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request_pre",
+      "detail": "requestPreMapper.updateStatusByIdAndStatus(preId, PENDING, CANCELLED, ...) 条件更新预报名状态为已取消",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L201",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpRequestPreMapper.xml#L80-101"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByPrimaryKeySelective(updateUser) 把报名人员 registrationStatus 置为 CANCEL",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L212"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_voucher_record",
+      "detail": "voucherRecordMapper.updateByExampleSelective(update,cas) 把已核销券记录条件更新为 CANCELLED",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L466"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_voucher",
+      "detail": "voucherMapper.recoverVoucherQuantity(voucherId,recoverNum) 恢复代金券可用数量",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L594",
+        "xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyVoucherMapper.xml#L61-67"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpRequestPreServiceImpl.cancelCompanyPre / VoucherServiceImpl.releaseVoucherBySignUsers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界：预报名与人员状态更新、券释放同事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L188",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L441"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 preId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数，由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "preId 参数类型不是 Long（类型转换失败）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（无有效登录会话）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失，由 NoAuthorityException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "预报名记录不存在或已逻辑删除（pre == null || deleted）",
+      "result": "返回 HTTP 200、业务码 447，提示“预报名记录不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L192"
+      ]
+    },
+    {
+      "condition": "预报名记录不属于当前登录用户（pre.userId != userId）",
+      "result": "返回 HTTP 200、业务码 447，提示“无操作权限！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L195"
+      ]
+    },
+    {
+      "condition": "预报名状态不是 PENDING（已取消/已批量提交等）",
+      "result": "返回 HTTP 200、业务码 447，提示“当前状态不可取消！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L198"
+      ]
+    },
+    {
+      "condition": "并发取消导致条件更新影响行数不为 1（updated != 1）",
+      "result": "返回 HTTP 200、业务码 447，提示“预报名状态已变化，请刷新后重试！”，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L205"
+      ]
+    },
+    {
+      "condition": "该报名人员没有处于 USED 状态的券核销记录",
+      "result": "券释放直接返回，不写券表，整体仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L437-L474"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "releaseVoucherBySignUsers 只处理 useStatus=USED 的核销记录，CAS 更新失败的记录被跳过，并发场景下最终券状态未展开。",
+    "VoucherSpiImpl 到 VoucherServiceImpl 为进程内 SPI 转发，未发现 Feign 远程副作用。",
+    "取消成功后是否触发通知或领域事件未在 digest 的 eventsAndInfra 中出现。"
+  ]
+}

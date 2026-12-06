@@ -119,6 +119,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（46 处） |
 
@@ -144,7 +145,54 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端更新考试接口（POST /admin/examination/update），需管理端登录、请求签名校验与 @Idempotent 防重，租户 shId 由 @RequestShId 注入，请求体经 @Validated(Update) 校验并由 TenantShIdBody 覆盖 shId。先按 id+租户查询考试（不可跨协会），再在 @Transactional 内 valid 校验、保留历史结果、更新 zp_examination 与 zp_examination_setting、同步 xhy_exercise 练习配置；dbExam.type=1 时联动 xhy_sign_up_info/xhy_sign_up_user、xhy_point_relation 积分与 xhy_user_attend 时间。无跨服务 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 @Idempotent 接收 @Validated(Update) 请求体与 @RequestShId shId，先 getDetail 按 id+shId 查 zp_examination 并按租户校验（不存在抛 447），再回填 xhy_exercise 练习配置与正式/模拟 zp_examination_setting | zp_examination, xhy_exercise, zp_examination_setting | 考试存在且属于当前租户时继续，否则抛 ValidateException“考试不存在！” | `xhy-api/src/main/java/com/shy/admin/controller/AdminExaminationController.java#L93-L102`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3262-L3275` |
+| 2 | 无条件（前置校验通过后执行） | updateExamination 内先调用 valid(examination)：校验考试名称唯一、bitSwitch 非空、正式/模拟试卷或题库与题目设置、开始时间不晚于结束时间等，失败抛 447 | zp_examination | 校验通过则进入更新流程，否则 ValidateException | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L457-L460`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L515-L521` |
+| 3 | 无条件（valid 校验通过后执行） | examinationMapper.selectByPrimaryKey(examination.getId()) 读取原考试 dbExam，并 preserveLegacyResultPapers 保留历史结果试卷，同时置 updateTime 与 preventLeave/signConfirm 默认值 | zp_examination | 得到原考试快照用于后续对比 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L462-L463` |
+| 4 | 无条件（原考试记录读取后执行） | examinationResultMapper.updateByExampleSelective(result,example) 更新 zp_examination_result，保留/同步历史考试结果中的试卷信息 | zp_examination_result | 考试结果行的关联试卷信息被更新 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L429` |
+| 5 | 仅在 L107 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发 | exerciseService.dealExercise(examination) 中调用 exerciseMapper.updateExerciseConfig(exerciseId,normalizedSource,questionnaireIds,joinPaperIds(paperIds),openOn) 更新 xhy_exercise 练习配置 | xhy_exercise | 已有练习配置被改写 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L73` |
+| 6 | 仅在 L109 if (exerciseEnable.getOpenExercise() != null && exerciseEnable.getOpenExercise()) 成立时触发 | exerciseService.dealExercise(examination) 中调用 exerciseMapper.insertSelective(exercise) 新建 xhy_exercise 练习配置 | xhy_exercise | 新增一条练习配置记录 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L65` |
+| 7 | 无条件（前置校验与练习配置处理后执行） | examinationMapper.updateByPrimaryKey(examination) 全量更新 zp_examination（含 updateTime 与默认化的 preventLeave/signConfirm） | zp_examination | 考试主表记录被更新 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L473` |
+| 8 | 仅在 L1079 if (((examination.getBitSwitch() >> 1) & 1) == 1) 成立时触发 | saveExaminationSettings 先 examinationSettingMapper.deleteByExample(deleteExample) 删除旧设置，再 examinationSettingMapper.batchInsertSelective(examinationSetting) 批量插入 zp_examination_setting | zp_examination_setting | 正式考试题目设置被整体重写 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L663`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L703` |
+| 9 | 仅在 L481 if (examination.getSignUpInfo() != null) 成立时触发 | （前置 dbExam.type==1 才继续）signUpInfoService.updateById(signUpInfo) 联动更新 xhy_sign_up_info，并按有效天数调用 updateSignUserExpireTime 更新 xhy_sign_up_user | xhy_sign_up_info, xhy_sign_up_user | 报名信息与报名用户过期时间被同步 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L433`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L305` |
+| 10 | 仅在 L481 if (examination.getSignUpInfo() != null) 成立时触发 | userPointService.addPointRelation 触发 pointRelationMapper.clearPointRelation、insertSelective、updateByPrimaryKeySelective 同步 xhy_point_relation 考试积分规则关联 | xhy_point_relation | 考试积分规则关联被清理或重建 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597` |
+| 11 | 仅在 L493 if (!Objects.equals(examination.getStartTime(),dbExam.getStartTime()) \|\| !Objects.equals(examination.getEndTime(),dbExam.getEndTime())) 成立时触发 | userAttendWriteService.updateTime(dbExam.getShId(),EXAM,dbExam.getId(),examination.getStartTime(),examination.getEndTime()) 调用 userAttendMapper.updateTime 更新 xhy_user_attend 起止时间 | xhy_user_attend | 用户参与记录的考试起止时间被同步 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L122` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_examination`：examinationMapper.updateByPrimaryKey(examination) 全量更新考试主表（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L473`）
+- **db_write** `zp_examination_result`：examinationResultMapper.updateByExampleSelective(result,example) 保留/同步历史考试结果关联试卷（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L429`）
+- **db_write** `zp_examination_setting`：examinationSettingMapper.deleteByExample 后 batchInsertSelective 整体重写正式考试题目设置（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L663`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L703`）
+- **db_write** `xhy_exercise`：exerciseMapper.updateExerciseConfig 更新练习配置、exerciseMapper.insertSelective 新建练习配置（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L73`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L65`）
+- **db_write** `xhy_sign_up_info`：signUpInfoMapper.updateByPrimaryKey/updateByPrimaryKeySelective/setNullField/clearRegPayTime 更新报名信息（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L433`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L309`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L315`）
+- **db_write** `xhy_sign_up_user`：signUpInfoMapper.updateSignUserExpireTime 按报名有效天数更新报名用户过期时间（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L305`）
+- **db_write** `xhy_point_relation`：pointRelationMapper.clearPointRelation/insertSelective/updateByPrimaryKeySelective 同步考试积分规则关联（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L615`）
+- **db_write** `xhy_user_attend`：userAttendMapper.updateTime 同步考试起止时间到用户参与记录（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L122`）
+- **transaction** `ExaminationServiceImpl.updateExamination / SignUpInfoServiceImpl.updateById`：@Transactional(rollbackFor=Exception.class) 事务边界，异常时整体回滚（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L458`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L212`）
+
+### 5.3 边界条件与异常分支
+
+- 考试不存在或不属于当前租户（selectByPrimaryKeyWithTenant 返回 null） → HTTP 200、业务码 447，消息“考试不存在！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3266`）
+- examination.bitSwitch 为空 → HTTP 200、业务码 447，消息“请设置开启的考试类型！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L521`）
+- 开启正式考试时 formalLimit 为空、0、大于 1000 或小于 -1 → HTTP 200、业务码 447，消息“请设置正确的考试次数！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L534`）
+- 固定试卷来源但 paperId 为空或 0（题库抽题未设题库同理） → HTTP 200、业务码 447，消息“请选择正式考试试卷！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L540`）
+- deployType=-1（不公布结果）却公布答案或开启签名确认 → HTTP 200、业务码 447，消息“不公布考试结果时不能公布考试答案！”等（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L575`）
+- 题目设置总分与考试设置总分不相等 → HTTP 200、业务码 447，消息“当前配置的总分…保存失败！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L656`）
+- 报名信息不存在或不属于当前协会（updateById 内 original 为空） → HTTP 200、业务码 447，消息“报名信息不存在或不属于当前协会”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L242`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 源码切片仅保留 24/76 个方法，preserveLegacyResultPapers、saveExaminationSettings 内部细节未完整展示，调用顺序按调用点推断。
+- xhy_sign_up_info 写入还受 L304/L311/L319 等嵌套分支控制，step 9 以最外层 L481 条件概括。
+- MyBatis 动态 SQL 实际更新列与影响行数无法静态确定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

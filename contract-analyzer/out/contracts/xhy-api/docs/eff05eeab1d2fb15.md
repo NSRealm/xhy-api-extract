@@ -74,6 +74,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -108,7 +109,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端新增活动议程接口，需管理端登录（Bearer 会话 + /admin 主体校验）并受请求签名约束，租户 shId 由 @RequestShId 注入后写入请求体。流程为先用 activityId+shId 校验活动归属，再生成主键、后移同活动已有议程排序并插入新议程，整体在 @Transactional(rollbackFor=Exception.class) 内，最后返回新议程主键。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @Validated(Valid.Create.class) 请求体 TkActivityAgenda record 与 @RequestShId Integer shId，执行 record.setShId(shId) | TkActivityAgenda, tenant.shId | 完成请求体绑定与 Create 分组校验，record 携带当前租户 ID | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityAgendaController.java#L46-L48` |
+| 2 | 仅在 L130 if (activityId != null && shId != null) 成立时触发 | 调用 requireActivity：activityMapper.selectByPrimaryKeyWithTenant(activityId,shId) 读取 xhy_activity 校验活动归属与未删除 | xhy_activity | 活动为空或 deleted=1 时抛 ValidateException，返回 HTTP 200、业务码 447“活动不存在！” | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L129-L134` |
+| 3 | 无条件（requireActivity 校验通过后执行） | record.setId(SequenceUtils.getLongSequence()) 生成主键后调用 activityAgendaMapper.updateSort(record.getShId(),record.getActivityId(),record.getSortOrder(),1) 后移同活动已有议程排序 | zp_activity_agenda | 同活动已有议程 sort_order 按插入位置后移，为新议程腾位 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L69-L70`, `xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/TkActivityAgendaMapper.xml#L37-44` |
+| 4 | 无条件（排序调整后顺序执行） | 调用 activityAgendaMapper.insertSelective(record) 插入新议程记录 | zp_activity_agenda | zp_activity_agenda 新增一条议程记录 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L72` |
+| 5 | 无条件（新增完成后执行） | 返回 ResponseUtil.ok(id)，值为 service 返回的新议程主键 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，body 为新增议程 ID | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityAgendaController.java#L49-L50`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L73` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_activity_agenda`：先 activityAgendaMapper.updateSort(record.getShId(),record.getActivityId(),record.getSortOrder(),1) 调整已有议程排序，再 activityAgendaMapper.insertSelective(record) 插入新议程（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L70`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L72`）
+- **transaction** `ActivityAgendaServiceImpl.add`：@Transactional(rollbackFor=Exception.class)，活动校验、updateSort 与 insertSelective 在同一事务内提交或回滚（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L65`）
+
+### 5.3 边界条件与异常分支
+
+- activityId 与 shId 均非空，但活动不存在或已逻辑删除 → 返回 HTTP 200、业务码 447，提示“活动不存在！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L131-L133`）
+- SequenceUtils 检测到时钟回拨（nowTime < lastStamp） → 抛出 RuntimeException("Clock moved backwards. Refusing to generate id")，事务回滚，由全局异常处理返回失败响应（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104`）
+- @RequestShId 租户上下文注入缺失 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 事务内 updateSort 或 insertSelective 抛异常 → 整笔新增与排序调整一起回滚，不产生半成品数据（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L65-L73`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- TkActivityAgendaMapper.xml#L37-44 的 updateSort 具体 SQL 未在切片展开，只能确认按 shId/activityId/sortOrder 调整排序。
+- TkActivityAgenda 在 @Validated(Valid.Create.class) 下的具体字段约束清单未在切片中给出。
+- SequenceUtils 的 appId、START_STAMP 等取值来源未在切片中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

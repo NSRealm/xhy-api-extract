@@ -1,0 +1,141 @@
+{
+  "summary": "管理端问卷上下线接口（POST /admin/questionnaire/publish）。需管理端登录态与请求签名，shId 由 @RequestShId 注入；先校验 id/publishStatus 必填与问卷租户归属，服务层在 publishStatus=1 时校验题目数、补发布时间，最后更新问卷状态。主要副作用是写 zp_questionnaire。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "校验 questionnaire.id 与 publishStatus 均非空，任一为空直接 return ResponseUtil.badArgument()",
+      "targets": ["TkQuestionnaire"],
+      "outcome": "参数齐全继续；缺参返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L389-L392",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数校验通过后执行）",
+      "action": "调用 questionnaireService.assertQuestionnaireTenant(id, shId)，经 getQuestionnaireDetail 校验 shId 非空并执行 questionnaireMapper.selectByPrimaryKeyWithTenant(id,shId) 查 zp_questionnaire",
+      "targets": ["zp_questionnaire"],
+      "outcome": "shId 为空或问卷不存在/跨租户抛 ValidateException（447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L393",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L251-L261"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将 shId 回填到 questionnaire 后调用 questionnaireService.publish(questionnaire)，进入发布/下线业务逻辑",
+      "targets": ["TkQuestionnaire"],
+      "outcome": "服务层按 publishStatus 分支处理发布校验",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L394-L395",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L522-L524"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L525 if (questionnaire.getPublishStatus() == 1) 成立时触发",
+      "action": "执行 questionnaireMapper.selectByPrimaryKey(questionnaire.getId()) 取当前问卷，再统计题目数：formId>0 时经 formService.getFields 查 xhy_form_field，否则 questionsMapper.selectCountByExample 统计 zp_questionnaire_questions",
+      "targets": ["zp_questionnaire", "xhy_form_field", "zp_questionnaire_questions"],
+      "outcome": "得到题目数；题目数<1 且类型非 SUBMISSION_WORKS 时抛 447 发布前，请先完善表单！",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L525-L532",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L535 if (questionnaire.getPublishStatus() == 1 && null == questionnaire.getPublishTime()) 成立时触发",
+      "action": "设置 questionnaire.publishTime = new Date()，为上线请求补齐发布时间",
+      "targets": ["TkQuestionnaire"],
+      "outcome": "publishTime 被赋值为当前时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L535-L538"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 questionnaireMapper.updateByPrimaryKeySelective(questionnaire) 更新 zp_questionnaire 的发布状态等字段，并返回更新条数",
+      "targets": ["zp_questionnaire"],
+      "outcome": "返回受影响行数 num",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L540"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（更新执行完成后）",
+      "action": "控制器 return ResponseUtil.ok(num) 返回更新条数",
+      "targets": ["TkQuestionnaire"],
+      "outcome": "HTTP 200，业务码 0，data 为更新条数",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L395-L397",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire",
+      "detail": "questionnaireMapper.updateByPrimaryKeySelective(questionnaire) 更新问卷发布状态（publishStatus）与 publishTime 等字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L540"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + fieldId:optionId",
+      "detail": "formId>0 统计题目数时 fillOptionCounter 通过 redisUtil.get 读取选项计数缓存（读取失败异常被静默吞掉）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "questionnaire.id 或 publishStatus 为空",
+      "result": "HTTP 200、业务码 443（badArgument，参数缺失）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L390-L392",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 为空（租户上下文缺失）",
+      "result": "HTTP 200、业务码 447，提示 shId不能为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L253-L254"
+      ]
+    },
+    {
+      "condition": "问卷不存在或不属于当前租户",
+      "result": "HTTP 200、业务码 447，提示 未找到问卷信息！",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L256-L258"
+      ]
+    },
+    {
+      "condition": "publishStatus=1 且题目数<1 且问卷类型非 SUBMISSION_WORKS",
+      "result": "HTTP 200、业务码 447，提示 发布前，请先完善表单！",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L528-L531"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "publishStatus=0/2 时不走上线校验、直接更新，源码未见其它状态合法性校验",
+    "formService.getFields 内部选项计数回填依赖 Redis，缓存异常被静默忽略、影响范围未静态确认"
+  ]
+}

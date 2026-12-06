@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -81,7 +81,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端服务窗口上下线（POST /admin/member/service/online），要求 admin_required：Bearer 令牌认证、/admin 主体类型校验，@RequestShId 注入租户 shId，publishStatus 缺省 true。当 shId 非空时先 selectByPrimaryKeyWithTenant 读取并校验服务窗口存在且未删除，随后以 updateByPrimaryKeySelective 更新 zp_member_service 的 publishStatus 与 updateTime，接口无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | AdminMemberServiceController#online 接收必填 id、缺省为 true 的 publishStatus 与 @RequestShId 注入的 shId，调用 memberServiceService.onlineService(id, shId, publishStatus) 后 ResponseUtil.ok() 返回。 | AdminMemberServiceController#online | 进入服务上下线流程；成功返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L116-L121` |
+| 2 | 仅在 L263 if (shId != null) 成立时触发 | 调用 memberServiceMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 zp_member_service，并用 AssertUtils.error 校验存在且未删除，否则抛业务异常。 | zp_member_service | 校验通过继续；不存在或已删除返回 HTTP 200、业务码 447（服务窗口不存在！） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L264`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L265` |
+| 3 | 无条件（前置校验通过后执行） | 组装 ZpMemberService（id、publishStatus、updateTime）并调用 memberServiceMapper.updateByPrimaryKeySelective(service) 更新 zp_member_service，最后 ResponseUtil.ok 返回。 | zp_member_service | HTTP 200、业务码 0，上下线状态更新完成 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L271`, `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L116-L121` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_service`：memberServiceMapper.updateByPrimaryKeySelective(service) 按主键更新服务窗口的 publish_status 与 update_time（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L271`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 id → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 或 publishStatus 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- shId 非空且服务不存在或已删除 → 返回 HTTP 200、业务码 447，提示服务窗口不存在！（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L265`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- shId 为 null（无租户过滤条件） → 跳过服务窗口存在性校验，直接按主键更新 publishStatus，返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L264`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L271`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的租户过滤 SQL 未在切片中展示，其与主键查询的差异无法完全确认。
+- shId 为 null 时跳过归属校验，仅按主键更新，是否会更新到其他租户数据取决于调用方鉴权，无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

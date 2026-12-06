@@ -89,6 +89,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -113,7 +114,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端编辑供求接口（POST /minaAdmin/supplyDemand/update，控制器标注 @NeedSecCheck），需管理端 Bearer 认证，并受全局 IP+URI 频控、请求签名校验与请求体缓存约束。事务内先按主键读取并校验供求存在（不存在返回业务码 447），必要时按 userId 补全用户职务/姓名，expireTime 为空时清空过期时间，再 updateByPrimaryKeySelective 更新 zp_supply_demand，并通过 processTagItems 差量新增/软删 zp_supply_demand_tag 标签关联。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入方法即执行） | 控制器 update 调用 supplyDemandService.update(demand)，在 @Transactional(rollbackFor=Exception.class) 事务方法内委托 update(demand, null)。 | MinaSupplyDemandController#update, SupplyDemandServiceImpl#update | 进入事务方法，shId 为 null 走旧入口逻辑 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L69-L71`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L233-L243` |
+| 2 | 无条件（前置校验通过后执行） | 调用 supplyDemandMapper.selectByPrimaryKey(demand.getId()) 读取 zp_supply_demand 的现有记录 exist。 | zp_supply_demand | exist 为当前供求记录（可能为 null） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L242-L244` |
+| 3 | 仅在 L245 if (exist == null) 成立时触发 | 抛出 ValidateException("未找到供求详情！")，由全局异常处理映射为业务码 447。 | 响应体 | HTTP 200、业务码 447，事务回滚 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L245-L246`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84` |
+| 4 | 仅在 L251 if (demand.getUserId() != null && !exist.getUserId().equals(demand.getUserId())) 成立时触发 | 调用 memberUserSpi.getByIdWithMemberInfo，经 userMapper.selectByPrimaryKey、memberUserMapper.getMemberInfoByUserId、memberOfferMapper.selectByExample 读取用户/会员/任职，回填 jobName、username，companyName 为 null 时置空串。 | memberUserSpi.getByIdWithMemberInfo, zp_chamber_branch, zp_job | demand 补充展示用用户信息后继续更新 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L251-L258`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 5 | 仅在 L260 if (demand.getExpireTime() == null) 成立时触发 | 调用 supplyDemandMapper.clearExpireTime(demand.getId()) 将 zp_supply_demand 的 expire_time 置空。 | zp_supply_demand | 过期时间被清空（XML L41-45 定义该 UPDATE） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L260-L261`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/ZpSupplyDemandMapper.xml#L41-L45` |
+| 6 | 无条件（前置校验通过后执行） | 调用 supplyDemandMapper.updateByPrimaryKeySelective(demand) 选择性更新 zp_supply_demand。 | zp_supply_demand | 供求主体字段按非空值更新 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L263` |
+| 7 | 无条件（前置校验通过后执行） | 调用 sdTagService.processTagItems(id, shId, supplyTagIds)，内部先 demandTagMapper.getTagBySupplyId(id) 读取 xhy_classification 与 zp_supply_demand_tag 的现有标签。 | zp_supply_demand_tag, xhy_classification | 得到旧标签 id 集 oldIds 与新标签 id 集 newIds | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L27` |
+| 8 | 仅在 L40 if (!adds.isEmpty()) 成立时触发 | 调用 demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 批量插入 zp_supply_demand_tag，id 由 SequenceUtils.getLongSequence() 生成。 | zp_supply_demand_tag | 新增的标签关联被写入 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L37-L41` |
+| 9 | 仅在 L44 if (!deleteIds.isEmpty()) 成立时触发 | 经 deleteTagByTagIds 调用 demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 将 zp_supply_demand_tag 的 deleted 置 1。 | zp_supply_demand_tag | 被移除的标签关联被软删除 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L44-L45`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L91` |
+| 10 | 无条件（前置校验通过后执行） | 调用 ResponseUtil.ok() 返回成功响应。 | 响应体 | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L70-L71`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_supply_demand`：clearExpireTime(demand.getId())（L260 expireTime 为 null 时置空 expire_time）与 updateByPrimaryKeySelective(demand) 选择性更新 zp_supply_demand（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L261`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L263`）
+- **db_write** `zp_supply_demand_tag`：batchInsertSelectiveWithoutGeneratedKeys(adds) 新增（L40 非空时）与 deleteTagByTagIds 内 updateByExampleSelective 置 deleted=1（L44 非空时）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L41`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L91`）
+- **transaction** `@Transactional(rollbackFor=Exception.class)`：update(demand) 与 update(demand, shId) 均声明事务，异常时回滚 zp_supply_demand 与 zp_supply_demand_tag 的写操作（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L233`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L239`）
+
+### 5.3 边界条件与异常分支
+
+- exist == null（主键未命中） → 抛 ValidateException「未找到供求详情！」，返回 HTTP 200、业务码 447，事务回滚（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L245-L246`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- shId 非空时按 id+shId 校验：记录不存在或 deleted=true（requireSupplyDemand） → 同样抛 ValidateException，返回 HTTP 200、业务码 447（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L167-L169`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- SequenceUtils.getLongSequence 检测到时钟回拨（nowTime < lastStamp） → 抛 RuntimeException「Clock moved backwards. Refusing to generate id」，返回 HTTP 200 错误响应（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 仅更新非空字段，实际更新列取决于请求体传入字段。
+- memberUserSpi.getByIdWithMemberInfo 返回 null 时 L253-L254 直接取值可能 NPE，切片未展示空值保护。
+- clearExpireTime 的具体 SQL 由 ZpSupplyDemandMapper.xml#L41-L45 决定，未展开 SQL 文本。
+- 标签差量依赖 CommonUtil.getIdList 解析 supplyTagIds 逗号串，空值/非法格式处理未展示。
+- 控制器 @NeedSecCheck 内容安全校验的拦截行为未在 digest 的 keyCrosscutting 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

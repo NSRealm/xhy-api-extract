@@ -1,0 +1,191 @@
+{
+  "summary": "POST /admin/activity_user/scanCode 是管理端扫码核销入场码接口：需 Bearer 令牌、管理端主体类型与请求签名校验，@RequestShId/@RequestUser/@LoginInfo 注入租户、用户与登录主体。依次校验活动归属、Redis 5 秒防重锁与分支管理员权限，解析入场码并核对缴费状态；仅在 checkStatus==1 时写签到记录、参与记录与活动积分并自动分座，最后无条件更新报名签到状态，按需入队学分奖励。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（管理端鉴权、签名与主体类型校验通过后执行）",
+      "action": "AdminActivityUserController.scanCode 解析 principal 得 adminBranch（null 记 0），调用 activityUserService.scanCode(scanCode, activityId, userId, adminBranch, shId) 并返回 ResponseUtil.ok(activityUser)。",
+      "targets": ["AdminActivityUserController#scanCode", "activityUserService.scanCode"],
+      "outcome": "进入扫码核销服务逻辑",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L247-L253"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（入口通过后依次执行；活动读取仅在 shId != null 时进行）",
+      "action": "getByIdAndShId 读 xhy_activity（shId 非空且查不到抛「活动不存在！」）；redisUtil.tryLock(Constants.ACTIVITY_SCAN_CODE+scanCode,5000) 失败抛「后台正在处理中，请勿频繁扫码！」。",
+      "targets": ["xhy_activity", "redisUtil.tryLock"],
+      "outcome": "活动归属校验通过并取得扫码防重锁；否则 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1703-L1708"]
+    },
+    {
+      "order": 3,
+      "condition": "adminBranch 非 null 且非 0 时执行（否则直接放行）",
+      "action": "assertCanOperateActivity 调 findById 读 xhy_activity 与报名配置，活动分支 ID（null 按 0）与 adminBranch 不等抛「只能核销本分支活动」。",
+      "targets": ["assertCanOperateActivity", "xhy_activity"],
+      "outcome": "分支管理员仅可核销本分支活动；总会身份不限制",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1726-L1741"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getByScanCode 读 xhy_sign_up_user、xhy_sign_up_info，空分别抛「无效入场码！」「报名信息不存在！」；activityId 不符抛「入场码不属于本场活动！」；再补标签、费用名与表单个人信息。",
+      "targets": ["xhy_sign_up_user", "xhy_sign_up_info", "getByScanCode"],
+      "outcome": "得到入场码对应报名人员并补全展示字段",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L547-L567"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（展示信息补充后执行）",
+      "action": "signUpRequestService.findById(requestId) 读 xhy_sign_up_request（为空直接返回）；signUpUserService.getSignUpFee(requestId) 计算费用，报名记录缺失时抛 447。",
+      "targets": ["xhy_sign_up_request", "getSignUpFee"],
+      "outcome": "得到报名请求与应付费用；findById 为空直接返回，未找到报名记录返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L961-L964", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserServiceImpl.java#L462-L465"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L577 if (request.getPyId() > 0) 成立时触发",
+      "action": "payNotifyService.getById(request.getPyId()) 执行 payNotifyMapper.selectByPrimaryKey(notifyId) 读 zp_pay_notify，回填 payStatus 与 payType；分支不成立（else）时 payStatus 置 -2。",
+      "targets": ["zp_pay_notify", "payNotifyService.getById"],
+      "outcome": "按支付通知回填缴费状态；无支付通知时标记 payStatus=-2",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"]
+    },
+    {
+      "order": 7,
+      "condition": "当 registrationStatus 不属于 {3,4,6} 且 payStatus 为 null 或等于 1 时执行；否则直接返回不改签到状态",
+      "action": "updateCheckStatus(id,1,userId) 内 getById 读 xhy_sign_up_user 回读记录，设置 checkStatus=1、checkTime 与 checkAdmin 后进入写入流程。",
+      "targets": ["updateCheckStatus", "xhy_sign_up_user"],
+      "outcome": "进入签到更新流程；不满足条件时 HTTP 200、业务码 0 且状态不变",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1714-L1718", "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1748-L1780"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1764 if (checkStatus == 1) 成立时触发",
+      "action": "addCheckRecord 执行 checkRecordMapper.insertSelective(checkRecord) 写 xhy_check_record；updateAttendTime 执行 userAttendMapper.batchUpdateSelective(attends) 写 xhy_user_attend。",
+      "targets": ["xhy_check_record", "xhy_user_attend"],
+      "outcome": "写入签到记录并批量更新参与记录签到时间；下层事务异常回滚",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L129", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "addUserPoint（@Async）内 addPoint 执行 pointMapper.insertSelective(record) 写 xhy_point 发放活动积分；插入失败且 !ignoreException 时抛 447。",
+      "targets": ["xhy_point"],
+      "outcome": "活动积分落库；失败时返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（签到状态字段计算完成后执行）",
+      "action": "updateById 执行 signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 写 xhy_sign_up_user，保存签到状态、签到/签退时间与签到管理员。",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "报名签到状态落库，接口以业务码 0 返回 signUpUser",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L1781 if (checkStatus == 1) 成立时触发（内层座位更新受 L392 if (seat != null)、锚点更新受 L594 if (next == null)、L599 if (nextAvailable == null) / else !(nextAvailable == null) 控制）",
+      "action": "needSignCredit 时 redisUtil.sSet(Constants.SIGN_CERT_AWARD,signUpUserId)；tryAutoAssignSeatOnCheckIn 执行 seatMapper.updateByPrimaryKeySelective(targetSeat)/updateByPrimaryKey(seat) 与 layoutMapper.clearCheckInAnchorById/updateCheckInAnchorById 更新座位与锚点。",
+      "targets": ["xhy_meeting_seat", "xhy_meeting_seat_layout", "SIGN_CERT_AWARD"],
+      "outcome": "按需入队证书奖励并自动分配座位/锚点；座位号越界抛 IllegalArgumentException（业务码 445）",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L318", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_check_record",
+      "detail": "checkRecordMapper.insertSelective(checkRecord) 插入签到记录，受 L1764 if (checkStatus == 1) 控制",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L129"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(attends) 批量更新参与记录签到时间，受 L1764 if (checkStatus == 1) 控制",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 发放活动积分，受 L104 if (score != 0) 控制",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat",
+      "detail": "seatMapper.updateByPrimaryKeySelective(targetSeat) 在 L1781 if (checkStatus == 1) 时分配座位；seatMapper.updateByPrimaryKey(seat) 在 L392 if (seat != null) 时更新座位",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L318", "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L395"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat_layout",
+      "detail": "layoutMapper.clearCheckInAnchorById(layout.getId()) 在 L594 if (next == null)/L599 if (nextAvailable == null) 时清除锚点；layoutMapper.updateCheckInAnchorById(...) 在 L599 else !(nextAvailable == null) 时移动锚点",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L595", "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L602"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 无条件更新签到状态、签到时间与签到管理员",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"]
+    },
+    {
+      "kind": "redis",
+      "target": "ACTIVITY_SCAN_CODE:{scanCode} / SIGN_CERT_AWARD",
+      "detail": "redisUtil.tryLock 对 scanCode 加 5 秒防重锁；仅在 L1782 if (needSignCredit) 成立时 redisUtil.sSet(Constants.SIGN_CERT_AWARD, signUpUserId)",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1706", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247"]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional/@Async 积分与座位事务",
+      "detail": "UserPointAutoGrantServiceImpl.addUserPoint 为 @Async+@DataSource(WRITE)；UserPointServiceImpl.addPoint、MeetingSeatServiceImpl.autoAssignOnCheckIn 等 rollbackFor=Exception.class",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L534"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "活动不存在或不属于当前租户（L1703 分支）",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(\"活动不存在！\")",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1704"]
+    },
+    {
+      "condition": "同一 scanCode 并发扫码未取得 Redis 锁",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(\"后台正在处理中，请勿频繁扫码！\")",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1707"]
+    },
+    {
+      "condition": "入场码在 xhy_sign_up_user 中不存在",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(\"无效入场码！\")",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L550"]
+    },
+    {
+      "condition": "入场码对应报名配置 xhy_sign_up_info 不存在",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(\"报名信息不存在！\")",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L554"]
+    },
+    {
+      "condition": "入场码所属活动与请求 activityId 不一致",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(\"入场码不属于本场活动！\")",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1712"]
+    },
+    {
+      "condition": "分支管理员操作非本分支活动",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(\"只能核销本分支活动\")",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1739"]
+    },
+    {
+      "condition": "报名状态为 3/4/6 或 payStatus 非空且不等于 1",
+      "result": "HTTP 200、业务码 0，提前返回 signUpUser 且不修改签到状态",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1714-L1718"]
+    },
+    {
+      "condition": "签到后自动分配座位时座位号越界（L1781 分支内）",
+      "result": "HTTP 200、业务码 445，抛 IllegalArgumentException(\"seatNo out of range\")",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/MeetingSeatNoUtil.java#L71"]
+    }
+  ],
+  "uncertainties": [
+    "源码切片仅保留 24/132 个核心方法，积分、座位、表单填充等下层实现被截断，读表顺序为按调用链推断。",
+    "Redis tryLock 仅 5 秒过期且未见显式解锁，锁释放依赖过期，并发窗口无法静态确认。",
+    "userPointAutoGrantService.addUserPoint 标注 @Async，运行在独立线程，异常时机与事务一致性不确定。",
+    "座位与锚点分支位于截断方法内，内层分支的实际触发顺序与 rollback 范围不确定。"
+  ]
+}

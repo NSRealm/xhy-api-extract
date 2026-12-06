@@ -1,0 +1,151 @@
+{
+  "summary": "管理端单位导入预检接口：注入租户 shId，接收 multipart 文件，先按 INDUSTRY 类型读 xhy_classification 构建行业标签映射，再用 EasyExcel 解析上传的 xlsx 为 CompanyFormDto 列表；超过 1000 行抛业务异常 447，随后剔除公司名为空与重复的行，把有效数据序列化后写入 Redis（impKey，600 秒），返回总行数、有效行数、impKey 与错误行号列表。接口不写数据库、无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "控制器 companyImportPreview(@RequestShId Integer shId, @RequestPart MultipartFile file) 注入租户并接收上传文件，委托 companyService.importPreview(shId, file)",
+      "targets": ["shId", "file"],
+      "outcome": "获得租户 shId 与上传文件流；上下文缺失映射为业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserManageController.java#L259-L265"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "classificationService.getListByType(shId, INDUSTRY, false) 经 classificationMapper.selectByExample(example) 读取 xhy_classification，并 collect(toMap) 为 tagName→分类 ID 的 tagMap",
+      "targets": ["xhy_classification"],
+      "outcome": "得到行业标签名到分类 ID 的映射，供 Excel 解析时按标签名匹配行业",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L59",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L188-L229"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（行业标签映射就绪后执行）",
+      "action": "EasyExcel.read(file.getInputStream(), CompanyImportListener(list, formService, shId, tagMap)) 设置 headRowNumber(1)、autoTrim(true)、autoCloseStream(true) 后 sheet().doReadSync() 逐行解析为 CompanyFormDto",
+      "targets": ["List<CompanyFormDto>"],
+      "outcome": "得到上传文件解析出的单位行数据列表 list",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L188-L229"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L200 if (list.size() > 1000) 成立时触发",
+      "action": "抛出 ValidateException(\"单次导入数据建议不超过1000条\")，由 GlobeExceptionHandler 映射为业务码 447",
+      "targets": ["List<CompanyFormDto>"],
+      "outcome": "接口返回 HTTP 200、业务码 447，且不写入 Redis 预检缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L201"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（行数校验通过后执行）",
+      "action": "遍历 list 剔除无效行：公司名为空的行把行号记入 rowIsIncorrectList，公司名重复的行把行号记入 repeatRows，二者均从 list 移除并用 companyNameMap 统计出现次数",
+      "targets": ["rowIsIncorrectList", "repeatRows"],
+      "outcome": "list 仅保留公司名合法且不重复的有效行，错误行号分别记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L188-L229"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（数据清理完成后执行）",
+      "action": "UUIDGen.getUUID() 生成 impKey，ImportCacheJsonUtils.toJson(list) 序列化后调用 redisUtil.set(impKey, 序列化结果, 600) 写入 600 秒过期的预检缓存",
+      "targets": ["Redis impKey"],
+      "outcome": "预检数据写入 Redis；Redis 写入失败时静默返回 false 不中断流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L222",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（缓存写入后执行）",
+      "action": "组装返回 Map：allRowCount（有效行+公司名空行+重复行）、rightRowCount（有效行数）、impKey、rowIsIncorrectList、repeatRows",
+      "targets": ["返回 Map"],
+      "outcome": "得到预检结果汇总对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L188-L229"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（预检结果组装完成后执行）",
+      "action": "return ResponseUtil.ok(map) 以 JSON 返回预检结果（HTTP 200、业务码 0）",
+      "targets": ["HTTP 响应"],
+      "outcome": "前端据 impKey 可继续调用 /admin/user/manage/company/import 完成导入",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserManageController.java#L259-L265",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "importPreview:impKey 预检缓存键",
+      "detail": "redisUtil.set(impKey, ImportCacheJsonUtils.toJson(list), 600) 写入 600 秒过期的导入预检数据，供后续 import 接口读取",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L222",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "解析出的有效行数超过 1000（L200 分支）",
+      "result": "返回 HTTP 200、业务码 447，提示“单次导入数据建议不超过1000条”",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L201",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "上传行中公司名为空",
+      "result": "该行行号记入 rowIsIncorrectList 并从有效数据中移除，不阻断整体预检，仍返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L188-L229"
+      ]
+    },
+    {
+      "condition": "上传行中公司名重复（第二次出现起）",
+      "result": "该行行号记入 repeatRows 并从有效数据中移除，allRowCount 仍包含该行",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L188-L229"
+      ]
+    },
+    {
+      "condition": "行业分类中存在重复 tagName",
+      "result": "collect(Collectors.toMap) 无合并函数会抛 IllegalStateException，接口报错（未捕获）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L188-L229"
+      ]
+    },
+    {
+      "condition": "Redis 写入失败",
+      "result": "RedisUtil.set 捕获异常返回 false，接口仍返回成功，但后续 import 会因缓存缺失返回 447",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "CompanyImportListener 源码未在摘要中展示，表单字段解析与行业标签匹配细节不确定",
+    "EasyExcel 解析异常（非 Excel 文件、表头不匹配）的异常类型与全局映射未在摘要中体现",
+    "file 缺失时 @RequestPart 的绑定异常映射（443/445）未在 responses 中给出",
+    "importPreview 与 import 两次请求之间的并发/重复提交未做幂等控制，摘要未展示相关逻辑"
+  ]
+}

@@ -1,0 +1,126 @@
+{
+  "summary": "管理端订单详情查询接口，GET /admin/pay_notify/orderDetail，notifyId 必填。需 Bearer 令牌与 /admin 管理端主体校验（开发环境内网直连可免登），租户 shId 由 @RequestShId 注入。流程：先按 notifyId+shId 查 zp_pay_notify 并校验归属（不存在抛 447「未找到订单信息！」），再按 orderType 经 PayHandlerContext 取 AbstractPayHandler 得到明细；会员费/会员变更费额外组装 PayNotifyOrderDetailVo，并从 zp_invoice_record 与动态表单（xhy_global_form_config/xhy_form_answer/xhy_form_field）解析发票状态与表单答案，附 Redis 选项计数读取。只读接口，无写库与 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AdminPayNotifyController.orderDetail 接收 notifyId（@RequestParam 必填）与 shId（@RequestShId 注入），调用 payNotifyService.getOrderDetail(shId,notifyId) 后经 ResponseUtil.ok 返回",
+      "targets": ["AdminPayNotifyController#orderDetail"],
+      "outcome": "返回 HTTP 200、业务码 0 的统一 JSON 响应",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L251-L255"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getByIdAndShId 校验 notifyId/shId 非空后，调用 payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId,shId) 查询 zp_pay_notify",
+      "targets": ["zp_pay_notify", "payNotifyMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "得到订单实体 TkPayNotify（可能为 null）",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L493-L499", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1374"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(notify==null || !Objects.equals(notify.getShId(),shId),\"未找到订单信息！\") 校验订单存在且租户一致",
+      "targets": ["AssertUtils.error"],
+      "outcome": "校验不通过抛 ValidateException，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1375", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payHandlerContext.getPayHandler(notify.getOrderType()) 按 orderType 取策略处理器，再调用其 getOrderDetail(notify) 得到订单明细列表",
+      "targets": ["PayHandlerContext.getPayHandler", "AbstractPayHandler.getOrderDetail"],
+      "outcome": "得到各支付类型对应的明细列表 detailList",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-L49", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1377-L1378"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1381 if (Objects.equals(orderType, OrderTypeEnum.MEMBER_FEE.getOrderType()) || Objects.equals(orderType, OrderTypeEnum.MEMBER_CHANGE_FEE.getOrderType())) 时触发",
+      "action": "会员费/会员变更费时组装 PayNotifyOrderDetailVo，写入 list、outTradeNo、note，并通过 resolveOrderInvoiceStatus 解析 invoiceStatus",
+      "targets": ["PayNotifyOrderDetailVo", "resolveOrderInvoiceStatus"],
+      "outcome": "返回 PayNotifyOrderDetailVo（含发票状态）而非裸明细列表",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1380-L1388"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1394 if (notify.getInvoiceId() != null && notify.getInvoiceId() > 0) 时触发",
+      "action": "invoiceService.getByIdWithForm 按 invoiceId+shId 查 zp_invoice_record：shId 为空走 invoiceRecordMapper.selectByPrimaryKey，否则走 selectByPrimaryKeyWithTenant",
+      "targets": ["zp_invoice_record", "invoiceRecordMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "取到发票记录后继续装配表单；否则 invoiceStatus 返回 -1",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L190-L194", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1393-L1400"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L195 if (record != null) 时触发",
+      "action": "读取 xhy_global_form_config（formConfigMapper.selectByPrimaryKey），按 getFormId 选表单后查 xhy_form_answer（answerMapper.selectByExampleLimitOne）与 xhy_form_field（fieldMapper.selectByExample）",
+      "targets": ["xhy_global_form_config", "xhy_form_answer", "xhy_form_field"],
+      "outcome": "装配发票抬头与接收人动态表单答案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L201 if (record.getInvoiceHeaderAnswer() == null && record.getInvoiceReceiverAnswer() == null) 时触发",
+      "action": "老数据兼容：genInvoiceFormAnswer 按 invoicingTo/specialTicket 选择表单，读取表单字段（formService.getFields）后回填抬头与接收人答案",
+      "targets": ["genInvoiceFormAnswer", "xhy_form_field"],
+      "outcome": "补齐抬头与接收人表单答案，兼容无动态表单的老发票",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L201-L203", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L229-L232"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 时触发",
+      "action": "fillOptionCounter 通过 RedisUtil.get 读取 Constants.FIELD_OPTION_COUNT 前缀的选项计数并回填字段选项，异常被静默吞掉",
+      "targets": ["RedisUtil.get", "表单字段选项计数缓存"],
+      "outcome": "字段选项 c 值被回填，Redis 异常不影响主流程返回",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L56", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1381 if (Objects.equals(orderType, OrderTypeEnum.MEMBER_FEE.getOrderType()) || Objects.equals(orderType, OrderTypeEnum.MEMBER_CHANGE_FEE.getOrderType())) 不成立时触发",
+      "action": "非会员费/会员变更费订单直接把 AbstractPayHandler.getOrderDetail 返回的明细列表作为响应体",
+      "targets": ["detailList"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为明细列表",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1390-L1391"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis Constants.FIELD_OPTION_COUNT 键（表单字段选项计数）",
+      "detail": "fillOptionCounter 通过 RedisUtil.get 读取字段选项计数，读异常被静默吞掉，不写缓存",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 notifyId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "notifyId 类型转换失败（非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "订单不存在或订单 shId 与登录租户不一致",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到订单信息！」",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1375", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "订单无 invoiceId 或发票记录状态为空",
+      "result": "invoiceStatus 取 -1，接口仍返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1393-L1400"]
+    }
+  ],
+  "uncertainties": [
+    "AbstractPayHandler.getOrderDetail 为抽象方法，各支付处理器实现未在切片中，其内部查询与返回结构无法静态确认。",
+    "orderType 找不到对应支付处理器时 getPayHandler 返回 null 后的异常行为未静态判定。",
+    "表单 poolForm 映射（XhyGlobalFormConfig.subjectPoolForm）与表单字段取数细节未完整展开。",
+    "Redis 选项计数键前缀 Constants.FIELD_OPTION_COUNT 的常量字面值未在切片中给出。"
+  ]
+}

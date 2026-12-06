@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.mms.controller.MmsSupplyDemandController#delete(java.lang.Integer,java.lang.Long,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L121-L126` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：21） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：20） |
 
 ## 2. 安全与横切策略链
 
@@ -52,10 +52,10 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
-| `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
+| `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -79,7 +79,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /mms/supplyDemand/delete 是 MMS 端删除本人发布供求的接口，需 Bearer 令牌、请求签名与 @RequestUser 注入。服务层先校验登录用户属于指定协会（读取 xhy_user、会员与任职链路，不通过返回 426），再按 id+shId+userId+deleted=false 查询 zp_supply_demand 确认归属（不存在返回 447）。随后逻辑删除供求，成功后调用 InfoClient.deleteBySupplyDemand 删除首页幻灯片，并把 zp_supply_demand_tag 全部置删，外层方法带事务注解，最终返回业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | MmsSupplyDemandController.delete 接收必填查询参数 shId、id 与 @RequestUser 注入的 userId，调用 supplyDemandService.deleteMySupplyDemand(shId,userId,id) | MmsSupplyDemandController.delete, supplyDemandService.deleteMySupplyDemand | 进入服务层删除流程 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L121-L126` |
+| 2 | 无条件（请求进入服务层后先执行） | requireUserInChamber 调用 memberUserSpi.getByIdWithMemberInfo(userId) 读取 xhy_user、xhy_member_user、xhy_member、xhy_member_offer、zp_chamber_branch、zp_job，校验用户存在且 shId 一致 | xhy_user, xhy_member, zp_chamber_branch | 用户为空或不属于该协会时抛 NoAuthorityException，HTTP 200 业务码 426 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L524-L527`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127` |
+| 3 | 无条件（前置校验通过后执行） | supplyDemandMapper.selectOneByExample(example) 按 id、shId、userId、deleted=false 查询 zp_supply_demand，确认供求由当前用户发布且未删除 | zp_supply_demand, supplyDemandMapper.selectOneByExample | 查不到时抛 ValidateException“未找到供求详情！”，HTTP 200 业务码 447 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L534-L542` |
+| 4 | 无条件（归属校验通过后执行） | 构造 deleted=true 的 ZpSupplyDemand 并执行 supplyDemandMapper.updateByPrimaryKeySelective(zpSupplyDemand) 逻辑删除 zp_supply_demand | zp_supply_demand, supplyDemandMapper.updateByPrimaryKeySelective | 更新影响行数；若小于 1 则直接结束删除流程 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L347-L352` |
+| 5 | 仅在 L351 if (1 > result) 不成立（更新行数≥1）时触发 | 调用 infoClient.deleteBySupplyDemand(id) 远程删除关联首页幻灯片，目标 xhy-info-service 的 /info/server/homeSlide/deleteBySupplyDemand | InfoClient.deleteBySupplyDemand, /info/server/homeSlide/deleteBySupplyDemand | 跨服务删除首页幻灯片数据 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L354` |
+| 6 | 仅在 L351 if (1 > result) 不成立（更新行数≥1）时触发 | 调用 sdTagService.deleteAllTagById(id)，内部执行 demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 将 zp_supply_demand_tag 中该供求的标签全部置 deleted=1 | zp_supply_demand_tag, demandTagMapper.updateByExampleSelective | 供求标签被逻辑删除，与供求删除状态一致 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L355`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L100` |
+| 7 | 无条件（删除流程执行完毕后） | 控制器返回 ResponseUtil.ok() 统一响应 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L125`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_supply_demand`：supplyDemandMapper.updateByPrimaryKeySelective(zpSupplyDemand) 将供求 deleted 置 true 逻辑删除（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L350`）
+- **db_write** `zp_supply_demand_tag`：demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 将 supplyDemandId 匹配的标签全部置 deleted=1（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L100`）
+- **outbound_feign** `InfoClient.deleteBySupplyDemand (/info/server/homeSlide/deleteBySupplyDemand)`：调用 xhy-info-service 删除该供求关联的首页幻灯片（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L354`）
+- **transaction** `SupplyDemandServiceImpl.deleteMySupplyDemand 事务`：@Transactional(rollbackFor=Exception.class) 包裹自有供求校验、逻辑删除、Feign 调用与标签删除（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L518`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId 或 id → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/id 非整数或参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 登录用户不存在或不属于请求 shId 对应协会 → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L526-L527`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 供求不存在、不属于当前用户或已被逻辑删除 → 返回 HTTP 200、业务码 447（ValidateException“未找到供求详情！”）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L540-L542`）
+- 逻辑删除更新影响行数小于 1 → 提前返回，返回 HTTP 200 业务码 0，不调用 Feign 也不删除标签（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L351-L352`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- InfoClient.deleteBySupplyDemand 在 xhy-info-service 内的删除逻辑无法从本服务静态确认。
+- delete(id) 为同类内部调用，其 @Transactional 是否单独生效取决于代理方式；外层 deleteMySupplyDemand 已开启事务。
+- memberUserSpi 下层会员/任职查询方法体被截断，仅静态事实证实其读表范围。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -87,7 +122,6 @@
 | --- | --- | --- | --- | --- |
 | `read` (SELECT) | `zp_supply_demand` | 无条件 | `supplyDemandMapper.selectOneByExample(example)` | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L540` |
 | `write` (DML) | `zp_supply_demand` | 无条件 | `supplyDemandMapper.updateByPrimaryKeySelective(zpSupplyDemand)` | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L350` |
-| `read` (SELECT) | `zp_supply_demand` | L344 if (shId != null) | `supplyDemandMapper.selectByPrimaryKeyWithTenant(id,shId)` | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L167` |
 | `write` (DML) | `zp_supply_demand_tag` | 无条件 | `demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example)` | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L100` |
 | `read` (SELECT) | `xhy_user` | 无条件 | `userMapper.selectByPrimaryKey(userId)` | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
 | `read` (SELECT) | `xhy_member_user` | 无条件 | `memberUserMapper.getMemberInfoByUserId(userId)` | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127` / XML `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L18-28` |
@@ -109,7 +143,6 @@
 | --- | ---: | --- | --- | --- |
 | `cn.hutool.core.exceptions.ValidateException` | `447` | L541 if (supplyDemand == null) | `new ValidateException("未找到供求详情！")` | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L542` |
 | `com.shy.common.exception.NoAuthorityException` | `426` | L526 if (user == null \|\| !Objects.equals(shId,user.getShId())) | `new NoAuthorityException()` | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L527` |
-| `cn.hutool.core.exceptions.ValidateException` | `447` | L168 if (supplyDemand == null \|\| Boolean.TRUE.equals(supplyDemand.getDeleted())) | `new ValidateException("未找到供求详情！")` | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L169` |
 
 - **事务/异步/数据源/缓存**：`@Transactional` (`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L518`), `@Transactional` (`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L336`), `@Transactional` (`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L342`)
 
@@ -122,7 +155,6 @@
 - `[L3 service]` `com.shy.db.service.impl.SupplyDemandServiceImpl#requireUserInChamber(java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L524-L530`
 - `[L3 service]` `com.shy.db.service.impl.SupplyDemandServiceImpl#delete(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L341-L356`
 - `[L4 service]` `com.shy.db.member.spi.MemberUserSpiImpl#getByIdWithMemberInfo(java.lang.Long)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L66-L84`
-- `[L4 service]` `com.shy.db.service.impl.SupplyDemandServiceImpl#requireSupplyDemand(java.lang.Long,java.lang.Integer)` → `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L163-L172`（条件：`L344 if (shId != null)`）
 - `[L4 service]` `com.shy.db.service.impl.SupplyDemandTagServiceImpl#deleteAllTagById(java.lang.Long)` → `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L94-L101`
 - `[L5 service]` `com.shy.db.service.impl.MemberUserQueryServiceImpl#getByIdWithMemberInfo(java.lang.Long)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L42-L50`
 - `[L6 service]` `com.shy.db.service.impl.UserQueryServiceImpl#getById(java.lang.Long)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47`

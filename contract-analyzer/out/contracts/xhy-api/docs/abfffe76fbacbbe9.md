@@ -94,7 +94,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改会员角色名称接口，POST /admin/role/updateRole，请求体为 ZpRole 列表并经 @RequestShId 注入当前租户 shId。需通过 Bearer 令牌认证与管理端主体类型校验；服务层在 roles 为空或 shId 为空时不做事直接返回，随后校验 roleId 集合完整性与归属（不满足抛 ValidateException，业务码 447），最后 roleMapper.batchUpdateSelective 批量写 zp_role 并返回业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 仅在 roles == null \|\| roles.isEmpty() \|\| shId == null 成立时触发 | 进入 RoleServiceImpl.batchUpdateRoles(roles, shId) 后先做入参守卫判断，条件成立直接 return，不查询也不写库。 | RoleServiceImpl.batchUpdateRoles | 方法提前返回，controller 仍返回业务码 0 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L158-L162` |
+| 2 | 仅在 L169 if (roleIds.size() != roles.size()) 成立时触发 | 先收集 roles 中非空 id 并去重得到 roleIds，数量与 roles 不一致（含 null 或重复 id）时抛 ValidateException("角色不存在或不属于当前协会！")。 | roleIds, ValidateException | 返回 HTTP 200、业务码 447，提示“角色不存在或不属于当前协会！” | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L164-L170`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L170` |
+| 3 | 无条件（roleId 集合校验通过后执行） | 构造 ZPExample 按 shId、deleted=0、id IN roleIds 条件执行 roleMapper.selectByExample(example)，读取 zp_role。 | zp_role, roleMapper.selectByExample(example) | 得到当前租户下真实存在的角色 id 集合 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L172-L177`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L177` |
+| 4 | 仅在 L180 if (existRoleIds.size() != roleIds.size()) 成立时触发 | 比对查询结果 existRoleIds 与请求 roleIds，数量不一致（角色不存在、已删除或不属于当前 shId）时抛 ValidateException("角色不存在或不属于当前协会！")。 | existRoleIds, ValidateException | 返回 HTTP 200、业务码 447，不执行更新 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L180-L181` |
+| 5 | 无条件（两项校验均通过后执行） | roles.forEach(role -> role.setShId(shId)) 强制回填租户后，执行 roleMapper.batchUpdateSelective(roles) 批量更新 zp_role。 | zp_role, roleMapper.batchUpdateSelective(roles) | 角色记录批量更新落库 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L183-L184` |
+| 6 | 无条件（服务方法返回后执行） | controller 调用 ResponseUtil.ok() 返回统一成功响应。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminRoleController.java#L86-L89`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_role`：roleMapper.batchUpdateSelective(roles) 批量更新角色记录，shId 被强制回填为上下文租户（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L184`）
+
+### 5.3 边界条件与异常分支
+
+- roles 中存在 id 为 null 或重复 id，导致 roleIds.size() != roles.size() → 返回 HTTP 200、业务码 447，提示“角色不存在或不属于当前协会！”（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L170`）
+- 请求中的角色 id 不存在、已逻辑删除或不属于当前 shId → 返回 HTTP 200、业务码 447，提示“角色不存在或不属于当前协会！”（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L181`）
+- roles 为 null/空列表或 shId 为 null → 服务方法直接返回，无任何写库，HTTP 200、业务码 0（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L160-L162`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- batchUpdateSelective 的具体 XML（更新列、where 条件）未在闭包中给出。
+- 两次校验与批量更新之间无事务/无锁，并发修改时更新范围可能变化。
+- roles 中的 shId 会被强制覆盖为上下文租户，客户端传入的 shId 被忽略。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

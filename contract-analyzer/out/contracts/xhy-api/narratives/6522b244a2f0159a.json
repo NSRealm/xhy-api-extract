@@ -1,0 +1,223 @@
+{
+  "summary": "管理端删除分类标签：先按 id+登录租户校验分类归属（不存在或已删除报 447），再在事务内按主键读取待删记录；若为一级分类（parentId=0）先级联逻辑删除其二级分类，随后同租户同类型 sort_order 大于自身者统一 -1、发布 TagDeleteEvent、逻辑删除该分类并批量清除 Redis 导航栏缓存。接口需管理端 Bearer 令牌（/admin 主体校验，开发环境内网免登按 shId 注入租户），id 必填、shId 由 @RequestShId 注入。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后执行）",
+      "action": "控制器读取必填参数 id 与 @RequestShId 注入的 shId，调用 classificationService.logicDeleteOne(id, shId)",
+      "targets": [
+        "AdminClassificationController#deleteOne",
+        "ClassificationServiceImpl#logicDeleteOne"
+      ],
+      "outcome": "进入事务删除逻辑",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminClassificationController.java#L63-L64"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireClassification 用 classificationMapper.selectByPrimaryKeyWithTenant(id,shId) 查询 xhy_classification，记录为空或 deleted=1 时 AssertUtils.error 抛 447「未找到分类！」",
+      "targets": [
+        "xhy_classification",
+        "classificationMapper.selectByPrimaryKeyWithTenant"
+      ],
+      "outcome": "校验通过进入内层删除；否则返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L110-L111",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L188-L193"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "内层 logicDeleteOne(tagId) 再按主键读取待删分类 classificationMapper.selectByPrimaryKey(tagId)；为 null 则直接 return，不执行删除",
+      "targets": [
+        "xhy_classification",
+        "classificationMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到分类 type/shId/parentId/sortOrder；记录不存在则静默返回",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L157-L160"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L168 if (parentId == 0) 成立时触发",
+      "action": "一级分类先查二级列表：getListByType → classificationMapper.selectByExample(example)，并对每个二级分类递归 logicDeleteOne(child.getId()) 级联逻辑删除",
+      "targets": [
+        "xhy_classification",
+        "classificationMapper.selectByExample",
+        "ClassificationServiceImpl#logicDeleteOne"
+      ],
+      "outcome": "二级分类被逐个逻辑删除并各自发布事件、清理缓存",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L59",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L169-L172"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L168 if (parentId == 0) 成立时触发",
+      "action": "级联删除会改变排序号，故重新按主键读取自身最新记录：classificationMapper.selectByPrimaryKey(tagId)，用于后续重排",
+      "targets": [
+        "xhy_classification",
+        "classificationMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到级联后最新的 sortOrder",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L174"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "同 sh_id+type 下 sort_order 大于自身的记录统一 -1：classificationMapper.updateDeleteSort(shId,type,classification.getSortOrder())，更新 xhy_classification",
+      "targets": [
+        "xhy_classification",
+        "classificationMapper.updateDeleteSort"
+      ],
+      "outcome": "后继分类排序号前移，保持连续",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L178",
+        "xhy-biz/xhy-db-kernel/src/main/resources/com/shy/db/dao/XhyClassificationMapper.xml#L44-L52"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applicationContext.publishEvent(new TagDeleteEvent(shId,tagId,type)) 发布标签删除事件，通知培训/专家/活动等监听方清理使用该分类的业务数据",
+      "targets": [
+        "TagDeleteEvent",
+        "ApplicationEventPublisher#publishEvent"
+      ],
+      "outcome": "广播标签删除事件",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L181"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "classificationMapper.logicDeleteById(tagId) 对 xhy_classification 中该分类执行逻辑删除",
+      "targets": [
+        "xhy_classification",
+        "classificationMapper.logicDeleteById"
+      ],
+      "outcome": "该分类记录被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L183"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + shId + ':') 按前缀 SCAN 删除该租户导航栏缓存",
+      "targets": [
+        "RedisUtil#batchDel",
+        "Constants.PC_WEB_NAVIGATION"
+      ],
+      "outcome": "导航栏缓存失效",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L185",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L129"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（删除事务执行完成后）",
+      "action": "事务提交后控制器返回 ResponseUtil.ok()（无 data）",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminClassificationController.java#L65"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_classification",
+      "detail": "classificationMapper.updateDeleteSort 重排同类型后继 sort_order（L178，XML 见 XhyClassificationMapper.xml#L44-52）与 classificationMapper.logicDeleteById(tagId) 逻辑删除（L183），均写 xhy_classification",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L178",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L183"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "TagDeleteEvent",
+      "detail": "applicationContext.publishEvent(new TagDeleteEvent(shId,tagId,type)) 广播标签删除事件，供培训/专家/活动等监听方清理标签引用",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L181"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.PC_WEB_NAVIGATION + shId + ':' 前缀",
+      "detail": "redisUtil.batchDel 扫描并删除该租户 PC 端导航栏缓存",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L185",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L129"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ClassificationServiceImpl#logicDeleteOne",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹删除流程：归属校验、级联删除、排序重排、事件发布、逻辑删除与缓存删除同事务，异常回滚",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L155",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L189"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "id 对应分类不存在、已被逻辑删除或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到分类！」",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L111",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "内层按 id 再次查询为 null（并发删除等）",
+      "result": "返回 HTTP 200、业务码 0，直接返回，不执行删除/重排/事件",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L157-L160"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 id",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 非整数（类型转换失败）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（未登录或无租户上下文）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "TagDeleteEvent 各监听方的清理范围与同步/异步执行方式未在 digest 中展开。",
+    "updateDeleteSort 的 XML 仅给出片段，其 WHERE 条件与是否过滤 deleted 无法完全确认。",
+    "级联删除时每个二级分类都会各自发布 TagDeleteEvent，事件实际次数与外部影响无法静态确认。",
+    "导航栏缓存 key 实际带 siteId，前缀删除的覆盖范围按代码注释与前缀推断。"
+  ]
+}

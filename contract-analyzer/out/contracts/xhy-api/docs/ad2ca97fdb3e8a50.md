@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -183,7 +183,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取主题帖详情接口（GET /admin/forum/topic/detail，AdminForumTopicPostController#getTopicPost）。需管理端 Bearer 令牌与 /admin 主体类型校验，@RequestShId 注入登录租户，开发环境内网直连可免登。按 shId 是否为空分别调用 selectTopicPostById 或 selectTopicPostByIdWithShId 联表读取 xhy_forum_topic_post 与 xhy_user，直接返回结果，无写库、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 仅在 L51 if (shId == null) 成立时触发 | getTopicPostById 调用 xhyForumTopicPostMapper.selectTopicPostById(id) 查询 xhy_forum_topic_post 并关联 xhy_user | xhy_forum_topic_post, xhy_user | 返回主题帖详情（含关联用户信息） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L52`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L86-L92` |
+| 2 | shId 非空时执行 | getTopicPostById 调用 xhyForumTopicPostMapper.selectTopicPostByIdWithShId(id,shId) 按租户过滤查询 xhy_forum_topic_post 与 xhy_user | xhy_forum_topic_post, xhy_user | 返回当前租户下的主题帖详情 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L54`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L94-L101` |
+| 3 | 无条件（查询返回后执行） | 控制器 ApiResult.ok(forumTopicPostService.getTopicPostById(id, shId)) 包装查询结果返回 | AdminForumTopicPostController#getTopicPost | 返回 HTTP 200、业务码 0；记录不存在时 data 为 null（未做 404 判定） | `xhy-api/src/main/java/com/shy/admin/controller/AdminForumTopicPostController.java#L72-L73` |
+
+### 5.3 边界条件与异常分支
+
+- 请求未携带必填查询参数 id → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 参数无法转换为 Long（类型转换失败） → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- id 无匹配记录或记录不属于当前租户 → 返回 HTTP 200、业务码 0，data 为 null（控制器不抛 404，无业务异常）（`xhy-api/src/main/java/com/shy/admin/controller/AdminForumTopicPostController.java#L72-L73`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectTopicPostById / selectTopicPostByIdWithShId 的完整 SQL、联表字段与租户过滤由 Mapper XML 决定，digest 未展开。
+- 服务层返回 XhyForumTopicPostDto、接口声明返回 XhyForumTopicPost，实际序列化字段结构未静态判定。
+- 开发环境内网直连免登与 @RequestShId 的注入来源依赖 InnerAccessAuthFilter / RequestShIdResolver，未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
@@ -83,7 +83,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除活动设置模板（软删）。请求需通过 admin Bearer 令牌认证与请求签名校验，且仅总会可操作；路径取 id，上下文取 shId、userId、principal。流程先按 id+shId+deleted=false 读取模板，再校验删除权限，随后在事务内把模板 deleted 置 true 并更新审计字段，最后同步软删 xhy_home_icon 中该模板的工具栏行。无跨服务调用，两处 @Transactional 保证失败整体回滚。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器通过 @PathVariable 取 id，@RequestShId/@RequestUser/@LoginInfo 注入 shId、userId、principal 后调用 service.delete。 | 请求上下文注入 | 得到删除所需上下文；参数绑定失败返回 443/445，上下文注入缺失返回 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivitySettingTemplateController.java#L93-L99` |
+| 2 | 无条件（前置校验通过后执行） | getOwned 中执行 AssertUtils.notNull(id,"id")、AssertUtils.notNull(shId,"shId") 校验必填入参。 | 必填入参 | id 或 shId 为空时抛 ValidateException（447） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L575`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L576` |
+| 3 | 无条件（前置校验通过后执行） | 构建 id+shId+deleted=false 条件并执行 templateMapper.selectByExampleLimitOne(buildOwnedExample(id,shId))，结果为 null 抛 447“模板不存在或无权查看”。 | xhy_activity_setting_template | 取得归属当前租户且未删除的模板行，否则报错返回并回滚 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L577`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L578` |
+| 4 | 无条件（前置校验通过后执行） | assertHqCanConfig(principal) 校验删除权限：分支管理员（adminBranch 非空且非 0）抛 447“仅总会可配置活动模板”。 | 模板删除权限 | 仅总会通过校验；分支管理员请求被拒绝并回滚事务 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L603-L606` |
+| 5 | 无条件（前置校验通过后执行） | 置 deleted=true、updateUserId=userId、updateTime=now 后执行 templateMapper.updateByPrimaryKeySelective(row) 软删 xhy_activity_setting_template 行。 | xhy_activity_setting_template | 模板主记录被软删并记录修改人与修改时间 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L219` |
+| 6 | 无条件（前置校验通过后执行） | 调用 homeIconService.deleteToolbarBySubject，按 shId+location=ACTIVITY_TEMPLATE_TOOLBAR+subjectId=模板id+deleted=0 组条件，执行 homeIconMapper.updateByExampleSelective(update,example) 软删 xhy_home_icon 行。 | xhy_home_icon | 模板对应工具栏项被软删，避免 xhy_home_icon 留下无主数据 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L279-L292`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L291` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_activity_setting_template`：软删模板主记录 templateMapper.updateByPrimaryKeySelective(row)，deleted 置 true 并更新审计字段（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L219`）
+- **db_write** `xhy_home_icon`：软删模板工具栏行 homeIconMapper.updateByExampleSelective(update,example)（location=ACTIVITY_TEMPLATE_TOOLBAR）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L291`）
+- **transaction** `ActivitySettingTemplateServiceImpl.delete / HomeIconServiceImpl.deleteToolbarBySubject`：两处 @Transactional(rollbackFor=Exception.class)，模板软删与工具栏清理失败整体回滚（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L211`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L280`）
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少路径参数 id（路径不匹配） → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException/参数缺失映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 路径参数 id 非整数导致类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId / @LoginInfo 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- id 为空 → 返回 HTTP 200、业务码 447，提示 id 不能为空（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L575`）
+- shId 为空 → 返回 HTTP 200、业务码 447，提示 shId 不能为空（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L576`）
+- 模板不存在、已删除或不属于当前租户 → 返回 HTTP 200、业务码 447，提示“模板不存在或无权查看”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L578`）
+- 当前用户为分支管理员（adminBranch 非空且非 0） → 返回 HTTP 200、业务码 447，提示“仅总会可配置活动模板”，事务回滚（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L605`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- homeIconMapper.updateByExampleSelective 软删的命中行数未静态返回，实际影响范围取决于存量工具栏数据。
+- 两处 @Transactional 均在单服务内，跨服务、异步或缓存清理逻辑未见静态证据。
+- 工具栏 location/subjectId 取值依赖 HomeIconLocationEnum 常量，枚举定义未包含在切片中。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

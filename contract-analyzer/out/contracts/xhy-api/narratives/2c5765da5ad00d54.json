@@ -1,0 +1,247 @@
+{
+  "summary": "MMS 后台支付凭证上传接口：在 Bearer 令牌（Redis 会话）与请求签名校验下经 @LoginInfo 注入 XhyPrincipal，先校验支付单可见性与支付状态，再在 @Transactional 内按主键更新 zp_pay_notify 的支付凭证（-4 驳回状态重置为 0），最后经 SPI 通知对公转账审核：读取管理员并批量写入 xhy_user_message、异步推送站内消息。无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "入口完成 Bearer 令牌与请求签名校验，绑定 @RequestParam notifyId、payTicket 及 @LoginInfo XhyPrincipal，并调用 requireEditablePayTicket",
+      "targets": [
+        "MmsPayController#uploadPayTicket"
+      ],
+      "outcome": "进入支付单可见性与支付状态校验",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L74-L80",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireVisiblePayNotify 调用 payNotifyService.getById(payId)，由 payNotifyMapper.selectByPrimaryKey(notifyId) 查询 zp_pay_notify，并断言记录未删除且 shId 等于登录协会",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "不存在、已删除或跨协会时返回业务码 447「未找到当前用户的支付单！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L330-L336"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requirePrincipalShId/requirePrincipalUserId 取登录 shId、userId（缺失抛 NeedLoginException），比对 notify.userId 判定 ownOrder，非本人且非会员会费订单断言 447",
+      "targets": [
+        "MmsPayController#requirePrincipalShId",
+        "MmsPayController#requirePrincipalUserId"
+      ],
+      "outcome": "未登录返回登录异常；非本人订单返回业务码 447「未找到当前用户的支付单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L337-L345",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L359-L369"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L338 if (!ownOrder && Objects.equals(notify.getOrderType(),OrderTypeEnum.MEMBER_FEE.getOrderType()) && notify... 时触发",
+      "action": "requireMemberVisible 读取 xhy_member 会员及 xhy_user/member_user 资料；会员类型为 2（单位会员）时调用 memberEligibilityService.canPayCompanyMemberFee 校验缴费资格",
+      "targets": [
+        "xhy_member",
+        "xhy_user",
+        "xhy_member_user"
+      ],
+      "outcome": "会员不存在或跨协会返回 447「未找到会员信息！」，无缴费资格返回 447「无权查看该会员订单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L375-L396",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberEligibilityServiceImpl.java#L40-L64"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireEditablePayTicket 断言 payStatus 属于 0/-3/-4（否则 447），通过后调用 payNotifyService.uploadPayTicket 进入写凭证",
+      "targets": [
+        "MmsPayController#requireEditablePayTicket"
+      ],
+      "outcome": "非待审核/未到账/驳回状态返回 447「当前支付状态不可修改支付凭证！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L351-L357"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "uploadPayTicket 在 @Transactional 内再次 getById，构造 payTicket 后调用 payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify，原状态 -4 重置为 0",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "支付凭证与状态落库；事务内异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1486-L1500",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "更新后调用 offlinePayAuditNotifySpi.notifyOfflinePayAudit 通知对公转账审核，经 memberQueryService 取分会后由 findAdminByBranch 读取 xhy_admin_user_role 与 xhy_admin 管理员列表",
+      "targets": [
+        "xhy_admin",
+        "xhy_admin_user_role",
+        "OfflinePayAuditNotifySpi"
+      ],
+      "outcome": "得到待通知管理员集合，供站内信批量写入与订阅推送",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1498-L1499",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfflinePayAuditNotifyServiceImpl.java#L46-L54"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L434 if (!messageList.isEmpty()) 时触发",
+      "action": "为未开启推送的管理员组装 XhyUserMessage 后调用 messageService.batchInsert，由 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys 批量写入 xhy_user_message",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "后台收件箱消息落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfflinePayAuditNotifyServiceImpl.java#L65-L78",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L432-L437"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L151 if (messageType != null) 时触发",
+      "action": "对开启推送的管理员循环调用 subscribeTemplateService.push（@Async），其内 userMessageMapper.insertSelective(message) 单条写入 xhy_user_message 并推送模板",
+      "targets": [
+        "xhy_user_message",
+        "SubscribeTemplateServiceImpl#push"
+      ],
+      "outcome": "异步站内消息/模板推送完成，主流程不阻塞",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfflinePayAuditNotifyServiceImpl.java#L79-L81",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.updateByPrimaryKeySelective(payNotify) 按主键更新支付凭证 payTicket 与 payStatus（-4 驳回状态重置为 0），同时刷新 updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1486-L1500"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 批量写入 xhy_user_message；订阅推送分支 userMessageMapper.insertSelective(message) 单条写入（L151 if (messageType != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L432-L437",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "PayNotifyServiceImpl#uploadPayTicket",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹支付单查询与更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1487"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "OfflinePayAuditNotifySpi.notifyOfflinePayAudit",
+      "detail": "对公转账审核通知 SPI 调用，member 域实现类 OfflinePayAuditNotifyServiceImpl 负责落站内信与异步推送",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1498-L1499"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "SubscribeTemplateServiceImpl#push",
+      "detail": "@Async 异步订阅模板推送，开启推送的管理员走模板消息通道",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L84-L88"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN",
+      "detail": "小程序 access_token 等 Redis 缓存读写（redisUtil.get/set，过期时间 7000 秒）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求缺少必填参数 notifyId 或 payTicket",
+      "result": "HTTP 200、业务码 443「参数不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "notifyId 无法转换为 Integer",
+      "result": "HTTP 200、业务码 445「参数值不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "支付单不存在、已删除或 shId 不属于当前登录协会",
+      "result": "HTTP 200、业务码 447「未找到当前用户的支付单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L334-L336"
+      ]
+    },
+    {
+      "condition": "订单非本人所有，且不满足会员会费订单可见性条件",
+      "result": "HTTP 200、业务码 447「未找到当前用户的支付单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L343"
+      ]
+    },
+    {
+      "condition": "支付状态不属于 0（对公待审核）、-3（审核未到账）、-4（驳回修改）",
+      "result": "HTTP 200、业务码 447「当前支付状态不可修改支付凭证！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L354"
+      ]
+    },
+    {
+      "condition": "登录主体缺失 shId",
+      "result": "HTTP 200、业务码 447「未找到当前登录协会！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L360"
+      ]
+    },
+    {
+      "condition": "登录主体缺失 userId（principal 为空或 userId<=0）",
+      "result": "HTTP 200、登录异常映射为业务码 449「请先登录」（老客户端 401「登录过期！」）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L365-L366",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L118-L123"
+      ]
+    },
+    {
+      "condition": "会员不存在/跨协会，或单位会员不具备会费缴费资格",
+      "result": "HTTP 200、业务码 447「未找到会员信息！」或「无权查看该会员订单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L381-L395"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "canPayCompanyMemberFee 实现（MemberEligibilityServiceImpl#L40-L64）已被截断，单位会员会费缴费资格判定细节无法静态确认。",
+    "OfflinePayAuditNotifySpi 的运行时实现由 SPI 分发绑定，member 域实现之外的替换实现未在切片中展开。",
+    "subscribeTemplateService.push 内部模板匹配与短信发送细节被截断，是否实际发短信取决于模板配置。",
+    "请求签名校验（SignValidInterceptor）的算法、请求头与防重放窗口未包含在 digest 中，仅知存在该校验。",
+    "updateById 使用 selective 更新，payTicket 传空串时的落库结果未被源码显式校验。",
+    "SequenceUtils 时钟回拨抛 RuntimeException 的触发条件依赖系统时钟，属运行时行为。"
+  ]
+}

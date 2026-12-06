@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.wx.controller.WxCertController#updateMemberCert(com.shy.db.dto.MemberCertDto,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L133-L139` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：227） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：230） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 ## 2. 安全与横切策略链
@@ -118,6 +118,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（53 处） |
 
@@ -152,7 +153,58 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：小程序端会员证书修改接口，@Idempotent 幂等与 @Validated(Update.class) 请求体校验，/mina/** 匿名准入/Bearer 认证并由 @RequestUser 注入 userId。核心 @Transactional：先读 zp_cert、zp_member_cert、xhy_cert_audit 校验，再更新 zp_member_cert；已颁发证书走审核流程写 xhy_member_cert_change、xhy_cert_change_result、xhy_form_answer、xhy_process、xhy_process_log 等，并发证书通知事件。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | certMapper.selectByPrimaryKeyWithTenant(certId,shId) 读 zp_cert，memberCertMapper.selectByPrimaryKeyWithTenant(memberCertId,shId) 读 zp_member_cert；缺失或归属不符抛 447 | zp_cert, zp_member_cert | 校验失败 HTTP 200、业务码 447；通过则继续 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L264-L271`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L95` |
+| 2 | 仅在 L275 if (certDto.getChangeId() != null) 成立时触发 | memberCertChangeMapper.selectByPrimaryKeyWithTenant(changeId,shId) 读 xhy_member_cert_change；certAuditMapper.selectByExampleLimitOne(example) 读 xhy_cert_audit 审核配置 | xhy_member_cert_change, xhy_cert_audit | 申请不存在或不属于该证书返回业务码 447；无审核配置抛“证书暂不支持修改！” | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L276-L288`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAuditServiceImpl.java#L77` |
+| 3 | 仅在 L295 if (!operateByAdmin) 成立时触发 | 置 auditStatus=0 后 memberCertMapper.updateByPrimaryKeySelective(memberCert) 更新 zp_member_cert；awardStatus=1 时调用 startProcess 进入审核流程 | zp_member_cert | 更新成功；awardStatus=1 继续流程，否则 HTTP 200、业务码 0 返回证书 id | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L295-L306` |
+| 4 | 仅在 L463 if (changeId == null) 成立时触发 | addMemberCertChangeRecord 内 certChangeResultMapper.insertSelective(certChangeResult) 插 xhy_cert_change_result、memberCertChangeMapper.insertSelective(change) 插 xhy_member_cert_change，operateType=2 时补插审核结果 | xhy_cert_change_result, xhy_member_cert_change | 生成新 changeId 并回写 certDto | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L76`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L90` |
+| 5 | 仅在 L463 else !(changeId == null) 成立时触发 | updateMemberCertChangeAuditResult 内 memberCertChangeMapper.selectByPrimaryKey(changeId) 校验后，updateByPrimaryKeySelective 更新 xhy_cert_change_result 与 xhy_member_cert_change 待审核快照 | xhy_cert_change_result, xhy_member_cert_change | 驳回重提快照覆盖成功；记录缺失抛 447 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L109`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L112` |
+| 6 | 仅在 L471 if (CollUtil.isNotEmpty(certDto.getFormAnswers())) 成立时触发，写库受 L3254 if (exist.containsKey(entry.getKey())) 控制 | formService.saveAnswers 保存答案：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(L3456)、updateByExampleSelective(L3564)、batchUpdateSelective(L3572) 写 xhy_form_answer | xhy_form_answer | 答案按字段存在与否分别插入或更新；recordId/shId/formId/answers 为空抛 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564` |
+| 7 | 仅在 L477 if (change.getProcessId() == null) 成立时触发 | processApplicationService.start 启动审核流程：processMapper.insertSelective(process) 写 xhy_process、processLogMapper.insertSelective(processLog) 写 xhy_process_log，并回写 change.processId | xhy_process, xhy_process_log, xhy_member_cert_change | 流程实例与日志落库、change.processId 回填；已存在流程则改走 audit 重提 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40` |
+| 8 | 仅在 L674 if (exist != null) 成立时触发（否则走 L674 else !(exist != null) 插入） | memberCertAttachMapper.selectByPrimaryKey(memberCert.getId()) 读 zp_member_cert_attach，存在则 updateByPrimaryKeySelective(exist)，否则 insertSelective(exist) | zp_member_cert_attach | 证书附件记录更新或新增 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L679`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L690` |
+| 9 | 仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发 | 流程回调 ProjectDeclareProcessCallback 调用 DeclareClient.getRecordById 远程读取申报记录，路径 /admin/declaration/server/getRecordById | DeclareClient.getRecordById, /admin/declaration/server/getRecordById | 远程返回申报记录供流程回调使用，失败处理未在闭包内展开 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_cert`：memberCertMapper.updateByPrimaryKeySelective(memberCert)(L298) 与 memberCertMapper.updateByPrimaryKey(memberCert)(L346)（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L298`）
+- **db_write** `xhy_member_cert_change`：memberCertChangeMapper.insertSelective(change)(L90)、updateByPrimaryKeySelective(change)(L112/L484)（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L90`）
+- **db_write** `xhy_cert_change_result`：certChangeResultMapper.insertSelective(L76/L87) 与 updateByPrimaryKeySelective(L109)（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L76`）
+- **db_write** `xhy_form_answer`：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(L3456)、updateByExampleSelective(L3564)、batchUpdateSelective(L3572)（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`）
+- **db_write** `xhy_process`：processMapper.insertSelective(L45)、updateByPrimaryKeySelective(L75)、updateByExampleSelective(L93)（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45`）
+- **db_write** `xhy_process_log`：processLogMapper.insertSelective(processLog)(L40)（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40`）
+- **db_write** `xhy_no_rule`：certNoMapper.batchUpdateSelective(L447)、noRuleMapper.incrCurrentValue(L57)，仅管理端编号生成路径（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57`）
+- **db_write** `xhy_no_job_level_config`：incrJobLevelCurrentValue(L118)、incrTagCurrentValue(L135)、insertSelective(config)(L97)、incrBranchCurrentValue(L100)（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118`）
+- **db_write** `zp_member_cert_attach`：memberCertAttachMapper.updateByPrimaryKeySelective(exist)(L679)/insertSelective(exist)(L690)（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L679`）
+- **outbound_feign** `DeclareClient.getRecordById (/admin/declaration/server/getRecordById)`：流程回调 ProjectDeclareProcessCallback 远程调用 xhy-declare 申报记录接口（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54`）
+- **transaction** `CertServiceImpl/MemberCertLifecycleSupport 等 @Transactional 边界`：@Transactional(rollbackFor=Exception.class) 覆盖更新、快照、表单与流程写入；编号分配为 REQUIRES_NEW（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L361`）
+- **event** `MemberCertWxNotifyEvent / MemberCertOfferBindEvent / 流程事件`：更新后按条件发布证书通知(L352)与 offer 绑定事件(L512)，流程引擎发布节点与审批结果事件（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L352`）
+- **redis** `表单选项计数键 FIELD_OPTION_COUNT`：RedisUtil.get/incr 读写表单选项计数，仅计数选项场景触发（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295`）
+
+### 5.3 边界条件与异常分支
+
+- certId 对应证书不存在 → HTTP 200、业务码 447，文案“未找到证书信息！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L265-L266`）
+- memberCert 为空、已删除或 certId 与入参不一致 → HTTP 200、业务码 447，文案“未找到可修改的证书记录！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L269-L271`）
+- 携带 changeId 但申请记录不存在、已删除或不属于该证书记录 → HTTP 200、业务码 447，文案“未找到可修改的申请记录！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L277-L279`）
+- 小程序端（operateByAdmin=false）未查到审核配置 certAudit → HTTP 200、业务码 447，文案“证书暂不支持修改！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L287-L288`）
+- 证书编号已存在且该证书未开启唯一性校验 → HTTP 200、业务码 447，文案“保存失败，证书编号已存在！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L329-L330`）
+- 解析出的证书表单字段列表为空 → HTTP 200、业务码 447，文案“证书字段信息不能为空！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L366-L367`）
+- @RequestUser 上下文用户注入缺失（NoAuthorityException） → HTTP 200、业务码 426，上下文注入缺失（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/config/RequestUserResolver.java#L31-L70`）
+- 驳回重提时待审核快照或审核记录缺失 → HTTP 200、业务码 447，文案“未找到审核记录”或“未找到待审核快照”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L97`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L104`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 闭包含 227 个方法仅保留 24 个切片，startProcess、saveAnswers 与流程引擎内部细节未展开，步骤顺序依据调用链推断。
+- 控制器固定传 operateByAdmin=false，xhy_no_rule、xhy_no_job_level_config 编号写入仅在管理端路径可达，本接口不可达。
+- zp_member_cert_attach 附件更新/插入的调用点上下文未展开，触发时机无法静态确认。
+- DeclareClient.getRecordById 由流程回调触发，具体节点类型与失败重试策略未展开。
+- @Idempotent 幂等键生成与锁释放细节未展开，仅确认注解存在。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -245,7 +297,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/227 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/230 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

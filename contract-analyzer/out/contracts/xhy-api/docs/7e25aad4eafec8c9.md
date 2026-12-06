@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端占位接口：GET /admin/activity_user/getUnSignUpMemberNum 仅绑定 @RequestShId 注入的 shId 与必填参数 activityId，随后直接返回 ResponseUtil.unSupport()，不做任何数据库读写、跨服务调用或业务校验。接口位于 /admin/**，受 Bearer 令牌、管理员主体与请求签名校验约束（SecurityConfig#L86-L95、#L92）；方法注释写明“导出确认前返回导出数量”，但当前实现已降级为不支持操作。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | @RequestShId 解析当前登录租户 shId 并注入方法参数，该参数未被后续逻辑使用 | tenant.shId | 得到当前租户 ID，但接口不消费该值 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L333-L334`, `xhy-common/src/main/java/com/shy/common/config/RequestShIdResolver.java#L17-L39` |
+| 2 | 无条件（前置校验通过后执行） | 绑定必填 @RequestParam Integer activityId，缺失或类型不符由全局异常处理器统一映射 | activityId | 参数绑定完成后进入方法体，activityId 未被业务逻辑使用 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L334`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66` |
+| 3 | 无条件（前置校验通过后执行） | 方法体直接 return ResponseUtil.unSupport()，不调用任何 mapper、Feign 或缓存 | ResponseUtil.unSupport | 返回 HTTP 200 的“不支持操作”统一响应体；具体业务码未在静态事实中给出 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L335` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 activityId（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- activityId 传非整型导致参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 上下文注入缺失（@RequestShId 解析失败） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 请求未携带有效 Bearer 令牌或主体不是管理端用户 → 被 /admin/** 安全链拦截，不进入控制器方法（管理端主体类型校验）（`xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 该方法为占位实现，ResponseUtil.unSupport() 的具体业务码与响应体结构未在 digest 中给出。
+- 方法注释声明的“导出数量”统计逻辑未实现，历史实现是否被移除无法静态确认。
+- activityId 参数未参与任何逻辑，其在后续版本中的用途未展开。
+- 请求签名校验失败的具体业务码未在 responses 中列出。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

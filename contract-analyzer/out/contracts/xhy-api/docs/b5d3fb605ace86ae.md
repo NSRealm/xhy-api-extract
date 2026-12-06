@@ -65,6 +65,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（10 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -89,7 +90,49 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端创建任务接口（POST /admin/task/create），请求体为 XhyTask，需通过 Bearer 令牌认证与 /admin 管理端主体类型校验。方法在 @Transactional(rollbackFor=Exception.class) 内先校验任务非空、会费缴纳任务只能选会员大会、executeType 仅支持会员/任职/分支机构/用户组/专家组，再计算并校验 targetId；随后插入 xhy_task，按 executeType 分支读取 zp_organization_job、xhy_member、xhy_member_offer、zp_chamber_branch、zp_job、xhy_process_group_user 解析执行人，并批量插入 xhy_task_executor。无 Feign 跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 POST 请求体 XhyTask（@RequestBody @Validated），调用 taskService.createTask(task)。 | AdminTaskController#createTask, XhyTask 请求体 | 参数绑定通过后进入 createTask（该方法带 @Transactional 事务边界） | `xhy-api/src/main/java/com/shy/admin/controller/AdminTaskController.java#L46-L51` |
+| 2 | 无条件（前置校验通过后执行） | 调用 checkTaskCreate(task)：断言 task 非空、linkType 为会费缴纳通知时 executeType 必须为 MEMBER、executeType 必须属于 MEMBER/OFFER/BRANCH/USER_GROUP/EXPERT_GROUP 白名单。 | XhyTask | 任一条 AssertUtils.error 不满足即抛 ValidateException（业务码 447） | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L162-L168` |
+| 3 | 无条件（前置校验通过后执行） | 调用 getTaskTargetId(task)（优先 targetId，否则 orgId.longValue()），并用 AssertUtils.error(targetId == null, "请选择需要完成任务的执行对象") 校验。 | XhyTask.targetId | targetId 为 null 时抛 ValidateException（业务码 447，请选择需要完成任务的执行对象） | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L94-L95`, `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L184-L189` |
+| 4 | 无条件（前置校验通过后执行） | prepareTaskForInsert 设置 createTime 与 deleted=false，id 为空时用 SequenceUtils.getLongSequence() 生成并回填 targetId/orgId，再执行 taskMapper.insertSelective(task) 插入 xhy_task。 | xhy_task | 任务主记录落库，task.id 随后用于关联执行人 | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L96-L97`, `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L170-L182` |
+| 5 | 仅在 L193 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_MEMBER)) 成立时触发 | 会员分支 resolveExecutors：organizationService.getMemberList 内先 organizationJobMapper.selectByExample(example) 查 zp_organization_job 岗位，再 memberMapper.selectByExample(example) 查 xhy_member。 | zp_organization_job, xhy_member | memberList 为空时抛业务码 447（创建任务失败，组织架构下无成员），否则按 SUBJECT_TYPE_MEMBER 生成执行人 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationJobQueryServiceImpl.java#L27`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L233` |
+| 6 | 仅在 L202 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_OFFER)) 成立时触发 | 任职分支：organizationService.getMemberOfferList 经 MemberOfferQuerySupport 用 memberOfferMapper.selectByExample(example) 按 jobId in 岗位、deleted=0 查 xhy_member_offer。 | xhy_member_offer | offerList 为空时抛业务码 447（创建任务失败，组织架构下无任职成员），否则按 SUBJECT_TYPE_OFFER 生成执行人 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L77` |
+| 7 | 仅在 L211 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_BRANCH)) 成立时触发 | 分支机构分支：memberOfferService.getByBranchId 经 memberOfferMapper.selectByExample(example) 按 shId+branchId+deleted=0 查 xhy_member_offer，并过滤 offerStatus=1 保留在任任职。 | xhy_member_offer | 过滤后为空时抛业务码 447（创建任务失败，分支机构下无在任任职成员） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferQueryServiceImpl.java#L62` |
+| 8 | 仅在 L211 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_BRANCH)) 成立时触发 | 同一分支机构分支内补查：chamberBranchMapper.selectByExample(example) 查 zp_chamber_branch、jobMapper.selectByExample(example) 查 zp_job，供 MemberOfferJobNameSupport.fillJobName 填充岗位名。 | zp_chamber_branch, zp_job | 查询结果用于填充任职岗位名，不改变执行人集合 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L332`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L848` |
+| 9 | 仅在 L224 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_USER_GROUP) \|\| Objects.equals(task.getExecuteType(...) 成立时触发 | 用户组/专家组分支：processTemplateService.findUserByGroupId 经 groupUserMapper.findUserByGroupId(shId,groupId) 查 xhy_process_group_user 得 userIds。 | xhy_process_group_user | userIds 为空时抛业务码 447（创建任务失败，用户组下无成员），否则按 SUBJECT_TYPE_USER 生成执行人 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1143` |
+| 10 | 无条件（前置校验通过后执行） | 调用 insertExecutors：断言执行人非空，按 subjectType_subjectId 去重过滤后，executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList) 批量插入 xhy_task_executor。 | xhy_task_executor | 执行人批量落库，executeStatus 初始 0、deleted=false | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L237`, `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L260-L261` |
+| 11 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok()。 | HTTP 响应 | 返回 HTTP 200、业务码 0（application/json） | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_task`：taskMapper.insertSelective(task) 插入任务主记录（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L97`）
+- **db_write** `xhy_task_executor`：executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList) 批量插入任务执行人（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L261`）
+- **transaction** `com.shy.db.service.impl.TaskServiceImpl#createTask`：@Transactional(rollbackFor=Exception.class) 包裹任务与执行人写入，异常时整体回滚（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L91`）
+
+### 5.3 边界条件与异常分支
+
+- task 为 null → 返回 HTTP 200、业务码 447，提示“任务不能为空”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L163`）
+- linkType 为会费缴纳通知且 executeType 不等于 MEMBER → 返回 HTTP 200、业务码 447，提示“会费缴纳任务只能选择会员大会”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L164`）
+- executeType 不在 MEMBER/OFFER/BRANCH/USER_GROUP/EXPERT_GROUP 白名单内 → 返回 HTTP 200、业务码 447，提示“执行对象类型不支持”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L166`）
+- 请求未带 targetId 且 orgId 为空，targetId 计算为 null → 返回 HTTP 200、业务码 447，提示“请选择需要完成任务的执行对象”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L95`）
+- 仅在 L193 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_MEMBER)) 成立时，组织架构下无成员 → 返回 HTTP 200、业务码 447，提示“创建任务失败，组织架构下无成员”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L195`）
+- 仅在 L202 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_OFFER)) 成立时，组织架构下无任职成员 → 返回 HTTP 200、业务码 447，提示“创建任务失败，组织架构下无任职成员”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L204`）
+- 仅在 L211 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_BRANCH)) 成立时，分支机构下无在任任职成员 → 返回 HTTP 200、业务码 447，提示“创建任务失败，分支机构下无在任任职成员”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L216`）
+- 仅在 L224 if (Objects.equals(task.getExecuteType(),EXECUTE_TYPE_USER_GROUP) || Objects.equals(task.getExecuteType(...) 成立时，用户组下无成员 → 返回 HTTP 200、业务码 447，提示“创建任务失败，用户组下无成员”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L227`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- resolveExecutors 末尾默认分支返回空列表，但前置白名单校验已限制 executeType，该分支实际可达性无法静态确认。
+- MemberOfferJobNameSupport.fillJobName、ChamberBranchServiceImpl.getByIds 等切片已按预算截断，具体 SQL 与排序细节未展开。
+- SequenceUtils 依赖 appId 与时间戳位配置，digest 未给出具体配置值。
+- SUBJECT_TYPE_MEMBER/OFFER/USER 常量数值与 TaskSubject 构造细节未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

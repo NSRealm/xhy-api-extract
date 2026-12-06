@@ -14,6 +14,7 @@ from collections import Counter, defaultdict, deque
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
+REPO = BASE.parent / "xhy-5.11" / "xhy"
 ROUTES_DIR = BASE / "out" / "routes"
 CG_DIR = BASE / "out" / "callgraph"
 OUT_DIR = BASE / "out" / "contracts"
@@ -139,6 +140,172 @@ def is_mybatis_exec_owner(owner: str, method_name: str) -> bool:
     return any(owner.startswith(p) for p in MYBATIS_EXEC_PREFIXES)
 
 
+_SRC_LINES_CACHE = {}
+_FORMAL_PARAMS_CACHE = {}
+
+
+def _read_repo_lines(rel_file: str) -> list:
+    if rel_file not in _SRC_LINES_CACHE:
+        p = REPO / rel_file
+        _SRC_LINES_CACHE[rel_file] = p.read_text(encoding="utf-8-sig", errors="replace").splitlines() if p.is_file() else []
+    return _SRC_LINES_CACHE[rel_file]
+
+
+def _split_top_level(s: str) -> list:
+    parts, buf = [], []
+    depth_p = depth_b = depth_a = 0
+    in_str = None
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_str:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < len(s):
+                i += 1
+                buf.append(s[i])
+            elif ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+                buf.append(ch)
+            elif ch == "(":
+                depth_p += 1
+                buf.append(ch)
+            elif ch == ")":
+                depth_p = max(0, depth_p - 1)
+                buf.append(ch)
+            elif ch == "[":
+                depth_b += 1
+                buf.append(ch)
+            elif ch == "]":
+                depth_b = max(0, depth_b - 1)
+                buf.append(ch)
+            elif ch == "<":
+                depth_a += 1
+                buf.append(ch)
+            elif ch == ">":
+                depth_a = max(0, depth_a - 1)
+                buf.append(ch)
+            elif ch == "," and depth_p == 0 and depth_b == 0 and depth_a == 0:
+                parts.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_call_args(snippet: str, callee_name: str):
+    if not snippet or not callee_name:
+        return None
+    m = re.search(rf"\b{re.escape(callee_name)}\s*\(", snippet)
+    if not m:
+        return None
+    i = m.end()
+    depth = 1
+    in_str = None
+    start = i
+    while i < len(snippet) and depth > 0:
+        ch = snippet[i]
+        if in_str:
+            if ch == "\\" and i + 1 < len(snippet):
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return _split_top_level(snippet[start:i])
+        i += 1
+    return None
+
+
+def _formal_param_names(rel_file: str, start_line: int, method_name: str) -> list:
+    key = (rel_file, start_line, method_name)
+    if key in _FORMAL_PARAMS_CACHE:
+        return _FORMAL_PARAMS_CACHE[key]
+    lines = _read_repo_lines(rel_file)
+    header = " ".join(lines[max(0, start_line - 1) : min(len(lines), start_line + 15)])
+    m = re.search(rf"\b{re.escape(method_name)}\s*\(", header)
+    names = []
+    if m:
+        i = m.end()
+        depth = 1
+        start = i
+        while i < len(header) and depth > 0:
+            if header[i] == "(":
+                depth += 1
+            elif header[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    raw_params = _split_top_level(header[start:i])
+                    for rp in raw_params:
+                        rp = re.sub(r"@\w+(?:\([^)]*\))?", " ", rp).strip()
+                        tokens = re.findall(r"[A-Za-z_$][\w$]*", rp)
+                        if tokens:
+                            names.append(tokens[-1])
+                    break
+            i += 1
+    _FORMAL_PARAMS_CACHE[key] = names
+    return names
+
+
+def _compute_null_params(call_snippet: str, callee_name: str, callee_file: str, callee_start: int) -> frozenset:
+    args = _extract_call_args(call_snippet, callee_name)
+    if not args:
+        return frozenset()
+    formals = _formal_param_names(callee_file, callee_start, callee_name)
+    if len(args) != len(formals):
+        return frozenset()
+    return frozenset(name for arg, name in zip(args, formals) if arg == "null")
+
+
+def _is_branch_dead_for_null_params(branch: str, null_params: frozenset, rel_file: str, method_start: int, line_no: int) -> bool:
+    """Return True only when a direct `if (...)` branch is statically provably false given literal-null arguments
+    and those formal parameters are not reassigned before the branch."""
+    if not branch or not null_params:
+        return False
+    m = re.search(r"\bif\s*\((.+)\)\s*$", branch.strip())
+    if not m or "else" in branch[: m.start()]:
+        return False
+    cond = m.group(1).strip()
+    # Conservative: bail out if any top-level disjunction `||` exists
+    if "||" in cond:
+        return False
+    lines = _read_repo_lines(rel_file)
+    prior_body = "\n".join(lines[max(0, method_start - 1) : max(0, line_no - 1)])
+    for conj in (part.strip(" ()") for part in cond.split("&&")):
+        var = None
+        m1 = re.fullmatch(r"([A-Za-z_$][\w$]*)\s*!=\s*null", conj)
+        m2 = re.fullmatch(r"null\s*!=\s*([A-Za-z_$][\w$]*)", conj)
+        m3 = re.fullmatch(
+            r"(?:Objects\.nonNull|ObjectUtil\.isNotNull|StrUtil\.isNotBlank|StrUtil\.isNotEmpty|"
+            r"StringUtils\.isNotBlank|StringUtils\.isNotEmpty|CollUtil\.isNotEmpty|CollectionUtils\.isNotEmpty)"
+            r"\s*\(\s*([A-Za-z_$][\w$]*)\s*\)",
+            conj,
+        )
+        if m1:
+            var = m1.group(1)
+        elif m2:
+            var = m2.group(1)
+        elif m3:
+            var = m3.group(1)
+        if var and var in null_params:
+            if not re.search(rf"(?<![A-Za-z0-9_$.]){re.escape(var)}\s*=(?!=)", prior_body):
+                return True
+    return False
+
+
 def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict):
     classes = cg.get("classes") or {}
     impl_index = cg.get("implIndex") or {}
@@ -149,7 +316,7 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
     start_name = h["methodName"]
 
     visited = set()
-    queue = deque([(start_cls, start_sig, start_name, 0, None, None)])
+    queue = deque([(start_cls, start_sig, start_name, 0, None, None, frozenset())])
 
     call_nodes = []
     db_ops = []
@@ -169,7 +336,7 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
     depth_truncated_seen = set()
 
     while queue and len(call_nodes) < MAX_METHODS:
-        cfqn, csig, cname, depth, incoming_branch, inherited_table = queue.popleft()
+        cfqn, csig, cname, depth, incoming_branch, inherited_table, null_params = queue.popleft()
         if cfqn in SKIP_CLOSURE_OWNERS:
             continue
         cls_info = classes.get(cfqn)
@@ -191,14 +358,14 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
                     "candidates": impls,
                 })
                 for imp in impls[:2]:
-                    if (imp, csig, inherited_table) not in visited:
-                        queue.append((imp, csig, cname, depth, incoming_branch, inherited_table))
+                    if (imp, csig, inherited_table, null_params) not in visited:
+                        queue.append((imp, csig, cname, depth, incoming_branch, inherited_table, null_params))
                 continue
 
         matched_sig, minfo = lookup_method(cls_info, csig, cname)
         if not minfo:
             continue
-        node_key = (cfqn, matched_sig, inherited_table)
+        node_key = (cfqn, matched_sig, inherited_table, null_params)
         if node_key in visited:
             continue
         visited.add(node_key)
@@ -217,16 +384,21 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
             "incomingBranch": incoming_branch,
         })
 
-        # 事务 / 异步 / 数据源 / 缓存注解
+    # 事务 / 异步 / 数据源 / 缓存注解
         for ann in minfo.get("annotations") or []:
             if ann["name"] in ("Transactional", "Async", "DataSource", "Cacheable", "CacheEvict", "CachePut"):
-                transactions.append({
+                tx_item = {
                     "annotation": ann["name"],
                     "src": ann.get("src"),
                     "classFqn": cfqn,
                     "method": matched_sig,
                     "evidence": f"{cfile}#L{ann['line']}",
-                })
+                }
+                if ann["name"] == "Transactional" and ann.get("src"):
+                    pm = re.search(r"Propagation\.(\w+)", ann["src"])
+                    if pm:
+                        tx_item["propagation"] = pm.group(1)
+                transactions.append(tx_item)
 
         # 抛异常与 AssertUtils
         for th in minfo.get("throws") or []:
@@ -265,6 +437,8 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
             callee_sig = call.get("sig") or ""
             callee_name = call.get("name") or ""
             ln = call["line"]
+            if null_params and _is_branch_dead_for_null_params(call.get("branch"), null_params, cfile, minfo["startLine"], ln):
+                continue
             eff_branch = call.get("branch") or incoming_branch
             call_site = f"{cfile}#L{ln}"
 
@@ -398,7 +572,8 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
                 if depth >= MAX_DEPTH:
                     for nt in next_targets[:2]:
                         msig, mhit = lookup_method(classes[nt], callee_sig, callee_name)
-                        if mhit and (nt, msig, pass_table) not in visited:
+                        child_nulls = _compute_null_params(call.get("snippet"), callee_name, classes[nt]["file"], mhit["startLine"]) if mhit else frozenset()
+                        if mhit and (nt, msig, pass_table, child_nulls) not in visited:
                             dk = (nt, msig)
                             if dk not in depth_truncated_seen:
                                 depth_truncated_seen.add(dk)
@@ -407,9 +582,11 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
                 pushed = False
                 for nt in next_targets[:2]:
                     msig, mhit = lookup_method(classes[nt], callee_sig, callee_name)
-                    if mhit and (nt, msig, pass_table) not in visited:
-                        queue.append((nt, msig, callee_name, depth + 1, eff_branch, pass_table))
-                        pushed = True
+                    if mhit:
+                        child_nulls = _compute_null_params(call.get("snippet"), callee_name, classes[nt]["file"], mhit["startLine"])
+                        if (nt, msig, pass_table, child_nulls) not in visited:
+                            queue.append((nt, msig, callee_name, depth + 1, eff_branch, pass_table, child_nulls))
+                            pushed = True
                 if not pushed and is_dao_or_mapper and table_name:
                     op_kind = classify_dao_op(callee_name) or "unknown"
                     dkey = (op_kind, table_name, call_site, callee_name)
@@ -428,7 +605,7 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
     # 显式检查并记录所有截断诊断（严禁静默截断）
     remaining_unvisited = []
     seen_pending = set()
-    for p_cfqn, p_csig, p_cname, p_depth, _, p_tbl in queue:
+    for p_cfqn, p_csig, p_cname, p_depth, _, p_tbl, p_nulls in queue:
         if p_cfqn in SKIP_CLOSURE_OWNERS:
             continue
         p_cls = classes.get(p_cfqn)
@@ -440,7 +617,7 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
                 p_cfqn = p_impls[0]
                 p_cls = classes[p_cfqn]
         p_msig, p_minfo = lookup_method(p_cls, p_csig, p_cname)
-        if p_minfo and (p_cfqn, p_msig, p_tbl) not in visited and (p_cfqn, p_msig) not in seen_pending:
+        if p_minfo and (p_cfqn, p_msig, p_tbl, p_nulls) not in visited and (p_cfqn, p_msig) not in seen_pending:
             seen_pending.add((p_cfqn, p_msig))
             remaining_unvisited.append(f"{p_cfqn}#{p_msig}")
 
@@ -505,6 +682,23 @@ def build_route_closure(route: dict, cg: dict, xml_ns: dict, feign_by_key: dict)
     }
 
 
+def _controller_catches_all_to_literal(closure: dict) -> bool:
+    """Detect controller entrypoints that wrap business logic in catch(Exception|Throwable) returning a literal string (e.g. 'fail')."""
+    ctrl_sl = next((s for s in closure.get("sourceSlices") or [] if s.get("role") == "controller"), None)
+    if not ctrl_sl or not ctrl_sl.get("file"):
+        return False
+    p = REPO / ctrl_sl["file"]
+    if not p.is_file():
+        return False
+    lines = p.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    code = "\n".join(lines[max(0, ctrl_sl["startLine"] - 1) : ctrl_sl["endLine"]])
+    for m in re.finditer(r"catch\s*\(\s*(?:Exception|Throwable)\b[^)]*\)\s*\{([^}]*)\}", code, re.S):
+        body = m.group(1)
+        if re.search(r'\breturn\s+"[^"]*"\s*;', body) and "ResponseUtil" not in body and "throw " not in body:
+            return True
+    return False
+
+
 def enrich_exception_responses(route: dict, closure: dict):
     """基于入参必填约束 + 闭包内抛出的异常 + 上下文注入，补全 responses[] 中的绑定/异常响应分支。"""
     responses = list(route.get("responses") or [])
@@ -512,13 +706,27 @@ def enrich_exception_responses(route: dict, closure: dict):
 
     params = (route.get("request") or {}).get("parameters") or []
     has_req_param = any(p.get("clientRequired") and p.get("in") in ("query", "queryOrForm", "path", "header") for p in params)
+    has_validated_bind = any(
+        p.get("in") == "modelAttribute"
+        or any(a.get("name") in ("Valid", "Validated") for a in (p.get("annotations") or []))
+        for p in params
+    )
     has_typed_param = any(p.get("in") in ("query", "queryOrForm", "path") and p.get("erasure") not in ("java.lang.String",) for p in params)
     has_req_ctx = any(p.get("in") == "context" and p.get("contextRequired", True) for p in params)
 
-    if has_req_param and ("binding", 443) not in existing_codes:
+    if (has_req_param or has_validated_bind) and ("binding", 443) not in existing_codes:
+        if has_req_param and has_validated_bind:
+            desc_443 = (
+                "缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）"
+                "或参数绑定/@Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66）"
+            )
+        elif has_req_param:
+            desc_443 = "缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）"
+        else:
+            desc_443 = "参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66）"
         responses.append({
             "trigger": "binding",
-            "description": "缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+            "description": desc_443,
             "httpStatus": 200,
             "businessCode": 443,
             "mediaType": "application/json",
@@ -535,7 +743,7 @@ def enrich_exception_responses(route: dict, closure: dict):
     if has_typed_param and ("binding", 445) not in existing_codes:
         responses.append({
             "trigger": "binding",
-            "description": "参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler）",
+            "description": "参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97）",
             "httpStatus": 200,
             "businessCode": 445,
             "mediaType": "application/json",
@@ -565,6 +773,10 @@ def enrich_exception_responses(route: dict, closure: dict):
             },
         })
         existing_codes.add(("exception", 426))
+
+    # 若控制器自身用 catch(Exception|Throwable) 兜底返回原始字符串（如支付宝回调返回 "fail"），则不合成 447 全局异常响应
+    if _controller_catches_all_to_literal(closure):
+        return responses
 
     # 闭包内实际抛出的业务异常
     throws_by_code = defaultdict(list)

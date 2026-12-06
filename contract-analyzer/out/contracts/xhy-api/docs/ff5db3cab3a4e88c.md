@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -249,7 +249,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：按流程 ID 分页查询流程日志。接口命中安全链白名单（public_ignore_path），完全跳过认证与主体校验；queryDto 为请求体，page、size 为必填 @RequestParam。数据流为 PageHelper.startPage 后调用 processLogMapper.findByProcessIds 一条 SQL 关联读取 xhy_process_log、xhy_user、xhy_process_node、xhy_company，再转为 ProcessLogVo 的 PageResult 返回；无写库与 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（安全链白名单放行，跳过认证与主体校验，仅做参数绑定） | 绑定请求体 ProcessIdsQueryDto queryDto 与必填 @RequestParam Integer page/size | ProcessIdsQueryDto, page, size | 缺少 page/size 映射业务码 443，类型转换失败映射业务码 445；queryDto 提供 shId 与 processIds | `xhy-api/src/main/java/com/shy/server/ProcessServer.java#L295`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200` |
+| 2 | 无条件（参数绑定通过后执行） | 设置分页：PageHelper.startPage(page, size) | xhy_process_log | 开启 MyBatis 分页拦截，后续查询按 page/size 分页 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L170` |
+| 3 | 无条件（分页设置后执行） | 调用 processLogMapper.findByProcessIds(shId,processIds,null,null) 一条 SQL 关联读取 xhy_process_log、xhy_user、xhy_process_node、xhy_company | xhy_process_log, xhy_user, xhy_process_node | 按 processIds 过滤并分页得到流程日志行（同时关联用户、节点与公司信息） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L171`, `xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessLogMapper.xml#L86-109` |
+| 4 | 无条件（查询完成后执行） | 将 XhyProcessLog 逐条 copyProperties 为 ProcessLogVo，用 PageInfo 统计 total 并组装 PageResult | ProcessLogVo, PageResult | 返回 HTTP 200 JSON：PageResult{total, list} | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L172-L179` |
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少必填 @RequestParam page 或 size → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- page/size 类型转换失败或绑定校验失败 → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 请求体缺少 shId/processIds 导致查询条件为空 → 返回 HTTP 200、空列表或按 shId=null 查询（无业务异常分支，以 SQL 结果为准）（`xhy-api/src/main/java/com/shy/server/ProcessServer.java#L296`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L171`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyProcessLogMapper.xml 仅给出行号，xhy_user/xhy_process_node/xhy_company 的关联条件与字段映射未展开。
+- dynamicTags foreach/if 对空 processIds 生成的 SQL 条件不确定。
+- 空白串 page/size 经 CustomerBeanPostProcessor 转 null 后的最终处理结果未在响应清单中给出。
+- PageHelper 分页在多数据源/分片场景下的一致性未在 digest 说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

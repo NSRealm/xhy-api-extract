@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -73,7 +73,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端关闭求助接口，POST /minaAdmin/chamberResource/closeDemand 校验求助归属后把 zp_chamber_resource_demand 置为已关闭。要求管理端登录态（Bearer 令牌、/minaAdmin 主体类型校验，开发环境内网免登）并受全局 IP+URI 频控、请求体缓存与签名校验。流程先按 id 查询 zp_chamber_resource_demand，校验记录存在且 shId 与请求一致（否则抛 ValidateException），再将 closed=true、updateTime 更新回该表；无 Feign 调用、无显式事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestParam Integer id、Integer shId，完成必填与类型绑定后调用 chamberResourceService.closeDemand(id, shId) | MinaChamberResourceController#closeDemand | 参数缺失或类型错误进入 443/445 错误分支，否则进入业务逻辑 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaChamberResourceController.java#L77-L82` |
+| 2 | 无条件（前置校验通过后执行） | 调用 demandMapper.selectByPrimaryKey(id) 查询 zp_chamber_resource_demand，得到待关闭的求助记录 | zp_chamber_resource_demand, ZpChamberResourceDemand | 返回求助实体，可能为 null | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberResourceServiceImpl.java#L103` |
+| 3 | 仅在 L104 if (demand == null \|\| !demand.getShId().equals(shId)) 成立时触发 | 抛出 new ValidateException("这不是您发布的求助，无法关闭！")，终止关闭流程 | ChamberResourceServiceImpl#closeDemand | 返回 HTTP 200、业务码 447，不执行更新 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberResourceServiceImpl.java#L104-L105` |
+| 4 | 无条件（前置校验通过后执行） | 执行 demand.setClosed(true) 与 demand.setUpdateTime(new Date())，随后调用 demandMapper.updateByPrimaryKeySelective(demand) 更新 zp_chamber_resource_demand | zp_chamber_resource_demand | 该求助记录被标记关闭并刷新更新时间，控制器返回 ResponseUtil.ok() 业务码 0 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberResourceServiceImpl.java#L107-L109`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaChamberResourceController.java#L80-L81` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_chamber_resource_demand`：demandMapper.updateByPrimaryKeySelective(demand) 将 closed 置 true 并写入 updateTime（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberResourceServiceImpl.java#L109`）
+
+### 5.3 边界条件与异常分支
+
+- 求助不存在，或 demand.getShId() 与请求 shId 不一致（非本人发布） → 返回 HTTP 200、业务码 447（ValidateException：这不是您发布的求助，无法关闭！）（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberResourceServiceImpl.java#L105`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- 缺少必填参数 id/shId（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- id/shId 传入非整数（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- demand.getShId() 为 Integer，若库中 shId 为 null，L104 的 equals 调用可能抛 NullPointerException，静态无法判定。
+- 重复关闭同一求助未做幂等判断，仍会再次更新并返回成功，业务上是否允许需确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

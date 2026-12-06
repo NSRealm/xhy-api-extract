@@ -120,6 +120,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -169,7 +170,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端会员等级人数统计：POST /admin/user/memberJobCount 接收 @Validated MemberSearchBo 与 @LoginInfo XhyPrincipal，经管理端令牌与主体校验后调用 memberService.countMembersByJob。服务层先 buildSearchFilter 做管理范围、行业/标签/表单条件/从业类型/证书预查询（任一预查询无命中即返回空列表），再按等级统计 xhy_member/zp_job 人数；统计忽略 jobId 与分页参数，只读无副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 接收 POST /admin/user/memberJobCount，@Validated MemberSearchBo 请求体、@LoginInfo 注入 XhyPrincipal，调用 memberService.countMembersByJob(bo, userId, adminBranch, adminLevel)。 | /admin/user/memberJobCount, memberService.countMembersByJob | 进入等级人数统计流程。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L115-L127` |
+| 2 | 无条件（进入服务层后执行） | buildSearchFilter 经 adminMapper.selectByExampleLimitOne(example) 读 xhy_admin 取管理员分会/级别、globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，按分会与区域修正 branchId、currentAdmin。 | xhy_admin, xhy_global_config | 得到管理员可见范围等公共查询条件。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L168-L312` |
+| 3 | 仅在 L212 if (CollUtil.isNotEmpty(memberSearchBo.getIndustryIds())) 成立时触发 | memberIndustryMapper.selectByExample(example) 读 zp_member_industry 取 companyIds；结果为空则置 filter.empty=true，接口返回空列表。 | zp_member_industry, filter.companyIds | 行业条件无命中时提前终止统计。 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L265-L271` |
+| 4 | 仅在 L220 if (CollUtil.isNotEmpty(memberSearchBo.getTagIds())) 成立时触发 | subjectMapper.selectByExample(example) 读 xhy_tag_subject 取 memberIds；结果为空则置 filter.empty=true 并返回空列表。 | xhy_tag_subject, filter.memberIds | 标签条件无命中时提前终止统计。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L302-L309` |
+| 5 | 仅在 L228 if (CollUtil.isNotEmpty(memberSearchBo.getSearchCondition())) 成立时触发 | formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config、fieldMapper.selectByExample 读 xhy_form_field 映射 formId，按表单分组 searchRecord→answerMapper.getByConditions 读 xhy_form_answer 求记录 id。 | xhy_global_form_config, xhy_form_field, xhy_form_answer | 按会员池/单位池/用户池归集 memberIds、companyIds、userIds。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2525-L2532` |
+| 6 | 仅在 L272 if (memberSearchBo.getPractitionerTypeId() != null) 成立时触发 | practitionerMapper.getApprovedSubjectIds(shId,typeId,subjectType) 读 xhy_practitioner、xhy_actor_type_ref、xhy_actor_type 取已审核主体 id 并求交集；为空则置 filter.empty=true。 | xhy_practitioner, xhy_actor_type_ref, xhy_actor_type | 得到从业类型过滤后的主体范围。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L77-L80` |
+| 7 | 仅在 L299 if (memberSearchBo.getHasCert() != null) 成立时触发 | getDefaultCert 经 certMapper.selectByPrimaryKey、certPageMapper/certPageContentMapper.selectByExample 读 zp_cert、zp_cert_page、zp_cert_page_content 得到 certId。 | zp_cert, zp_cert_page, zp_cert_page_content | 得到证书过滤用 certId。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L267-L315` |
+| 8 | 仅在 L302 if (certId == null) 成立时触发 | 抛出 ValidateException「请先前往证书管理模块设置会员证书模板！」，不执行后续统计。 | certId, ValidateException | 返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L303` |
+| 9 | 无条件（filter 组装完成后执行） | 若 filter.empty 为 true，直接返回 new ArrayList<>(0)，不再查询会员大表。 | MemberSearchFilter.empty | 返回 HTTP 200、业务码 0，data 为空数组。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L157-L166` |
+| 10 | 无条件（filter 非空时执行） | memberMapper.countMembersByJob(memberSearchBo, companyIds, memberRegions, currentAdmin, nativeRegions, memberIds, userIds, certId) 按等级统计 xhy_member、zp_job 等表人数，ResponseUtil.ok 返回 List<MemberJobCountVo>。 | xhy_member, zp_job, MemberJobCountVo | 返回各等级人数（只含有会员的等级），HTTP 200、业务码 0。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L164` |
+
+### 5.3 边界条件与异常分支
+
+- hasCert 条件命中但未配置会员证书模板（certId 为 null） → 返回 HTTP 200、业务码 447，消息「请先前往证书管理模块设置会员证书模板！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L303`）
+- 表单搜索条件无命中（getByConditions 返回空且 throwException=true） → 抛出 ValidateException「暂无数据！」，被 buildSearchFilter 捕获并置 filter.empty，最终返回 HTTP 200、业务码 0 的空数组（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2529`）
+- 行业/标签/从业类型等预查询无命中 → filter.empty=true，接口直接返回 HTTP 200、业务码 0 的空数组，不查询会员大表（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L157-L166`）
+- 无法解析 @LoginInfo 登录主体（未登录或免登上下文缺失） → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- buildSearchFilter 源码切片在 L267 后被截断，证书、区域等剩余条件细节依静态事实推断。
+- countMembersByJob 动态 SQL（XhyMemberMapper.xml#L297-308）分组表达式未完全展开，等级口径以 XML 为准。
+- 若 xhy_admin 记录缺失且 principal 未提供 adminBranch，L180-L181 可能空指针，实际映射未静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

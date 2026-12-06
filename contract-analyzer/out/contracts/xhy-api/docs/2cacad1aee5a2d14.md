@@ -89,6 +89,7 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `443` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -114,7 +115,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改会员风采接口（POST /admin/member_guide/update），要求管理端登录态（Bearer/Redis 会话）、签名校验与 @RequestShId 租户注入等横切规则。控制器先校验 guide.id 非空，服务层再按 id+租户查询 zp_member_guide 确认归属，随后 updateByPrimaryKeySelective 更新该表记录，并删除 PC_MEMBER_GUIDE 前缀 Redis 缓存后返回成功。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（入口先做参数校验） | 检查入参 TkMemberGuide.getId() 是否为 null，为空则直接 return ResponseUtil.badArgument() | TkMemberGuide.id | id 为空时返回 HTTP 200、业务码 443；非空继续 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L111-L114`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85` |
+| 2 | 无条件（前置校验通过后执行） | 设置 guide.shId=shId 后调用 memberGuideService.update(guide,shId)，内部执行 memberGuideMapper.selectByPrimaryKeyWithTenant(guide.getId(),shId) 按 id+租户读取 zp_member_guide | zp_member_guide, memberGuideService.update | 查询结果为空时抛 ValidateException("会员风采不存在！")（业务码 447）；否则继续更新 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L213-L217` |
+| 3 | 无条件（前置校验通过后执行） | 执行 memberGuideMapper.updateByPrimaryKeySelective(guide) 更新 zp_member_guide 记录 | zp_member_guide, memberGuideMapper.updateByPrimaryKeySelective | 会员风采记录按非空字段更新，事务提交后生效 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L207` |
+| 4 | 无条件（前置校验通过后执行） | 执行 redisUtil.batchDel(Constants.PC_MEMBER_GUIDE + guide.getShId()) 通配扫描并删除该租户会员风采缓存 | Redis PC_MEMBER_GUIDE 前缀缓存 | 匹配前缀的缓存键被删除，后续读请求缓存失效 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L208`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L126` |
+| 5 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() | HTTP 响应体 | 返回 HTTP 200、业务码 0 表示修改成功 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L117-L118`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_guide`：memberGuideMapper.updateByPrimaryKeySelective(guide) 按主键选择性更新 zp_member_guide 记录（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L207`）
+- **redis** `Constants.PC_MEMBER_GUIDE + shId 前缀`：redisUtil.batchDel 通过 SCAN 匹配前缀并删除缓存键，finally 中解绑 Redis 连接（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L208`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L128`）
+- **transaction** `MemberGuideServiceImpl.update`：update(guide,shId) 与 update(guide) 均标注 @Transactional(rollbackFor=Exception.class)，异常时整体回滚（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L212`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L205`）
+
+### 5.3 边界条件与异常分支
+
+- guide.id 为 null → 返回 HTTP 200、业务码 443（参数校验失败）（`xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L112-L114`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 按 id+租户查不到会员风采（memberGuide == null） → 返回 HTTP 200、业务码 447，异常信息“会员风采不存在！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L216-L218`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- @RequestShId 上下文租户注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 的具体 SET 列由动态 SQL 生成，digest 未展开对应 XML。
+- redisUtil.batchDel 底层 SCAN 游标遍历与删除的完整中间件行为未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

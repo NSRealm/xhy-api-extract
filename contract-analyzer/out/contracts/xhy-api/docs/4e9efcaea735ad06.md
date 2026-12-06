@@ -93,7 +93,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端编辑培训章节接口：POST /admin/training/updateSection，请求体 XhyTrainingSection，按 @LoginInfo 注入的登录协会校验章节归属后 selective 更新 xhy_training_section。接口受 admin_required 鉴权、Bearer 会话、请求签名防重放与请求体缓存等横切规则约束；课程变更时解析内容源课程并校验目标课程属登录协会，shId 一律强制置空不可由请求体修改。全程无 Feign、事务、事件等其它副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 前置校验通过后执行：admin 主体鉴权、Bearer 会话、请求签名防重放与 @LoginInfo 主体注入均已完成 | updateSection(@RequestBody XhyTrainingSection section, @LoginInfo XhyPrincipal principal) 接收章节实体与登录主体，调用 trainingService.updateSection(principal.getShId(), section) | AdminTrainingCourseController.updateSection, XhyTrainingSection | 主体注入缺失返回 HTTP 200 业务码 426；进入 Service 后按后续校验结果处理 | `xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L87-L93`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 前置校验通过后执行：请求体已绑定 | updateSection(shId, section) 先断言 section 非空且 section.getId() 非空，参数错误直接中断 | section.id | section 或 id 为空时返回 HTTP 200 业务码 447「参数错误」 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1405-L1407` |
+| 3 | 前置校验通过后执行：入参已通过校验 | sectionMapper.selectByPrimaryKey(section.getId()) 读取 xhy_training_section 原记录，并断言存在且 exist.getShId() 等于登录 shId | xhy_training_section, sectionMapper.selectByPrimaryKey | 章节不存在或不属于当前协会时返回 HTTP 200 业务码 447「未找到章节！」 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1408-L1410` |
+| 4 | 仅在 L1411 if (section.getCourseId() != null && !Objects.equals(section.getCourseId(),exist.getCourseId())) 成立时触发 | courseContentResolver.getContentCourse(shId, courseId)：getCourse 按 shId+id+deleted=false 用 courseMapper.selectByExampleLimitOne 读 zp_training_course，再 resolve 校验一级引用，最后 section.setCourseId(内容课程id) | zp_training_course, CourseContentResolver.getContentCourse | 课程参数缺失返回 447「请选择课程」、课程不存在/跨协会返回 447「未找到课程！」、内容源课程不存在返回 447「内容源课程不存在！」 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1411-L1414`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L100-L111` |
+| 5 | 前置校验通过后执行：章节归属已校验 | 课程未变更时 section.setCourseId(null) 使 selective 跳过改挂课程；无论是否变更均 section.setShId(null)，禁止请求体改租户 | section.courseId, section.shId | 请求体中的课程归属与租户字段不会覆盖库中原值 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1415-L1420` |
+| 6 | 前置校验通过后执行：courseId/shId 已按归属规则处理完毕 | sectionMapper.updateByPrimaryKeySelective(section) 仅按非空字段更新 xhy_training_section，成功后 ResponseUtil.ok() 返回 | xhy_training_section, sectionMapper.updateByPrimaryKeySelective | 返回 HTTP 200 业务码 0，无 data | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1420-L1421`, `xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L92` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_training_section`：sectionMapper.updateByPrimaryKeySelective(section) 按非空字段更新章节；courseId 仅在课程变更分支回填为内容课程 id，shId 恒为 null 不更新（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1421`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 section 为空或缺少 section.id → 返回 HTTP 200、业务码 447，提示「参数错误」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1407`）
+- 章节不存在或不属于当前登录协会 → 返回 HTTP 200、业务码 447，提示「未找到章节！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1410`）
+- 课程变更分支中 shId 为空、courseId 为空或<=0 → 返回 HTTP 200、业务码 447，提示「请选择课程」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L101`）
+- 目标课程不存在、已删除或不属于当前协会 → 返回 HTTP 200、业务码 447，提示「未找到课程！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L103`）
+- 解析到内容源课程 id 后回查内容源课程为空 → 返回 HTTP 200、业务码 447，提示「内容源课程不存在！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L109`）
+- 被引用的内容源课程自身又引用了其他课程（非一级引用） → 返回 HTTP 200、业务码 447，提示「被引用的课程不能再引用其他课程」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L61`）
+- 登录主体或上下文注入缺失（@LoginInfo 解析失败） → 返回 HTTP 200、业务码 426（NoAuthorityException 由 GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 实际更新列由 MyBatis 生成器按实体非空字段决定，digest 未展开字段级规则。
+- 章节排序、课时关联等字段是否由实体校验或数据库约束保证，切片未展示。
+- 请求体缓存过滤器与签名拦截器对 body 的读取顺序未展开，实际影响无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

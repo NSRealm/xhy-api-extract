@@ -1,0 +1,178 @@
+{
+  "summary": "管理端对线下支付记录执行驳回修改：POST /admin/pay_notify/reject 先按 notifyId+shId 校验支付订单归属，再读取订单并拦截已删除、已到账订单，最终用条件更新把支付通知置为驳回。接口要求管理端登录态（Bearer 令牌 + /admin 主体类型校验，开发环境可内网免登注入租户），并记录管理员操作审计日志；订单有 userId 时异步推送站内信并写 xhy_user_message。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验支付订单归属：payNotifyService.validatePayNotify(notifyId,shId) 内部执行 payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId,shId)，未命中抛 BizException(456)。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "订单不存在返回 HTTP 200、业务码 456；存在则继续。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L675-L681",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L498-L504"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取支付通知：reject 内 getById(notifyId) 执行 payNotifyMapper.selectByPrimaryKey(notifyId)，返回 null 时抛 ValidateException（业务码 447）。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "订单不存在返回 HTTP 200、业务码 447；存在则继续。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1421-L1423",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "拦截已删除订单：AssertUtils.error(Objects.equals(notify.getDeleted(),1),...) 为真时抛 ValidateException（业务码 447）。",
+      "targets": [],
+      "outcome": "deleted=1 的订单返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1426"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行条件更新：payNotifyMapper.rejectIfNotPaid(notifyId,tips,note) 更新 zp_pay_notify，再以 AssertUtils.error(rows == 0,...) 校验影响行数。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "rows>0 驳回成功；rows==0 返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1428-L1429"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1431 if (notify.getUserId() != null) 成立时触发",
+      "action": "异步发送通知：subscribeTemplateService.push(shId,userId,notifyId.longValue(),SystemMessageTypeEnum.PAY_NOTIFY_REJECT,null,null)（@Async）。",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "通知异步执行，不阻塞接口返回。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1431-L1432",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85-L88"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L151 if (messageType != null) 成立时触发",
+      "action": "写入站内信：订阅模板服务执行 userMessageMapper.insertSelective(message) 插入 xhy_user_message。",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "新增一条站内信记录，接口返回 ResponseUtil.ok()（业务码 0）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L151-L164"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.rejectIfNotPaid(notifyId,tips,note) 条件更新支付通知为驳回（UPDATE zp_pay_notify）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1428"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 插入站内信（INSERT xhy_user_message）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "推送链路读取/写入微信公众号 token 缓存 redisUtil.get/set。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "SubscribeTemplateServiceImpl.push",
+      "detail": "@Async 异步推送通知，副作用在异步线程执行。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "notifyId 缺失",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "notifyId 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入失败",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "validatePayNotify 未查到该租户支付订单",
+      "result": "返回 HTTP 200、业务码 456（未找到支付订单！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L503-L504"
+      ]
+    },
+    {
+      "condition": "reject 内 getById 返回 null",
+      "result": "返回 HTTP 200、业务码 447（支付信息有误！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1421-L1423"
+      ]
+    },
+    {
+      "condition": "订单 deleted=1（已删除）",
+      "result": "返回 HTTP 200、业务码 447（订单已删除，不能驳回！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1426"
+      ]
+    },
+    {
+      "condition": "rejectIfNotPaid 影响行数为 0（订单已到账）",
+      "result": "返回 HTTP 200、业务码 447（订单已到账，不能驳回！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1428-L1429"
+      ]
+    },
+    {
+      "condition": "雪花 ID 生成时钟回拨（异步推送链路）",
+      "result": "返回 HTTP 200、系统异常（RuntimeException，无业务码）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "rejectIfNotPaid 为 MyBatis 动态 SQL（if/set），具体更新列未在切片中展开。",
+    "push 内部通知渠道（微信模板/短信/邮件）选择依赖协会配置，失败处理无法静态确认。",
+    "源码切片仅保留 24/38 个方法，推送链路次要分支可能未覆盖。"
+  ]
+}

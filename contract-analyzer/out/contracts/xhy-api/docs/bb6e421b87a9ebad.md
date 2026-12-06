@@ -74,6 +74,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -99,7 +100,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改分类标签接口（POST /admin/classification/updateOne，需 admin 鉴权，modelAttribute 绑定 @Validated(Valid.Update.class) 请求体）。先按 id+shId 校验分类归属，再做同 sh_id+type+parentId 的名称唯一性校验，通过后选择性更新 xhy_classification 并删除导航栏 Redis 缓存。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入即执行） | 接收 POST /admin/classification/updateOne，以 @Validated(Valid.Update.class) 绑定 XhyClassification record，注入 @RequestShId shId，调用 classificationService.updateOne(record,shId)。 | AdminClassificationController.updateOne | 请求体绑定与分组校验通过后进入服务层。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminClassificationController.java#L54-L59` |
+| 2 | 无条件（请求进入即执行） | 调用 classificationMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 xhy_classification，记录为 null 或 deleted=1 时抛 447「未找到分类！」。 | xhy_classification | 本租户分类存在且未删除才继续，否则业务异常中断。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L110`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L111` |
+| 3 | 无条件（归属校验通过后触发） | classification.setShId(shId) 统一覆盖为登录租户，再调用 updateOne(classification) 复用原更新逻辑。 | xhy_classification | 入参 shId 被强制改写为当前登录租户，避免跨租户更新。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L98-L104` |
+| 4 | 仅在 L145 if (classification.getId() != null) 成立时触发 | resolveParentIdForCheck 中入参 parentId 为空时调用 classificationMapper.selectByPrimaryKey(classification.getId()) 回查原记录 parentId 作为重名校验维度。 | xhy_classification | 得到参与名称唯一性校验的 parentId（回查失败则回退为 0）。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L146`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L136-L152` |
+| 5 | 无条件（前置校验通过后执行） | checkName 以 shId+type+parentId+deleted=0+tagName 组装条件，执行 classificationMapper.selectByExampleLimitOne(example) 查重，exist 非 null 时抛 447「分类名称已存在！」。 | xhy_classification | 同级分类名称唯一则继续，重名则业务异常中断。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L132`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L133` |
+| 6 | 无条件（前置校验通过后执行） | 设置 updateTime 后调用 classificationMapper.updateByPrimaryKeySelective(classification) 按主键选择性更新 xhy_classification。 | xhy_classification | 分类记录被更新入库。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L92`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L87-L96` |
+| 7 | 无条件（写库成功后执行） | 调用 redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + classification.getShId() + ":") 扫描并删除该租户导航栏缓存。 | Redis 导航栏缓存 PC_WEB_NAVIGATION{shId}: | 导航栏缓存失效，后续读取将重建缓存。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L95`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L106-L130` |
+| 8 | 无条件（流程结束后执行） | 返回 ResponseUtil.ok()，响应体为业务码 0 的 JSON。 | AdminClassificationController.updateOne | HTTP 200、业务码 0，无返回数据体。 | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_classification`：classificationMapper.updateByPrimaryKeySelective(classification) 按主键选择性更新分类记录（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L92`）
+- **redis** `Redis 前缀 PC_WEB_NAVIGATION + shId + ":"`：redisUtil.batchDel 扫描匹配前缀的 key 并批量删除导航栏缓存（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L95`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L129`）
+
+### 5.3 边界条件与异常分支
+
+- 分类不存在或已删除（id+shId 租户校验不通过） → 返回 HTTP 200、业务码 447，提示「未找到分类！」（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L111`）
+- 同 sh_id+type+parentId 下已存在同名 tagName 的其他分类 → 返回 HTTP 200、业务码 447，提示「分类名称已存在！」（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L133`）
+- @RequestShId 注入失败（无登录租户上下文） → 返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- resolveParentIdForCheck 在未传 parentId 且 id 为空时以 0 作为名称唯一性校验维度。
+- updateByPrimaryKeySelective 的选择性更新字段集合由 Mapper XML 决定，digest 未展开。
+- Redis 导航栏缓存 key 的实际结构与读取侧逻辑未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

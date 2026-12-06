@@ -1,0 +1,342 @@
+{
+  "summary": "管理端审核商会入驻申请接口（GET /admin/chamber_audit/audit），需 admin 主体 Bearer 令牌、请求签名与 @Idempotent 幂等锁，租户 shId 由 @RequestShId 注入。事务内用 for update 行锁读取并条件更新 zp_chamber_audit；审核通过时新增入驻分支机构、调 InfoClient.initCategory 初始化分类、创建会长/秘书处会员及分类标签，非通过时生成/复用访客用户，最后异步推送入驻结果消息；写库涉及 11 张表。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 GET audit（@Idempotent(uniqSufIdx={0}) 幂等锁），注入 @RequestShId shId 后调用 auditService.audit(auditId,status,classificationIds,chamberTags,branchClass,shId)。",
+      "targets": [
+        "auditService.audit",
+        "shId"
+      ],
+      "outcome": "进入事务审核流程。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberAuditController.java#L59-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 auditMapper.selectByIdAndShIdForUpdate(auditId,shId)（select ... for update）行锁读取 zp_chamber_audit；记录为空或已软删抛 ValidateException 447 入驻申请不存在！",
+      "targets": [
+        "zp_chamber_audit",
+        "selectByIdAndShIdForUpdate"
+      ],
+      "outcome": "锁定待审核记录；不存在时业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L148-L157",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/dao/ZpChamberAuditMapper.java#L12-L16"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "auditMapper.selectByPrimaryKey(auditId) 重新读取 zp_chamber_audit，为空抛 447 数据异常；若 audit 不等于未审核(0) 抛 447 该入驻记录已经被审核了！",
+      "targets": [
+        "zp_chamber_audit"
+      ],
+      "outcome": "确认记录仍处于未审核状态。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L190-L197"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 auditUpdate.audit=status，以 auditMapper.updateByExampleSelective(auditUpdate,auditExample) 条件更新 zp_chamber_audit（id+shId+audit=0+deleted=0）；影响行数不等于 1 抛 447。",
+      "targets": [
+        "zp_chamber_audit"
+      ],
+      "outcome": "审核状态被原子推进；并发重复审核时业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L198-L209"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L214 if (status.equals(ChamberAuditEnum.PASS.getType())) 时触发",
+      "action": "chamberBranchMapper.getMaxSort(shId,3) 取排序后 chamberBranchMapper.insertSelective(chamberBranch) 新增 zp_chamber_branch 入驻分支机构，随后 chamberMapper.selectByPrimaryKey 读 zp_chamber。",
+      "targets": [
+        "zp_chamber_branch",
+        "zp_chamber"
+      ],
+      "outcome": "生成入驻分支机构行。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L214-L229"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L214 if (status.equals(ChamberAuditEnum.PASS.getType())) 时触发",
+      "action": "infoClient.initCategory(isAudit.getShId(), branchId, 1) 调用 xhy-info-service 的 /info/server/category/initCategory 初始化分支机构分类。",
+      "targets": [
+        "InfoClient.initCategory",
+        "xhy-info-service"
+      ],
+      "outcome": "远程初始化分类。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L232-L233"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L214 if (status.equals(ChamberAuditEnum.PASS.getType())) 时触发",
+      "action": "jobMapper.selectByExample 读取 zp_job 职务，查找会长与秘书处；chairman 或 sec 为空分别抛 ValidateException 447 未找到会长职务/未找到秘书处职务。",
+      "targets": [
+        "zp_job"
+      ],
+      "outcome": "确认职务模板存在后继续。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L235-L247"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L214 if (status.equals(ChamberAuditEnum.PASS.getType())) 时触发",
+      "action": "copyChamberAuditToMember 两次经 memberService.createMember 创建会长单位会员与秘书处个人会员，写 xhy_member、xhy_user、xhy_company、zp_company_content、xhy_form_answer、zp_member_industry、zp_login。",
+      "targets": [
+        "xhy_member",
+        "xhy_user",
+        "xhy_company"
+      ],
+      "outcome": "生成会员/用户/单位/表单答案/登录/行业记录并返回 userId。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L249-L255",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L257"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L257 if (StringUtils.isNotBlank(classificationIds)) 时触发",
+      "action": "addChamberTag 用 chamberBranchMapper.updateByPrimaryKeySelective 更新 zp_chamber_branch 标签/分类，并经 addSdTags 的 batchInsertSelectiveWithoutGeneratedKeys(tagList) 写 zp_supply_demand_tag（L81 非空分支）。",
+      "targets": [
+        "zp_chamber_branch",
+        "zp_supply_demand_tag"
+      ],
+      "outcome": "入驻商会分类与标签落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L256-L259",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L69-L84"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L214 else !(status.equals(ChamberAuditEnum.PASS.getType())) 时触发",
+      "action": "非通过分支：userService.getExistMobile 读 xhy_user，存在则复用 userId，否则生成 id 并以 insertUserWithFieldAnswer 写 xhy_user 及 xhy_form_answer 等表单答案。",
+      "targets": [
+        "xhy_user",
+        "xhy_form_answer"
+      ],
+      "outcome": "得到用于结果通知的 userId。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L260-L278",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L86-L91"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过且在事务方法末尾执行）",
+      "action": "settleNotificationService.sendSettleResultToUser(@Async) 按审核结果异步推送，subscribeTemplateService.push 最终经 userMessageMapper.insertSelective(message) 写 xhy_user_message（L151 messageType 非空分支）。",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "异步发送入驻结果站内消息；接口返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L279",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/SettleNotificationServiceImpl.java#L43-L48"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_audit",
+      "detail": "auditMapper.updateByExampleSelective(auditUpdate,auditExample) 条件更新审核状态 audit",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L206"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_branch",
+      "detail": "chamberBranchMapper.insertSelective(chamberBranch) 新增入驻分支；chamberBranchMapper.updateByPrimaryKeySelective(branch) 更新分支标签",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L227",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L98"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand_tag",
+      "detail": "demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量插入供需标签",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.insertSelective(member) 创建入驻会员",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L257"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.insertSelective(user) 新建用户；userMapper.updateByPrimaryKeySelective(user) 更新用户",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.insertSelective(company) / updateByPrimaryKeySelective(company) 写入会员单位",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "companyContentMapper.insertSelective / updateByPrimaryKeySelective(companyContent) 写单位详情内容",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L114"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.insertSelective / updateByPrimaryKeySelective / batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective 写表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 写入站内消息",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.updateByExampleSelective(login,example) 更新登录记录（PASS 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L70"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) / updateByExampleSelective 写会员行业",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.initCategory (/info/server/category/initCategory)",
+      "detail": "调用 xhy-info-service 初始化入驻分支分类（PASS 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L233"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ChamberAuditServiceImpl.audit / addChamberTag",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹审核主流程与标签写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L149",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L189"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberEnrichAfterCreateEvent",
+      "detail": "会员创建后 eventPublisher.publishEvent(new MemberEnrichAfterCreateEvent(...))（PASS 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L264"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "auditId/status 等参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445（GlobeExceptionHandler 参数绑定失败分支）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（未认证或上下文缺失，NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "auditId 对应记录不存在或已软删",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：入驻申请不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L154"
+      ]
+    },
+    {
+      "condition": "记录为空或 audit 已非未审核状态",
+      "result": "返回 HTTP 200、业务码 447（数据异常 / 该入驻记录已经被审核了！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L193",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L196"
+      ]
+    },
+    {
+      "condition": "条件更新影响行数不为 1（并发重复审核）",
+      "result": "返回 HTTP 200、业务码 447（该入驻记录已经被审核了！请刷新页面查看）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L208"
+      ]
+    },
+    {
+      "condition": "PASS 分支未找到会长职务或秘书处职务",
+      "result": "返回 HTTP 200、业务码 447（未找到会长职务 / 未找到秘书处职务）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L243",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L246"
+      ]
+    },
+    {
+      "condition": "会员创建时手机号为空或该手机号已有会员等级",
+      "result": "返回 HTTP 200、业务码 447（请填写手机号！/该手机号已有会员等级！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L180",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L185"
+      ]
+    },
+    {
+      "condition": "会员表单提交缺少 recordId/shId/formId/answers 或重复提交",
+      "result": "返回 HTTP 200、业务码 447（recordId不能为空！等 / 您已提交，请勿重复提交）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "PASS 分支会员创建链路（MemberWriteServiceImpl 等）源码被截断，各写库表先后与条件依据 dbOps 静态事实归纳。",
+    "xhy_form_answer、zp_member_industry 的多次写法由深层方法内部分支决定，未在切片中完整展开。",
+    "@Idempotent 幂等键与过期时间由 IdempotentKeyUtil 动态生成，未在切片中展开。",
+    "@Async 站内消息/短信发送失败的重试与事务回滚行为未在切片中体现。",
+    "InfoClient.initCategory 的降级与异常处理未在切片中展开。"
+  ]
+}

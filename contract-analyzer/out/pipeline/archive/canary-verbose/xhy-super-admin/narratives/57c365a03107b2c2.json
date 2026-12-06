@@ -1,0 +1,103 @@
+{
+  "summary": "超级管理员修改微信支付账户接口（POST /superAdmin/payMch/updatePayInfo），authLevel=superadmin_required：需要 Bearer 令牌（Redis 会话）且主体类型必须为超管（/superAdmin），开发环境内网直连可由 InnerAccessAuthFilter 免登并按 shId 注入租户身份，同时受全局 IP+URI 频控、请求体缓存与 MyBatis 慢 SQL 监控约束。controller 以 @RequestBody @Validated(Valid.Update.class) 接收 TkPayMch 后调用 payMchService.updatePayInfo；服务层先刷新 updateTime，再经 PayChamberConfigProvider 读取 zp_chamber 取商会 appid 回填，最后 payMchMapper.updateByPrimaryKeySelective(payMch) 更新 zp_pay_mch，接口统一返回 ResponseUtil.ok()（HTTP 200、业务码 0），无事务、无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入业务方法前的安全过滤器链执行）",
+      "action": "鉴权与主体校验：Bearer 令牌经 Redis 会话认证，PrincipalTypeFilter 校验主体类型为超管（/superAdmin）；开发环境内网直连请求命中 InnerAccessAuthFilter 时按 shId 注入租户身份免登。",
+      "targets": ["Bearer 令牌认证", "超管主体类型校验", "InnerAccessAuthFilter 内网免登"],
+      "outcome": "认证或主体类型不满足时由安全链拦截；满足后进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L89",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92",
+        "xhy-common/src/main/java/com/shy/common/auth/filter/InnerAccessAuthFilter.java#L28-L96",
+        "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L22-L103",
+        "xhy-common/src/main/java/com/shy/common/enums/Constants.java#L146"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 controller 前的过滤器链执行）",
+      "action": "全局横切规则生效：全局 IP+URI 频控与官网关闭开关过滤器对请求计数/限流，RequestBodyFilter 缓存请求体并合并 JSON 参数，MyBatis 慢 SQL 监控记录耗时超过 1000ms 的 SQL。",
+      "targets": ["RateLimitConfig 频控过滤器", "RequestBodyFilter", "SlowSqlInterceptor"],
+      "outcome": "频控命中时由过滤器直接处理；正常请求继续进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48",
+        "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L20-L21",
+        "xhy-common/src/main/java/com/shy/common/mybatis/config/MybatisConfig.java#L29-L36",
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/SlowSqlInterceptor.java#L31-L118"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（接口被调用后首先执行）",
+      "action": "controller updatePayInfo 以 @RequestBody @Validated(Valid.Update.class) TkPayMch 接收并校验请求体，随后调用 payMchService.updatePayInfo(payMch)。",
+      "targets": ["SuperPayMchController#updatePayInfo", "TkPayMch", "Valid.Update 分组校验"],
+      "outcome": "参数进入服务层；方法返回前不做业务判断。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperPayMchController.java#L42-L47"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（无 branch，服务方法内直接执行）",
+      "action": "服务层设置 payMch.setUpdateTime(new Date()) 刷新更新时间。",
+      "targets": ["TkPayMch.updateTime"],
+      "outcome": "内存实体的 updateTime 被置为当前时间。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L162-L168"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（无 branch，服务方法内直接执行）",
+      "action": "调用 payChamberConfigProvider.getAppId(payMch.getShId()) 读取商会配置：内部执行 chamberMapper.selectByPrimaryKey(shId) 查询 zp_chamber，chamber 为 null 时返回 null 兜底，否则返回 chamber.getAppid()；随后 payMch.setAppid(结果) 回填 appid。",
+      "targets": ["zp_chamber", "chamberMapper.selectByPrimaryKey(shId)", "TkPayMch.appid"],
+      "outcome": "payMch.appid 被覆盖为商会配置的 appid；商会记录缺失时为 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L162-L168",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/PayChamberConfigProviderImpl.java#L26-L31",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/PayChamberConfigProviderImpl.java#L29"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（无 branch，服务方法内直接执行）",
+      "action": "执行 payMchMapper.updateByPrimaryKeySelective(payMch) 更新 zp_pay_mch（按主键选择性更新非 null 字段）。",
+      "targets": ["zp_pay_mch", "payMchMapper.updateByPrimaryKeySelective(payMch)"],
+      "outcome": "zp_pay_mch 中对应主键记录的支付账户信息与 update_time/appid 被更新。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L162-L168",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L167"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（服务调用返回后执行）",
+      "action": "controller 执行 return ResponseUtil.ok() 返回统一成功响应。",
+      "targets": ["ResponseUtil.ok()", "HTTP 200"],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 响应。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperPayMchController.java#L42-L47"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_mch",
+      "detail": "payMchMapper.updateByPrimaryKeySelective(payMch) 按主键选择性更新微信支付账户记录（含 update_time 与由商会配置回填的 appid）；该调用无 branch，服务方法内必然执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L167"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [],
+  "uncertainties": [
+    "@Validated(Valid.Update.class) 分组校验失败时由 Spring 参数校验异常处理，但 digest 的 responses 未给出该分支的 HTTP 状态与业务码映射，实际响应无法静态确认。",
+    "updateByPrimaryKeySelective 仅更新非 null 字段，TkPayMch 中哪些字段会被本次请求更新取决于 MyBatis 生成 SQL 与实体字段映射，digest 未展开。",
+    "若 shId 为空或 zp_chamber 中不存在对应商会记录，getAppId 返回 null 并回填 appid=null（代码显式兜底避免 NPE）；选择性更新是否会跳过该 null 字段从而不覆盖数据库 appid，无法静态确认。"
+  ]
+}

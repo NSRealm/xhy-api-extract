@@ -1,0 +1,188 @@
+{
+  "summary": "管理端删除专委会活动（软删）：入参 activityId，要求管理端登录态（Bearer/内网免登、管理员主体、请求签名）与 @LoginInfo 主体。服务层在同一事务内按主键读活动并校验租户归属与数据范围，拒绝已创建关联活动的台账记录，随后 committeeActivityMapper.updateByPrimaryKeySelective 软删 xhy_committee_activity，再调用 stageInstanceService.deleteInstance 同事务软删 xhy_stage_instance 主表并记日志返回成功。无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "控制器读取 @RequestParam Long activityId 与 @LoginInfo principal，调用 committeeActivityService.delete(principal.getShId(), activityId)",
+      "targets": [
+        "AdminCommitteeActivityController#delete",
+        "activityId"
+      ],
+      "outcome": "进入服务层事务方法 delete，返回前不产生响应",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityController.java#L141-L144"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "permissionChecker.currentPrincipal() 取主体；getActivity 中 AssertUtils.notNull(activityId)、assertSameShId，committeeActivityMapper.selectByPrimaryKey(activityId) 读 xhy_committee_activity",
+      "targets": [
+        "xhy_committee_activity",
+        "StagePermissionChecker"
+      ],
+      "outcome": "activityId 为空抛 447；活动不存在或已删除抛 447；租户不一致抛 426；通过后返回活动实体",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1123-L1128",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L100-L102"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（总会身份直接放行，分支机构继续校验）",
+      "action": "assertActivityAuthority：isHq(principal) 为真直接返回；否则要求 activity.branchId 等于 principal.adminBranch，不等抛 NoAuthorityException",
+      "targets": [
+        "XhyCommitteeActivity",
+        "XhyPrincipal"
+      ],
+      "outcome": "总会可删任意活动；分支机构删非本会活动返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1134-L1142"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（权限校验通过后执行）",
+      "action": "AssertUtils.error(activity.getActivityId() != null) 拦截已创建关联活动的台账记录，不做删除",
+      "targets": [
+        "XhyCommitteeActivity"
+      ],
+      "outcome": "已创建关联活动抛 447，提示先到活动管理中处理活动",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L364-L365"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 deleted=true、updateTime=now 的 update 对象，committeeActivityMapper.updateByPrimaryKeySelective(update) 软删 xhy_committee_activity",
+      "targets": [
+        "xhy_committee_activity"
+      ],
+      "outcome": "活动主体软删成功，继续同事务处理阶段流实例",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L368-L372"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（活动软删后同事务执行）",
+      "action": "stageInstanceService.deleteInstance(shId, activity.getStageInstanceId())：getInstance 读 xhy_stage_instance 并校验存在/租户/归属，随后 instanceMapper.updateByPrimaryKeySelective(update) 软删",
+      "targets": [
+        "xhy_stage_instance"
+      ],
+      "outcome": "阶段流实例主表软删（子表不级联）；instanceId 为空抛 447，归属不符抛 426，异常则整事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L374-L376",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L552-L557"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（删除完成后执行）",
+      "action": "log.info 记录 shId/activityId/stageInstanceId，控制器 ResponseUtil.ok() 返回空成功体",
+      "targets": [
+        "AdminCommitteeActivityController#delete"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L377-L378",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityController.java#L143-L144"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_committee_activity",
+      "detail": "committeeActivityMapper.updateByPrimaryKeySelective(update) 软删活动主体（deleted=true、updateTime=now）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L372"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_stage_instance",
+      "detail": "instanceMapper.updateByPrimaryKeySelective(update) 同事务软删阶段流实例主表（子表不级联删）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L556"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CommitteeActivityServiceImpl.delete / StageInstanceServiceImpl.deleteInstance",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界：活动软删与阶段流实例软删同事务，任一环节异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L357",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L536"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 activityId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "activityId 传空白串或非数字，参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "活动不存在或已被删除",
+      "result": "返回 HTTP 200、业务码 447，提示「活动不存在或已被删除」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1126"
+      ]
+    },
+    {
+      "condition": "该申请已创建关联活动（activity.getActivityId() 非空）",
+      "result": "返回 HTTP 200、业务码 447，提示不能删除台账记录、需先在活动管理中处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L364-L365"
+      ]
+    },
+    {
+      "condition": "登录协会 shId 与入参/数据 shId 不一致（跨租户越权）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L100-L102"
+      ]
+    },
+    {
+      "condition": "分支机构身份删除非本会活动（branchId 为空或不等于自身 adminBranch）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1138-L1141"
+      ]
+    },
+    {
+      "condition": "阶段流实例不存在或已删除（或 instanceId 为空）",
+      "result": "返回 HTTP 200、业务码 447，事务回滚、活动软删不生效",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1427-L1431"
+      ]
+    },
+    {
+      "condition": "未登录或 @LoginInfo 主体/上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L52",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "活动 stageInstanceId 为空时 deleteInstance 会因 AssertUtils.notNull(instanceId) 抛 447，创建流程是否保证非空未静态确认。",
+    "子表（阶段/任务/记录/留痕）不级联软删，依赖查询恒带 instance_id 的可见性语义，未逐条核对相关 SQL。",
+    "GlobeExceptionHandler 对 AuthorityExpiredException 的响应码映射未在切片中展示。"
+  ]
+}

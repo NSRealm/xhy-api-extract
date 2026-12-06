@@ -1,0 +1,175 @@
+{
+  "summary": "小程序端回帖点赞接口（GET /mina/wx/forum/reply/like），mina_bearer_or_legacy 鉴权并叠加请求签名校验；id、shId 必填，userId 由 @RequestUser 注入。流程为校验回帖存在→查询含已删除的点赞记录（有效记录则幂等返回 false）→恢复已删除记录或新增点赞记录→点赞成功后 xhy_forum_reply_post 点赞数 +1，两个 service 方法均带 @Transactional。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入后执行）",
+      "action": "调用 requireReply(id, shId)：shId 为空走 xhyForumReplyPostMapper.selectByPrimaryKey(id)，否则 selectByPrimaryKeyWithTenant(id, shId)，判空与 deleted 标志",
+      "targets": [
+        "xhy_forum_reply_post"
+      ],
+      "outcome": "回帖不存在或 deleted=true 时抛 BizException(\"回帖不存在\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L109",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L112"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 selectByIdAndTypeWithDeleted(userId, id, 2)，执行 xhyForumLikeMapper.selectByExample(example)，按 userId/targetId/targetType 查询含已删除的全部点赞记录",
+      "targets": [
+        "xhy_forum_like"
+      ],
+      "outcome": "返回该用户对该回帖的点赞记录列表（含 deleted=true 的历史记录）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L110",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L96-L111"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在存在 deleted=false 的有效点赞记录时触发",
+      "action": "循环命中有效记录后直接 return false，实现重复点赞幂等，不执行任何写库操作",
+      "targets": [
+        "XhyForumLike"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0、data=false",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L23-L58"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L41 if (updateForumLike != null) 成立时触发",
+      "action": "将已删除点赞记录的 deleted 置为 false，调用 xhyForumLikeMapper.updateByPrimaryKeySelective(updateForumLike) 更新 xhy_forum_like",
+      "targets": [
+        "xhy_forum_like"
+      ],
+      "outcome": "res 为影响行数，res>0 视为点赞成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L43"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L41 else !(updateForumLike != null) 成立时触发",
+      "action": "新建 XhyForumLike（userId、targetId、targetType=2、deleted=false、create/updateTime），调用 xhyForumLikeMapper.insertSelective(xhyForumLike) 插入 xhy_forum_like",
+      "targets": [
+        "xhy_forum_like"
+      ],
+      "outcome": "res 为插入影响行数，res>0 视为点赞成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L54"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L259 if (isSuc) 成立时触发",
+      "action": "调用 xhyForumReplyPostMapper.incrementLikeCount(id) 将 xhy_forum_reply_post 的 like_count 自增",
+      "targets": [
+        "xhy_forum_reply_post"
+      ],
+      "outcome": "回帖点赞数 +1；isSuc=false（重复点赞或写库失败）时不执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L261",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumReplyPostMapper.xml#L32-37"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（点赞流程完成后执行）",
+      "action": "控制器以 ApiResult.ok(isSuc) 包装点赞布尔结果返回",
+      "targets": [
+        "HTTP 响应体"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为 true（点赞成功）或 false（重复点赞/写库失败）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxForumReplyPostController.java#L157-L175",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_forum_like",
+      "detail": "ForumLikeServiceImpl.like 对已删除记录执行 xhyForumLikeMapper.updateByPrimaryKeySelective(updateForumLike) 恢复 deleted=false，或 xhyForumLikeMapper.insertSelective(xhyForumLike) 新增点赞记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L43",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L54"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_forum_reply_post",
+      "detail": "点赞成功后 xhyForumReplyPostMapper.incrementLikeCount(id) 使回帖点赞数自增",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L261",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumReplyPostMapper.xml#L32-37"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ForumReplyPostServiceImpl.likeReply / ForumLikeServiceImpl.like",
+      "detail": "两层 @Transactional：回帖点赞数与点赞记录写库在同一事务边界内",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L251",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L24"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "用户已存在有效（deleted=false）点赞记录",
+      "result": "返回 HTTP 200、业务码 0、data=false，不产生任何写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L23-L58"
+      ]
+    },
+    {
+      "condition": "回帖不存在或已被软删除",
+      "result": "返回 HTTP 200、业务码 447，抛 BizException(\"回帖不存在\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L112"
+      ]
+    },
+    {
+      "condition": "恢复/新增点赞记录的影响行数 <= 0",
+      "result": "isSuc=false，返回 HTTP 200、业务码 0、data=false，且不执行 incrementLikeCount",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L23-L58"
+      ]
+    },
+    {
+      "condition": "缺少必填 query 参数 id 或 shId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id/shId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 当前登录用户上下文缺失",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "点赞记录查询的 Example 仅含 userId/targetId/targetType，未按 shId 隔离，跨协会数据影响未验证",
+    "incrementLikeCount 的 XML 是否含点赞数上限或幂等保护未展开",
+    "targetType 固定传 2（回帖），其他 targetType 的语义与校验未在切片体现",
+    "同一用户存在多条已删除点赞记录时只取最后一条恢复，其余记录的处理未在上层验证"
+  ]
+}

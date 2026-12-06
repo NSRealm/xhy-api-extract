@@ -1,0 +1,143 @@
+{
+  "summary": "管理端「某项表决统计」接口（GET /mms/vote/statVote），需 Bearer 令牌与请求签名校验，query 参数 shId、voteId 均必填。服务先按 shId 读取并校验 zp_vote（跨租户、不存在或已删除时抛业务码 447），用 voteUserMapper.statVote 聚合 zp_vote_user 票数，再读 xhy_vote_group 计算应表决人数：voteStyle=2 时按 xhy_process_group_user 去重计数，否则按组织架构读 zp_organization/zp_organization_job 及 xhy_member 或 xhy_member_offer 成员数。接口纯读，无写库、无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "MmsVoteController#statVote 绑定 query 参数 shId、voteId，调用 voteService.statVote(shId,voteId)，最终返回 ResponseUtil.ok(vo)",
+      "targets": [
+        "MmsVoteController",
+        "StatVoteVo"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为 StatVoteVo",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoteController.java#L71-L76",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "VoteServiceImpl#requireVote 校验 voteId 非空，再按 shId 是否为空选择 voteMapper.selectByPrimaryKeyWithTenant 或 selectByPrimaryKey 读 zp_vote",
+      "targets": [
+        "zp_vote",
+        "requireVote"
+      ],
+      "outcome": "取到未删除的表决；voteId 为空、记录不存在或 deleted=true 时抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L128-L141"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "voteUserMapper.statVote(shId,voteId) 聚合查询 zp_vote_user 得 realCount/passCount/rejectCount/dropCount，并把表决的 passTicketIncr/rejectTicketIncr/dropTicketIncr 叠加到 realCount",
+      "targets": [
+        "zp_vote_user",
+        "StatVoteVo"
+      ],
+      "outcome": "得到投票统计基础值（含离线票据增量）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1028-L1030",
+        "xhy-biz/xhy-biz-election/src/main/resources/com/shy/db/dao/ZpVoteUserMapper.xml#L22-L31"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "groupMapper.selectByPrimaryKey(vote.getGroupId()) 读 xhy_vote_group，取得 voteStyle、voteLimit、orgId、taskId 等分组配置",
+      "targets": [
+        "xhy_vote_group"
+      ],
+      "outcome": "得到表决分组实体，供 getVoteLimit 计算限制人数",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1032"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1965 if (group.getOrgId() != null && group.getOrgId() > 0) 成立时触发",
+      "action": "voteStyle=2 分支内 getVoteLimit 优先取 group.voteLimit，否则调 processTemplateService.findByGroupId 读 xhy_process_group_user，按 subjectId 去重计数作为 voteLimit",
+      "targets": [
+        "xhy_process_group_user",
+        "voteLimit"
+      ],
+      "outcome": "限制人数取流程投票人分组人数；无结果时回退 group.voteLimit/vote.voteLimit 或 -1",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1959-L1979"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1981 if (group != null && group.getOrgId() != null && group.getOrgId() > 0) 成立时触发",
+      "action": "非 voteStyle=2 时读 zp_organization 并断言组织存在且同租户，读 zp_organization_job 取岗位；L1988 jobType==1 读 xhy_member、L1991 jobType==2 读 xhy_member_offer 计数",
+      "targets": [
+        "zp_organization",
+        "zp_organization_job",
+        "xhy_member"
+      ],
+      "outcome": "组织缺失或跨租户抛 ValidateException（业务码 447「组织架构不存在！请检查提交数据」）；否则按成员/会员数得到 voteLimit",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1981-L1994"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "未命中前两分支时 voteLimit 回退 group.voteLimit/vote.voteLimit 或 -1，再组装 StatVoteVo：totalCount 为限制人数（null 或 -1 时取 realCount），passCount/rejectCount/dropCount 叠加对应 incr 并回填 incr 字段",
+      "targets": [
+        "StatVoteVo"
+      ],
+      "outcome": "返回含 realCount/totalCount/passCount/rejectCount/dropCount 及票据增量的统计对象，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1034-L1043",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1996-L2001"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 shId 或 voteId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 或 voteId 参数类型转换失败（如传非数字、空白串）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "voteId 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示「表决不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L133"
+      ]
+    },
+    {
+      "condition": "表决记录不存在、属于其他租户或 deleted=true",
+      "result": "返回 HTTP 200、业务码 447，提示「表决不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L135-L138"
+      ]
+    },
+    {
+      "condition": "仅在 L1981 if (group != null && group.getOrgId() != null && group.getOrgId() > 0) 成立时触发，且组织架构不存在或其 shId 与分组不一致",
+      "result": "返回 HTTP 200、业务码 447，提示「组织架构不存在！请检查提交数据」",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1984-L1986"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "statVote 聚合 SQL 的计数口径仅能依据 ZpVoteUserMapper.xml 与 StatVoteVo 字段推断，未逐字段展开。",
+    "voteStyle=2 旧数据的 group.orgId 可能是流程「投票人分组」主键而非组织架构 id，人数口径可能与新数据不同。",
+    "Bearer 令牌缺失或请求签名校验失败的具体响应码未在 digest 的 responses 中给出。"
+  ]
+}

@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（7 处） |
 
@@ -83,7 +83,53 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：小程序会员端更换当前用户手机号接口（POST /mina/wx/user/changeMobile，@Idempotent 幂等）。基于 Redis Bearer 令牌与 @RequestUser 注入身份，先校验验证码非空、登录用户与 shId/手机号基础条件，再经 Redis 短信验证码场景校验。验码后查占号账号：有会员/任职/员工/专家身份抛 BizException 拒绝，纯用户则软删腾号；随后在 @Transactional 内更新 xhy_user 手机号、写 xhy_form_answer 用户资料池答案并删除 zp_login 登录行，最后清理验证码缓存。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 入口 @Idempotent；校验 verificationCode 非空并调用 checkChangeMobile：getById → userMapper.selectByPrimaryKey(userId) 读 xhy_user，校验登录/手机号/用户/shId/现号 | WxUserController.changeMobile, xhy_user | 验证码为空或基础校验失败返回 HTTP 200、业务码 447 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L304-L311`, `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L781-L825` |
+| 2 | 无条件（前置校验通过后执行） | 短信验证码校验：loginGuardService.verifySms(SmsCodeScene.MEMBER_CHANGE_MOBILE, mobile, verificationCode)，Redis 读锁定/验证码/错误次数键，失败抛 BizException | Redis 验证码键, LoginGuardService.verifySms | 锁定、过期、错误次数超限或验证码错误返回 HTTP 200、业务码由场景配置 | `xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L31-L62` |
+| 3 | 无条件（前置校验通过后执行） | 查询占号账号：userService.getExistMobile(shId, mobile, currentUserId) → userMapper.selectByExampleLimitOne(example) 读取 xhy_user | xhy_user, userService.getExistMobile | 得到同租户下使用该手机号的其他账号（无则 null） | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L108` |
+| 4 | 仅在 L798 if (mobileOwner != null) 时触发 | 解析占号账号阻塞身份 resolveBlockingIdentity：setMemberInfos 读会员/任职，expertInfoMapper.selectByExampleLimitOne(example) 读专家，命中身份抛 BizException | xhy_member, zp_expert_info, BizException | 有会员/任职/员工/专家身份时返回 HTTP 200、业务码 ERRNO_MOBILE_HAS_IDENTITY | `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L848-L879`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127` |
+| 5 | 仅在 L798 if (mobileOwner != null) 时触发 | 纯用户占号腾号：userService.logicDeleteById(mobileOwner.getId()) → userMapper.logicDeleteById(userId) 软删 xhy_user | xhy_user | 占号账号被逻辑删除，并触发 UserDeletedEvent | `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L881-L887`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L93-L107` |
+| 6 | 仅在 L798 if (mobileOwner != null) 时触发 | 清理占号账号登录态：loginService.logout(userId) → loginMapper.deleteByExample(example) 删除 zp_login 中 userId 且 deleted=0 的登录行 | zp_login | 占号账号登录记录被物理删除 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L107-L122` |
+| 7 | 无条件（前置校验通过后执行） | 更新当前用户手机号：userService.updateById(updateUser) → userMapper.updateByPrimaryKeySelective(user) 写 xhy_user 的 mobile | xhy_user | 当前登录用户手机号更新为新号 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71` |
+| 8 | 无条件（前置校验通过后执行） | 读取用户表单配置：formService.getGlobalFormConfig(shId) → formConfigMapper.selectByPrimaryKey(shId)（xhy_global_form_config），校验 userPool 非空 | xhy_global_form_config, formService.getGlobalFormConfig | 配置或 userPool 为空返回 HTTP 200、业务码 447（未找到用户表单配置！） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38`, `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L814` |
+| 9 | 仅在 L3738 if (exist == null) 时触发 | 保存用户资料池手机号答案：formService.saveUserFieldAnswer 中 answerMapper.insertSelective(formAnswer) 插入 xhy_form_answer | xhy_form_answer | shId+formId+recordId 无既有答案时新增一条表单答案 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3735-L3751` |
+| 10 | 仅在 L3738 else !(exist == null) 时触发 | 已存在答案时 answerMapper.updateByPrimaryKeySelective(exist) 更新 xhy_form_answer 的 answer 与 update_time | xhy_form_answer | 覆盖既有用户资料池答案 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3735-L3751` |
+| 11 | 无条件（前置校验通过后执行） | 清理短信验证码缓存：loginGuardService.clearSms 删除 lock/code/error 三键；返回 ResponseUtil.ok() | Redis 验证码键, ResponseUtil.ok | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L64-L68`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：formService.saveUserFieldAnswer：exist==null 时 answerMapper.insertSelective(formAnswer) 插入，否则 answerMapper.updateByPrimaryKeySelective(exist) 更新用户资料池手机号答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749`）
+- **db_write** `xhy_user`：userService.updateById → userMapper.updateByPrimaryKeySelective(user) 更新当前用户 mobile；占号纯用户由 userMapper.logicDeleteById(userId) 逻辑删除（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L101`）
+- **db_write** `zp_login`：loginService.logout → loginMapper.deleteByExample(example) 按 userId + deleted=0 删除占号账号登录记录（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L121`）
+- **redis** `SMS 验证码键（lock/code/error 前缀）`：verifySms 读取锁定/验证码/错误次数键，失败时 set 锁定键、incr+expire 错误次数键；成功后 clearSms 删除三键（`xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L31-L62`, `xhy-api/src/main/java/com/shy/login/service/LoginGuardService.java#L64-L68`）
+- **transaction** `WxMyInfoService.updateMobile`：@Transactional(rollbackFor=Exception.class) 覆盖验码后腾号、改号、写表单答案、清缓存的整体事务边界（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L789`）
+- **event** `UserDeletedEvent`：softDeleteOccupiedUser 内 logicDeleteById 触发 eventPublisher.publishEvent(new UserDeletedEvent(user.getShId(),userId))（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L106`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 shId、mobile 或 verificationCode → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- verificationCode 为空白 → 返回 HTTP 200、业务码 447（请输入验证码！）（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L791`）
+- currentUserId 为空（未登录） → 返回 HTTP 200、业务码 447（用户未登录！）（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L835`）
+- mobile 为空白 → 返回 HTTP 200、业务码 447（请输入手机号！）（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L836`）
+- 当前用户不存在或已注销（deleted=true） → 返回 HTTP 200、业务码 447（用户不存在或已注销！）（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L842`）
+- shId 与用户所属商会不一致 → 返回 HTTP 200、业务码 447（商会信息不匹配！）（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L843`）
+- 新手机号与当前手机号一致 → 返回 HTTP 200、业务码 447（新手机号与当前手机号一致！）（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L844`）
+- 占号账号仍有会员/任职/员工/专家身份（blockingIdentity 非空） → 返回 HTTP 200、业务码 ERRNO_MOBILE_HAS_IDENTITY（该手机号账号存在X身份，不能更换，请联系秘书处。）（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L801`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ERRNO_MOBILE_HAS_IDENTITY 的具体数值及全局异常映射未在 digest 中给出。
+- getExistMobile 的查询条件（是否排除当前 userId、deleted 口径）在被截断实现中未展开。
+- LoginGuardService 各失败场景的码值与文案由 SmsCodeScene 配置决定，digest 未展开。
+- 短信验证码 Redis key 前缀与 TTL 由 SmsCodeScene 动态生成，未给出具体值。
+- saveUserFieldAnswer 中 resetAnswerMapKey 的字段映射逻辑在被截断方法中未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

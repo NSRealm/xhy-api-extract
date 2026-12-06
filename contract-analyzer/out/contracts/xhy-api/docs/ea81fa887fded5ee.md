@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.wx.controller.WxSignUpController#submitActivityExpertForm(com.shy.db.dto.ActivityExpertFormSubmitDto,java.lang.Integer,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L155-L164` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：78） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：79） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 > Javadoc: 活动专家：提交与控制台「专家设置 - 专家提交表单」配置一致的表单，并标记专家记录为已确认
@@ -122,8 +122,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）或参数绑定/@Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（18 处） |
 
@@ -149,7 +149,56 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：活动专家在会员端提交专家表单接口（POST /mina/wx/signUp/submitActivityExpertForm），body 为 ActivityExpertFormSubmitDto、xh_id 必填、userId 由 @RequestUser 注入，并受 @Idempotent 幂等锁保护。鉴权为 mina_bearer_or_legacy：/mina/** 匿名准入、Bearer 令牌认证、开发环境内网直连按 shId 注入租户身份，并受请求体缓存与请求签名防重放横切。核心数据流为校验答案与专家归属后写 xhy_form_answer、把 xhy_sign_up_expert 标记为已确认、按专家字段表单更新 zp_expert_info，全程 @Transactional；xhy_user 同步分支因 updateUserInfo=false 不执行。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器即执行） | 校验 @Validated dto 与 @RequestParam xh_id，@RequestUser 注入 userId，@Idempotent 幂等锁后调用 signUpExpertService.submitActivityExpertForm(shId,userId,dto) | ActivityExpertFormSubmitDto, xh_id, signUpExpertService.submitActivityExpertForm | 参数缺失返回 HTTP 200、业务码 443；@RequestUser 上下文缺失返回 426；幂等冲突由 @Idempotent 切面处理 | `xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L158-L164` |
+| 2 | 无条件（前置校验通过后执行） | Assert 答案非空后 signUpExpertMapper.selectByPrimaryKey(dto.getId()) 读 xhy_sign_up_expert；再读 zp_expert_info 并校验 expert.userId 归属 | xhy_sign_up_expert, zp_expert_info | 答案为空 447“表单答案不能为空”，专家记录不存在 447“未找到专家记录”，归属不符 447“专家信息有误！” | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpExpertServiceImpl.java#L102-L106`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L111` |
+| 3 | 无条件（前置校验通过后执行） | signUpInfoMapper.selectByPrimaryKey(id) 读取 xhy_sign_up_info，取其 expertForm 作为专家表单 formId | xhy_sign_up_info | 得到报名配置与表单 ID；signUpInfo 为空未显式校验，后续取值存在空指针风险 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L61` |
+| 4 | 仅在 L3238 if (formAnswers.getUserId() != null && formAnswers.getUserId() > 0) 成立时触发 | checkUniqueField → getCheckUniqueFields 调 fieldMapper.selectByExample(example) 读取 xhy_form_field 唯一性字段定义 | xhy_form_field | 返回需做唯一性校验的字段列表，为空则直接判定通过 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L238-L243` |
+| 5 | 仅在 L4436 if (CollUtil.isNotEmpty(conditions)) 成立时触发 | getByConditions 调 answerMapper.getByConditions(formId,userId,conditions,result) 查询 xhy_form_answer 判断是否存在冲突记录 | xhy_form_answer | 存在同字段值记录（排除当前 recordId）时抛 HTTP 200、业务码 447“您已提交，请勿重复提交” | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4351`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240` |
+| 6 | 无条件（前置校验通过后执行） | getAnsByRecordId 读 xhy_form_answer 与 xhy_form_field，getGlobalFormConfig 读 xhy_global_form_config，fillAnswerFields 补全字段定义 | xhy_form_answer, xhy_form_field, xhy_global_form_config | 得到按页分组的已有答案与字段映射，未匹配到字段定义的答案项被移除 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38` |
+| 7 | 仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发 | doUpdatePageAns 内 answerMapper.batchUpdateSelective/updateByExampleSelective/batchInsertSelectiveWithoutGeneratedKeys 更新或补写 xhy_form_answer | xhy_form_answer | 已有页答案按页批量更新，缺失行补写；子表单答案经 dealSubFormAnswer 递归 saveAnswers | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572` |
+| 8 | 仅在 L3738 if (exist == null) 成立时触发 | answerMapper.insertSelective(formAnswer) 新增 xhy_form_answer 答案行 | xhy_form_answer | 新增一行表单答案（含 shId、formId、recordId、userId、answers） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742` |
+| 9 | 仅在 L3738 else !(exist == null) 成立时触发 | answerMapper.updateByPrimaryKeySelective(exist) 更新已存在的 xhy_form_answer 答案行 | xhy_form_answer | 按主键更新已有答案行 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749` |
+| 10 | 无条件（前置校验通过后执行） | signUpExpertMapper.updateByPrimaryKeySelective(signUpExpert) 将 xhy_sign_up_expert 的 signStatus 置 true | xhy_sign_up_expert | 专家报名记录被标记为已确认提交 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpExpertServiceImpl.java#L120` |
+| 11 | 仅在 L422 if (Objects.equals(flag,SubjectEnum.EXPERT_FIELD_FORM.getSubjectType())) 成立时触发 | ExpertFormServiceImpl 内 expertInfoMapper.updateByPrimaryKeySelective(expert) 更新 zp_expert_info 专家信息 | zp_expert_info | 按提交的专家字段表单回写专家信息，具体字段映射取决于被截断实现 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L429` |
+| 12 | 仅在 L3260 if (updateUserInfo) 成立时触发 | updateUserInfoByAnswers 经 UserWriteServiceImpl 用 userMapper.insertSelective/updateByPrimaryKeySelective 同步 xhy_user（本接口传 false） | xhy_user | saveAnswers(formAnswer,false) 使 updateUserInfo 为 false，xhy_user 同步分支实际不执行 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3260-L3263`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：answerMapper.insertSelective/batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective/updateByPrimaryKeySelective 新增或更新表单答案（含子表单递归写入）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742`）
+- **db_write** `xhy_sign_up_expert`：signUpExpertMapper.updateByPrimaryKeySelective(signUpExpert) 将专家记录 signStatus 置 true（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpExpertServiceImpl.java#L120`）
+- **db_write** `xhy_user`：userMapper.insertSelective/updateByPrimaryKeySelective 同步用户字段答案（受 L297、L413、L81 分支控制），本接口 updateUserInfo=false 时不触发（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80`）
+- **db_write** `zp_expert_info`：expertInfoMapper.updateByPrimaryKeySelective(expert) 按专家字段表单更新专家信息（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L429`）
+- **transaction** `SignUpExpertServiceImpl.submitActivityExpertForm / FormServiceImpl.saveAnswers 等 5 处`：@Transactional(rollbackFor=Exception.class) 事务边界：表单答案写入、专家记录确认与专家信息更新在同一事务内提交或回滚（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpExpertServiceImpl.java#L99`）
+- **event** `UserPersonInfoSyncEvent（Spring 事件）`：SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 触发用户信息同步事件，仅在 L3260 if (updateUserInfo) 成立时触发（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221`）
+- **redis** `RedisUtil 字段选项计数缓存`：redisUtil.get/incr 读写 FIELD_OPTION_COUNT 选项计数缓存，受 L47 与 L1304 分支控制（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+
+### 5.3 边界条件与异常分支
+
+- dto.answers 为空集合 → 返回 HTTP 200、业务码 447“表单答案不能为空”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpExpertServiceImpl.java#L102`）
+- dto.getId() 对应专家记录不存在 → 返回 HTTP 200、业务码 447“未找到专家记录”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpExpertServiceImpl.java#L104`）
+- 专家信息不存在或 expert.userId 与当前登录 userId 不一致 → 返回 HTTP 200、业务码 447“专家信息有误！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpExpertServiceImpl.java#L106`）
+- saveAnswers 入参 recordId/shId/formId/answers 任一为空 → 返回 HTTP 200、业务码 447（recordId/shId/formId/表单答案不能为空）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235`）
+- L3238 分支下唯一性字段已存在其他记录的值 → 返回 HTTP 200、业务码 447“您已提交，请勿重复提交”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240`）
+- 请求缺少必填参数 xh_id → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- @RequestUser 上下文注入缺失（无法解析登录用户） → 返回 HTTP 200、业务码 426（NoAuthorityException → GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- L1294 if (diff < 0) 成立且选项剩余数量不足 → 返回 HTTP 200、业务码 447“选项：...，数量已满！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- doUpdatePageAns、updateExpertInfoByForm 等源码切片被截断，具体字段映射与写入顺序依据静态 dbOps 推断。
+- saveAnswers 传 updateUserInfo=false，xhy_user 同步分支不执行，但 digest 仍将 xhy_user 计入闭包写表。
+- signUpInfo 为空时未显式校验，后续取 expertForm 可能空指针，digest 未给出异常映射。
+- @Idempotent 幂等键组成、锁超时与冲突返回体未在 digest 展开。
+- SpringUtil.publishEvent 发布后的监听器副作用（用户信息同步）未在 digest 展开。
+- 子表单递归 saveAnswers（dealSubFormAnswer）的写入量取决于提交内容，属动态数据。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -215,7 +264,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/78 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/79 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 
@@ -241,5 +290,5 @@
 - `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#getFieldByIds(java.lang.Integer,java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1490-L1498`
 - `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#dealOptionCounter(java.util.Map,java.util.List,java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4307-L4321`（条件：`L3254 if (exist.containsKey(entry.getKey()))`）
 - `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#dealAns(com.shy.db.entity.XhyFormAnswer,java.lang.Long,java.lang.Integer,java.util.List,com.shy.db.entity.XhyFormAnswer,java.util.Map)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3312-L3352`（条件：`L3526 if (existIdx.containsKey(entry.getKey()))`）
+- `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#dealAns(com.shy.db.entity.XhyFormAnswer,java.lang.Long,java.lang.Integer,java.util.List,com.shy.db.entity.XhyFormAnswer,java.util.Map)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3312-L3352`（条件：`L3526 else !(existIdx.containsKey(entry.getKey()))`）
 - `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#batchInsertAnswer(java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3451-L3457`（条件：`L3254 if (exist.containsKey(entry.getKey()))`）
-- `[L4 service]` `com.shy.db.service.impl.FormServiceImpl#batchUpdateAnswer(java.util.List)` → `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3567-L3573`（条件：`L3254 if (exist.containsKey(entry.getKey()))`）

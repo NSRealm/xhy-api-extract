@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.mms.controller.MmsExpertApplyController#saveDraft(com.shy.db.entity.ZpExpertApply,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/mms/controller/MmsExpertApplyController.java#L124-L134` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：217） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：220） |
 
 > Javadoc: 专家申请入库 保存草稿草稿场景下不强制必填（手机号等），方便用户中途暂存；返回主键便于前端后续覆盖保存
 
@@ -150,7 +150,56 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：保存专家申请草稿（POST /mms/expertApply/saveDraft），@Idempotent 幂等，@RequestBody ZpExpertApply 入参并由 @RequestUser 注入当前用户。接口在 @Transactional 中校验登录用户与协会一致、申请开关与会员限制、个人信息页字段和手机号/专家查重，随后在 zp_expert_apply 新增或更新草稿；非草稿时才新起或重提流程（写 xhy_process、xhy_process_log）并批量写 xhy_form_answer 答案，最终返回申请主键，校验失败返回业务码 447。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 按 @PostMapping 接收 @RequestBody ZpExpertApply answers，@RequestUser 注入 myUserId，经 @Idempotent 幂等切面后调用 commitApply(answers, myUserId, true) | MmsExpertApplyController#saveDraft, IdempotentAspect | 进入 @Transactional 的提交逻辑，最终返回 answers.getId() | `xhy-api/src/main/java/com/shy/mms/controller/MmsExpertApplyController.java#L124-L134` |
+| 2 | 无条件（前置校验通过后执行） | 校验 formPages 非空（否则「请升级小程序！」），读 xhy_user 校验登录用户与协会一致，按 id 读 zp_expert_apply 校验归属与可修改状态 | xhy_user, zp_expert_apply | 不通过抛 447：请升级小程序/登录用户与申请协会不一致/记录不存在/记录暂不支持修改 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L311-L323` |
+| 3 | 无条件（前置校验通过后执行） | 读 zp_expert_apply_describe 校验专家申请开关与仅会员单位限制，resolveActorTypeId 归一专家类型，读取表单配置校验个人信息页字段 | zp_expert_apply_describe, xhy_global_form_config | 申请关闭抛 447「专家申请已关闭」；仅限会员单位不满足抛 447；字段或手机号不一致抛 447 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L329-L334`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L109-L114` |
+| 4 | 无条件（前置校验通过后执行） | 按手机号读 xhy_user 与 zp_expert_info 判断是否已是专家；非草稿（isDraft=false）时读 zp_expert_apply 做手机号重复申请查重 | xhy_user, zp_expert_info, zp_expert_apply | 已是专家抛 447「当前手机号已经是专家」；非草稿重复申请抛 447「当前手机号已提交过申请」 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L371-L380` |
+| 5 | 无条件（前置校验通过后执行） | 读 xhy_process 获取既有流程状态（processApplicationService.getProcessStatus(exist.getProcessId())），草稿且流程仍在审核中时拒绝保存 | xhy_process | 抛 447「申请正在审核中，不能保存为草稿；如需修改请先撤回申请」 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L390-L395`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L150-L160` |
+| 6 | 仅在 L397 if (exist == null) 成立时触发 | 设置 applyUser=myUserId、applyStatus=-1（草稿）与时间戳，调用 expertApplyMapper.insertSelective(apply) 新增 zp_expert_apply 记录，主键回填 answers.id | zp_expert_apply | 草稿新增成功并返回主键；写库失败抛异常并回滚事务 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L400` |
+| 7 | 仅在 L397 else !(exist == null) 成立时触发 | 调用 expertApplyMapper.updateByPrimaryKeySelective(apply) 更新已有 zp_expert_apply 草稿内容与更新时间 | zp_expert_apply | 草稿内容被覆盖更新，保留原记录 id | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L403` |
+| 8 | 仅在 L407 else !(exist != null && exist.getProcessId() != null && existProcessStatus != null) 成立时触发 | startExpertApplyProcess 新起申请流程：读 xhy_process_node 开始节点，processMapper.insertSelective(process) 写 xhy_process 并写 xhy_process_log 开始日志，processTemplateId 缺失时回写 zp_expert_apply.processId | xhy_process, xhy_process_log, zp_expert_apply | 新建流程实例与开始日志并关联申请；saveDraft 恒传 isDraft=true，常规入口不进入该分支 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L422-L442` |
+| 9 | 仅在 L407 if (exist != null && exist.getProcessId() != null && existProcessStatus != null) 成立时触发；其中 reopenForResubmit 仅在 L408 if (!processAuditing) 成立时触发 | 非审核中先 reopenForResubmit（processMapper.updateByPrimaryKeySelective 写 xhy_process），随后 audit 重新提交：写 xhy_process_log 审核日志并条件更新 xhy_process 节点 | xhy_process, xhy_process_log | 既有流程重开并重新提交，保留历次审批日志 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L59`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40` |
+| 10 | 仅在 L3094 if (exist.containsKey(pageBo.getId())) 成立时触发 | saveApplyRecord 调用 formService.saveAnswer 批量写 xhy_form_answer：batchInsertSelectiveWithoutGeneratedKeys 新增、batchUpdateSelective 或 updateByExampleSelective 更新答案 | xhy_form_answer | 申请表单答案按页新增/更新落库；表单必填等校验失败抛 447 并回滚 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564` |
+| 11 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok(answers.getId())，即本次新增或更新的专家申请记录主键 | ResponseUtil.ok | HTTP 200、业务码 0，data 为申请主键，前端可据此覆盖保存 | `xhy-api/src/main/java/com/shy/mms/controller/MmsExpertApplyController.java#L124-L134`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_expert_apply`：expertApplyMapper.insertSelective(apply) 新增草稿或 expertApplyMapper.updateByPrimaryKeySelective(apply/updateItem) 覆盖草稿并回写 processId（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L400`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L403`）
+- **db_write** `xhy_process`：processMapper.insertSelective(process) 新建流程、processMapper.updateByPrimaryKeySelective(process)/updateByExampleSelective(update,example) 推进流程状态（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L59`）
+- **db_write** `xhy_process_log`：processLogMapper.insertSelective(processLog) 写开始节点与审批审核日志（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40`）
+- **db_write** `xhy_form_answer`：answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 批量保存申请表单答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564`）
+- **outbound_feign** `DeclareClient.getRecordById (/admin/declaration/server/getRecordById)`：声明流程回调 ProjectDeclareProcessCallback 在 nodes 非空时跨服务查询申报记录（目标应用 xhy-declare）（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54`）
+- **transaction** `ExpertApplyServiceImpl#commitApply`：@Transactional(rollbackFor=Exception.class) 包裹申请记录、流程与表单答案写入，异常时整体回滚（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L312`）
+- **event** `ApplicationEventPublisher#publishEvent`：流程节点进入/离开及终止时发布审批事件，触发业务回调与通知（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L171`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47`）
+- **redis** `RedisUtil 表单选项计数键（Constants.FIELD_OPTION_COUNT）`：redisUtil.get/incr 读取并增减表单选项计数，保存答案时可能触发（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 formPages 为空（老版本小程序未升级） → 返回 HTTP 200、业务码 447，提示「请升级小程序！」（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L314`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 登录用户不存在/已删除，或登录用户协会与申请 shId 不一致 → 返回 HTTP 200、业务码 447，提示「登录用户与申请协会不一致！」（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L311-L318`, `xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L11`）
+- apply.id 非空但记录不存在/已删除或属于他人的申请 → 返回 HTTP 200、业务码 447，提示「专家申请记录不存在！」或「无权操作他人的专家申请！」（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L212`）
+- 已有申请的 applyStatus=1（已通过）仍提交修改 → 返回 HTTP 200、业务码 447，提示「记录暂不支持修改！」（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L323`）
+- 专家申请配置为已关闭（applyClose=true） → 返回 HTTP 200、业务码 447，提示「专家申请已关闭！请联系秘书处处理」（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L331`）
+- 草稿保存时关联流程仍处于审核中（apply_status=-1 且 process_status=0） → 返回 HTTP 200、业务码 447，提示「申请正在审核中，不能保存为草稿；如需修改请先撤回申请」（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L394`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- 非草稿提交时手机号已存在 applyStatus 为 0/3 的申请记录 → 返回 HTTP 200、业务码 447，提示「当前手机号已提交过申请，请勿重复操作！」（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L380`）
+- 登录上下文缺失，@RequestUser 参数解析抛出 NoAuthorityException → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- saveDraft 恒以 isDraft=true 调用 commitApply，静态闭包中的流程启动/重提与声明回调 Feign 在该入口常规路径不可达。
+- commitApply 之外 216 个方法切片被截断，xhy_form_answer 批量写入的具体组合无法完全静态确认。
+- startExpertApplyProcess/reopenForResubmit/audit 切片被截断，流程节点推进与日志条数依赖流程模板配置。
+- Redis 选项计数读写依赖字段计数开关与表单配置，是否命中无法静态确定。
+- 事件监听方（业务回调、通知）实现未展示，event 副作用范围按 publishEvent 推断。
+- @Idempotent 幂等键与重复提交返回码由切面配置决定，切片未给出具体值。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -243,7 +292,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/217 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/220 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

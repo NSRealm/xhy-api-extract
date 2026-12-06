@@ -84,7 +84,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端首页用户数据统计接口，按当前登录租户统计本月与近30天个人用户数、单位数，并返回近30天每日明细。位于 /admin 前缀下需管理端管理员鉴权（Bearer 令牌 + 主体类型校验，开发环境内网可免登直连），shId 由 @RequestShId 注入。数据流为四次计数查询加两次每日明细查询后组装 Map 返回，仅读 xhy_user 及单位统计相关查询，无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（管理端鉴权通过且 @RequestShId 注入 shId 后执行） | 调用 userMapper.statUserData(shId,startDate,endDate)，区间为本月第一天至当天，统计本月个人用户数 | xhy_user | 返回本月个人用户数 monthUserNum | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L294-L297`, `xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyUserMapper.xml#L346-L353` |
+| 2 | 无条件（前置校验通过后执行） | 再次调用 userMapper.statUserData(shId,startDate,endDate)，区间为当天前29天至当天，统计近30天个人用户数 | xhy_user | 返回近30天个人用户数 lastUserNum | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L294-L297`, `xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyUserMapper.xml#L346-L353` |
+| 3 | 无条件（前置校验通过后执行） | 调用 companyService.statCompanyData(shId,startDate,endDate)，区间为本月第一天至当天，统计本月单位数 | monthCompanyNum | 返回本月单位数 monthCompanyNum | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L277`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L158-L161` |
+| 4 | 无条件（前置校验通过后执行） | 再次调用 companyService.statCompanyData(shId,startDate,endDate)，区间为当天前29天至当天，统计近30天单位数 | lastCompanyNum | 返回近30天单位数 lastCompanyNum | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L278`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L158-L161` |
+| 5 | 无条件（前置校验通过后执行） | 调用 userMapper.statUserDataList(shId,start,end) 查询近30天每日个人用户数，并按 statDate 转成 userMap | xhy_user | 得到每日个人数映射 userMap（日期→数量） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L235-L246`, `xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyUserMapper.xml#L354-L363` |
+| 6 | 无条件（个人明细查询成功后执行） | 调用 companyQueryService.statCompanyDataList(shId,start,end) 查询近30天每日单位数，并按 statDate 转成 companyMap | companyMap | 得到每日单位数映射 companyMap（日期→数量） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L247-L253`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/CompanyQueryService.java#L58` |
+| 7 | 无条件（两份明细映射构建完成后执行） | 循环 30 天按日期组装 {统计日期,个人,单位}，命中不到时默认 0，形成 result 列表 | result | 得到固定 30 条每日统计列表 list | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L254-L262` |
+| 8 | 无条件（明细列表构建完成后执行） | 将 monthUserNum、lastUserNum、monthCompanyNum、lastCompanyNum、list、datas 放入 Map，经 ResponseUtil.ok 返回 | Map, ResponseUtil | 返回 HTTP 200、业务码 0 的用户统计数据 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L280-L287` |
+
+### 5.3 边界条件与异常分支
+
+- @RequestShId 上下文注入缺失（未登录或解析抛 NoAuthorityException） → 由 GlobeExceptionHandler 统一包装为 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 近30天某个日期无个人或单位统计数据 → 对应日期个人/单位数量按 0 填充，仍返回完整 30 条列表（HTTP 200、业务码 0）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L242-L262`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- companyService.statCompanyData 与 companyQueryService.statCompanyDataList 的实现及所读表未在 staticFacts/dbOps 中展开，单位数口径无法静态确认。
+- 明细区间固定为 startDate 起连续 30 天，超出 30 天的数据不会返回。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

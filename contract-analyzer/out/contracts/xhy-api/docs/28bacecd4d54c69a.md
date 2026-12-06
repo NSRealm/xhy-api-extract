@@ -44,8 +44,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -57,7 +57,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：非鉴权白名单接口 POST /server/form/getMergedSubFormFieldAnswers，按 shId、refFormId 与 recordIds 合并子表单多份（idx）字段答案。控制器直接委派 FormServiceImpl：先查全局表单配置定位池表单，再分批查询答案与字段定义并回填 Redis 选项计数，最后按 recordId、字段 id 归并为答案项映射。只读，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @RequestParam shId、refFormId 与 @RequestBody List<Long> recordIds，调用 formService.getMergedSubFormFieldAnswers(shId, refFormId, recordIds) 委派服务层。 | /server/form/getMergedSubFormFieldAnswers | 进入服务层处理，控制器自身无业务校验。 | `xhy-api/src/main/java/com/shy/server/FormServer.java#L217-L220` |
+| 2 | 仅在 recordIds 为空（CollUtil.isEmpty(recordId)）成立时触发 | getAnsByRecordIds 对空 recordIds 直接 new ArrayList<>(0) 短路返回。 | getAnsByRecordIds | 不再查询配置/答案/字段，最终返回空 Map。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6203-L6207` |
+| 3 | 无条件（前置校验通过后执行） | 调用 getGlobalFormConfig(shId) 经 FormQueryService 执行 formConfigMapper.selectByPrimaryKey(shId)，读取 xhy_global_form_config 并计算 subjectPoolForm(formId) 作为答案查询的 formId。 | xhy_global_form_config, formConfigMapper.selectByPrimaryKey | 得到 XhyGlobalFormConfig 与池表单 id。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6208-L6210` |
+| 4 | 无条件（前置校验通过后执行） | 通过 BatchExecutor.batch 分批执行 answerMapper.selectByExample(example) 查询答案（shId、formId=池表单、recordId in 批、deleted=0，idx asc），随后按 safeIdx 重排。 | answerMapper.selectByExample | 得到按 idx 排序的答案列表。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6212-L6221` |
+| 5 | 无条件（前置校验通过后执行） | 调用 formFieldReadSupport.getFormAllFields(shId, formId) 执行 fieldMapper.selectByExample(example) 读取 xhy_form_field（shId in (shId,0) 且 formId），作为答案转字段定义的依据。 | xhy_form_field, fieldMapper.selectByExample | 得到表单全部字段（含 shId=0 的系统字段）。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L30-L39` |
+| 6 | 仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发 | fillOptionCounter 对启用计数的字段选项执行 redisUtil.get(Constants.FIELD_OPTION_COUNT + 字段id + ":" + 选项id) 回填选项计数，异常被静默吞掉。 | redisUtil.get, Constants.FIELD_OPTION_COUNT | 选项计数回填成功或静默跳过，不影响主流程。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L55`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145` |
+| 7 | 无条件（前置校验通过后执行） | 执行 answers.forEach(e -> e.trans2Answers(fields)) 转字段项，再按 recordId 分组，mergeSubFormFieldAnswers 合并子表单多份答案，toFieldAnswerMap 转 Map。 | trans2Answers, FormAnswerUtils.mergeSubFormFieldAnswers, FormAnswerUtils.toFieldAnswerMap | 返回 Map<Long, Map<Long, List<FormAnswerItem>>>（recordId -> 字段 id -> 答案项列表）。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6223-L6225`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4056-L4065` |
+
+### 5.2 副作用汇总
+
+- **redis** `redisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + ":" + optionId)`：读取字段选项计数缓存并回填 FormOption.c，仅在 counterEnable 且 option 非空时执行，异常静默吞掉。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L50`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query/form 参数 shId 或 refFormId → 返回 HTTP 200，业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（如 shId 非整数、recordIds 非 JSON 数组） → 返回 HTTP 200，业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- recordIds 为空集合 → 返回 HTTP 200，直接返回空 Map，不查询配置、答案与字段。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6205-L6207`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- subjectPoolForm(formId) 的实现未包含在切片中，引用字段池时 formId 的转换细节无法静态确认。
+- BatchExecutor 的批大小、去重与告警行为未在切片中展开。
+- 答案查询 answerMapper 对应的物理表名未在 staticFacts.tablesRead 中给出。
+- Redis 计数 key 前缀常量 Constants.FIELD_OPTION_COUNT 的取值未在切片中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -80,7 +80,43 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 POST /admin/user_apply_config/updateApplyEnable，按 id 切换入会申请类型启停。需 admin 主体 Bearer 令牌鉴权，@RequestShId 注入租户 shId、@RequestParam id 必填；服务层 @Transactional 内按 shId 选择 selectByPrimaryKey 或 selectByPrimaryKeyWithTenant 读取 xhy_member_apply_type，未找到抛 447，随后翻转 enable 并 updateByPrimaryKeySelective 写回；practitionerType==0 时再统计启用类型数决定 accessMemberType，调用 updateGlobalConfig 更新 xhy_global_config，最后返回 200/0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器通过 @RequestShId 取 shId、@RequestParam 接收必填 id，调用 userApplyConfigService.updateApplyEnable(id, shId) | AdminMemberApplyConfigController.updateApplyType | 进入服务层；缺 id 或类型错误由 GlobeExceptionHandler 转 443/445 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyConfigController.java#L133-L134` |
+| 2 | 无条件（前置校验通过后执行） | 按 shId 是否为空选择 memberApplyTypeMapper.selectByPrimaryKey(id) 或 memberApplyTypeMapper.selectByPrimaryKeyWithTenant(id, shId) 读取 xhy_member_apply_type | xhy_member_apply_type | 得到 applyType（可能为 null） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L357-L359` |
+| 3 | 仅在 L360 if (applyType == null) 成立时触发 | 抛出 ValidateException“未找到申请类型！” | UserApplyConfigServiceImpl.updateApplyEnable | 返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L360-L361` |
+| 4 | 无条件（前置校验通过后执行） | applyType.setEnable(!applyType.getEnable()) 并 setUpdateTime 后调用 memberApplyTypeMapper.updateByPrimaryKeySelective(applyType) 更新 xhy_member_apply_type | xhy_member_apply_type | 启停状态取反落库 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L363-L365` |
+| 5 | 仅在 L367 if (applyType.getPractitionerType() == 0) 成立时触发 | 调用 memberApplyTypeMapper.selectByExample(example) 查询启用中的默认申请类型，按条数决定 accessMemberType（0 条取 4，1 条取 memberType，多条取 3） | xhy_member_apply_type | 得到 accessMemberType 并构造 XhyGlobalConfig(id=applyType.shId) | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L372-L382` |
+| 6 | 仅在 L367 if (applyType.getPractitionerType() == 0) 成立时触发 | 调用 chamberConfigService.updateGlobalConfig(applyConfig) | ChamberConfigServiceImpl.updateGlobalConfig | 进入全局配置更新，设置 updateTime 后按分支写 xhy_global_config | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L384` |
+| 7 | 仅在 L192 else !(updateArrearsDays) 成立时触发 | globalConfigMapper.updateByPrimaryKeySelective(globalConfig) 按非空字段更新 xhy_global_config 的 accessMemberType | xhy_global_config | 全局配置落库（updateArrearsDays=false 的实际分支） | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L191-L198` |
+| 8 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() | ResponseUtil | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyConfigController.java#L135` |
+
+### 5.2 副作用汇总
+
+- **transaction** `UserApplyConfigServiceImpl.updateApplyEnable`：@Transactional(rollbackFor = Exception.class) 覆盖申请类型启停与全局配置更新（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L355`）
+- **db_write** `xhy_member_apply_type`：memberApplyTypeMapper.updateByPrimaryKeySelective(applyType) 取反 enable 并写 update_time（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L365`）
+- **db_write** `xhy_global_config`：updateGlobalConfig 内：L192 if 分支 globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig,Collections.singletonList("memberFeeArrearsDays"))；本接口实际走 L192 else 分支 globalConfigMapper.updateByPrimaryKeySelective(globalConfig)（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L194`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L197`）
+- **redis** `Constants.PC_WEB_NAVIGATION + globalConfig.getId() + ":" / Constants.ARTICLE_NEW_FLAG + globalConfig.getId()`：updateGlobalConfig 在 branchColumnConfig 非空或 applyTypeConfig 非空时 redisUtil.batchDel 清空 PC 导航缓存，articleNewFlag 非空时 redisUtil.del 删除文章新标记；本接口新建的 XhyGlobalConfig 这些字段为 null，推断不触发（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L201-L206`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L125`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 @RequestParam id → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 为空白串（非 String 参数转 null）或类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- applyType == null（id 不存在或不属于当前租户） → 返回 HTTP 200、业务码 447，ValidateException“未找到申请类型！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L360-L361`）
+- updateGlobalConfig 收到 memberFeeArrearsDaysSet=true 且 memberFeeArrearsDays 为负或大于 3650（本接口构造对象未设置该字段，实际不命中） → 返回 HTTP 200、业务码 447，ValidateException“允许欠费时长须为 0 到 3650 的整数，留空表示不启用”（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L214-L215`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的租户过滤 SQL 未在 digest 中展开，无法确认其具体查询条件。
+- Redis 缓存清理分支依赖 globalConfig 字段，本接口新建对象相关字段均为 null，推断不会触发但未经运行时验证。
+- updateArrearsDays=true 的 updateByPrimaryKeySelectiveForce 分支在本接口路径不可达，仅可能由其它调用方使用。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

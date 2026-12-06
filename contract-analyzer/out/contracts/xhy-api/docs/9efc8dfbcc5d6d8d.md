@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -73,7 +73,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端上传对公转账凭证接口（POST /mina/wx/my/uploadPayTicket）：notifyId 与 payTicket 必填。PayNotifyServiceImpl 在 @Transactional 内按主键读 zp_pay_notify 并回填凭证，若原状态 -4（驳回重填）则重置为待审核 0，再 updateByPrimaryKeySelective 更新；随后经 offlinePayAuditNotifySpi 通知审核，批量写 xhy_user_message 站内信并按短信开关 @Async 推送订阅消息，最后返回业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器时执行） | 接收 @RequestParam 必填 notifyId、payTicket，调用 payNotifyService.uploadPayTicket(notifyId,payTicket) | WxMyInfoController#uploadPayTicket | 参数绑定成功并进入业务服务 | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L509-L513` |
+| 2 | 无条件（前置校验通过后执行） | payNotifyMapper.selectByPrimaryKey(notifyId) 读取 zp_pay_notify 原通知单，组装待更新对象；若 notify.getPayStatus()==-4（驳回重填）则把 payStatus 置 0（待审核） | zp_pay_notify | 得到原通知单并确定新的 payStatus | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1488-L1497`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491` |
+| 3 | 无条件（前置校验通过后执行） | updateById 设置 updateTime 后 payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify 的 pay_ticket、pay_status 与 update_time | zp_pay_notify | 支付凭证落库 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460` |
+| 4 | 无条件（前置校验通过后执行） | offlinePayAuditNotifySpi.notifyOfflinePayAudit(shId,memberId) 通知审核：按 memberId 取分会后经 adminService.findAdminByBranch 读 xhy_admin_user_role、xhy_admin 及 xhy_user 得收件管理员列表 | xhy_admin, xhy_admin_user_role, xhy_user | 得到待通知管理员集合（按 receiveSms 是否在 4~16 分流） | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1498-L1499`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfflinePayAuditNotifyServiceImpl.java#L46-L54` |
+| 5 | 仅在 L434 if (!messageList.isEmpty()) 成立时触发 | messageService.batchInsert(inboxMessages) 经 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 批量写入 xhy_user_message 后台站内信 | xhy_user_message | 未开启短信接收的管理员收到站内信记录 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L432-L437`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfflinePayAuditNotifyServiceImpl.java#L78` |
+| 6 | 仅在 L151 if (messageType != null) 成立时触发 | subscribeTemplateService.push(...) 以 @Async 异步推送订阅消息，其内部 userMessageMapper.insertSelective(message) 向 xhy_user_message 插入消息并触发短信/邮件发送 | xhy_user_message, zp_subscribe_template | 异步写入站内信并发送通知；用户不存在时返回 success=false | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L90-L102` |
+| 7 | 无条件（业务处理完成后执行） | 控制器 return ResponseUtil.ok() 返回成功响应 | HTTP 响应体 | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L512`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_pay_notify`：payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新支付通知单的 pay_ticket/pay_status/update_time（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L459`）
+- **db_write** `xhy_user_message`：两处写入：userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList)（L434 if (!messageList.isEmpty())）与 userMessageMapper.insertSelective(message)（L151 if (messageType != null)）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164`）
+- **transaction** `PayNotifyServiceImpl#uploadPayTicket`：@Transactional(rollbackFor = Exception.class) 事务边界，zp_pay_notify 凭证更新在事务内提交（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1487`）
+- **event** `@Async 订阅消息推送`：subscribeTemplateService.push 两个重载均标注 @Async，站内信落库与短信/邮件发送在异步线程执行（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L91`）
+- **redis** `MINA_TOKEN 小程序 access_token 缓存`：WxQrCodeUtil 先 redisUtil.get 读取 MINA_TOKEN+appId，未命中再 redisUtil.set(...,token,7000) 写入 7000 秒缓存（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 notifyId 或 payTicket → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- notifyId 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 异步推送过程中邮件发送失败（MailUtil 抛 ValidateException("邮件发送失败!")） → 返回 HTTP 200、业务码 447（经全局异常处理映射）（`xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 仅在 L102 if (nowTime < lastStamp) 成立时触发（系统时钟回拨） → 返回 HTTP 200，抛 RuntimeException("Clock moved backwards. Refusing to generate id")，经全局异常处理返回错误（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- push(...) 标注 @Async，站内信落库与短信/邮件发送在请求线程之外异步执行，完成与否不影响本接口返回。
+- updateById 未校验 notifyId 对应记录是否存在；selectByPrimaryKey 返回 null 后 notify.getPayStatus() 的行为（空指针）未在切片中显式处理。
+- 订阅模板查询、公众号授权与粉丝查询等下层源码被截断，具体消息内容、发送渠道与短信开关判定细节无法静态确定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

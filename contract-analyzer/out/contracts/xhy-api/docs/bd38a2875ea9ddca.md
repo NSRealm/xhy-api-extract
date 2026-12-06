@@ -44,8 +44,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -61,7 +61,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：公开白名单接口（SecurityConfig 忽略路径，完全跳过鉴权与主体校验），按 shId/pageShowStyle/title 快速创建表单。服务内 buildForm 组装 XhyForm（雪花 ID、useTo=1、创建/更新时间），随后 formMapper.insertSelective(form) 单表写入 xhy_form 并返回新表单主键；无事务、无 Feign、无事件副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | buildForm(shId, pageShowStyle, title) 组装 XhyForm：setShId、setPageShowStyle、setTitle、setUseTo(1)、setId(SequenceUtils.getLongSequence()) 及 createTime/updateTime。 | xhy_form | 得到待插入的 form 实体，主键由雪花算法生成。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L177-L187`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200` |
+| 2 | 无条件（前置校验通过后执行） | formMapper.insertSelective(form) 将新表单插入 xhy_form，仅写入非空字段。 | xhy_form | xhy_form 新增一行表单记录。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166` |
+| 3 | 无条件（前置校验通过后执行） | 返回新表单主键 form.getId() 给控制器，控制器直接返回该 Long。 | xhy_form | HTTP 200，响应体为新建表单 ID。 | `xhy-api/src/main/java/com/shy/server/FormServer.java#L222-L225`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form`：formMapper.insertSelective(form) 向 xhy_form 单表插入新建表单记录。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 shId/pageShowStyle/title 之一 → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 包装）。（`xhy-api/src/main/java/com/shy/server/FormServer.java#L222-L225`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 请求参数类型转换失败，如 shId/pageShowStyle 传非整数 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一包装）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 生成新主键时检测到系统时钟回拨（nowTime < lastStamp） → SequenceUtils 抛出 RuntimeException("Clock moved backwards. Refusing to generate id")，由全局异常处理器返回错误响应，未发生写入。（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- shId 对应机构是否存在、是否属于当前租户未在本接口校验，切片中无相关查询。
+- title 的长度、必填与唯一性约束由前端或数据库保证，切片未体现。
+- form.useTo 固定写 1 的业务含义（表单用途枚举）未在切片中说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

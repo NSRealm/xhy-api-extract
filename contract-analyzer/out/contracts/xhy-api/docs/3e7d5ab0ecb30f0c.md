@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -80,7 +80,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除任职投票组：@RequestShId 注入 shId，按 voteId 读 xhy_member_offer_vote 并校验存在/未删除/同协会，再做分会机构收口，随后逻辑删除该投票记录（deleted=true）并调用 OfferVoteSpi.endVoteGroup 结束 xhy_vote_group（只改 end_time）。接口 admin_required，方法带 @Transactional(rollbackFor=Exception.class)；投票记录不存在返回 447，机构越权返回 426。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | AdminMemberOfferController#deleteVote 接收 @RequestShId shId 与 @RequestParam voteId，调用 memberOfferVoteService.delete(shId, voteId) 后返回 ResponseUtil.ok()。 | AdminMemberOfferController#deleteVote | 进入业务层；成功返回业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L440-L445` |
+| 2 | 无条件（进入业务层后执行） | voteId 为 null 记为 null，否则 voteMapper.selectByPrimaryKey(voteId) 读取 xhy_member_offer_vote；AssertUtils.error 校验记录存在且 deleted 不为 true，并校验 record.shId 与当前 shId 一致。 | xhy_member_offer_vote | 校验通过则继续；否则返回业务码 447「投票记录不存在」 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferVoteServiceImpl.java#L214`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferVoteServiceImpl.java#L215-L216` |
+| 3 | 无条件（投票记录校验通过后执行） | branchScopeGuard.assertBranch(record.getBranchId()) 做机构收口：总会管理员放行，分会管理员删除非本机构投票记录时抛 NoAuthorityException。 | MemberBranchScopeGuard | 通过则继续；机构越权返回业务码 426 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L74-L86` |
+| 4 | 无条件（前置校验通过后执行） | 构造 XhyMemberOfferVote（id=record.getId()、deleted=true、updateTime=new Date()），调用 voteMapper.updateByPrimaryKeySelective(update) 对 xhy_member_offer_vote 做逻辑删除。 | xhy_member_offer_vote | 投票记录标识删除，投票列表不再展示 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferVoteServiceImpl.java#L223` |
+| 5 | 无条件（投票记录逻辑删除后执行） | offerVoteSpi.endVoteGroup(shId, record.getGroupId()) → groupMapper.selectByPrimaryKey(groupId) 读取 xhy_vote_group；分组为空或已删除则直接 return，并校验 group.shId 与当前 shId 一致。 | xhy_vote_group | 分组有效则继续；不存在则跳过结束分组；跨协会返回业务码 447「表决分组不存在」 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/OfferVoteSpiImpl.java#L128-L133` |
+| 6 | 无条件（表决分组存在且归属校验通过后执行） | 构造 XhyVoteGroup（id=groupId、endTime=new Date()、updateTime=new Date()）并调用 groupMapper.updateByPrimaryKeySelective(update) 更新 xhy_vote_group，结束投票。 | xhy_vote_group | 分组 end_time 更新，后续投票被分组时间校验拦截 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/OfferVoteSpiImpl.java#L139` |
+| 7 | 无条件（业务成功后执行） | 控制器返回 ResponseUtil.ok()。 | AdminMemberOfferController#deleteVote | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L444` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_member_offer_vote`：voteMapper.updateByPrimaryKeySelective(update)：按主键逻辑删除投票记录（deleted=true、update_time）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferVoteServiceImpl.java#L223`）
+- **db_write** `xhy_vote_group`：groupMapper.updateByPrimaryKeySelective(update)：结束表决分组，更新 end_time 与 update_time（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/OfferVoteSpiImpl.java#L139`）
+- **transaction** `MemberOfferVoteServiceImpl#delete`：@Transactional(rollbackFor=Exception.class)：投票记录逻辑删除与表决分组结束同事务（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferVoteServiceImpl.java#L212`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 voteId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- voteId 参数类型转换失败或空白串解析失败 → 返回 HTTP 200、业务码 445（参数类型/校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 投票记录为 null、已逻辑删除或 shId 与当前协会不一致 → 返回 HTTP 200、业务码 447「投票记录不存在」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferVoteServiceImpl.java#L215-L216`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 分会管理员删除非本机构投票记录（branchId 为 null 视为总会） → 返回 HTTP 200、业务码 426（NoAuthorityException 机构越权）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 关联表决分组不存在或已被逻辑删除 → endVoteGroup 直接 return，不再更新 xhy_vote_group，接口仍返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/OfferVoteSpiImpl.java#L128-L132`）
+- 表决分组 shId 与当前协会不一致 → 返回 HTTP 200、业务码 447「表决分组不存在」（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/OfferVoteSpiImpl.java#L133`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- offerVoteSpi 作为跨模块 SPI 的绑定/远程实现方式未在 digest 中展示，此处按本地服务实现描述。
+- endVoteGroup 只更新分组结束时间，已投记录与表决事项的后续影响未在 digest 中展开。
+- voteId 为 null 时的实际取值路径（参数解析器）未在 digest 中展开，正常缺参由 binding 分支覆盖。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

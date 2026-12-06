@@ -1,0 +1,184 @@
+{
+  "summary": "管理端导出会议排座 Excel。需管理端登录令牌并通过 /admin 主体校验，shId 由 @RequestShId 注入。流程为查询排座布局（缺失抛 BizException）、校验活动、联查座位与报名用户并回填活动标签、校验已开始排座后按排组装数据，用 EasyExcel 生成 xlsx 上传 COS 并返回文件 URL；只读库加一次文件上传，无数据库写入。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 layoutMapper.selectByActivity(shId,activityId) 查询该活动当前的会议排座布局配置",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "返回布局实体；未配置布局时返回 null 进入异常分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L242",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatLayoutMapper.xml#L20-28"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L609 if (layout == null) 成立时触发",
+      "action": "抛出 BizException(\"请先配置会议排座行列\")，不再读取活动与座位数据、不生成文件",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务异常（BizException：请先配置会议排座行列）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L610"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 activityMapper.selectByPrimaryKeyWithTenant(activityId,shId) 校验活动存在且未删除，供后续 COS 路径取活动标题",
+      "targets": [
+        "xhy_activity"
+      ],
+      "outcome": "活动不存在或已删除时抛 ValidateException，返回 HTTP 200、业务码 447（活动不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L144",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L145"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 seatMapper.getSeatExportList(shId,activityId,layout.getRowNum(),layout.getColNum()) 联查座位、报名用户与用户信息",
+      "targets": [
+        "xhy_meeting_seat",
+        "xhy_sign_up_user",
+        "xhy_user"
+      ],
+      "outcome": "返回导出用座位列表（含 actUserId/username/mobile/单位等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L615",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatMapper.xml#L59-76"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 activityTagService.setTagInfo(seatList)，其中 userTagMapper.selectByExample(example) 与 tagMapper.selectByExample(example) 查询并回填活动标签",
+      "targets": [
+        "xhy_sign_user_tag",
+        "zp_activity_tag"
+      ],
+      "outcome": "每条座位数据的 activityTag 被回填（无标签时为空串）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L364",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L314"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L619 if (!hasAssignedSeat) 成立时触发",
+      "action": "座位列表中没有任何 actUserId 时抛出 BizException(\"当前会议尚未开始排座！\")，终止导出",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务异常（BizException：当前会议尚未开始排座！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L620"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 rowNum 分组组装 MeetingSeatExportData（seatNo 用 MeetingSeatNoUtil.formatSeatNoLabel 换算），每排标题为 \"rowNum排 已排座：n/colNum\"",
+      "targets": [
+        "MeetingSeatExportData"
+      ],
+      "outcome": "得到按排组织的待写出数据映射 exportMap（无座位人员的排不产生行）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L628",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L630"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L666 if (bos != null) 成立时触发",
+      "action": "用 EasyExcel 将 exportMap 写入 \"会议排座\" sheet 后，调用 cosClientUtils.uploadFile(bos.toByteArray(),activity.getShId(),activity.getTitle(),CosFilePathEnum.EXCEL,FileSuffixEnum.XLSX) 上传 xlsx 到 COS",
+      "targets": [
+        "COS 对象存储"
+      ],
+      "outcome": "返回 CDN 文件地址 url；上传异常时记录日志并返回空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L667",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将 Excel 文件 url 返回给控制器，由 ResponseUtil.ok(url) 包装为统一响应",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务码 0，data 为 Excel 文件的 URL 字符串",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L675",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMeetingSeatController.java#L170-L177"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS(shy/<shId>.../xlsx)",
+      "detail": "cosClientUtils.uploadFile 将 EasyExcel 生成的会议排座 xlsx 上传至 COS，文件名含活动标题与时间戳，返回 CDN 地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L667",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 activityId",
+      "result": "返回 HTTP 200、业务码 443（参数不对）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "activityId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数值不对）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（无访问权限！）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "尚未配置会议排座布局（layout == null）",
+      "result": "返回 HTTP 200、BizException（请先配置会议排座行列）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L610"
+      ]
+    },
+    {
+      "condition": "活动不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447（活动不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L145"
+      ]
+    },
+    {
+      "condition": "座位列表中没有任何已排座人员（hasAssignedSeat=false）",
+      "result": "返回 HTTP 200、BizException（当前会议尚未开始排座！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L620"
+      ]
+    },
+    {
+      "condition": "COS 上传抛出 CosClientException",
+      "result": "记录 error 日志并返回空 url，接口仍返回 HTTP 200、业务码 0，data 为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "BizException 的最终业务码未在 responses 中声明（仅 447 对应 ValidateException），需结合全局异常映射确认。",
+    "COS 的 bucket/CDN 配置与上传网络行为未在闭包展开，仅知异常被捕获后返回空串。",
+    "Excel 表头列与 relativeHeadRowIndex/列宽等输出格式细节未在闭包中完整展开。"
+  ]
+}

@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -83,7 +83,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改活动通行证（报名卡片）配置。接口在 /admin 前缀下受 Bearer 令牌与管理端主体类型校验、请求签名防重放保护，@RequestShId 注入当前租户 shId。流程为按 activityId+shId 查询 xhy_activity 校验活动存在（不存在抛业务异常 447），存在则更新该表的通行证配置字段并返回成功。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 activityMapper.selectByPrimaryKeyWithTenant(activityId,shId) 按租户查询 xhy_activity 活动 | xhy_activity | 存在则返回活动实体；activityId 或 shId 为空以及无匹配记录时返回 null | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L887-L893` |
+| 2 | 无条件（前置校验通过后执行） | 调用 activityMapper.updateSignUpCardConfig(activityId,signUpCardConfig) 更新 xhy_activity 通行证配置 | xhy_activity | 按活动 id 更新通行证配置列，返回影响行数，无记录时返回 0 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1086`, `xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyActivityMapper.xml#L91-L93` |
+| 3 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok() 空数据成功响应 | /admin/activity/updateSignUpCardConfig | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityController.java#L270-L277`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_activity`：activityMapper.updateSignUpCardConfig 按 activityId 更新 xhy_activity 的通行证配置列（XhyActivityMapper.xml#L91-L93）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1086`）
+
+### 5.3 边界条件与异常分支
+
+- 活动不存在或不属于当前租户（L1083 if (getByIdAndShId(activityId,shId) == null)） → 抛出 ValidateException「活动不存在！」，返回 HTTP 200、业务码 447，不执行更新（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1084`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 缺少必填请求参数 activityId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 转换）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（activityId 非整数） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 转换）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（非开发环境内网直连且无有效租户身份） → 返回 HTTP 200、业务码 426（NoAuthorityException 由 GlobeExceptionHandler 转换）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- signUpCardConfig 为可选 String 且未标注 @RequestParam，可能来自请求体合并；传空值时是清空配置还是忽略未在 digest 明确
+- updateSignUpCardConfig 的 XML 更新列与是否带租户条件由 XhyActivityMapper.xml#L91-L93 决定，digest 未展开 SQL 正文
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

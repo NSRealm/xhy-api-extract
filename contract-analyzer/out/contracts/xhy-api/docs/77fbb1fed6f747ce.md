@@ -44,7 +44,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -331,7 +331,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端查询分会详情接口（WxChamberAuditController#detail，GET /mina/wx/chamberAudit/detail?branchId=）。/mina/** 匿名准入并叠加 Bearer/内网直连租户注入与请求签名横切；签名校验通过后按主键读 zp_chamber_branch，再联表读取会长信息回填 president/presidentUnit，全程只读、无写库与跨服务调用，返回业务码 0；参数类型转换失败返回 445。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求签名校验通过后执行） | 控制器接收 query 参数 branchId（Integer，非必填），调用 auditService.detail(branchId) 查询分会详情 | WxChamberAuditController, branchId 查询参数 | 进入服务层查询流程 | `xhy-api/src/main/java/com/shy/wx/controller/WxChamberAuditController.java#L40-L44` |
+| 2 | 无条件（进入服务方法后首先执行） | 调用 chamberBranchMapper.selectByPrimaryKey(branchId) 按主键读取 zp_chamber_branch 分会记录 | zp_chamber_branch | 返回分会实体 chamberBranch（不存在时为 null） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L137` |
+| 3 | 无条件（分会主键查询后执行） | 以仅含当前 branchId 的 branchIds 调用 chamberBranchMapper.getPresidentInfoByShId(chamberBranch.getShId(), branchIds)，动态 SQL 联表读取 xhy_user、xhy_member、zp_job | xhy_user, xhy_member, zp_job | 返回会长信息 Map 列表 presidentMapList | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L138-L140`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/TkChamberBranchMapper.xml#L33-54` |
+| 4 | 仅在 L141 if (presidentMapList.size() != 0) 成立时触发 | 取 presidentMapList 首条的 username 设为 president、companyName 设为 presidentUnit，回填到分会详情对象 | TkChamberBranch 详情对象 | 返回对象带上会长姓名与会长单位字段 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L141-L144` |
+| 5 | 无条件（查询与回填完成后返回） | 控制器返回 ResponseUtil.ok(分会详情对象) | 响应体 | HTTP 200、业务码 0，data 为分会详情 | `xhy-api/src/main/java/com/shy/wx/controller/WxChamberAuditController.java#L42-L44`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- branchId 传入非整数等类型转换失败或绑定失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- branchId 对应分会不存在，selectByPrimaryKey 返回 null 后 L140 直接解引用 chamberBranch.getShId() → 抛出 NullPointerException，由全局异常处理器统一返回非 0 错误（digest 未给出具体业务码）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L137-L140`）
+- presidentMapList 为空（无匹配会长信息） → 跳过会长字段回填，仍正常返回分会详情，业务码 0（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L141-L145`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getPresidentInfoByShId 的 XML 动态 SQL（foreach/if）具体关联条件与列别名未展示，会长信息各字段来源表无法完全确证。
+- branchId 为 null 时 selectByPrimaryKey(null) 的 MyBatis 实际行为（忽略条件或报错）未静态判定。
+- 分会不存在导致 NPE 时最终返回的 HTTP 状态与业务码未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

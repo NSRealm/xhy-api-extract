@@ -72,6 +72,7 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `443` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -97,7 +98,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端更新单张照片（POST /admin/album_photo/update），需管理端主体登录，受 SecurityConfig 管理端鉴权及 Bearer 令牌、内网免登、请求签名、@RequestShId 租户注入等横切约束。控制器先校验 photo.id，再调用 albumPhotoService.update：按 shId 校验照片归属（并校验改挂的目标相册归属），回填租户后 selective 更新 zp_album_photo；当更新成功且照片被置为下线时重算相册在线照片数，为 0 则把 zp_album.publishStatus 置 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 校验 modelAttribute 参数 photo 的 id，若为 null 直接返回 ResponseUtil.badArgument()，不进入服务层。 | TkAlbumPhoto | id 为空返回 HTTP 200、业务码 443；否则调用 albumPhotoService.update(photo, shId)。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumPhotoController.java#L74-L84` |
+| 2 | 仅在 L173 if (shId != null) 成立时触发 | 调用 photoMapper.selectByPrimaryKeyWithTenant(id,shId) 校验照片归属，照片为空或 deleted=1 时抛出 ValidateException（照片不存在！）。 | zp_album_photo | 校验通过则继续；照片不存在返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L313`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L315` |
+| 3 | 仅在 L176 if (photo.getAlbumId() != null) 成立时触发 | 调用 albumMapper.selectByPrimaryKeyWithTenant(albumId,shId) 校验目标相册归属，为空或 deleted=1 抛出 ValidateException（相册不存在！），随后 photo.setShId(shId)。 | zp_album | 校验通过则强制使用登录租户；相册不存在返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L324`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L326` |
+| 4 | 无条件（前置校验通过后执行） | 执行 photoMapper.updateByPrimaryKeySelective(photo) 更新 zp_album_photo 记录。 | zp_album_photo | 返回受影响行数 num；控制器仅在 num==1 时继续判定是否联动相册。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L181` |
+| 5 | 仅在 L80 if (num == 1 && Integer.valueOf(0).equals(photo.getOnline()) && photo.getAlbumId() != null) 成立时触发 | 调用 getOnlineCountByAlbumId：photoMapper.selectCountByExample(example) 统计 zp_album_photo 中 albumId 相同、deleted=0、online=1 的记录数。 | zp_album_photo | 得到相册当前在线照片数 onlineCount。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L349`, `xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumPhotoController.java#L80-L82` |
+| 6 | 仅在 L434 if (onlineCount == 0) 成立时触发 | 构造 TkAlbum 并执行 albumMapper.updateByPrimaryKeySelective(album)，将 zp_album.publishStatus 置 0。 | zp_album | 相册无在线照片时取消发布；否则不改写 zp_album。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L438` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_album_photo`：photoMapper.updateByPrimaryKeySelective(photo) 更新照片记录（含 shId、albumId、online 等非空字段）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L181`）
+- **db_write** `zp_album`：albumMapper.updateByPrimaryKeySelective(album) 将 zp_album.publishStatus 置 0（仅在 onlineCount==0 时）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L438`）
+
+### 5.3 边界条件与异常分支
+
+- photo.id 为空 → 返回 HTTP 200、业务码 443（badArgument）（`xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumPhotoController.java#L74-L84`）
+- 照片不存在或已逻辑删除（requirePhoto） → 返回 HTTP 200、业务码 447（ValidateException 照片不存在！）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L315`）
+- 照片改挂的目标相册不存在或已逻辑删除（requireAlbum） → 返回 HTTP 200、业务码 447（ValidateException 相册不存在！）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L326`）
+- shId 为 null（租户上下文未注入） → 跳过归属校验与 shId 回填，直接对请求参数执行 selective 更新（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L170-L182`）
+- @RequestShId 上下文注入缺失抛出 NoAuthorityException → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 实际更新的字段集合由 Mapper XML 与实体非空判断决定，digest 未展开。
+- 在线照片统计条件仅含 albumId/deleted/online，不含 shId，跨租户计数风险无法静态排除。
+- albumService.updateOnlineWithPhotoCount 只处理 onlineCount==0 的分支，其它状态无补偿逻辑。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

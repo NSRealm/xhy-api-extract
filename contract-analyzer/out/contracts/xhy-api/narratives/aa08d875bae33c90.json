@@ -1,0 +1,208 @@
+{
+  "summary": "小程序扫码登录接口：接收一次性 scanCode 与 ticket，把扫码用户身份写入 Redis 票据并双写旧票。路径属安全链白名单，无认证与主体校验，仅受请求体缓存过滤器与全局横切约束。核心流程为校验 scanCode、ticket 规范化与限流、消费一次性凭证、定位 v2/旧票、校验状态后写 userId/status=SCANNED/scanAt/scanIp 并续期 TTL，全程无数据库与 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后首先执行）",
+      "action": "安全链白名单免认证；绑定 POST 参数 ticket（必填）与 scanCode（可选），二者支持 query/form，请求体由缓存过滤器包装。",
+      "targets": ["ticket", "scanCode"],
+      "outcome": "参数绑定成功；缺失 ticket 由全局异常处理拦截。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/QrV2Controller.java#L39-L44",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（service 方法入口首先执行）",
+      "action": "校验 scanCode 非空，为空直接抛出 BizException(400, 扫码参数不完整！)。",
+      "targets": ["scanCode"],
+      "outcome": "scanCode 为空则中断返回，否则继续规范化。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L285-L286"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（scanCode 校验通过后执行）",
+      "action": "normalizeTicket(ticket) 去 QR 版本前缀并正则校验，再 checkRate(scan, ticket+ip, 60, 60) 用 redisUtil.incr 限流。",
+      "targets": ["ticket", "限流键"],
+      "outcome": "ticket 规范化成功且未超频；格式非法或超限均抛 456。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L288-L289",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L539-L548"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（限流通过后执行）",
+      "action": "以 sha256Hex(scanCode) 拼 scanKey，hgetString 读其 ticket 并与入参比对，不一致抛 466；再 hgetLong userId、hgetInt shId。",
+      "targets": ["scanKey", "userId", "shId"],
+      "outcome": "确认一次性凭证属于该 ticket 并取出扫码用户身份。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L291-L297",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L577-L580"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（扫码凭证校验通过后执行）",
+      "action": "先 redisUtil.del(scanKey) 删除一次性扫码凭证，再校验 userId 非空且大于 0，否则抛 466。",
+      "targets": ["scanKey", "userId"],
+      "outcome": "凭证被一次性消费删除；userId 无效则中断。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L296-L302",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（凭证消费后执行）",
+      "action": "findTicket(ticket) 依次 redisUtil.hget v2 key 与旧票 key 的 actionId，均未命中则 ref 为 null 并抛 456。",
+      "targets": ["TicketRef"],
+      "outcome": "定位到票据 ref（v2 或旧票），或判定二维码已过期。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L303-L306",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L526-L537"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L308 if (ref.v2) 成立时触发",
+      "action": "校验协会一致性与票据状态：shId 不匹配抛 466，status=CONSUMED 抛 456，SCANNED 且为同账号则直接 return，否则抛 466。",
+      "targets": ["ref.key", "status", "scannedUserId"],
+      "outcome": "合法 v2 票据继续写入；重复扫码幂等返回成功。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L308-L324"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L308 if (ref.v2) 成立时触发",
+      "action": "写 v2 票据 hash：redisUtil.hset userId/status=SCANNED/scanProofType/scanAt/scanIp，再 redisUtil.expire(ref.key,TICKET_TTL_SECONDS)。",
+      "targets": ["ref.key"],
+      "outcome": "v2 票据标记为已扫码并刷新 TTL。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L325-L330"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L308 if (ref.v2) 成立时触发",
+      "action": "调用 writeLegacyScan(ticket,userId,actionId) 双写旧票 hash：redisUtil.hset userId/actionId/scanProofType/scanAt 并 expire。",
+      "targets": ["ticket", "legacy hash"],
+      "outcome": "旧票同步写入扫码身份，兼容旧客户端轮询。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L331-L331",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L518-L524"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "当 L308 if (ref.v2) 不成立（走 else 旧票分支）时触发",
+      "action": "旧票路径：hgetLong 读 ref.key 的 userId，非空非 0 且与当前 userId 不同则抛 466，否则 writeLegacyScan 写入旧票。",
+      "targets": ["ref.key", "ticket"],
+      "outcome": "旧票扫码身份写入成功或判定已被他人扫描。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L332-L338"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "扫码票据 hash（TICKET_KEY_PREFIX+ticket 与旧票 key=ticket）",
+      "detail": "findTicket 读取 actionId；v2 路径与 writeLegacyScan 写入 userId/actionId/scanProofType/scanAt/scanIp、status=SCANNED 并 expire(TICKET_TTL_SECONDS)。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L325-L331",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L518-L524"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "一次性扫码凭证 hash（SCAN_KEY_PREFIX+sha256Hex(scanCode)）",
+      "detail": "hget ticket/userId/shId 完成校验后执行 redisUtil.del(scanKey) 立即删除，保证凭证一次性。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L291-L298",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "扫码限流键（RATE_KEY_PREFIX+scan:ticket:ip）",
+      "detail": "redisUtil.incr(key,1) 计数并在 count==1 时 expire 60 秒，count>60 抛 BizException(456, 请求过于频繁)。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L539-L548"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 ticket",
+      "result": "返回 HTTP 200、业务码 443，提示缺少必填参数",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "scanCode 为空白",
+      "result": "返回 HTTP 200、业务码 400，扫码参数不完整",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L285-L286"
+      ]
+    },
+    {
+      "condition": "scanCode 凭证不存在、与 ticket 不匹配，或凭证内 userId 缺失/小于等于 0",
+      "result": "返回 HTTP 200、业务码 466，扫码凭证无效或已过期",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L292-L294",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L300-L301"
+      ]
+    },
+    {
+      "condition": "ticket 为空、去版本前缀后不符合票据正则，或 findTicket 未命中 v2/旧票",
+      "result": "返回 HTTP 200、业务码 456，二维码已过期",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L556-L564",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L303-L305"
+      ]
+    },
+    {
+      "condition": "v2 票据 shId 与扫码凭证 shId 不一致",
+      "result": "返回 HTTP 200、业务码 466，协会信息不匹配",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L310-L312"
+      ]
+    },
+    {
+      "condition": "v2 票据 status 已为 CONSUMED",
+      "result": "返回 HTTP 200、业务码 456，二维码已过期",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L316-L317"
+      ]
+    },
+    {
+      "condition": "票据已被其他账号扫码（v2 的 SCANNED 状态或旧票 userId 冲突）",
+      "result": "返回 HTTP 200、业务码 466，二维码已被其他账号扫描",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L319-L323",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L334-L335"
+      ]
+    },
+    {
+      "condition": "同一 IP 与 ticket 在 60 秒窗口内计数超过 60 次",
+      "result": "返回 HTTP 200、业务码 456，请求过于频繁",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L545-L546"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "QrV2Constants 中 KEY 前缀、QR_VERSION_PREFIX、TICKET_TTL_SECONDS 的具体取值未在切片中给出。",
+    "sha256Hex 对 scanCode 的字符编码方式未在切片中给出。",
+    "scanCode 的下发写入接口不在本接口上下文包范围内，其生成规则无法确认。",
+    "findTicket 中 Integer.parseInt(actionId) 对非数字值的异常处理未在切片中体现。",
+    "限流为固定 60 秒窗口而非滑动窗口，边界并发下的计数精度无法静态确认。"
+  ]
+}

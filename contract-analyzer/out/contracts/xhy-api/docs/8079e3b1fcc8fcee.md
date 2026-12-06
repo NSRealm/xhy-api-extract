@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.mms.controller.MmsSignQrController#status(java.lang.Integer,java.lang.String,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSignQrController.java#L33-L37` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：12） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：13） |
 
 ## 2. 安全与横切策略链
 
@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -81,7 +81,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mms/sign/qr/status 轮询签名二维码票据状态：需 Bearer 令牌认证，@RequestUser 注入 userId，ticket 须匹配固定正则（开发环境内网直连可按 shId 免登注入租户）。服务层先校验 Redis 票据存在性与归属，再读 Hash 的 status/signUrl 与 TTL，返回 status、signUrl、expireSeconds；全程只读 Redis，无写库与跨服务调用，票据不存在返回 EXPIRED，非法或归属不符抛 BizException。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（Bearer 令牌认证通过后执行） | 接收 GET /mms/sign/qr/status，绑定 @RequestParam shId、ticket 与 @RequestUser userId，调用 signQrService.status(ticket, shId, userId) 并用 ResponseUtil.ok 包装 | MmsSignQrController#status, signQrService.status | 进入二维码状态查询服务 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSignQrController.java#L33-L37` |
+| 2 | 无条件（参数绑定完成后先做票据格式校验） | requireTicketKey(ticket)：ticket 为空白或不匹配 TICKET_PATTERN 时抛 BizException（二维码已过期，请重新生成），否则由 ticketKey 拼出 Redis Hash 键 | requireTicketKey(ticket), ticketKey(ticket) | 得到票据 Redis key；非法票据中断请求 | `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L215-L220`, `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L222-L224` |
+| 3 | 无条件（票据键拼接完成后查询 Redis） | redisUtil.hasKey(key) 判断票据键是否存在；不存在时经 statusResult 返回 STATUS_EXPIRED、signUrl=null、expireSeconds=0 | redisUtil.hasKey(key), statusResult | 票据不存在时直接返回 code 0 与 EXPIRED 状态 | `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L106-L108`, `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L260-L266` |
+| 4 | 无条件（票据键存在后校验归属） | assertTicketOwner：用 hget 读取票据 Hash 的 shId、userId，与入参 shId、登录 userId 比对，任一为空或不一致抛 BizException（该二维码不属于当前账号） | assertTicketOwner, hget(key,field) | 归属校验通过继续读取状态，否则业务异常 | `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L226-L233`, `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L268-L271` |
+| 5 | 无条件（归属校验通过后执行） | hgetString 读取 status、signUrl，redisUtil.getExpire 取剩余 TTL；status 为空默认 STATUS_WAIT，expire 取 Math.max(getExpire,0) 后组装 statusResult 返回 | hgetString(key,status), redisUtil.getExpire(key), statusResult | HTTP 200、业务码 0，返回 status、signUrl、expireSeconds | `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L110-L114`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L60-L65` |
+
+### 5.2 副作用汇总
+
+- **redis** `签名二维码票据 Hash（SignQrConstants.TICKET_KEY_PREFIX + ticket）`：仅通过 RedisUtil.hasKey/getExpire/hget 只读查询票据 Hash 的状态与 TTL，不写入、不修改、不删除键（`xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L107`, `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L113`, `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L269`）
+
+### 5.3 边界条件与异常分支
+
+- ticket 为空白或不符合 TICKET_PATTERN → HTTP 200，业务异常提示“二维码已过期，请重新生成”（BizException 经全局异常处理返回）（`xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L216-L218`）
+- Redis 中票据 key 不存在（hasKey 返回 false） → HTTP 200、业务码 0，data.status=EXPIRED、signUrl=null、expireSeconds=0（`xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L107-L108`）
+- 票据记录的 shId 或 userId 与入参/当前登录用户不一致 → HTTP 200，业务异常提示“该二维码不属于当前账号”（BizException）（`xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L229-L232`）
+- 缺少必填 query 参数 shId 或 ticket → HTTP 200、业务码 443（MissingServletRequestParameterException 全局映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 传入非整数导致类型转换失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 全局映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 登录用户上下文缺失（NoAuthorityException） → HTTP 200、业务码 426（上下文注入缺失全局映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- Redis 访问异常（RedisUtil.hasKey 捕获异常） → hasKey 吞异常返回 false，按票据不存在处理并返回 EXPIRED（`xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L74-L82`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- BizException 的具体业务码与响应体结构取决于 GlobeExceptionHandler 对 BizException 的处理，digest 未给出该映射。
+- TICKET_PATTERN 正则以及 SignQrConstants 的 TICKET_KEY_PREFIX/STATUS_WAIT/STATUS_EXPIRED 常量值未在切片中给出。
+- 开发环境内网直连免登（InnerAccessAuthFilter/IpUtil）的启用环境与 IP 白名单配置未在 digest 中展开。
+- 签名二维码票据的写入接口与 TTL 设置未在 digest 中体现，本接口仅做只读轮询。
+- redisUtil.getExpire 返回 -1（永久）/ -2（不存在）时被 Math.max 归零，前端如何解释该 0 值未在 digest 说明。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 **业务异常 / 校验抛出**：
@@ -103,6 +137,7 @@
 - `[L2 service]` `com.shy.signqr.service.impl.SignQrServiceImpl#assertTicketOwner(java.lang.String,java.lang.Integer,java.lang.Long)` → `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L226-L233`
 - `[L2 service]` `com.shy.signqr.service.impl.SignQrServiceImpl#hgetString(java.lang.String,java.lang.String)` → `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L268-L271`
 - `[L2 other]` `com.shy.common.util.RedisUtil#getExpire(java.lang.String)` → `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L53-L66`
+- `[L2 service]` `com.shy.signqr.service.impl.SignQrServiceImpl#statusResult(java.lang.String,java.lang.String,long)` → `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L260-L266`
 - `[L3 service]` `com.shy.signqr.service.impl.SignQrServiceImpl#ticketKey(java.lang.String)` → `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L222-L224`
 - `[L3 service]` `com.shy.signqr.service.impl.SignQrServiceImpl#hgetInt(java.lang.String,java.lang.String)` → `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L278-L281`
 - `[L3 service]` `com.shy.signqr.service.impl.SignQrServiceImpl#hgetLong(java.lang.String,java.lang.String)` → `xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L273-L276`

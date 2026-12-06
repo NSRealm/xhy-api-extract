@@ -49,8 +49,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
 | `return` | 200 | `456` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -74,7 +74,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端角色上下移接口，POST /minaAdmin/role/move。需通过 /minaAdmin 管理端 Bearer 鉴权、请求签名校验与全局 IP+URI 频控，id、shId、upDown 均为必填参数。核心流程：按主键读取 zp_role，按 XML 动态 SQL 查询相邻角色，交换两者 sort_order 后批量更新 zp_role；任一步查找不到记录则返回业务码 456。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | MinaRoleController#move 接收必填 id、shId、upDown，经管理端鉴权、签名校验与频控后调用 roleService.move(id, shId, upDown) | MinaRoleController#move | 进入角色移动逻辑 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaRoleController.java#L66-L71` |
+| 2 | 无条件（前置校验通过后执行） | roleMapper.selectByPrimaryKey(id) 按主键读取 zp_role 得到 role | zp_role | 得到待移动角色 role，不存在时为 null | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L69` |
+| 3 | role 为 null（L70 if (role == null) 分支） | 直接 return -1，不执行后续查询与更新 | RoleServiceImpl#move | move 返回 -1，控制器返回 HTTP 200、业务码 456“移动失败！” | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L70-L72` |
+| 4 | 无条件（前置校验通过后执行） | roleMapper.getUpDown(shId, role.getSortOrder(), upDown) 按 XML 动态 SQL 查询 zp_role 中相邻角色 role1 | zp_role | 得到相邻角色 role1，不存在时为 null | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L73`, `xhy-biz/xhy-db-kernel/src/main/resources/com/shy/db/dao/ZpRoleMapper.xml#L19-L30` |
+| 5 | role1 为 null（L74 if (role1 == null) 分支） | 直接 return -1，不执行交换与更新 | RoleServiceImpl#move | move 返回 -1，控制器返回 HTTP 200、业务码 456“移动失败！” | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L74-L76` |
+| 6 | 无条件（前置校验通过后执行） | 交换 role 与 role1 的 sort_order，随后 roleMapper.batchUpdateSelective(Arrays.asList(role, role1)) 批量更新 zp_role | zp_role | 两条角色排序号互换，move 返回 1 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L77-L81` |
+| 7 | 无条件（前置校验通过后执行） | 控制器按 move 返回值封装：move == 1 时 ResponseUtil.ok()，否则 ResponseUtil.fail(456, "移动失败！") | ResponseUtil.ok, ResponseUtil.fail | 成功返回 HTTP 200、业务码 0；失败返回 HTTP 200、业务码 456 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaRoleController.java#L70` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_role`：交换 sort_order 后 roleMapper.batchUpdateSelective(Arrays.asList(role, role1)) 更新 zp_role 两条记录（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L80`）
+
+### 5.3 边界条件与异常分支
+
+- id 对应角色不存在（selectByPrimaryKey 返回 null） → 返回 HTTP 200、业务码 456“移动失败！”（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L69-L72`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaRoleController.java#L70`）
+- 相邻角色不存在（getUpDown 返回 null，如已在首位或末位） → 返回 HTTP 200、业务码 456“移动失败！”（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L73-L76`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaRoleController.java#L70`）
+- 缺少必填参数 id、shId、upDown 中任意一个 → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id、shId、upDown 参数类型转换失败（如非数字） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getUpDown 的 XML 动态 if 具体分支（upDown 取值如何决定上移/下移方向）digest 未展开。
+- 两次 update 是否在同一事务内执行，digest 未体现事务边界。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

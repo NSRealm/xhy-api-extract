@@ -1,0 +1,112 @@
+{
+  "summary": "管理端创建供求信息：管理端鉴权后以 @Validated 绑定 ZpSupplyDemand 表单参数并执行 @NeedSecCheck 内容安全校验；Service 生成雪花 id、补系统字段、读取发布人会员任职信息回填 jobName，随后 insertSelective 写 zp_supply_demand，再按 supplyTagIds 批量写 zp_supply_demand_tag，全流程在 @Transactional 内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入服务前执行）",
+      "action": "管理端 Bearer 令牌与 /minaAdmin 主体类型校验通过后，以 @Validated 绑定 ZpSupplyDemand 表单参数并执行 @NeedSecCheck 内容安全校验，随后调用 supplyDemandService.insert(dto)。",
+      "targets": ["ZpSupplyDemand", "userId", "supplyTagIds"],
+      "outcome": "校验或安全检查不通过时被框架拦截，不进入写库。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L74-L80"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（insert 开始后执行）",
+      "action": "通过 SequenceUtils.getLongSequence() 生成雪花主键 id，并设置 createTime、updateTime、publishTime，online=true。",
+      "targets": ["id", "online"],
+      "outcome": "实体系统字段补全，供后续写库使用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L369-L373"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（系统字段补全后执行）",
+      "action": "调用 memberUserSpi.getByIdWithMemberInfo(dto.getUserId())，查询 xhy_user、xhy_member_user、xhy_member、xhy_member_offer 及分支/职务信息，回填 dto.jobName。",
+      "targets": ["xhy_user", "xhy_member_offer", "jobName"],
+      "outcome": "得到发布人及其职务；userId 对应用户不存在时返回 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L375-L376",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（发布人信息回填后执行）",
+      "action": "执行 supplyDemandMapper.insertSelective(dto) 写入 zp_supply_demand，保存供求主体与回填的 jobName。",
+      "targets": ["zp_supply_demand"],
+      "outcome": "新增一条供求记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L377"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L81 if (!tagList.isEmpty()) 成立时触发",
+      "action": "调用 sdTagService.addSdTags：解析 supplyTagIds 后执行 demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写入 zp_supply_demand_tag。",
+      "targets": ["zp_supply_demand_tag"],
+      "outcome": "标签关联批量落库；supplyTagIds 为空时不写标签表。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L379"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand",
+      "detail": "supplyDemandMapper.insertSelective(dto) 新增供求主表记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L377"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand_tag",
+      "detail": "demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量新增标签关联（branch L81 if (!tagList.isEmpty())）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SupplyDemandServiceImpl.insert",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹主表与标签表写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L367"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "雪花 ID 生成时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException（Clock moved backwards. Refusing to generate id），创建失败。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "supplyTagIds 为空或未提供",
+      "result": "addSdTags 生成空 tagList，跳过 batchInsert，仅主表落库。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L71-L82"
+      ]
+    },
+    {
+      "condition": "主表写入成功但标签批量写入抛异常",
+      "result": "因 @Transactional(rollbackFor=Exception.class) 整体回滚，两张表均不落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L367"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "控制器声明 @Validated 与 @NeedSecCheck，但静态闭包未映射其失败响应，具体业务码不确定。",
+    "dto.userId 对应用户不存在时 getByIdWithMemberInfo 返回 null，第 376 行直接取值可能空指针。",
+    "batchInsertSelectiveWithoutGeneratedKeys 为自定义 Mapper 方法，SQL 与主键策略被截断。",
+    "dto 中的 id、online、publishTime 会被服务端覆盖，客户端传值不生效。"
+  ]
+}

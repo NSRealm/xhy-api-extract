@@ -1,0 +1,192 @@
+{
+  "summary": "会员端 GET /${minaCp.name}/wx/expertApply/getExpertApply 查询当前用户专家申请：applyId 为空按经办人取最近一条状态非 -1 的申请，applyId 非空按主键取并校验存在性、协会与申请人归属；命中后经 processApplicationService 组装当前流程节点与操作人信息。接口只读 zp_expert_apply、xhy_process、xhy_process_node 等表，无写库、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "当 applyId 为空（请求未传 applyId）时",
+      "action": "findByApplyUserWithProcess 调用 findByApplyUser(shId, myUserId, null)：expertApplyMapper.selectByExampleLimitOne(example) 读 zp_expert_apply，按 shId、applyUser、deleted=false、apply_status != -1，create_time desc 取最近一条。",
+      "targets": [
+        "zp_expert_apply"
+      ],
+      "outcome": "返回最近一条非 MMS 草稿的申请记录（可能为 null）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxExpertApplyController.java#L56-L59",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L137-L150"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L162 if (applyId != null) 时触发",
+      "action": "expertApplyMapper.selectByPrimaryKey(applyId) 按主键读 zp_expert_apply，再 checkApplyAccess：记录为空/已删抛 447，协会不一致或（userId 非空时）申请人不一致抛 BizException；apply_status == -1 的草稿直接返回 null。",
+      "targets": [
+        "zp_expert_apply"
+      ],
+      "outcome": "校验通过继续；记录不存在返回 HTTP 200、业务码 447，越权抛业务异常，草稿返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L158-L167",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L211-L217"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L168 if (expertApply != null) 时触发",
+      "action": "processApplicationService.setProcessUser→getCurOperateUserInfo：processInstanceSupport.findProcessById 用 processMapper.selectByPrimaryKey(processId) 读 xhy_process（为空返回 null），再取当前节点与流程日志。",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "流程不存在时 processUserBo 为 null；存在则继续组装操作人与节点信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L168-L170",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L42-L52"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L168 if (expertApply != null) 时触发",
+      "action": "processTemplateService.getNodeById(process.getNodeId()) 用 processNodeMapper.selectByPrimaryKey(nodeId) 读 xhy_process_node；processLogMapper.findNodeLogs(shId,[processId]) 按 XML 动态 SQL 读流程日志（涉及 xhy_process_log 等表）。",
+      "targets": [
+        "xhy_process_node",
+        "xhy_process_log"
+      ],
+      "outcome": "得到当前节点与日志列表，用于计算可撤回/重提/审计与节点时间窗",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L832-L835",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessLogMapper.xml#L51-L65"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L86 if (process.getOperateUser() != null && process.getProcessStatus() != 1) 时触发",
+      "action": "operateUserResolverRegistry.resolve(buildOperateUserContext) 解析当前操作人：ApplyUserResolver.displayName 用 userMapper.selectByPrimaryKey(userId) 读 xhy_user；候选人解析还读 xhy_admin 与 xhy_admin_user_role。",
+      "targets": [
+        "xhy_user",
+        "xhy_admin",
+        "xhy_admin_user_role"
+      ],
+      "outcome": "回填候选人 userIds 与展示名，并剔除已不在候选内的已处理人",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L86-L100",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L194 if (!userIds.isEmpty()) 时触发",
+      "action": "adminMapper.selectByExample(roleExample) 读 xhy_admin，按已解析候选人 userIds 补充管理员/角色相关展示信息。",
+      "targets": [
+        "xhy_admin"
+      ],
+      "outcome": "管理员候选人信息补全；userIds 为空时跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L198"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L160 if (isOffer) 时触发",
+      "action": "xhyMemberOfferMapper.selectByExample(example) 读 xhy_member_offer，解析会员/任职类操作人。",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "按 offer 类型解析候选人；isOffer 为假时跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberOfferReadSpiImpl.java#L224"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L209 else !(isCouncilOffer(operateUserType)) 时触发",
+      "action": "chamberBranchMapper.selectByPrimaryKey(id) 读 zp_chamber_branch，解析分支机构类操作人。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "按分支机构解析候选人；议会/offer 类型跳过该查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L276"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok(expertApply)，data 为申请记录（含 processUserBo 流程操作人信息）；本接口无写库、无 Feign 调用。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0；记录不存在/越权时按前置分支报错或 data 为 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxExpertApplyController.java#L57-L59",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "applyId 传入但记录不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447，提示“专家申请记录不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L212"
+      ]
+    },
+    {
+      "condition": "applyId 属于其他协会",
+      "result": "返回 HTTP 200、业务码 447（AssertUtils.check 抛 BizException：无权操作其他协会的专家申请！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L213",
+        "xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L9-L13"
+      ]
+    },
+    {
+      "condition": "applyId 为他人申请（userId 非空且不等于 applyUser）",
+      "result": "返回 HTTP 200、业务码 447（无权操作他人的专家申请！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L214-L215"
+      ]
+    },
+    {
+      "condition": "applyId 对应 MMS 草稿（apply_status == -1）",
+      "result": "正常返回 HTTP 200、业务码 0，data 为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L164-L166"
+      ]
+    },
+    {
+      "condition": "未传 applyId 且该用户无有效申请",
+      "result": "正常返回 HTTP 200、业务码 0，data 为 null（不组装流程信息）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L160-L161"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 shId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "请求参数类型转换失败（shId/applyId 非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "curNode 在 ProcessOperateUserServiceImpl 中直接调用 getPassId 未判空，历史数据节点缺失时异常映射未确认。",
+    "候选人解析按 operate_user_type 分发给多个 resolver，类型与 resolver 的映射表未在切片中展开。",
+    "findNodeLogs 的 XML 仅见 foreach 片段，xhy_process/xhy_process_node 表参与方式未完全展开。",
+    "BizException（AssertUtils.check）最终业务码按 447 处理分支推断，未逐行确认。",
+    "processStatus==1（已完成）时跳过操作人解析，该分支不返回 processUserBo 展示信息（依据 L86 条件推断）。"
+  ]
+}

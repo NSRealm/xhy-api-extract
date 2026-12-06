@@ -1,0 +1,142 @@
+{
+  "summary": "会员端查询当前用户资料是否需要完善（GET /mina/wx/my/needImprove），位于 /mina/** 匿名准入与 Bearer/开发内网免登、请求签名拦截之下，userId 由 @RequestUser 注入。按 shId 读取协会全局表单配置与用户基本信息表单字段，比对子表及用户池表单的必填答案，返回布尔值表示是否仍需完善；全程只读三张表单相关表，并回填表单选项的 Redis 计数缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取协会全局表单配置 formConfigMapper.selectByPrimaryKey(shId)（表 xhy_global_form_config）",
+      "targets": [
+        "xhy_global_form_config",
+        "XhyGlobalFormConfig"
+      ],
+      "outcome": "得到 formConfig，供后续判断用户基本信息表单与用户池表单",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 formConfig == null || formConfig.getUserBasicInfoForm() == null 成立时触发",
+      "action": "全局配置缺失或未配置用户基本信息表单时直接短路返回 false，不再发起字段与答案查询",
+      "targets": [
+        "xhy_global_form_config"
+      ],
+      "outcome": "needImprove 返回 false（无需完善）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L156-L189"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（formConfig 与其 userBasicInfoForm 均非空时执行）",
+      "action": "经 formService.getFields（转发 FormQueryServiceImpl.getFields）执行 fieldMapper.selectByExample(example)（表 xhy_form_field），仅保留 required 字段",
+      "targets": [
+        "xhy_form_field",
+        "XhyFormField"
+      ],
+      "outcome": "得到必填字段集合；集合为空时返回 false",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L156-L189"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在必填字段中存在 paramType=SUB_FORM 的子表字段时触发",
+      "action": "逐个必填子表字段调用 formService.getAnsByRecordIdLimitOne，内部 answerMapper.selectByExampleLimitOne(example)（表 xhy_form_answer）",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "子表答案为 null 或子表内存在必填项空白时返回 true（需完善）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L156-L189"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 formConfig 的用户池表单取用户答案 answerMapper.selectByExampleLimitOne(example)，trans2Answers 再触发 fieldMapper.selectByExample(example) 与 fillOptionCounter 的 redisUtil.get 计数回填",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field",
+        "FIELD_OPTION_COUNT 缓存"
+      ],
+      "outcome": "得到用户池表单答案及回填后的选项计数 c 值",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L30-L39"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "汇总已答字段 answerMapKey 与必填字段比对，返回 ResponseUtil.ok(布尔结果)",
+      "targets": [
+        "needImprove"
+      ],
+      "outcome": "存在未答必填项返回 true，否则 false；HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L156-L189",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L241-L244"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT:<fieldId>:<optionId>",
+      "detail": "fillOptionCounter 调用 redisUtil.get(key) 读取选项计数并回填 FormFieldBo.c；仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发，读取异常被 try/catch 静默吞掉，不写缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 shId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 等参数类型转换失败或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（无法解析当前会员 userId）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "全局表单配置缺失或未配置用户基本信息表单、或必填字段集合为空",
+      "result": "返回 HTTP 200、业务码 0，data=false（无需完善）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L156-L189"
+      ]
+    },
+    {
+      "condition": "必填子表答案缺失/子表必填项为空，或用户池表单存在未答必填项",
+      "result": "返回 HTTP 200、业务码 0，data=true（需完善）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L156-L189"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "必填过滤使用 XhyFormField::getRequired 拆箱，若 required 为 null 可能抛 NPE，字段非空约束未展示。",
+    "字段答案比对依赖 FormFieldBo.answerMapKey 的生成规则，该实现未在切片中展示。",
+    "userPool 表单经 formConfig.subjectPoolForm 映射到实际表单 id 的规则未展开。",
+    "Redis 计数读取失败被静默忽略，缓存缺失时选项 c 为 null 而非 0。"
+  ]
+}

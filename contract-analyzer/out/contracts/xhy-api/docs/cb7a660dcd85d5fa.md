@@ -72,7 +72,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端触发同步租户下所有劳务代开税局登录态的接口（POST /admin/invoiceAgency/syncTaxLoginStatus），要求 admin 鉴权。服务方法标注 @Async 异步执行：先 redisUtil.del 删除 Constants.TAX_LOGIN_USER+shId 缓存，再读 xhy_invoice_agency_setting、以 getFeeListByShId 读 xhy_invoice_agency（联查 xhy_user）得到 userId→手机号，逐个调用票税通 obtainLoginStatus 查询登录态，成功用户 id 拼接后写回 Redis（TTL 3600 秒）；接口立即返回 HTTP 200、业务码 0，无数据库写入。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestShId Integer shId，经 admin 鉴权后调用 @Async 的 invoiceAgencyService.syncTaxLoginStatus(shId)，随后立即 ResponseUtil.ok() 返回 | AdminInvoiceAgencyController#syncTaxLoginStatus, @Async | HTTP 200、业务码 0；实际同步逻辑在异步线程执行 | `xhy-api/src/main/java/com/shy/admin/controller/AdminInvoiceAgencyController.java#L47-L52`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L881` |
+| 2 | 无条件（前置校验通过后执行） | 异步线程内拼 key = Constants.TAX_LOGIN_USER + shId，调用 redisUtil.del(key) 删除旧登录态缓存 | Constants.TAX_LOGIN_USER, redisUtil.del | 旧缓存被删除 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L883-L884`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L101` |
+| 3 | 无条件（前置校验通过后执行） | 调用 getSettingByShId 以 settingMapper.selectByExampleLimitOne(example) 按 shId、deleted=false 读 xhy_invoice_agency_setting；为空则直接 return | xhy_invoice_agency_setting, settingMapper.selectByExampleLimitOne | 无开票设置时结束异步流程（不写 Redis） | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L886-L889`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L477` |
+| 4 | 无条件（前置校验通过后执行） | 调用 invoiceAgencyMapper.getFeeListByShId(shId,null,null) 读取 xhy_invoice_agency（XML 动态 SQL 联查 xhy_user），按 userId→mobile 合并为映射 | xhy_invoice_agency, xhy_user, invoiceAgencyMapper.getFeeListByShId | 得到租户下全部代开用户的 userId→手机号映射 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L891-L893`, `xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyInvoiceAgencyMapper.xml#L45-L72` |
+| 5 | 无条件（前置校验通过后执行） | 遍历映射逐个调用 PstEleInvoiceUtil.obtainLoginStatus(agencySetting.taxBureauCode(), mobile) 直连税局 /login/obtainLoginStatus 查询登录态，成功者收集 userId，异常被 catch 忽略 | PstEleInvoiceUtil.obtainLoginStatus, /login/obtainLoginStatus | 成功用户在 userIds 中；失败/异常用户被跳过，不影响其余用户 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L894-L901`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L997-L1017` |
+| 6 | 无条件（前置校验通过后执行） | 调用 redisUtil.set(key, String.join(",",userIds), 3600) 将成功用户 id 列表写入 Redis 缓存，TTL 3600 秒 | Redis, redisUtil.set | 缓存写入（RedisUtil 内部异常仅记录日志并返回 false） | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L902`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L184-L187` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.TAX_LOGIN_USER + shId`：redisUtil.del(key) 删除旧缓存；redisUtil.set(key,String.join(",",userIds),3600) 写入成功用户 id 列表（TTL 3600s）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L884`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L902`）
+- **other** `@Async 异步线程`：syncTaxLoginStatus 标注 @Async，全部查询与缓存写入在异步线程执行，对外接口立即返回（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L881`）
+- **other** `税局/票税通 HTTP 直连`：PstEleInvoiceUtil.obtainLoginStatus 通过 HttpRequest 直连税局 /login/obtainLoginStatus（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1003-L1007`）
+
+### 5.3 边界条件与异常分支
+
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 租户无开票设置（getSettingByShId 返回 null） → 异步流程直接 return，Redis 键维持删除后状态，接口仍返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L886-L889`）
+- 税局返回 success=false 或 code 不等于 S000 → 抛 BizException(416)“登录过期，需重新登陆税局！”，被循环内 catch 忽略，该用户不进入缓存结果（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1012`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L899-L900`）
+- 税局 HTTP 调用超时或网络异常 → networkException 生成 BizException，被循环内 catch 忽略，不影响其余用户与最终缓存写入（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L829`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L794-L807`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @Async 线程池配置与异步异常传播策略（异步内部异常不影响调用方返回）未在切片中展开。
+- getFeeListByShId 的 XML 动态 SQL 联表字段与去重规则依赖实际 SQL，静态未完全展开。
+- 税局登录态查询为串行循环，并发/限流行为未在切片中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

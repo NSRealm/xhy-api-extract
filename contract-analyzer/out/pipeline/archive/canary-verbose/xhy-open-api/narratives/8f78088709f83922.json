@@ -1,0 +1,202 @@
+{
+  "summary": "开放平台推送新闻接口（POST /open/ai/article/pushArticle）：该路径位于安全链白名单 /open/**，完全跳过认证与主体类型校验，仅受全局 IP+URI 频控约束；接口以必填 appKey 查询表 xhy_admin 校验凭证并回填 shId/commitUser，随即把文章内容中的外链图片与视频转存腾讯云 COS，当正文非空白时再将富文本上传 COS 生成 contentUrl 并清空 remoteUrl、关闭 openOuterLink，最后通过 Feign 客户端 InfoAuditClient 调用 POST /info/server/pushArticle 向 xhy-info-service 推送新闻并返回 articleId。主要副作用为 COS 文件写入与一次跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入 Controller 方法；/open/** 在安全链白名单中，跳过认证与主体校验）",
+      "action": "Controller 接收 @RequestBody @Validated(Valid.Create.class) ArticleDto articleBo 与 @RequestParam String appKey；该路径命中 SecurityConfig 的 ignore/canIgnore 白名单，请求同时受全局 IP+URI 频控过滤器与请求体缓存过滤器处理",
+      "targets": ["AiArticleController#pushArticle", "ArticleDto", "appKey"],
+      "outcome": "完成路由匹配与参数绑定/分组校验，进入推送新闻流程",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L61-L64",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48",
+        "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L19-L80"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定与分组校验通过后执行）",
+      "action": "调用 adminService.getByAppKey(appKey)：以 appKey 相等且 deleted=0 构造 ZPExample，执行 adminMapper.selectByExampleLimitOne(example) 查询表 xhy_admin 首条记录",
+      "targets": ["xhy_admin", "adminMapper.selectByExampleLimitOne", "AdminServiceImpl#getByAppKey"],
+      "outcome": "按 appKey 读取表 xhy_admin，得到 XhyAdmin（或 null）",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L64",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L339-L344"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L345 if (admin == null || admin.getShId() == 0) 成立时触发",
+      "action": "凭证校验失败时抛出 com.shy.common.exception.BizException(\"无效凭证！\")",
+      "targets": ["BizException", "XhyAdmin"],
+      "outcome": "流程中断，异常交由全局异常处理器返回 HTTP 200 的 JSON 错误响应（digest 异常分支标注业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L345-L347",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（凭证校验通过后执行）",
+      "action": "将租户与提交人信息回填到请求体：articleBo.setShId(admin.getShId()) 与 articleBo.setCommitUser(admin.getUserId())",
+      "targets": ["ArticleDto.shId", "ArticleDto.commitUser"],
+      "outcome": "articleBo 携带正确的 shId 与 commitUser 继续处理",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L66-L67"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（回填 shId/commitUser 后执行；仅当正文非空白时进入媒体解析）",
+      "action": "调用 ArticleImgUtil.replaceImg2Cos(articleBo, wxArticleUtil)：读取 article.getContent()，当 StringUtils.isBlank(articleContent) 时直接返回，否则进入 wxArticleUtil.getArticleNew 处理，处理结果通过 article.setContent(map.get(\"content\").toString()) 写回，全过程异常被 try-catch(Exception) 捕获并仅记录 error 日志",
+      "targets": ["ArticleImgUtil.replaceImg2Cos", "WxArticleUtil.getArticleNew", "ArticleDto.content"],
+      "outcome": "正文非空白时完成图片/视频链接替换并写回 articleBo.content；异常仅记录日志不中断主流程",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L69",
+        "xhy-open-api/src/main/java/com/shy/open/util/ArticleImgUtil.java#L18-L29"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（进入 WxArticleUtil.getArticleNew 且 content 非 null 时执行）",
+      "action": "解析正文生成 jsoup Document，通过 HtmlUtils.removeTags(content, \"mpvoice\") 移除语音标签；收集 img[data-src]、img[src] 与 getBackImg 解析的背景图，按 THREAD_COUNT 分桶提交 COSClientUtils.IO_POOL 执行 uploadTask 并发上传图片；调用 getVideoUrl(doc, shId) 遍历 className 含 video_iframe 的 iframe，按参数 vid 调用 cosClientUtils.uploadMpVideo(shId, vid) 上传视频并回填 video 标签；随后 replaceWxImg/replaceBackgroundImg 用 COS 地址替换原图地址，并通过 getPublishTime 提取发布时间",
+      "targets": ["WxArticleUtil.getArticleNew", "COSClientUtils.IO_POOL", "cosClientUtils.uploadMpVideo", "WxArticleUtil.replaceWxImg"],
+      "outcome": "正文中的外链图片、背景图与微信视频被转存至 COS，内容 HTML 中的图片地址被替换为 COS 链接",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxArticleUtil.java#L32-L134",
+        "xhy-common/src/main/java/com/shy/common/util/WxArticleUtil.java#L237-L254",
+        "xhy-common/src/main/java/com/shy/common/util/WxArticleUtil.java#L176-L199",
+        "xhy-common/src/main/java/com/shy/common/util/WxArticleUtil.java#L201-L235",
+        "xhy-common/src/main/java/com/shy/common/util/WxArticleUtil.java#L164-L174",
+        "xhy-common/src/main/java/com/shy/common/util/HtmlUtils.java#L70-L77"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（图片并发上传任务提交后执行）",
+      "action": "通过 CountDownLatch.await(HttpTimeout.PARALLEL_WAIT_MS, TimeUnit.MILLISECONDS) 有界等待并发上传完成；超时仅记录 error 日志并按已完成部分继续，InterruptedException 时记录日志并恢复线程中断标志",
+      "targets": ["CountDownLatch", "HttpTimeout.PARALLEL_WAIT_MS"],
+      "outcome": "等待有超时上界，上传未完成时流程仍继续并最终以已完成部分替换内容",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxArticleUtil.java#L104-L112"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L71 if (CommonUtil.isNotBlank(articleBo.getContent())) 成立时触发",
+      "action": "调用 cosClientUtils.uploadContent(articleBo.getContent(), admin.getShId())：拼接 key=shy/{shId}/fullInput/txt/{yyyyMMdd}/{UUIDGen.getUUID()}/fullInput-{System.currentTimeMillis()}.txt 后调用 uploadFile(content.getBytes(UTF_8), key)，其内部构造 PutObjectRequest 并由 COSClient.putObject 上传；随后 articleBo.setContentUrl(返回的 COS 链接)、setRemoteUrl(null)、setOpenOuterLink(false)",
+      "targets": ["COSClientUtils.uploadContent", "COSClient.putObject", "ArticleDto.contentUrl"],
+      "outcome": "富文本内容上传 COS 并回填 contentUrl（uploadFile 捕获 CosClientException 时返回空字符串），remoteUrl 置空、openOuterLink 置 false",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L71-L75",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1177-L1181",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296",
+        "xhy-common/src/main/java/com/shy/common/util/UUIDGen.java#L16-L18"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（凭证校验与本地内容/图片处理完成后执行）",
+      "action": "调用 com.shy.common.client.InfoAuditClient 的 pushArticle(articleBo)，跨服务向 xhy-info-service 发起 POST /info/server/pushArticle 推送新闻，返回 Integer articleId",
+      "targets": ["InfoAuditClient.pushArticle", "/info/server/pushArticle", "xhy-info-service"],
+      "outcome": "新闻数据被推送到 xhy-info-service 并取得返回的文章 ID",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L76"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（Feign 调用正常返回后执行）",
+      "action": "调用 ResponseUtil.ok(articleId) 封装并返回结果",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0 且 data 为 articleId 的 JSON 响应",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L77",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "outbound_feign",
+      "target": "InfoAuditClient.pushArticle (/info/server/pushArticle)",
+      "detail": "通过 com.shy.common.client.InfoAuditClient 的 pushArticle(com.shy.common.dto.ArticleDto) 方法跨服务调用 xhy-info-service 的 POST /info/server/pushArticle，推送 articleBo 并接收返回的 articleId",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L76"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "腾讯云 COS（COSClientUtils.uploadContent / uploadFile / uploadMpVideo）",
+      "detail": "正文非空白时 uploadContent 将 UTF-8 富文本通过 COSClient.putObject 上传为 shy/{shId}/fullInput/txt/{yyyyMMdd}/{uuid}/fullInput-{timestamp}.txt；getArticleNew 处理内容时将外链图片经 COSClientUtils.IO_POOL 并发上传、微信视频经 cosClientUtils.uploadMpVideo 转存 COS",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L69-L75",
+        "xhy-open-api/src/main/java/com/shy/open/util/ArticleImgUtil.java#L18-L29",
+        "xhy-common/src/main/java/com/shy/common/util/WxArticleUtil.java#L85-L91",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1177-L1181",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 appKey 或请求体参数绑定失败（MissingServletRequestParameterException 等）",
+      "result": "由 GlobeExceptionHandler 处理，返回 HTTP 200、业务码 443 的 JSON 响应",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/admin/AiArticleController.java#L63",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "admin == null || admin.getShId() == 0（appKey 找不到记录或 shId 为 0）",
+      "result": "抛出 com.shy.common.exception.BizException(\"无效凭证！\")，中断后续处理并返回 HTTP 200 的 JSON 错误响应（digest responses 的异常分支标注业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L345-L347",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "COS 视频转存链路中：!latch.await(HttpTimeout.PARALLEL_WAIT_MS, TimeUnit.MILLISECONDS) 成立（获取视频超时），或 urlInfo != null && !urlInfo.isEmpty() 内抛出/校验失败",
+      "result": "抛出 ValidateException(\"获取视频超时，请稍后重试！\")、ValidateException(\"获取视频失败，请稍后重试！\") 等（HTTP 200、业务码 447）；但这些异常发生在 WxArticleUtil.getArticleNew 调用链内，而外层 ArticleImgUtil.replaceImg2Cos 以 try-catch(Exception) 捕获并仅记录 error 日志，实际是否向上传播取决于抛出位置",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1099-L1100",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1104",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1107",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1037-L1109",
+        "xhy-open-api/src/main/java/com/shy/open/util/ArticleImgUtil.java#L23-L28"
+      ]
+    },
+    {
+      "condition": "WxArticleUtil.getArticleNew 中等待图片并发上传的 CountDownLatch 超时或线程被中断",
+      "result": "超时记录 error 日志后按已完成部分继续替换；InterruptedException 记录日志并调用 Thread.currentThread().interrupt() 恢复中断标志",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxArticleUtil.java#L104-L112"
+      ]
+    },
+    {
+      "condition": "cosClientUtils.uploadContent 调用 uploadFile 上传富文本时抛出 CosClientException",
+      "result": "captured 后仅记录 error 日志并返回空字符串 backUrl，articleBo.contentUrl 被置为空字符串，流程继续执行 Feign 推送",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L287-L295"
+      ]
+    },
+    {
+      "condition": "ArticleImgUtil.replaceImg2Cos 处理外链图片/视频过程中抛出任意 Exception",
+      "result": "被 try-catch(Exception) 捕获，仅打印 error 日志后继续后续流程，不改变接口成功返回路径",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/util/ArticleImgUtil.java#L23-L28"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ArticleDto 在 Valid.Create 分组下的具体字段校验注解及 @RequestBody 校验失败时的全局异常映射业务码未在切片中展开（digest responses 仅给出 443 绑定异常与 447 异常分支）。",
+    "下游 xhy-info-service 的 POST /info/server/pushArticle（InfoAuditClient 服务端实现）内部落库与处理逻辑未在切片中展开，Feign 失败时的异常传播与错误码亦未静态标注。",
+    "WxArticleUtil#uploadTask/replaceWxImg/getPublishTime 与 COSClientUtils#uploadMpVideo/getExtByUrl/multipartUploadVideo/getVideoContent 等方法体已按预算截断（仅保留元数据），其内部 COS 分片上传、并发与异常细节无法仅凭切片确认。",
+    "COS 存储桶配置（config.getCosBucket()）、COSClient 初始化与 uploadFile 失败返回空字符串后 contentUrl 为空的业务影响需结合配置评估。",
+    "BizException(\"无效凭证！\") 的确切 businessCode 未在 digest 中显式标注（responses 异常分支标注 447，证据包含该抛出行）。",
+    "ratelimit.global-ip-uri 的具体限流阈值、官网关闭开关与 mybatis.slow-sql-log 仅在全局横切规则中出现，具体生效值未展开。"
+  ]
+}

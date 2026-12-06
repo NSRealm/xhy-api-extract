@@ -1,0 +1,275 @@
+{
+  "summary": "会员端线下/对公转账会费支付下单（offlinePay）。/mina 会员端匿名准入，叠加 Bearer/Redis 会话、请求签名、@Idempotent 防重与请求体缓存过滤器。版本校验后按 orderType 分发支付处理器，校验发票与现场支付配置，在事务中写 zp_invoice_record、xhy_form_answer、zp_pay_notify；事务提交后若存在对公转账凭证，经审核通知 SPI 批量写 xhy_user_message 并异步推送模板消息。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "supportsCurrentVersion(minaVersion) 用 StrUtil.compareVersion 对比 MIN_MINA_VERSION，不满足时直接返回 ResponseUtil.levelUp()。",
+      "targets": [
+        "minaVersion",
+        "MIN_MINA_VERSION"
+      ],
+      "outcome": "版本达标继续；低于最低版本返回升级引导（HTTP 200，无业务码）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L105-L107",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L127-L130"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "enableMemberFeePricing 标记 order.minaVersion 与 memberFeePricingV2Supported；getLogin 调 loginService.getByOpenId 经 loginMapper.selectByExampleLimitOne 查 zp_login，为空抛 AuthorityExpiredException。",
+      "targets": [
+        "MinaPreOrderDto",
+        "zp_login"
+      ],
+      "outcome": "取得登录态；login 为空抛 AuthorityExpiredException（HTTP 200，无业务码）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L108-L110",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L97"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getPayHandler 经 PayHandlerContext.getPayHandler(orderType) 分发处理器，执行 AbstractPayHandler.offlinePay(order, login, true)：setOffline(true)、映射 orderType、valid(order, login)。",
+      "targets": [
+        "AbstractPayHandler.offlinePay",
+        "PayHandlerContext"
+      ],
+      "outcome": "进入线下支付主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L420-L427",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-L49"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getPaySettingSubjectId(orderSn) 后调 payInvoiceSettingService.getPayInvoiceSetting 读 zp_pay_invoice_setting（MEMBER_APPLY 映射为 MEMBER_FEE）；ticketMust 时要求发票信息，livePay 与配置冲突则抛 447。",
+      "targets": [
+        "zp_pay_invoice_setting",
+        "ZpPayInvoiceSetting"
+      ],
+      "outcome": "校验通过后设置 payType=LIVE_PAY/OFFLINE_PAY；失败抛 447“发票信息必填！”或“暂不支持现场支付！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L429-L439",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L44-L51"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "transactionTemplate.execute 开启事务：setInvoiceInfo 生成 ZpInvoiceRecord（SequenceUtils 取 id）并调用 invoiceService.addRecord（@Transactional：dealFormAnswer 后 insertSelective 写 zp_invoice_record）。",
+      "targets": [
+        "zp_invoice_record",
+        "ZpInvoiceRecord"
+      ],
+      "outcome": "发票记录落库并返回 invoiceId；未开票时 invoiceId 为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L442-L445",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L85-L90"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "doSelf(order, login) 返回 TkPayNotify 并补充业务数据；闭包内 FormServiceImpl.saveAnswers（@Transactional）经 answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective 写 xhy_form_answer。",
+      "targets": [
+        "xhy_form_answer",
+        "TkPayNotify"
+      ],
+      "outcome": "表单答案新增/更新完成，得到待保存的支付通知对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L183 if (payNotify.getId() == null) 成立时触发",
+      "action": "回填 payStatus=0、payType、payTicket、invoiceId、deleted=0、payTime 后 payNotifyService.saveOrUpdate；新建支付单走 payNotifyMapper.insertSelective 写 zp_pay_notify。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "新增支付通知记录并返回 payNotifyId，事务提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L447-L460"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L183 else !(payNotify.getId() == null) 成立时触发",
+      "action": "事务内已存在的支付单走 payNotifyMapper.updateByPrimaryKeySelective 更新 zp_pay_notify。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "更新已有支付通知单后事务提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L465 if (StringUtils.isNotBlank(payTicket)) 成立时触发（其内 L434 if (!messageList.isEmpty()) 与 L151 if (messageType != null) 控制 xhy_user_message 写入）",
+      "action": "事务提交后 offlinePayAuditNotifySpi.notifyOfflinePayAudit(shId, memberId)：findAdminByBranch 读 xhy_admin/xhy_admin_user_role/xhy_user，messageService.batchInsert 写 xhy_user_message，开启推送者 subscribeTemplateService.push 异步写模板消息。",
+      "targets": [
+        "xhy_user_message",
+        "OfflinePayAuditNotifySpi"
+      ],
+      "outcome": "管理员站内信/模板消息落库，对公转账进入审核提醒流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfflinePayAuditNotifyServiceImpl.java#L46-L82",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器收到 offlinePay 处理结果后 return ResponseUtil.ok() 返回统一成功响应。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L110-L111",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "事务内 payNotifyService.saveOrUpdate 写支付通知单：id 为空时 payNotifyMapper.insertSelective(payNotify)，否则 payNotifyMapper.updateByPrimaryKeySelective(payNotify)",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceService.addRecord（@Transactional）在 dealFormAnswer 后执行 invoiceRecordMapper.insertSelective(record) 写发票记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86-L89"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "FormServiceImpl.saveAnswers 事务内 answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 新增或更新表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "messageService.batchInsert 经 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys 批量写站内信；subscribeTemplateService.push 经 userMessageMapper.insertSelective 写模板消息",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "AbstractPayHandler.offlinePay 事务段",
+      "detail": "transactionTemplate.execute 包裹发票、业务表单与支付单写入；InvoiceServiceImpl.addRecord 与 FormServiceImpl.saveAnswers 使用 @Transactional(rollbackFor=Exception.class)；SubscribeTemplateServiceImpl.push 为 @Async 异步",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L442-L461",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "表单答案保存后（L3260 updateUserInfo 分支）SpringUtil.publishEvent 发布用户个人信息同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "表单选项计数 / 微信 token 缓存",
+      "detail": "FormFieldReadSupport 与 FormServiceImpl 读 RedisUtil.get 选项计数并按 diff 执行 RedisUtil.incr；WxQrCodeUtil 读写 MINA_TOKEN 缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "minaVersion 为空白或低于 MIN_MINA_VERSION",
+      "result": "HTTP 200，返回 ResponseUtil.levelUp() 升级引导（无业务码）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L105-L107",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L127-L130"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 minaVersion（MissingServletRequestParameterException）",
+      "result": "HTTP 200、业务码 443，返回缺少必填请求参数提示",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "login == null（L139）",
+      "result": "HTTP 200，抛 AuthorityExpiredException（无业务码）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMemberFeeController.java#L139-L140"
+      ]
+    },
+    {
+      "condition": "payInvoiceSetting.ticketMust=true 且未开票或发票抬头答案为空（L431）",
+      "result": "HTTP 200、业务码 447，提示“发票信息必填！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L431-L432",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L221"
+      ]
+    },
+    {
+      "condition": "order.livePay=true 且 payInvoiceSetting.livePay=false（L434）",
+      "result": "HTTP 200、业务码 447，提示“暂不支持现场支付！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L434-L435"
+      ]
+    },
+    {
+      "condition": "支付单 notify.payStatus==1（L448）",
+      "result": "HTTP 200、业务码 447，提示“订单已支付，请刷新页面查看！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L448-L449"
+      ]
+    },
+    {
+      "condition": "配置多个开票项目名称且用户所选名称不在其中（L92）",
+      "result": "HTTP 200、业务码 447，提示“开票项目名称不正确”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/util/InvoiceNameUtils.java#L92-L93"
+      ]
+    },
+    {
+      "condition": "发票抬头税号无效（L128）或抬头信息错误（L133）",
+      "result": "HTTP 200、业务码 447，提示“发票信息保存失败，无效的税号！”或“发票信息保存失败，发票抬头错误！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L128-L134"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "doSelf 由具体 AbstractPayHandler 子类按 orderType 实现，其内部写库与通知细节未在切片中展开。",
+    "transactionTemplate 事务内 doSelf 的具体写库顺序与回滚行为受处理器实现影响，无法静态确认。",
+    "notifyOfflinePayAudit 中 memberQueryService.getMemberById 的分会读取 SQL 未在闭包中展开。",
+    "FormServiceImpl.saveAnswers 的表单字段/选项校验及 Redis 计数细节被截断。",
+    "WxQrCodeUtil 与订阅模板推送的 Redis 键值、TTL 依赖运行配置，未静态确认。"
+  ]
+}

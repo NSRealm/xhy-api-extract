@@ -1,0 +1,162 @@
+{
+  "summary": "管理端任职批量离任接口：控制器带 @Idempotent 并发防重与 @AdminOperateLog 审计，需管理端 Bearer 登录态。服务层去重并校验 offerIds、按 shId+offerStatus=1 查回任职并做分会机构收口，随后批量把 xhy_member_offer 置 offerStatus=0 并写入离任附件/原因/离任时间，再读取 xhy_global_form_config 的 memberPool，逐条 upsert xhy_form_answer 的离任时间静态字段；全过程处于同一 @Transactional 事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "对 offerBatchDepartSubmitDto.getOfferIds() 去重后执行 AssertUtils.error(offerIds.contains(null),\"任职信息有误，请刷新后重试！\") 校验",
+      "targets": [
+        "OfferBatchDepartSubmitDto.offerIds"
+      ],
+      "outcome": "含 null 时抛 ValidateException（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L973-L975"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberOfferMapper.selectByExample(example) 按 shId、deleted=0、offerStatus=1、id in offerIds 查询 xhy_member_offer",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "查回数量与请求去重后数量不一致时抛 ValidateException「任职信息不存在或已离任，请刷新后重试！」（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L981"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "对每条查回任职调用 branchScopeGuard.assertBranch(item.getBranchId())，按记录所属机构做分会数据收口",
+      "targets": [
+        "任职 branchId"
+      ],
+      "outcome": "分会管理员操作非本机构任职抛 NoAuthorityException（HTTP 200、业务码 426）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L74-L86"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 XhyMemberOffer 更新对象：offerStatus=0、departAttachment、departReason=note、expireTime=departTime、updateTime=当前时间",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "形成待批量更新的离任记录列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L986-L997"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberOfferMapper.batchUpdateSelective(updates) 批量更新 xhy_member_offer 置为离任状态",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "事务内批量落库，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L998"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getGlobalFormConfig(shId) 经 formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config，取 memberPool 表单 id",
+      "targets": [
+        "xhy_global_form_config"
+      ],
+      "outcome": "取得表单配置后进入离任时间静态字段回写",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "循环对每条任职调用 formService.upsertStaticFieldAnswer，经 answerMapper.upsertSingleFieldAnswer(shId,formId,recordId,staticField.getId(),json) 写 xhy_form_answer 的 EXPIRE_TIME 静态字段",
+      "targets": [
+        "xhy_form_answer",
+        "StaticFieldPool.EXPIRE_TIME"
+      ],
+      "outcome": "离任时间写入字段池答案，与任职状态更新同处一个事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4068-L4071",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L22-25"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.batchUpdateSelective(updates) 批量置 offerStatus=0，并写入 departAttachment/departReason/expireTime/updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L998"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.upsertSingleFieldAnswer(shId,formId,recordId,staticField.getId(),JsonUtils.objectToJson(answer)) 逐条 upsert EXPIRE_TIME 静态字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L22-25"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberOfferServiceImpl#batchDepart",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包住批量离任更新与 xhy_form_answer 逐条 upsert",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L971"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "offerIds 去重后仍包含 null 元素",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「任职信息有误，请刷新后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L975"
+      ]
+    },
+    {
+      "condition": "部分任职不存在、已删除或已离任（查回数量少于请求数）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「任职信息不存在或已离任，请刷新后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L982"
+      ]
+    },
+    {
+      "condition": "分会管理员对非本机构任职发起批量离任",
+      "result": "返回 HTTP 200、业务码 426，抛 NoAuthorityException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"
+      ]
+    },
+    {
+      "condition": "无请求上下文，TokenUtils 取不到请求",
+      "result": "抛出 BizException「系统异常，未获取到请求」，由全局异常处理器映射返回",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L38"
+      ]
+    },
+    {
+      "condition": "未携带或已失效的 Bearer token",
+      "result": "抛 AuthorityExpiredException，按源码注释映射业务码 401「登录过期！」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L135"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "OfferBatchDepartSubmitDto 的字段校验注解未展示，offerIds 为空列表时的行为需运行时确认",
+    "getGlobalFormConfig 返回 null 时 formConfig.getMemberPool() 可能空指针，切片未做判空",
+    "@Idempotent 幂等锁的 key 组成见 IdempotentKeyUtil，本次切片未展开",
+    "@AdminOperateLog(OFFER_DEPART) 审计日志的落库表与写入时机未展示",
+    "upsertSingleFieldAnswer 的 ON DUPLICATE KEY 语义见 XML，唯一键冲突时的实际行为需结合库表确认"
+  ]
+}

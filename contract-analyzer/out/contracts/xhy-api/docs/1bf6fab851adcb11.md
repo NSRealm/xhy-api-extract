@@ -56,7 +56,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -86,7 +86,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /admin/cert/auditList 查询证书审核列表，管理端 admin_required（Bearer/Redis 会话、/admin 主体校验、内网免登与签名校验）。按 shId、certType、auditStatus、searchText 分页执行 memberCertMapper.getAuditList 联查 xhy_member_cert_change、xhy_process 等 6 张表，再按 processIds 批量补充流程当前操作人信息，返回 total+list；纯只读，无写库、无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET /admin/cert/auditList，绑定 @RequestShId shId 及 certType、page(默认1)、size(默认10)、auditStatus、searchText，经 CertServiceImpl.getAuditList 透传到 MemberCertQueryServiceImpl。 | /admin/cert/auditList, shId, page/size | 绑定完成并进入查询服务，page、size 缺省分别为 1、10 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L553-L559`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L571-L574`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95`, `xhy-common/src/main/java/com/shy/common/interceptor/SignValidInterceptor.java#L29-L512` |
+| 2 | 无条件（前置校验通过后执行） | 先 PageHelper.startPage(page,size) 设置分页，再执行 memberCertMapper.getAuditList(shId,certType,auditStatus,searchText) 查询审核列表。 | xhy_member_cert_change, xhy_process, zp_member_cert | 返回当前页 AuditVo 列表（联查 zp_cert、xhy_user、xhy_company）；总数由 PageHelper PageInfo 提供 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L383-L384`, `xhy-biz/xhy-biz-cert/src/main/resources/com/shy/db/dao/ZpMemberCertMapper.xml#L80-114` |
+| 3 | 仅在 L388 if (CollUtil.isNotEmpty(processIds)) 成立时触发 | 从查询结果提取非空 processId，调用 processApplicationService.getCurOperateUserInfoBatch(shId,processIds) 批量查询流程当前操作人信息。 | processIds, ProcessApplicationService.getCurOperateUserInfoBatch | 返回 Map<processId,ProcessUserBo>；processIds 为空时不发起批量查询 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L386-L390` |
+| 4 | 仅在 L388 if (CollUtil.isNotEmpty(processIds)) 成立时触发 | getCurOperateUserInfo 内 findByIds 查 xhy_process、findNodesByTemplateIdsAndNodeType 查 xhy_process_node、findNodeLogs 查 xhy_process_log 与节点。 | xhy_process, xhy_process_node, xhy_process_log | 得到流程实例、当前节点与审批日志，供候选人解析及可撤回判断使用 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L110-L120`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L99-L103` |
+| 5 | 无条件（前置校验通过后执行） | 逐条回填 auditTime 与 processUserBo，用 PageInfo.of(auditList).getTotal() 组装 map{total,list} 返回。 | total, list, processUserBo | ResponseUtil.ok(map) 返回 HTTP 200、业务码 0，body={total,list} | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L392-L406`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- certType、auditStatus、page、size 等查询参数类型转换或校验失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（无可用租户身份，抛 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 查询结果为空或列表项均无 processId → 返回 HTTP 200、业务码 0，total=0、list=[]，跳过操作人批量查询（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L386-L390`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L402-L405`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getAuditList 对应 XML 的 if 动态条件（certType/auditStatus/searchText）具体拼接未完全展开。
+- PageHelper 分页方言与数据库类型属运行期配置，摘要未给出。
+- 各 operateUserType 对应的操作人解析器及其下层查询被截断，仅能确认批量入口。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,231 @@
+{
+  "summary": "官网供需详情接口（GET /pcWeb/supply/detail）：白名单 auth.ignore-path 跳过认证，仅受 IP+URI 频控、签名校验、@DomainMapping 域名映射与可选 @RequestUser 注入约束。流程为按 id 查询 zp_supply_demand（未命中抛 ValidateException 返回业务码 447），再按 type 计算资源权限并经 checkAccess 读取角色资源（无读权限抛 NoAuthorityException 返回业务码 426），随后补充供需标签（zp_supply_demand_tag、xhy_classification）；qrCode 为空时进入 @DataSource(WRITE) 分支，读取 zp_chamber、经 Redis 缓存微信 token、调微信接口与上传 COS 生成小程序码，并 updateByPrimaryKeySelective 回写 zp_supply_demand；无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（入口即执行）",
+      "action": "@DomainMapping 注入 shId，@RequestParam Long id 必填，@RequestUser(false) 注入可选 userId，调用 supplyDemandService.readForPc(shId,id,userId)",
+      "targets": [
+        "PcSupplyDemandController#detail",
+        "userId"
+      ],
+      "outcome": "缺 id 或类型错误由全局异常返回 443/445；未登录时 userId 为 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcSupplyDemandController.java#L46-L50"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "supplyDemandMapper.selectByPrimaryKey(id) 查询供需记录，为空抛 ValidateException(\"未找到供求详情！\")",
+      "targets": [
+        "zp_supply_demand"
+      ],
+      "outcome": "命中返回 ZpSupplyDemand；未命中返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L176",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L174-L185"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "resourcePermissionSpi.checkAccess：getRoleCodeByResourceId 读用户/会员/职务信息，roleResourceMapper.selectByExampleLimitOne 读 zp_role_resource，无读权限抛 NoAuthorityException",
+      "targets": [
+        "zp_role_resource",
+        "xhy_user",
+        "xhy_member"
+      ],
+      "outcome": "resourceId 按 type 取 SUPPLY_ACCESS/DEMAND_ACCESS；canRead 为 false 时返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L182-L183",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/ResourcePermissionSpiImpl.java#L43"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（权限校验通过后执行）",
+      "action": "fillTagInfo 经 sdTagService.getBySupplyDemandId 调 demandTagMapper.getBySupplyDemandIdWithTagName(shId,supplyDemandId) 关联查询标签",
+      "targets": [
+        "zp_supply_demand_tag",
+        "xhy_classification"
+      ],
+      "outcome": "回填 supplyTagIds 与 tagNames 到详情对象",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L58",
+        "xhy-biz/xhy-db-kernel/src/main/resources/com/shy/db/dao/ZpSupplyDemandTagMapper.xml#L28-40"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L197 if (CommonUtil.isBlank(supplyDemand.getQrCode())) 时触发",
+      "action": "generateQrCode 内 chamberReadSpi.getById(shId) 经 tkChamberMapper.selectByPrimaryKey(shId) 读取商会配置",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "取得生成小程序码所需 appid/secret",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L197 if (CommonUtil.isBlank(supplyDemand.getQrCode())) 时触发",
+      "action": "wxQrCodeUtil.getAccessToken 先 redisUtil.get(Constants.MINA_TOKEN+appId)，未命中则调微信 stable_token 并 redisUtil.set(...,7000) 缓存",
+      "targets": [
+        "Constants.MINA_TOKEN",
+        "微信 stable_token"
+      ],
+      "outcome": "得到 accessToken；获取失败返回空串导致后续小程序码为空",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L197 if (CommonUtil.isBlank(supplyDemand.getQrCode())) 时触发",
+      "action": "getWxaCodeUnLimit 调微信 getwxacodeunlimit 生成小程序码字节流，cosClientUtils.uploadFile 上传 COS 返回文件地址",
+      "targets": [
+        "微信 getwxacodeunlimit",
+        "COS 文件存储"
+      ],
+      "outcome": "得到 qrCode 图片 URL 并回填到 supplyDemand",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L202-L216",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L197 if (CommonUtil.isBlank(supplyDemand.getQrCode())) 时触发",
+      "action": "组装 update(id,qrCode,updateTime) 后 supplyDemandMapper.updateByPrimaryKeySelective(update) 回写供需表，@DataSource(WRITE) 指定写库",
+      "targets": [
+        "zp_supply_demand"
+      ],
+      "outcome": "二维码与更新时间持久化到 zp_supply_demand",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L229",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L209"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（二维码分支处理完成后执行，异常仅告警）",
+      "action": "readForPc 返回 supplyDemand，控制器 ResponseUtil.ok 包装；二维码生成异常被 catch 后仅 log.warn",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回供需详情（含标签；qrCode 可能为空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L194-L206",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand",
+      "detail": "supplyDemandMapper.updateByPrimaryKeySelective(update) 回写 qr_code 与 update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L229"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "DataSourceType.WRITE",
+      "detail": "generateQrCode 标注 @DataSource(DataSourceType.WRITE)，写回操作走写库数据源",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L209"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "微信小程序 access_token 缓存：先 redisUtil.get，未命中再 redisUtil.set(...,7000) 写入",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 二维码文件（CosFilePathEnum.QR_CODE）",
+      "detail": "cosClientUtils.uploadFile 将小程序码图片上传 COS 并返回可访问 URL",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "微信 API api.weixin.qq.com",
+      "detail": "getAccessToken 调 stable_token、getQrCodeUnLimit 调 getwxacodeunlimit 两次外部 HTTP 调用",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L81",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L142-L183"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "id 对应供需记录不存在（selectByPrimaryKey 返回 null）",
+      "result": "抛 ValidateException(\"未找到供求详情！\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L178"
+      ]
+    },
+    {
+      "condition": "当前用户对 SUPPLY_ACCESS/DEMAND_ACCESS 资源无读权限（resource 为 null 或 canRead=false）",
+      "result": "抛 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/ResourcePermissionSpiImpl.java#L43",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/ResourcePermissionSpiImpl.java#L38-L45"
+      ]
+    },
+    {
+      "condition": "缺少必填 query 参数 id",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 类型转换失败（非 Long）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@DomainMapping 域名无法映射出 shId（上下文注入缺失）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "二维码生成失败（微信 token、小程序码接口或 COS 上传异常）",
+      "result": "异常被 readForPc 捕获并 log.warn，详情仍返回 HTTP 200、业务码 0，qrCode 为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L194-L206"
+      ]
+    },
+    {
+      "condition": "未登录访问（userId 为 null 或 0）",
+      "result": "getRoleCodeByResourceId 返回 VISITOR 角色，再按角色资源判定读权限，可能返回业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserPermissionServiceImpl.java#L35-L82"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getRoleCodeByResourceId 中 getMaxJob、getByIdWithMemberInfo、单位员工权限等下层方法切片被截断，角色判定细节以源码为准。",
+    "微信 access_token、getwxacodeunlimit 与 COS 上传属外部依赖，失败码与超时行为未在静态事实中验证。",
+    "WxQrCodeUtil 的 envVersion 配置来源未在 digest 中给出，小程序码环境版本无法静态确认。",
+    "chamberReadSpi.getById 返回 null 时 generateQrCode 的后续取值行为未见显式判空切片，仅知异常会被上层捕获。"
+  ]
+}

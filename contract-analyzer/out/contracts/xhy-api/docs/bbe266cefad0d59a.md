@@ -90,7 +90,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端异步导出学时明细（POST /admin/classHour/excelExportTask）：校验 dto/principal/shId 后以登录协会覆盖请求体 shId，取默认导出标题并调用 exportTaskService.addTask 落库 xhy_export_task（WAIT_DEAL）。提交时按账号导出限额做 Redis 防并发锁、相同任务与未完成数校验（447），成功后触发 taskHandler.beginDealTask 异步处理并返回 200。需管理端 Bearer 令牌与请求签名校验。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器校验 dto、principal、principal.getShId()，任一为空 return ResponseUtil.badArgument()；否则 dto.setShId(principal.getShId()) 覆盖租户，exportTitle 空白时取 TaskTypeEnum.CLASS_HOUR_EXPORT 名称，再调 exportTaskService.addTask(principal.getShId(), json, exportTitle, CLASS_HOUR_EXPORT, request) | ClassHourExportDto, xhy_export_task | 参数缺失返回 HTTP 200、业务码 443；否则进入任务提交 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberClassHourController.java#L120-L128` |
+| 2 | 无条件（前置校验通过后执行） | 取当前登录主体：tokenUtils.getPrincipal(request) 解析 Bearer token 并经 redisTokenStore.readAuthentication 读 Redis 认证；token 为空或认证不存在抛 AuthorityExpiredException | Redis 认证会话 | 凭证缺失或失效时抛登录过期异常（业务码 401），客户端需重登 | `xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L57-L59`, `xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L135` |
+| 3 | 无条件（前置校验通过后执行） | 查询账号导出限额：exportTaskLimitSpi.getLimitByUserId(userId)，内部 adminService.getByUserId 读 xhy_admin（adminMapper.selectByExampleLimitOne）并读 xhy_user，limit 为空或 <1 时取 1 | xhy_admin, xhy_user | 非管理员返回 null；其余返回不小于 1 的限额 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L153`, `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/spi/export/ExportTaskLimitSpiImpl.java#L21-L26` |
+| 4 | 仅在 L154 else !(limit == null) 成立时触发 | 抢提交短锁：String lockKey = "EXPORT_TASK_SUBMIT:" + userId；AssertUtils.error(!redisUtil.tryLock(lockKey,5000), "您有导出任务正在处理中，请耐心等待") | Redis EXPORT_TASK_SUBMIT:{userId} | 抢锁失败返回 HTTP 200、业务码 447；成功继续 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L158-L159`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L637` |
+| 5 | 仅在 L154 else !(limit == null) 成立时触发 | 查重与限额：hasSameUnfinishedTask 用 taskMapper.selectCountByExample 查 xhy_export_task 相同参数未完成任务，countUnfinished 再统计未完成数量并与 limit 比较，重复或超限抛 447 | xhy_export_task | 存在相同未完成任务或未完成数 >= limit 时返回 HTTP 200、业务码 447；通过继续 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L202-L206`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L181-L191` |
+| 6 | 仅在 L112 if (TaskTypeEnum.ALL_DATA_BACKUP.getType().equals(taskType)) 成立时触发；本接口 CLASS_HOUR_EXPORT 实际经 L154 限额分支的 L155/L165 入库 | insertTask 构造 XhyExportTask（id=SequenceUtils.getLongSequence()、taskStatus=WAIT_DEAL）并 taskMapper.insertSelective(task) 写入 xhy_export_task；else 分支插入后 redisUtil.del(lockKey) 释放锁 | xhy_export_task | 任务入库成功，状态为待处理 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L209-L218`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L165-L167` |
+| 7 | 无条件（前置校验通过后执行） | TaskTypeEnum 非定时调度类型（CLASS_HOUR_EXPORT）时调用 taskHandler.beginDealTask() 立即处理导出；控制器返回 ResponseUtil.ok() | taskHandler.beginDealTask | 接口返回 HTTP 200、业务码 0，导出在后台异步执行 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L173-L176`, `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberClassHourController.java#L130` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_export_task`：insertTask 后 taskMapper.insertSelective(task) 写入一条导出任务（type=CLASS_HOUR_EXPORT、taskStatus=WAIT_DEAL、shId=登录协会）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L218`）
+- **redis** `Redis EXPORT_TASK_SUBMIT:{userId}`：限额分支以 redisUtil.tryLock(lockKey,5000) 防并发提交，finally redisUtil.del(lockKey) 释放；全量备份/会员批量类型另有 ALL_DATA_BACKUP_SUBMIT、MEMBER_PROFILE_BATCH_SUBMIT 锁键（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L159`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L167`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L115-L116`）
+- **other** `taskHandler.beginDealTask`：非定时调度类型入库后触发导出任务处理器开始处理（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L173-L176`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 dto、principal 或 principal.getShId() 为空 → 返回 HTTP 200、业务码 443（ResponseUtil.badArgument）（`xhy-api/src/main/java/com/shy/admin/controller/AdminMemberClassHourController.java#L120-L121`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 请求未携带 Bearer token 或 Redis 认证记录不存在/已失效 → 抛 AuthorityExpiredException，返回登录过期（业务码 401），客户端需重登（`xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L59`, `xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L135`）
+- 仅在 L154 else !(limit == null) 成立且 Redis 提交锁已被占用 → 返回 HTTP 200、业务码 447，提示“您有导出任务正在处理中，请耐心等待”（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L159`）
+- 已存在相同 shId/taskType/reqParams 的未完成任务（hasSameUnfinishedTask 返回 true） → 返回 HTTP 200、业务码 447，提示“相同导出任务正在处理中，请耐心等待”（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L162-L163`）
+- 个人未完成导出任务数 countUnfinished 大于等于 limit → 返回 HTTP 200、业务码 447，提示“您有导出任务正在处理中，请耐心等待”（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L164`）
+- @LoginInfo 登录主体注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- insertTask 的静态归因 branch=L112（全量备份分支），CLASS_HOUR_EXPORT 实际经 L154 限额分支调用，属静态归因粒度限制。
+- TaskTypeEnum.CLASS_HOUR_EXPORT 的 type 字符串值与 isScheduled 判定细节未在 digest 展开。
+- taskHandler.beginDealTask() 的异步执行线程与后续任务状态流转未在切片覆盖。
+- reqParams 由 JsonUtils.objectToJson(ClassHourExportDto) 生成，DTO 字段与导出筛选条件未展开。
+- exportTaskLimitSpi 对非管理员返回 null 时走 L155 直接入库（无锁/去重），其字段与并发细节未静态验证。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

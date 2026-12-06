@@ -1,0 +1,165 @@
+{
+  "summary": "会员端创建产品接口：POST /mina/product/create，凭 Bearer 或内网免登准入，叠加 @Idempotent 幂等锁与 PRODUCT/WRITE 权限校验。单位归属缺失时先解析所属单位，随后生成雪花 ID 插入 xhy_product，并按供应标签批量写入 zp_supply_demand_tag。成功返回产品 ID（业务码 0），校验失败返回 447/445/426。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 productService.checkProductWriteAuthority()，经 @RoleLimit(resourceType=PRODUCT, operation=WRITE) 校验产品写权限",
+      "targets": [
+        "ProductServiceImpl.checkProductWriteAuthority"
+      ],
+      "outcome": "有权限则进入创建流程；无权限由权限切面拦截",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxProductController.java#L63-L70",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L411-L414"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L118 if (product.getCompanyId() == null || product.getCompanyId() == 0) 成立时触发",
+      "action": "调用 memberUserSpi.findCompanyIdByUser(shId,userId,memberId) 解析当前用户所属单位并回填 product.companyId",
+      "targets": [
+        "memberUserSpi.findCompanyIdByUser"
+      ],
+      "outcome": "取得单位 ID；返回列表为空则抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L115-L129",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L130-L133"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L296 if (companyIds.isEmpty()) 成立时触发",
+      "action": "companyMapper.selectByExample(example) 按 shId+adminId+deleted=0 查询所属单位 xhy_company",
+      "targets": [
+        "xhy_company"
+      ],
+      "outcome": "返回用户名下单位列表，用于确定 companyId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L281",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L277-L282"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 SequenceUtils.getLongSequence() 生成雪花 ID 并写入 product.id",
+      "targets": [
+        "SequenceUtils.getLongSequence"
+      ],
+      "outcome": "得到产品主键；系统时钟回拨时抛 RuntimeException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L115-L129"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "productMapper.insertSelective(product) 插入 xhy_product 产品记录",
+      "targets": [
+        "xhy_product"
+      ],
+      "outcome": "产品主记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L126"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L81 if (!tagList.isEmpty()) 成立时触发",
+      "action": "sdTagService.addSdTags 内 demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写入 zp_supply_demand_tag",
+      "targets": [
+        "zp_supply_demand_tag"
+      ],
+      "outcome": "产品与供应标签关联批量落库；无标签则不写",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L69-L84"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok(product.getId()) 返回新生成的产品 ID",
+      "targets": [
+        "响应体"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为产品 ID",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxProductController.java#L63-L70"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_product",
+      "detail": "productMapper.insertSelective(product) 插入产品主记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L126"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand_tag",
+      "detail": "demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写入供应标签关联（仅在 L81 if (!tagList.isEmpty()) 成立时执行）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "product.companyId 为空且 findCompanyIdByUser 返回空列表（非单位会员）",
+      "result": "返回 HTTP 200、业务码 447，提示“提交失败，仅支持单位会员添加产品！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L121"
+      ]
+    },
+    {
+      "condition": "myMemberId 大于 0 但按 ID 查不到会员",
+      "result": "返回 HTTP 200、业务码 447，提示“参数错误！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L290"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 检测到系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛 RuntimeException（Clock moved backwards. Refusing to generate id），返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "@Valid/@Validated 请求体或表单参数绑定校验失败（BindException/MethodArgumentNotValidException）",
+      "result": "返回 HTTP 200、业务码 443（GlobeExceptionHandler#L62-L66 调用 ResponseUtil.badArgument()）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@RoleLimit 权限切面的拒绝方式与返回业务码未在 digest 中展开，无法静态判定。",
+    "雪花 ID 的 appId/机器标识来源及 SequenceUtils 常量配置未展开。",
+    "batchInsertSelectiveWithoutGeneratedKeys 的 XML 插入列与批量方式未在 digest 中给出。"
+  ]
+}

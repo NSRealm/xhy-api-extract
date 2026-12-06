@@ -49,8 +49,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -91,7 +91,7 @@
 ### 5.3 边界条件与异常分支
 
 - 请求参数 declareId 缺失或为空白串（经 param.blank-non-string-null 转为 null 后触发 @RequestParam 必填校验） → 抛出 MissingServletRequestParameterException，由 GlobeExceptionHandler 处理返回 HTTP 200、businessCode 443（`xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L237`）
-- 请求参数 declareId 类型转换或绑定失败 → 触发 TypeMismatch/BindException，由 GlobeExceptionHandler 处理返回 HTTP 200、businessCode 445（`xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L237`）
+- 请求参数 declareId 类型转换或绑定失败 → 触发 MethodArgumentTypeMismatchException，由 GlobeExceptionHandler 处理返回 HTTP 200、businessCode 445（`xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L237`）
 - 上下文注入 @RequestShId 缺失租户身份信息 → 抛出 NoAuthorityException，由 GlobeExceptionHandler 处理返回 HTTP 200、businessCode 426（`xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L237`）
 - 指定 declareId 下不存在非 DRAFT/REVOKE 状态的申报记录（recordIds 为空） → 提前返回 false，不查询 xhy_project_expert_group_record（HTTP 200、businessCode 0）（`xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1010-L1014`, `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L101-L112`）
 

@@ -61,6 +61,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（8 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -90,7 +91,51 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端 /mina/** 邮箱验证码绑定用户接口：@RequestBody LoginByEmailDto 先经 emailCodeGuard.verify 校验邮箱验证码，再检查邮箱/手机号占用与手机号、姓名、单位名称必填；随后 createUserByAuthMobile 插入 xhy_user、初始化密码并批量写 xhy_form_answer，bindingCompany 回填企业信息更新 xhy_user，bindingMember 按 zp_login 是否存在做 insert/update，最后清理 Redis 验证码并返回用户信息。整个服务方法 @Transactional(rollbackFor=Exception.class)。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求体解析完成后执行） | emailCodeGuard.verify(email, code, false) 依次读取 Redis 锁定键、错误计数与验证码缓存；已锁定、错误次数超限或验证码不一致时抛 ValidateException（member 分支 responseStyle=false）。 | Redis 验证码校验 | 验证码校验通过后继续；失败中断并抛 447 | `xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L26-L56`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2018` |
+| 2 | 无条件（验证码校验通过后执行） | getOneByEmail(shId, email) -> userService.findByEmail -> userMapper.selectByExample(example) 读取 xhy_user（shId+email+deleted=0）；返回非空即邮箱已占用并抛 447。 | xhy_user | 邮箱未被占用时继续 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L143`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2020-L2022` |
+| 3 | 无条件（邮箱占用检查通过后执行） | 校验 mobile、username、companyName 非空后，getOneByMobileWithoutMemberInfo -> userMapper.selectByExampleLimitOne(example) 查询 xhy_user 判断手机号是否已被占用，命中即抛 447。 | xhy_user | 必填字段与手机号唯一性校验通过 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L118`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2041` |
+| 4 | 无条件（前置校验通过后执行） | createUserByAuthMobile(shId, mobile)：SequenceUtils 生成 id 后 userMapper.insertSelective(user) 写 xhy_user，随后 initUserPassword 执行 userMapper.updateByPrimaryKeySelective(user) 初始化协会个人初始密码。 | xhy_user | 用户记录创建并写入初始密码 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348` |
+| 5 | 无条件（用户创建后执行） | createUserPoolAnswerForMobile 调用 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量写入 xhy_form_answer 手机号用户池答卷。 | xhy_form_answer | 用户池表单答案批量落库 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456` |
+| 6 | 无条件（用户创建后执行） | copyProperties 后 bindingCompany(record,false) -> bindUserCompany：resolveCompanyId 读取 xhy_company（companyPoolMapper.selectByExampleLimitOne），再 userMapper.updateByPrimaryKeySelective(user) 更新 xhy_user 的 companyId。 | xhy_user, xhy_company | 用户企业信息回填 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L801` |
+| 7 | 无条件（用户与企业信息准备完成后执行） | disposeJobNameForWxUserInfo 读取成员/企业信息补齐岗位名后，userClaim 调用 bindingMember，先 loginMapper.selectByExampleLimitOne(example) 查询 zp_login 是否已有绑定。 | zp_login, xhy_member | 得到可能为空的 zp_login 记录，决定后续新增或更新 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginQueryServiceImpl.java#L28` |
+| 8 | 仅在 L43 if (login == null) 成立时触发 | loginMapper.insertSelective(login) 新增 zp_login 登录绑定记录。 | zp_login | 首次登录绑定记录插入 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L53` |
+| 9 | 仅在 L43 else !(login == null) 成立时触发 | loginMapper.updateByPrimaryKeySelective(login) 更新已有 zp_login 登录绑定的成员/用户关联。 | zp_login | 既有登录绑定被更新 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L58` |
+| 10 | 无条件（登录绑定完成后执行） | emailCodeGuard.clear(email,false) 删除 Redis 验证码、错误计数与锁定键，再 return ResponseUtil.ok(map) 返回 id、user、userId。 | Redis, 响应体 | HTTP 200、业务码 0，返回绑定后的用户信息 | `xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L58-L62`, `xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L150-L153` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_user`：createUserByAuthMobile 的 userMapper.insertSelective(user)、initUserPassword 与 bindingCompany 的 userMapper.updateByPrimaryKeySelective(user) 新增并更新协会用户（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577`）
+- **db_write** `xhy_form_answer`：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量写入用户池表单答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`）
+- **db_write** `zp_login`：bindingMember 内 loginMapper.insertSelective(login) 或 loginMapper.updateByPrimaryKeySelective(login) 新增/更新登录绑定（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L53`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L58`）
+- **transaction** `本地数据库事务`：MemberUserServiceImpl.submitUserInfo、UserWriteServiceImpl.createUserByAuthMobile、LoginWriteServiceImpl.bindingMember 均标注 @Transactional(rollbackFor=Exception.class)（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2014`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L243`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L39`）
+- **redis** `Redis 邮箱验证码/错误计数/锁定键`：verify 读取锁定键与错误计数并在验证码错误时 incr/expire 计数；成功后 clear 删除验证码、错误计数与锁定键（`xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L26-L56`, `xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L58-L62`）
+
+### 5.3 边界条件与异常分支
+
+- 邮箱已被占用（L2021 if (user != null) 成立） → HTTP 200、业务码 447，提示「邮箱已经被占用！请重新验证！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2022`）
+- mobile/username/companyName 任一为空白 → HTTP 200、业务码 447，提示「手机号不能为空！」「姓名不能为空！」或「单位名称不能为空！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2029`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2032`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2035`）
+- 手机号已被占用（L2040 if (exist != null) 成立） → HTTP 200、业务码 447，提示「手机号码已被占用！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2041`）
+- 同一邮箱绑定了多个用户（L186 if (userList.size() > 1) 成立） → HTTP 200、业务码 447，提示「当前邮箱绑定了多个用户！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L187`）
+- Redis 无验证码缓存（过期）或与入参 code 不一致 → HTTP 200、业务码 447，提示「验证码错误！」（`xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L54`）
+- 验证码错误次数达到 MAX_ERRORS 或该邮箱已被锁定 → HTTP 200、业务码 447，提示「验证码错误次数过多，请30分钟后再试！」（`xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L41`, `xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L72-L77`）
+- 生成雪花 ID 时系统时间回拨（nowTime < lastStamp） → HTTP 200、业务码 447（RuntimeException 兜底）（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- verify 以 responseStyle=false 调用，故 BizException 452/433/438 的 MMS 分支在本接口不触发。
+- initUserPassword/createUserPoolAnswerForMobile 源码被截断，其内部读取配置与写入细节按 dbOps 推断。
+- LoginWriteServiceImpl.bindingMember 的 zp_login 查询与分支判定源码被截断，仅由 dbOps branch 推断。
+- @Validated LoginByEmailDto 的字段校验注解与校验失败映射码未在 digest 的 responses 中给出。
+- disposeJobNameForWxUserInfo 依赖 user.memberInfos，构建该列表的成员/企业查询闭环未完全展示。
+- TokenUtils 相关异常（未获取请求信息/AuthorityExpiredException）在 /mina 匿名链路中的实际触发码未知。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

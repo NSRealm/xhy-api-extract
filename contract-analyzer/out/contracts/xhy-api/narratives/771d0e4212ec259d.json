@@ -1,0 +1,154 @@
+{
+  "summary": "管理端接口，更新协会默认证书配置（个人/职业/单位/专家/课时默认证书，以及欠费展示、过期自动下线）。需 admin_required 鉴权、请求签名校验与 @Idempotent 幂等，body 中 shId 按登录租户覆盖。流程：读 xhy_global_config，逐类型比较默认证书变化并查 zp_member_cert 组装链接、发布重关联事件，最后 updateByPrimaryKey 回写 xhy_global_config；整体处于 @Transactional 事务内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入后执行）",
+      "action": "接收 POST /admin/cert/updateDefaultCert，@Idempotent 加锁防重，解析 @RequestBody DefaultCertVo（TenantShIdBody，shId 由登录租户覆盖），调用 certService.updateDefaultCert(defaultCert)",
+      "targets": ["/admin/cert/updateDefaultCert", "DefaultCertVo"],
+      "outcome": "进入服务层；重复并发提交由幂等切面拦截（细节见 aop.idempotent）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L602-L607",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（请求进入后执行）",
+      "action": "CertServiceImpl#updateDefaultCert 以 @Transactional(rollbackFor=Exception.class) 开启事务，委托 memberCertService.updateDefaultCert（同样标注 Transactional）",
+      "targets": ["CertServiceImpl#updateDefaultCert", "MemberCertServiceImpl#updateDefaultCert"],
+      "outcome": "事务开启，后续异常按 rollbackFor=Exception.class 回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L84-L88",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L317-L319"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（事务内首先执行）",
+      "action": "调用 chamberConfigService.getGlobalConfig(shId)，内部执行 globalConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_config",
+      "targets": ["xhy_global_config", "getGlobalConfig"],
+      "outcome": "返回 XhyGlobalConfig 现有配置（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L320"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L322 if (!Objects.equals(defaultCertVo.getDefaultPersonalCert(),globalConfig.getDefaultPersonalCert())) 成立时触发",
+      "action": "调用 getMemberCertsByCertId(shId, defaultPersonalCert) 执行 memberCertMapper.selectByExample 查 zp_member_cert（audit_status=1、deleted=false），过滤 userId>0 组装 McLink 后 applicationContext.publishEvent(new MemberCertMcRelinkEvent(shId,1,links))",
+      "targets": ["zp_member_cert", "MemberCertMcRelinkEvent", "publishEvent"],
+      "outcome": "个人证书重关联事件发布；该类型未变化时整段跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L322-L328",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L182"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L330 if (!Objects.equals(defaultCertVo.getDefaultOfferCert(),globalConfig.getDefaultOfferCert())) 成立时触发",
+      "action": "调用 getMemberCertsByCertId(shId, defaultOfferCert) 查询 zp_member_cert 并组装 links，applicationContext.publishEvent(new MemberCertMcRelinkEvent(shId,4,links))",
+      "targets": ["zp_member_cert", "MemberCertMcRelinkEvent"],
+      "outcome": "职业证书（type=4）重关联事件发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L330-L336"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L338 if (!Objects.equals(defaultCertVo.getDefaultCompanyCert(),globalConfig.getDefaultCompanyCert())) 成立时触发",
+      "action": "调用 getMemberCertsByCertId(shId, defaultCompanyCert) 查询 zp_member_cert，过滤 companyId>0 组装 McLink，applicationContext.publishEvent(new MemberCertMcRelinkEvent(shId,2,links))",
+      "targets": ["zp_member_cert", "MemberCertMcRelinkEvent"],
+      "outcome": "单位证书（type=2）重关联事件发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L338-L344"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L346 if (!Objects.equals(defaultCertVo.getDefaultExpertCert(),globalConfig.getDefaultExpertCert())) 成立时触发",
+      "action": "调用 getMemberCertsByCertId(shId, defaultExpertCert) 查询 zp_member_cert，过滤 userId>0 组装 McUserLink，applicationContext.publishEvent(new ExpertCertMcRelinkEvent(shId,links))",
+      "targets": ["zp_member_cert", "ExpertCertMcRelinkEvent"],
+      "outcome": "专家证书重关联事件发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L346-L352"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（四个默认证书分支判断完成后执行）",
+      "action": "为 globalConfig 设置 5 项默认证书与 GlobalCertConfig(oweFeeDisplay、expiredAutoOffline)，调用 chamberConfigService.updateGlobalConfigWithNull，内部执行 globalConfigMapper.updateByPrimaryKey(globalConfig) 写 xhy_global_config",
+      "targets": ["xhy_global_config", "updateByPrimaryKey"],
+      "outcome": "全量更新 xhy_global_config 并刷新 update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L355-L364",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L219-L223"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（事务提交后执行）",
+      "action": "控制器调用 ResponseUtil.ok() 返回统一成功响应",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L606",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_global_config",
+      "detail": "globalConfigMapper.updateByPrimaryKey(globalConfig) 全量更新 xhy_global_config 的默认证书、certConfig 与 update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L222"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CertServiceImpl#updateDefaultCert / MemberCertServiceImpl#updateDefaultCert",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹读配置、发布事件与写 xhy_global_config，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L84-L88",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L317-L319"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberCertMcRelinkEvent",
+      "detail": "按个人(type=1)/职业(type=4)/单位(type=2)默认证书变化分支发布成员证书重关联事件，links 由 zp_member_cert 过滤 user_id/company_id>0 生成",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L322-L336",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L338-L344"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ExpertCertMcRelinkEvent",
+      "detail": "专家默认证书变化时发布 ExpertCertMcRelinkEvent(shId, links) 重关联专家证书",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L346-L352"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求中四个默认证书字段均与 xhy_global_config 现有值相同",
+      "result": "不查询 zp_member_cert、不发布重关联事件，仅回写 xhy_global_config 后返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L322-L353",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L355-L364"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@Idempotent 的 key 组成、锁有效期与重复提交返回行为由 IdempotentAspect/IdempotentKeyUtil 决定，切片未展开。",
+    "MemberCertMcRelinkEvent / ExpertCertMcRelinkEvent 的监听逻辑及其异常是否影响事务未在切片体现。",
+    "getGlobalConfig 直接返回 selectByPrimaryKey 结果，globalConfig 为 null 时后续取值将 NPE，未见空判断。",
+    "updateByPrimaryKey 全量覆盖 xhy_global_config，未显式赋值字段是否被置空依赖实体映射，未展开。",
+    "DefaultCertVo 的字段校验规则及 body 中 shId 的租户覆盖细节未在请求体定义切片中给出。"
+  ]
+}

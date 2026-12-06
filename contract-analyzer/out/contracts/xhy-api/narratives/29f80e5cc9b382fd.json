@@ -1,0 +1,110 @@
+{
+  "summary": "管理端 GET /admin/df/dealFirstLetter 批量处理用户首字母数据，需管理员登录、/admin 主体校验与请求签名校验。接口先用 redisUtil.tryLock 抢占 1 小时 Redis 锁，抢锁成功后循环分页查询 xhy_user 并调用 userMapper.batchUpdateSelective 批量更新，直到查询结果为空；抢锁失败直接结束，无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "DateTransferController#dealFirstLetter 处理 GET /admin/df/dealFirstLetter，无请求参数，进入锁抢占流程",
+      "targets": [
+        "DateTransferController#dealFirstLetter"
+      ],
+      "outcome": "开始抢占分布式锁",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L33-L34"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 redisUtil.tryLock(\"dealFirstLetter\",3600_000)，以 setIfAbsent 抢占 1 小时分布式锁；获取失败（含 Redis 异常）直接返回",
+      "targets": [
+        "Redis 锁 dealFirstLetter"
+      ],
+      "outcome": "抢锁成功进入循环处理；失败则接口结束（HTTP 200、无响应体）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L35",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L35 if (redisUtil.tryLock(\"dealFirstLetter\",3600_000)) 成立时触发",
+      "action": "循环调用 getList(maxId)：userMapper.selectByExample(example) 查询 xhy_user（id>maxId、firstLetter=\"\"、username 非空、deleted=false，limit 1000）",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "每轮返回一页待处理用户；size 为 0 时退出 while 循环",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L48-L55"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L35 if (redisUtil.tryLock(\"dealFirstLetter\",3600_000)) 成立时触发",
+      "action": "对每页 list 调用 userMapper.batchUpdateSelective(list) 批量更新 xhy_user，循环直到查询结果为空",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "分页批量更新完成，单轮最多处理 1000 条",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L43"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.batchUpdateSelective(list) 在锁内循环分页批量更新；仅在 L35 if (redisUtil.tryLock(\"dealFirstLetter\",3600_000)) 成立时执行",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L43",
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L35"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 键 dealFirstLetter",
+      "detail": "redisUtil.tryLock(\"dealFirstLetter\",3600_000) 通过 redisTemplate.opsForValue().setIfAbsent 写入 1 小时 TTL 的锁，finally 中 unbindConnection 释放连接",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L35",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "锁 dealFirstLetter 已被占用（tryLock 返回 false）",
+      "result": "方法直接结束，HTTP 200 且无响应体，不查询也不写库",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L35"
+      ]
+    },
+    {
+      "condition": "Redis 连接或 setIfAbsent 执行异常",
+      "result": "tryLock 捕获异常返回 false，本次调用直接结束，不写库",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"
+      ]
+    },
+    {
+      "condition": "查询结果 size 为 0（无 firstLetter 为空的待处理用户）",
+      "result": "while 循环不执行批量更新，接口正常结束，HTTP 200 无响应体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L39-L44"
+      ]
+    },
+    {
+      "condition": "锁 TTL 3600000ms 到期后再次请求",
+      "result": "可重新获取锁并再次全量扫描处理，可能重复执行批量更新",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/DateTransferController.java#L35"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "batchUpdateSelective 的 XML SQL 未在 digest 中给出，xhy_user.firstLetter 的具体赋值来源无法静态判定",
+    "接口无事务，循环中途异常时已提交的分页更新不会回滚",
+    "锁不主动释放，依赖 3600000ms TTL 过期，语义是否刻意未在源码切片中说明",
+    "getList 中 firstLetter=\"\" 过滤的数据库排序规则匹配范围未在 digest 中给出"
+  ]
+}

@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -80,7 +80,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 POST /admin/point/deleteRule 删除积分规则接口，admin_required（Bearer 令牌、管理端主体类型、签名等横切校验），租户由 @RequestShId 注入，id 为必填 query/form 参数。先按 id+shId 读取 xhy_point_rule_new 校验规则存在，再查 xhy_point_relation 与 xhy_global_score_config 判断规则是否正被使用，未使用则调用 logicDeleteById 逻辑删除 xhy_point_rule_new。无 Feign、事务与事件副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestParam Integer id 与 @RequestShId 注入的 shId，调用 userPointService.deleteRule(id, shId)。 | /admin/point/deleteRule, AdminUserPointController#deleteRule | 进入积分规则删除服务方法。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminUserPointController.java#L145-L150` |
+| 2 | 无条件（前置校验通过后执行） | getRuleDetail(id, shId) 执行 pointRuleMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 xhy_point_rule_new。 | xhy_point_rule_new, pointRuleMapper.selectByPrimaryKeyWithTenant | 取得当前租户内的积分规则记录。 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L242`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L240-L247` |
+| 3 | 仅在 L243 if (pointRule == null \|\| Boolean.TRUE.equals(pointRule.getDeleted())) 成立时触发 | 规则为空或已逻辑删除时抛出 ValidateException("积分规则不存在！")。 | xhy_point_rule_new | 返回 HTTP 200、业务码 447，提示“积分规则不存在！”。 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L243-L244` |
+| 4 | 无条件（前置校验通过后执行） | findByRuleId(pointRule.getShId(), id) 构造 example（shId、pointRuleId=id、deleted=false），执行 pointRelationMapper.selectByExample(example) 读取 xhy_point_relation。 | xhy_point_relation, pointRelationMapper.selectByExample | 得到引用该规则的积分关系列表 relations。 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L249-L253`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L258` |
+| 5 | 仅在 L259 if (CollUtil.isNotEmpty(relations)) 成立时触发 | relations 非空时抛出 ValidateException("当前规则正在被使用，不能删除")，不再继续删除。 | xhy_point_relation | 返回 HTTP 200、业务码 447，提示“当前规则正在被使用，不能删除”。 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L259-L260` |
+| 6 | 仅在 L259 else !(CollUtil.isNotEmpty(relations)) 成立时触发 | 读取全局积分配置 scoreConfigMapper.selectByPrimaryKey(pointRule.getShId()) 获得 xhy_global_score_config，若 id 命中 articleLikes/articleView/comment/login/memberPay/memberCardConcat/supplyDemand/donate 任一字段则抛出同一 ValidateException。 | xhy_global_score_config, scoreConfigMapper.selectByPrimaryKey | 命中配置引用时返回 HTTP 200、业务码 447“当前规则正在被使用，不能删除”；否则继续删除。 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L262-L266` |
+| 7 | 仅在 L259 else !(CollUtil.isNotEmpty(relations)) 成立且未被 L263 配置引用校验拦截时触发 | 执行 pointRuleMapper.logicDeleteById(id) 对 xhy_point_rule_new 做逻辑删除。 | xhy_point_rule_new, pointRuleMapper.logicDeleteById | 积分规则被逻辑删除。 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L269` |
+| 8 | 无条件（前置校验通过后执行） | 服务方法执行完毕后，控制器调用 ResponseUtil.ok() 返回空成功体。 | /admin/point/deleteRule | 返回 HTTP 200、业务码 0。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminUserPointController.java#L148-L149`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_point_rule_new`：pointRuleMapper.logicDeleteById(id) 对 xhy_point_rule_new 执行逻辑删除。（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L269`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 参数类型转换或绑定失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（未登录或无租户上下文，抛出 NoAuthorityException） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-api/src/main/java/com/shy/admin/controller/AdminUserPointController.java#L147`）
+- id 对应规则不存在或已被逻辑删除 → 返回 HTTP 200、业务码 447，提示“积分规则不存在！”。（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L243-L244`）
+- 规则仍被 xhy_point_relation 中的积分关系引用（relations 非空） → 返回 HTTP 200、业务码 447，提示“当前规则正在被使用，不能删除”。（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L259-L260`）
+- 规则 id 命中 xhy_global_score_config 的任一积分规则配置字段 → 返回 HTTP 200、业务码 447，提示“当前规则正在被使用，不能删除”。（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L262-L266`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- scoreConfigMapper.selectByPrimaryKey 返回 null 时 L263 直接解引用，存在 NPE 风险且未在 responses 中登记。
+- pointRuleMapper.logicDeleteById 由 DAO 方法启发式识别，具体逻辑删除 SQL 与字段未在切片展示。
+- xhy_point_relation 与 xhy_global_score_config 之外是否还有其它引用校验未在切片体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

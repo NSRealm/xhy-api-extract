@@ -1,0 +1,152 @@
+{
+  "summary": "管理端投稿作品列表：按 @RequestShId 租户与必填 questionnaireId/page/size 分页查询 xhy_works_commission，prizeResult 为人气作品时改走点赞排序联表查询，其余按 create_time desc 排序并叠加 type/auditStatus/prizeResult 筛选（获奖作品排除入围作品与人气作品），再装配浏览量、点赞数、评论数与作者会员信息后返回 total 与 list。接口位于 /admin 管理端，需 Bearer 令牌、管理端主体类型校验与请求签名过滤器；全链路只读，无写库、无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestShId 注入的 shId 与必填 questionnaireId/page/size、可选 type/auditStatus/prizeResult，调用 worksCommissionService.getCommissionList(shId,type,auditStatus,page,size,null,false,questionnaireId,prizeResult)。",
+      "targets": [
+        "worksCommissionService.getCommissionList"
+      ],
+      "outcome": "鉴权与签名过滤器放行后进入服务层；缺少必填参数时返回 443。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminWorksCommissionController.java#L39-L46"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L73 if (\"人气作品\".equals(prizeResult)) 成立时触发",
+      "action": "按点赞数排序：PageHelper.startPage 后调用 worksCommissionMapper.getListOrderByLikes(shId,questionnaireId,type) 联表读取 xhy_works_commission 与 zp_article_interactive，setUserInfo 回填作者后返回 {total,list}。",
+      "targets": [
+        "xhy_works_commission",
+        "zp_article_interactive"
+      ],
+      "outcome": "直接返回点赞排序分页结果，不再执行常规条件查询。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L73-L81",
+        "xhy-biz/xhy-biz-questionnaire/src/main/resources/com/shy/db/dao/XhyWorksCommissionMapper.xml#L28-L44"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L73 if (\"人气作品\".equals(prizeResult)) 不成立时触发",
+      "action": "构造 shId+questionnaireId+deleted=0 条件，按 type/auditStatus/prizeResult（获奖作品=非入围/人气，其余精确匹配）筛选，create_time desc 排序后 PageHelper 分页并 worksCommissionMapper.selectByExample(example) 读 xhy_works_commission。",
+      "targets": [
+        "xhy_works_commission"
+      ],
+      "outcome": "返回当前页投稿记录，进入统计与作者信息装配。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L83-L111"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L73 if (\"人气作品\".equals(prizeResult)) 不成立时触发",
+      "action": "setViewAndLikes 调用 getArticleInteractiveDataByTypeAndIds 与 getArticleInteractiveDifDataByTypeAndIds 读 zp_article_interactive（实际值=展示值减虚构值），并 commentMapper.getCountBySubjectIds 读 zp_comment，回填 view/likes/commentCount。",
+      "targets": [
+        "zp_article_interactive",
+        "zp_comment"
+      ],
+      "outcome": "列表项带回浏览、点赞与评论数；无互动数据时置 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L696-L697",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L264-L266"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "setUserInfo 调用 memberUserSpi.getByIds 批量查询作者：userQueryService.getByIds 经 BatchExecutor 分批 userMapper.selectByExample 读取 xhy_user，回填 username/mobile。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "作者账号信息回填到列表项；用户不存在时保持为空。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L260-L262",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L57-L68"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L55 if (!users.isEmpty()) 成立时触发",
+      "action": "setMemberInfos 级联读取 xhy_member_user 与 xhy_member、xhy_member_offer，并补支机构与职务（zp_chamber_branch、zp_job），回填会员类型、会员编号、职务等字段。",
+      "targets": [
+        "xhy_member",
+        "xhy_member_offer",
+        "zp_job"
+      ],
+      "outcome": "列表项带回会员与任职信息；用户查不到时按访客口径兜底。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L99-L100",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L47-L51"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 PageInfo.of(worksCommissions).getTotal() 组装 total，与 list 一起由 ResponseUtil.ok(map) 返回。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，响应体为 {total,list} 分页结构。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L115-L118",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminWorksCommissionController.java#L46"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 questionnaireId、page 或 size",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "questionnaireId/page/size 参数类型转换或绑定失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入失败（未登录或主体缺失）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "prizeResult 为空串（@RequestParam defaultValue 默认值）",
+      "result": "不追加奖品筛选条件，按 type/auditStatus 常规过滤返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L101-L107"
+      ]
+    },
+    {
+      "condition": "prizeResult 等于 人气作品（L73 分支）",
+      "result": "改用 getListOrderByLikes 点赞排序联表查询并返回 {total,list}",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L73-L81"
+      ]
+    },
+    {
+      "condition": "prizeResult 等于 获奖作品",
+      "result": "追加 prizeResult NOT IN (入围作品, 人气作品) 条件后查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L102-L105"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getListOrderByLikes 的 XML 联表与排序细节（XhyWorksCommissionMapper.xml#L28-44）未在切片中展开，仅按静态事实描述。",
+    "setMemberInfos 及 MemberQueryServiceImpl、ChamberBranchServiceImpl、JobServiceImpl 等方法被截断，会员装配细节依据 dbOps 推断。",
+    "PageHelper 对 ZPExample 动态条件查询的总数统计细节无法静态判定。",
+    "auditStatus/type 为空时不参与筛选，动态 SQL 具体拼装未展开。"
+  ]
+}

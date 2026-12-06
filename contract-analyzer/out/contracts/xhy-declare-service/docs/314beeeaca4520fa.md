@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -97,7 +97,7 @@
 
 ### 5.3 边界条件与异常分支
 
-- 缺少必填参数 shId 或 recordId，或非 String 参数传入空白串导致绑定失败 → 触发 MissingServletRequestParameterException 或 TypeMismatch/BindException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 443 或 445（`xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L126`）
+- 缺少必填参数 shId 或 recordId，或非 String 参数传入空白串导致绑定失败 → 触发 MissingServletRequestParameterException 或 MethodArgumentTypeMismatchException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 443 或 445（`xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L126`）
 - @RequestUser 注入的 userId 上下文缺失 → 抛出 NoAuthorityException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 426（`xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L126`）
 - 申报记录不允许撤回（!recordBo.canWithDraw(declarationBo)） → AssertUtils.error 抛出 ValidateException（"当前状态不能撤回"），返回 HTTP 200、businessCode 447，事务不发生写库与 Feign 调用（`xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2427`）
 - 调用 processClient.processRollback 抛出 Exception（含网络或下游异常） → 方法标注 @Transactional(rollbackFor = Exception.class)，将触发本地数据库事务回滚，撤销对 xhy_project_declare_record 的 REVOKE 状态更新（`xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2422`, `xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2433`）

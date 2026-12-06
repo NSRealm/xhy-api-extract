@@ -54,7 +54,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -147,7 +147,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取运营统计数据接口（GET /admin/home/getReportListByTime）。管理端鉴权（Bearer 令牌、/admin 主体类型校验、请求签名防重放），@RequestShId 注入租户 shId；按 year/month 三类分支查询 zp_statistics_report_temporary 并用 assembleItem 聚合为年/月/日统计列表直接返回；只读接口，无写库与 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 shId 与 year/month/type（type 默认 1），调用 statisticsReportService.getStatisticsReportByTime | AdminHomeController#getReportListByTime | 进入统计查询服务 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L173-L179` |
+| 2 | 仅在 L76 if (year == null) 时触发 | year 为空时按当前年份逐年回退循环调用 getDataByTime，执行 statisticsReportTemporaryMapper.selectByExample(example) 查询 zp_statistics_report_temporary | zp_statistics_report_temporary | 查询结果为空即 break，否则 assembleItem 后 addFirst 累积 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L76-L89`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L138-L142` |
+| 3 | 当 year 非空且 month 为空时触发 | 按年单次调用 getDataByTime 查询临时统计表，再对 1~12 月逐月 assembleItem 聚合并按顺序 add | zp_statistics_report_temporary | 得到该年 12 个月统计项 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L90-L103` |
+| 4 | 当 year 与 month 均非空时触发 | 按月单次调用 getDataByTime 查询临时统计表，再按当月天数逐日 assembleItem 聚合 | zp_statistics_report_temporary | 得到该月每日统计项 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L104-L118` |
+| 5 | 无条件（查询聚合完成后执行） | assembleItem 遍历临时记录，createTime 在区间内或同天则累加 count，组装 date/total/shId 的统计项 | ZpStatisticsReportTemporary | 统计项仅含 date/total/shId，不产生库写入 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L122-L136` |
+| 6 | 无条件（前置校验通过后执行） | 服务返回结果 list，控制器 ResponseUtil.ok(list) 包装返回 | ResponseUtil.ok | HTTP 200、业务码 0，data 为统计列表 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L177-L178`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L119` |
+
+### 5.3 边界条件与异常分支
+
+- year/month/type 传入非整数或空白串导致参数绑定失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入失败（NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- year 为空时逐年回退循环依赖数据终止，回退年数无静态上限
+- assembleItem 直接对 getCount() 拆箱累加，历史数据 count 为 null 时可能 NPE
+- year/month 非法取值（如 month 超 12）时 DateUtil.parse 的异常映射未在 digest 明确
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

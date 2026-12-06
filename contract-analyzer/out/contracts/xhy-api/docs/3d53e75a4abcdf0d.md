@@ -42,8 +42,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -170,7 +170,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：公开 GET 接口，按协会 shId 与评审小组 expertGroupId 查询小组内全部评审小组及成员信息。路径位于安全链白名单，完全跳过认证与主体校验；必填参数缺失或类型错误由 GlobeExceptionHandler 统一映射为业务码 443/445。数据流为：先查 xhy_process_group，再按分组 ID 查 xhy_process_group_user，最后批量补全用户信息并组装 ProcessGroupDto 列表返回，全程只读、无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器即执行） | 绑定查询参数 shId、expertGroupId（均为必填 @RequestParam），调用 processTemplateService.existExpertGroups(shId,expertGroupId) | ProcessServer, ProcessTemplateServiceImpl | 进入服务层查询逻辑，返回 List<ProcessGroupDto> | `xhy-api/src/main/java/com/shy/server/ProcessServer.java#L115-L119` |
+| 2 | 无条件（参数绑定成功后执行） | 构造 ZPExample 条件（shId、expertGroupId、temporary=false、deleted=0），执行 groupMapper.selectByExample(example) 查询 xhy_process_group | xhy_process_group | 得到满足条件的流程分组列表 groups | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L988-L993` |
+| 3 | 仅在 L994 if (CollUtil.isEmpty(groups)) 成立时触发 | 分组列表为空时直接 return null，不再查询成员与用户信息 | ProcessGroupDto | 响应体为 null（而非空数组） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L994-L996` |
+| 4 | 无条件（groups 非空后执行） | 提取 groupIds 后调用 findByGroupIds，执行 groupUserMapper.selectByExample(example) 查询 xhy_process_group_user（shId、deleted=false、groupId IN） | xhy_process_group_user | 得到分组与成员的关联记录 groupUsers | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L997-L998`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L325-L329` |
+| 5 | 无条件（成员查询返回后执行） | 对成员 subjectId 去重后调用 userService.getByIds 批量查询用户（内部按批执行 userMapper.selectByExample） | xhy_user | 得到 userId 到 XhyUser 的映射 userMap | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L123-L126`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L63-L67` |
+| 6 | 无条件（用户信息查询完成后执行） | 按 groupId 分组组装 ProcessGroupDto 与 ProcessGroupUserDto（userId、isChecker、isLeader、username、companyName、mobile），用户缺失时用默认 XhyUser | ProcessGroupDto, ProcessGroupUserDto | 返回分组及其成员列表 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L999-L1021` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId 或 expertGroupId → 返回 HTTP 200、业务码 443，提示缺少必填请求参数（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 或 expertGroupId 类型转换失败（如传入非数字） → 返回 HTTP 200、业务码 445，提示参数类型转换或校验失败（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- temporary、deleted 等查询字段的业务含义仅由查询条件推断，无字段定义可证。
+- 分组为空时返回 null 而非空列表，调用方需兼容空响应体。
+- 用户批量查询的分批大小与告警策略由 BatchExecutor 内部决定，摘要未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

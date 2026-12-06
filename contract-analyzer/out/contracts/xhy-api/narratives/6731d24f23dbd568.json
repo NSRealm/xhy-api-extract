@@ -1,0 +1,120 @@
+{
+  "summary": "管理端新增相册照片接口，需管理员令牌、/admin 主体类型校验、签名防重放与 @RequestShId 注入 shId。控制器先校验 photo.photo 非空（为空返回 443）；@Transactional 服务内 shId 非空时注入租户，albumId>0 时按 id+shId 查 zp_album 校验相册归属（不存在抛 447），随后 photoMapper.insertSelective 写 zp_album_photo，且当 type==1 且指定 albumId 时先更新 zp_album.photo_count 加 1，最终返回新增照片主键 id。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L89 if (StringUtils.isEmpty(photo.getPhoto())) 成立时触发",
+      "action": "校验请求体 photo.photo：为空时直接返回 ResponseUtil.badArgument()，不进入业务逻辑。",
+      "targets": ["TkAlbumPhoto.photo", "ResponseUtil.badArgument"],
+      "outcome": "HTTP 200、业务码 443",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumPhotoController.java#L87-L91", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 photo.photo 非空时触发",
+      "action": "调用 albumPhotoService.add(photo, shId)，进入 @Transactional(rollbackFor = Exception.class) 服务方法。",
+      "targets": ["albumPhotoService.add"],
+      "outcome": "进入新增照片事务",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumPhotoController.java#L92", "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L190"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L193 if (shId != null) 成立时触发",
+      "action": "将当前租户 photo.setShId(shId) 注入照片记录，使后续查询与写库带上租户维度。",
+      "targets": ["TkAlbumPhoto.shId"],
+      "outcome": "photo.shId 被赋值为当前登录租户",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L193-L199"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L196 if (photo.getAlbumId() != null && photo.getAlbumId() > 0) 成立时触发",
+      "action": "调用 requireAlbum(albumId, shId)，执行 albumMapper.selectByPrimaryKeyWithTenant(albumId, shId) 读取 zp_album 校验照片挂载的相册属于当前租户。",
+      "targets": ["zp_album", "albumMapper.selectByPrimaryKeyWithTenant", "requireAlbum"],
+      "outcome": "通过则返回相册，否则进入异常分支",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L196-L198", "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L324"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L325 if (album == null || Objects.equals(album.getDeleted(),1)) 成立时触发",
+      "action": "相册不存在或已逻辑删除时抛出 ValidateException（“相册不存在！”）。",
+      "targets": ["zp_album"],
+      "outcome": "事务回滚，HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L326"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L211 if (photo.getType() == 1) 成立时触发",
+      "action": "写 zp_album：albumMapper.updatePhotoCount(photo.getShId(), 1, photo.getAlbumId()) 将相册照片计数加 1，底层由 TkAlbumMapper.xml 的 update 语句实现。",
+      "targets": ["zp_album", "albumMapper.updatePhotoCount"],
+      "outcome": "zp_album.photo_count 累加 1",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L211-L212", "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/TkAlbumMapper.xml#L23-L29"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "写 zp_album_photo：photoMapper.insertSelective(photo) 插入照片记录并回填自增主键。",
+      "targets": ["zp_album_photo", "photoMapper.insertSelective"],
+      "outcome": "照片记录落库，photo.id 被回填",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L216"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（事务方法返回后执行）",
+      "action": "service 返回 photo.getId()，控制器通过 ResponseUtil.ok(num) 输出新增主键。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 为新增照片 id",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L217", "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumPhotoController.java#L92-L93"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_album",
+      "detail": "albumMapper.updatePhotoCount(photo.getShId(), 1, photo.getAlbumId())（TkAlbumMapper.xml update）将相册照片计数 +1；仅当 type==1 且 albumId 非空时执行",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L212", "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/TkAlbumMapper.xml#L23-L29"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_album_photo",
+      "detail": "photoMapper.insertSelective(photo) 插入新照片记录并回填主键",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L216"]
+    },
+    {
+      "kind": "transaction",
+      "target": "AlbumPhotoServiceImpl.add",
+      "detail": "@Transactional(rollbackFor = Exception.class) 事务边界，校验或写库异常时回滚",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L190"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "photo.photo 为空（StringUtils.isEmpty）",
+      "result": "HTTP 200、业务码 443，不落库",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumPhotoController.java#L89-L91", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "指定 albumId 但相册不存在、已删除或不属于当前租户",
+      "result": "HTTP 200、业务码 447，提示“相册不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L324-L326"]
+    },
+    {
+      "condition": "albumId 为空（先上传照片、保存相册时再挂载的场景）",
+      "result": "跳过相册归属校验与 photo_count 更新，直接插入照片",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L196-L201"]
+    },
+    {
+      "condition": "shId 为 null（租户上下文缺失但未抛 426）",
+      "result": "不注入 shId、跳过相册归属校验，照片 shId 保持请求体传值",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L193-L200"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（未登录或无租户信息）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    }
+  ],
+  "uncertainties": [
+    "photo.type 为 null 时 L211 与 int 1 比较的拆箱结果与异常映射未在 digest 中明确。",
+    "TkAlbumPhoto 表的唯一约束、photo_count 字段类型及 updatePhotoCount 的 XML 全量 SQL 未展开。"
+  ]
+}

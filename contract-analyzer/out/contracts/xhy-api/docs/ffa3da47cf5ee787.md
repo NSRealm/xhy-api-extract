@@ -76,6 +76,7 @@
 | `return` | 200 | `443` | `application/json` | `json` |  |
 | `return` | 200 | `-1` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -101,7 +102,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端新增供求标签（分类）接口（POST /admin/supplyTag/add）：需管理端认证，XhyClassification 表单绑定并注入 shId。controller 校验 tagName 非空、父级分类属于当前租户、type 映射为存储枚举、isShow 默认 true；服务层 addOne 兜底 parentId、按同 shId+type+parentId 做名称唯一性校验、取最大排序号+1 后插入 xhy_classification，并删除导航栏 Redis 缓存。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | controller 校验 tag.getTagName() 非空，为空则 return ResponseUtil.badArgument()（业务码 443）；随后 setShId(shId) | admin_supplyTag_add | tagName 缺失返回 443；否则带上租户继续 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSupplyTagController.java#L74-L78` |
+| 2 | 当 tag.getParentId() != null 且 tag.getParentId() > 0 时 | classificationService.getById(tag.getParentId(),shId) 执行 classificationMapper.selectByPrimaryKeyWithTenant 校验父级属于当前租户且未删除，不存在则 return ResponseUtil.fail(-1,父级分类不存在) | xhy_classification | 父级校验通过继续；父级不存在返回业务码 -1 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSupplyTagController.java#L80-L83`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L458-L460` |
+| 3 | 无条件（前置校验通过后执行） | type 为空时置 0，再经 SupplyTypeMapper.toClassificationType 映射为存储类型（0/1/2/3→19/20/21/22）；isShow 为空时置 true | xhy_classification | 补齐 type 与 isShow 字段 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSupplyTagController.java#L84-L90`, `xhy-common/src/main/java/com/shy/common/util/SupplyTypeMapper.java#L24-L40` |
+| 4 | 无条件（前置校验通过后执行） | addOne 中 parentId 为空兜底为 0；checkName 执行 classificationMapper.selectByExampleLimitOne(example) 按 shId+type+parentId+tagName 查重，重复时 AssertUtils.error 抛 ValidateException（分类名称已存在！） | xhy_classification | 名称唯一校验通过继续；重名返回业务码 447 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L65-L68`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L132-L133` |
+| 5 | 无条件（前置校验通过后执行） | 执行 classificationMapper.getMaxSort(shId,type) 取同租户同类型最大排序号并 +1 作为 sortOrder，同时设置 createTime、updateTime | xhy_classification | 得到唯一排序号与时间戳 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L71-L73`, `xhy-biz/xhy-db-kernel/src/main/resources/com/shy/db/dao/XhyClassificationMapper.xml#L24-L30` |
+| 6 | 无条件（前置校验通过后执行） | 执行 classificationMapper.insertSelective(classification) 插入 xhy_classification | xhy_classification | 新分类落库，主键回填到实体 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L74` |
+| 7 | 无条件（前置校验通过后执行） | 执行 redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + shId + ":")：scan 匹配前缀后批量删除导航栏缓存 | redis:PC_WEB_NAVIGATION:<shId>:* | 该租户导航栏缓存失效 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L77`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L128` |
+| 8 | 无条件（前置校验通过后执行） | controller return ResponseUtil.ok() 返回成功响应 | response | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSupplyTagController.java#L91-L92` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_classification`：classificationMapper.insertSelective(classification) 新增一条标签/分类记录到 xhy_classification（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L74`）
+- **redis** `PC_WEB_NAVIGATION:<shId>:*`：redisUtil.batchDel 先 scan 匹配前缀再批量 delete，清除该租户导航栏缓存（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L77`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L125`）
+
+### 5.3 边界条件与异常分支
+
+- tagName 为空白字符串 → 返回 HTTP 200、业务码 443（badArgument），不继续处理（`xhy-api/src/main/java/com/shy/admin/controller/AdminSupplyTagController.java#L75-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- parentId 有值但父级分类不存在、不属于当前租户或已删除 → 返回 HTTP 200、业务码 -1，message 为父级分类不存在（`xhy-api/src/main/java/com/shy/admin/controller/AdminSupplyTagController.java#L80-L83`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L458-L460`）
+- 同 shId+type+parentId 下分类名称已存在 → 返回 HTTP 200、业务码 447，提示分类名称已存在！（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L132-L133`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- @RequestShId 注入的 shId 上下文缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- type 映射依赖 ClassificationTypeEnum 的存储枚举值（19~22），digest 未给出枚举定义全文，映射结果依据 SupplyTypeMapper 注释推断。
+- resolveParentIdForCheck 中 classificationMapper.selectByPrimaryKey 回查仅在 parentId 为空且 id 非空时触发，新增路径 parentId 先兜底为 0，该分支可达性依赖调用方。
+- redisUtil.batchDel 的 scan 批次大小与实际缓存键内容依赖运行时 Redis 数据。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,155 @@
+{
+  "summary": "会员端 /mina/** 短信验证码发送接口。先调用 describeCaptchaResult.checkSlid(ticket,\"\",3) 校验腾讯滑动验证，再归一化手机号并检查 Redis 锁定键（命中返回 438）；随后 smsService.sendVerifyCode 生成 4 位验证码：读取 zp_chamber 组装短信签名内容、写 zp_sms_record 发送记录、经 SendSms 发送短信并回填结果，发送失败（result=-1）时扣减 zp_chamber 短信数；最后把验证码写入 Redis（TTL 300 秒）返回成功。接口另受 @TokenRateLimit(5 次/60 秒) 限速切面约束。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器并完成参数绑定后执行）",
+      "action": "绑定 @RequestParam 必填的 shId、mobile、t 与可空 ticket、@RequestUser(false) userId，随后调用 checkSlid(ticket, \"\", 3) 校验滑动验证；ticket 为空或校验失败抛 ValidateException。",
+      "targets": ["滑动验证"],
+      "outcome": "滑动验证通过后继续，否则抛 447",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L59-L61", "xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L144-L153"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（滑动验证通过后执行）",
+      "action": "mobile 以 \"+\" 开头则去掉前缀，再执行 redisUtil.hasKey(Constants.MINA_MOBILE_LOCKED + mobile)；命中锁定键时 return ResponseUtil.fail(438, ...)。",
+      "targets": ["Redis 锁定键"],
+      "outcome": "未锁定时继续发送；锁定时 HTTP 200、业务码 438",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L62-L68"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L945 if (shId != null) 成立时触发",
+      "action": "sendVerifyCode 生成 4 位随机验证码并执行 chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber，按 smsSign 拼接短信签名内容。",
+      "targets": ["zp_chamber"],
+      "outcome": "得到协会短信签名与验证码短信内容",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L946"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L409 else !(null != chamber) 成立时触发",
+      "action": "sendMessageSingle 先判断自动短信开关与 type，chamber 为空时执行 chamberMapper.selectCloseSmsByShId(recordDto.getShId()) 读取 zp_chamber 的关闭短信类型，命中则返回 0 不发送。",
+      "targets": ["zp_chamber"],
+      "outcome": "短信被关闭时返回 0 跳过发送，接口仍返回成功",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L413"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（短信未被关闭时执行）",
+      "action": "组装 TkSmsRecord 并执行 smsRecordMapper.insertSelective(smsRecord) 写入 zp_sms_record，记录本次验证码短信。",
+      "targets": ["zp_sms_record"],
+      "outcome": "发送记录落库，初始 result=0",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L431"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（发送记录落库后执行）",
+      "action": "校验协会短信余额，不足且模板非无需发送时抛 BizException；否则调用 SendSms.sendSms(phoneNumber, smsTemplateEnum, recordDto) 发送短信。",
+      "targets": ["短信通道"],
+      "outcome": "短信通道返回 SMSResponse",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L443", "xhy-common/src/main/java/com/shy/common/util/SendSms.java#L22-L42"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（短信通道返回后执行）",
+      "action": "assembleSmsRecord 回填 result/msgId/description 后执行 smsRecordMapper.updateByPrimaryKeySelective(smsRecord) 更新 zp_sms_record。",
+      "targets": ["zp_sms_record"],
+      "outcome": "发送结果（result 0 或 -1）更新到发送记录",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L445", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L821-L829"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L446 if (smsRecord.getResult() == -1) 成立时触发",
+      "action": "执行 chamberMapper.reduceChamberSmsNumber(recordDto.getShId(),recordDto.getCostCount()) 扣减 zp_chamber 短信条数。",
+      "targets": ["zp_chamber"],
+      "outcome": "失败发送回补协会短信余额",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L447"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（sendVerifyCode 返回验证码后执行）",
+      "action": "redisUtil.set(Constants.REDIS_SMS_CODE_PREFIX + mobile, code, 300) 写入短信验证码缓存并设置 300 秒过期。",
+      "targets": ["Redis", "REDIS_SMS_CODE_PREFIX+mobile"],
+      "outcome": "验证码缓存写入成功",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L72", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（验证码写入缓存后执行）",
+      "action": "return ResponseUtil.ok() 返回发送成功响应。",
+      "targets": ["响应体"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L73", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_sms_record",
+      "detail": "smsRecordMapper.insertSelective(smsRecord) 落库发送记录，smsRecordMapper.updateByPrimaryKeySelective(smsRecord) 回填发送结果",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L431", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L445"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.reduceChamberSmsNumber(recordDto.getShId(),recordDto.getCostCount()) 在发送失败 result=-1 时扣减/回补协会短信条数",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L447"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 短信验证码/手机号锁定键",
+      "detail": "redisUtil.hasKey(Constants.MINA_MOBILE_LOCKED + mobile) 检查锁定；redisUtil.set(Constants.REDIS_SMS_CODE_PREFIX + mobile, code, 300) 写入验证码 TTL 300 秒",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L65", "xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L72"]
+    },
+    {
+      "kind": "other",
+      "target": "短信通道",
+      "detail": "SendSms.sendSms(phoneNumber, smsTemplateEnum, recordDto) 调用外部短信服务发送验证码短信",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SendSms.java#L22-L42"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "ticket 为空（CommonUtil.isBlank(tcTicket) 成立）",
+      "result": "HTTP 200、业务码 447，提示「请刷新页面后重试!」",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L147"]
+    },
+    {
+      "condition": "滑动验证校验失败（checkTicket 返回 true）",
+      "result": "HTTP 200、业务码 447，提示「滑动验证失败,请重新点击滑块验证!」",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L151"]
+    },
+    {
+      "condition": "手机号命中 Redis 锁定键 Constants.MINA_MOBILE_LOCKED + mobile",
+      "result": "HTTP 200、业务码 438，提示「验证码错误次数过多，手机号已被锁定，请稍后再试！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L65-L68"]
+    },
+    {
+      "condition": "协会短信余额不足且模板非无需发送（L436 !getUnnecessarySend 成立）",
+      "result": "HTTP 200、业务码 447，提示「短信余额不足，无法发送…」",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L438"]
+    },
+    {
+      "condition": "短信内容为空（SendSms 校验 content 为空白）",
+      "result": "HTTP 200、业务码 447，提示「…短信发送失败，短信内容不能为空」",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SendSms.java#L30"]
+    },
+    {
+      "condition": "协会关闭该短信类型或命中自动短信屏蔽",
+      "result": "sendMessageSingle 返回 0，接口仍返回 HTTP 200、业务码 0（未实际发送）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L397-L450"]
+    },
+    {
+      "condition": "生成雪花 ID 时系统时间回拨（nowTime < lastStamp）",
+      "result": "HTTP 200、业务码 447（RuntimeException 兜底）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    }
+  ],
+  "uncertainties": [
+    "checkTicket4Mnp/checkTicketMnp 底层腾讯防水墙调用与失败判定细节源码被截断，未完全展示。",
+    "SendSms/SMSUtil 短信通道请求与返回细节被截断，仅确认 SMSResponse.result 影响 result 字段。",
+    "t 为必填 query 参数但方法体内未见使用，其用途在 digest 中未体现。",
+    "isAutoSmsBlocked 仅对 SmsSendSourceEnum.AUTO 生效，本接口来源为 VERIFY，故 xhy_global_config 读取通常不触发。",
+    "reduceChamberSmsNumber 与 selectCloseSmsByShId 的 SQL 语义需结合 TkChamberMapper.xml 确认。"
+  ]
+}

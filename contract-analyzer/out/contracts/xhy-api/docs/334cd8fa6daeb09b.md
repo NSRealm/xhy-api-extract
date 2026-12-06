@@ -90,7 +90,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：协会常用菜单配置全量保存接口（POST /admin/commonMenu/config），需管理端登录身份，且仅 principalType=1、adminBranch=0、isAdmin>1 的账号可配置。控制器先校验请求体与配置权限，服务层去重后读取 xhy_global_config 历史清单，并基于 zp_chamber、xhy_route_package、xhy_route 计算候选菜单、逐个校验选中 id，最后在写库事务中全量替换 xhy_global_config 的常用菜单 id 清单，不创建权限节点也不修改角色授权。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端 Bearer 令牌鉴权，经 @RequestShId 注入登录租户 shId、@LoginInfo 注入 XhyPrincipal；控制器校验 request 或 routeIds 为 null 时直接 ResponseUtil.badArgument()。 | /admin/commonMenu/config, CommonMenuConfigVo.SaveRequest | 请求体缺失返回 HTTP 200、业务码 443，不再进入服务层。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L29-L36`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85` |
+| 2 | 无条件（前置校验通过后执行） | canConfigure 校验 principalType==1、shId>0、adminBranch==0、isAdmin>1，不满足时直接返回 ResponseUtil.noResource()。 | XhyPrincipal, canConfigure | 无配置权限账号返回 HTTP 200、业务码 426。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L37-L39`, `xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L48-L53` |
+| 3 | 无条件（前置校验通过后执行） | 在 @DataSource(DataSourceType.WRITE) 与 @Transactional(rollbackFor=Exception.class) 下校验 shId 为空/<=0 或 routeIds 为 null 抛 BizException(443)，元素含 null/<=0 抛 BizException(445)。 | saveConfig, DataSourceType.WRITE | 参数非法返回 HTTP 200、业务码 443 或 445。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L66-L74` |
+| 4 | 无条件（前置校验通过后执行） | 用 LinkedHashSet 去重得到 selected；selectedIds 执行 globalConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_config 取既有常用菜单清单，配置缺失时抛 BizException(445)。 | xhy_global_config | 得到去重后的选中清单与历史清单。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L76-L77`, `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L108-L113` |
+| 5 | 无条件（前置校验通过后执行） | sourceCatalog 依次执行 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber、routePackageMapper.selectByExample(example) 读 xhy_route_package、routeMapper.selectByExample(example) 读 xhy_route，按 routeType=1、未删除、非旧常用节点与合法父级筛选候选。 | xhy_global_config, xhy_route, xhy_route_package | 得到 id 到 XhyRoute 的候选来源目录，用于合法性校验。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRouteQueryServiceImpl.java#L49-L60`, `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRouteQueryServiceImpl.java#L80-L87` |
+| 6 | 仅在 L80 if (!sources.containsKey(id) && !previous.contains(id)) 成立时触发 | 遍历 selected 逐项校验：选中 id 既不在候选来源目录也不在历史清单中时抛 BizException(445)。 | selected, sources | 返回 HTTP 200、业务码 445（菜单已不可用，请重新选择）。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L79-L82` |
+| 7 | 无条件（前置校验通过后执行） | 执行 globalConfigMapper.updateCommonMenuRouteIds(shId,JsonUtils.objectToJson(selected)) 在事务内全量替换 xhy_global_config 的常用菜单路由 id 清单，并组装 CommonMenuConfigVo 返回。 | xhy_global_config, CommonMenuConfigVo | 事务提交后返回 configured=true、selectedRouteIds，HTTP 200、业务码 0。 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L85-L90`, `xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/XhyGlobalConfigMapper.xml#L49-54` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_global_config`：全量替换常用菜单清单：globalConfigMapper.updateCommonMenuRouteIds(shId,JsonUtils.objectToJson(selected))（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L86`, `xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/XhyGlobalConfigMapper.xml#L49-54`）
+- **transaction** `xhy_global_config`：@DataSource(DataSourceType.WRITE) 与 @Transactional(rollbackFor=Exception.class) 包裹读校验与清单更新（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L67-L68`）
+
+### 5.3 边界条件与异常分支
+
+- request 为 null 或 request.routeIds 为 null → 返回 HTTP 200、业务码 443（ResponseUtil.badArgument）。（`xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L34-L36`）
+- 当前账号不满足 canConfigure（principalType/adminBranch/isAdmin 不达标） → 返回 HTTP 200、业务码 426（ResponseUtil.noResource）。（`xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L37-L39`, `xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L48-L53`）
+- 服务层 shId 为空/<=0 或 routeIds 为 null → 返回 HTTP 200、业务码 443（参数不对）。（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L70-L72`）
+- 选中 routeIds 元素含 null 或 <=0 → 返回 HTTP 200、业务码 445（菜单已不可用，请重新选择）。（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L73-L75`）
+- 选中 id 既不在候选来源目录也不在历史清单中 → 返回 HTTP 200、业务码 445（菜单已不可用，请重新选择）。（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L79-L82`）
+- xhy_global_config 无对应记录或 commonMenuRouteIds 为 null → 返回 HTTP 200、业务码 445（常用菜单配置异常，请联系管理员核对）。（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberCommonMenuServiceImpl.java#L109-L112`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- AdminRoleRouteRuleSupport.isCommonRoute 依赖的 COMMON_PARENT_PATH 常量值未在 digest 给出，旧常用节点过滤边界未知。
+- getAvailableRoutesByShId 未展示 zp_chamber 为空时的空值保护，协会不存在时行为不确定。
+- saveConfig 只保存原菜单 ID，该配置被客户端或其它接口如何消费未在 digest 中出现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

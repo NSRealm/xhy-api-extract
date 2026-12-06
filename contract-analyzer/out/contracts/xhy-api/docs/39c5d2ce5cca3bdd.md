@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -87,7 +87,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：查询某单位（companyId）下的个人会员列表（GET /mms/user/personalMembers，MmsUserController.personalMembers）。需 Bearer 令牌、内网租户注入与请求签名校验，companyId/shId 必填，page/size 默认 1/10。先按 @LoginInfo 登录主体校验单位操作权限，再分页查询个人会员并用 XML 多表关联读取任职与分支机构信息，返回 list/total；无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | MmsUserController.personalMembers 接收 companyId、shId、keyword、@LoginInfo principal、page=1、size=10，先调用 memberUserService.checkCompanyEmployeeOperateAuth(principal, null, true)。 | /mms/user/personalMembers, checkCompanyEmployeeOperateAuth(principal, null, true) | 进入单位权限校验 | `xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L262-L268` |
+| 2 | 仅在 L2101 if (principal.getPrincipalType() == PrincipalType.COMPANY.getType()) 成立时触发 | 登录主体为单位时执行 companyQueryService.findById(principal.getId()) 取对应单位，不做员工级校验。 | companyQueryService.findById(principal.getId()) | 得到单位 company | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2098-L2102` |
+| 3 | 仅在 L2103 else if (!principal.isMember()) 成立时触发 | 非会员员工主体分支：按 principal.getCompanyId() 查单位；company==null 抛 BizException("登录信息错误，未找到单位信息")；targetUserId 非空且等于单位 adminId 时抛 BizException("非单位管理员，无操作权限")。 | companyQueryService.findById(principal.getCompanyId()), BizException | 得到单位或抛出对应业务异常（HTTP 200） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2103-L2110` |
+| 4 | 仅在 L2103 else !(!principal.isMember()) 成立时触发 | 会员主体分支：memberQueryService.getById(principal.getMemberId()) 执行 memberMapper.selectByPrimaryKey(memberId) 读 xhy_member；member==null 抛 NeedLoginException；再按 member.getCompanyId() 查单位。 | xhy_member, memberMapper.selectByPrimaryKey(memberId) | 得到会员所属单位，或抛出 NeedLoginException | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2111-L2117`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L114-L117` |
+| 5 | 无条件（前置校验通过后执行） | company==null 时抛 BizException("未找到单位信息")；allowCreate=true（本接口传 true）时直接 return company，跳过 targetUserId 员工查询校验。 | BizException, allowCreate | 权限校验通过，返回 unit company | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2118-L2123` |
+| 6 | 无条件（前置校验通过后执行） | memberService.personalMembers → MemberStaffServiceImpl.personalMembers：PageHelper.startPage(page, size)；memberQueryService.getPersonalMembersByCompanyId 执行 XML 查询（读取 xhy_member 并关联 xhy_user、zp_job，keyword 走动态 if）。 | xhy_member, xhy_user, xhy_job (zp_job) | 得到当前页个人会员列表 StaffVo | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L94-L98`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L426-L429`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1616-1644` |
+| 7 | 仅在 L98 if (CollUtil.isNotEmpty(staffVoList)) 成立时触发 | getOfferByLinkIds → getMemberOffersByMemberIds 执行 XhyMemberMapper.getMemberOffersByMemberIds（foreach 按 memberIds 批量，读取 xhy_member_offer 并关联 xhy_user、zp_job），结果按 linkId 分组为 offerMap。 | xhy_member_offer, xhy_user, xhy_job (zp_job) | 得到每个会员的任职信息列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L99-L102`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L299-L305`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1596-1614` |
+| 8 | 仅在 L98 if (CollUtil.isNotEmpty(staffVoList)) 成立时触发 | getOfferByLinkIds 内继续调用 getBranchMap(shId, true) → queryChamberBranches 执行 chamberBranchMapper.selectByExample 读 zp_chamber_branch（deleted=0、branch_type<>3，按 branch_type,sort_order），构建 branchId→branchName。 | zp_chamber_branch, chamberBranchMapper.selectByExample(example) | 得到分支机构名映射 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L146-L152`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L151-L170` |
+| 9 | 仅在 L357 if (needChamberName) 成立时触发 | chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber，取 shortName（为空取 name）作为总会名放入 branchNameMap 的 key=0。 | zp_chamber, chamberMapper.selectByPrimaryKey(shId) | branchNameMap 中 key=0 为协会简称/名称 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L357-L364` |
+| 10 | 无条件（前置校验通过后执行） | JobNameFormatUtil.fillOfferInfoWithBranch 把任职展示名拼接为 branchName+jobName 并按 linkId 分组回填 staffVoList.offers；随后组装 map{list, total=PageInfo.total} 经 ResponseUtil.ok 返回。 | JobNameFormatUtil.fillOfferInfoWithBranch, ResponseUtil.ok(personalMembers) | 返回 HTTP 200、业务码 0，data 含 list 与 total | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/bo/JobNameFormatUtil.java#L69-L82`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L104-L108`, `xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L268-L270` |
+
+### 5.3 边界条件与异常分支
+
+- @LoginInfo 注入失败（登录上下文缺失或主体类型异常） → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 缺少必填 query 参数 companyId 或 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- companyId/shId/page/size 参数类型转换失败 → 返回 HTTP 200、业务码 445（TypeMismatch 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 非会员员工主体按 companyId 查不到单位（L2105 company == null） → 返回 HTTP 200，业务异常提示“登录信息错误，未找到单位信息”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2105-L2106`）
+- 会员主体对应 member 记录不存在（L2113 member == null） → 抛出 NeedLoginException（HTTP 200），需重新登录（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2112-L2114`）
+- 权限校验后 company 仍为 null（L2118） → 返回 HTTP 200，业务异常提示“未找到单位信息”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2118-L2119`）
+- targetUserId 非空且等于单位管理员 ID（本接口调用传 null，不进入该分支） → 返回 HTTP 200，业务异常提示“非单位管理员，无操作权限”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2108-L2109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyMemberMapper.getPersonalMembersByCompanyId 的 XML 动态 if 条件分支细节未完全展开。
+- companyQueryService.findById 的底层 SQL 与数据表未在静态事实中给出。
+- userMapper.selectByPrimaryKey 仅在 allowCreate=false 分支执行，本接口传 true 不会触达。
+- PageHelper 分页总数与越界页行为依赖 PageHelper 配置。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

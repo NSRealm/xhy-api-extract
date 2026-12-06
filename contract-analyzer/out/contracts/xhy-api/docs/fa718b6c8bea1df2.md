@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -81,7 +81,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端设置表单字段是否可导出（申报等场景）：POST /admin/form/canExport，需管理端 Bearer 令牌、管理端主体类型校验与请求签名防重放，@RequestShId 注入登录租户 shId。先按 id+sh_id 校验字段归属，再按主键选择性更新 xhy_form_field 的 can_export 与 update_time，最后返回通用成功响应。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | formService.assertFieldTenant(id, shId) 调用 fieldMapper.selectByPrimaryKeyWithTenant(fieldId,shId) 按 id+sh_id 查 xhy_form_field | xhy_form_field | 字段存在则继续；id 为空或跨租户查不到时抛 ValidateException（HTTP 200、业务码 447“未找到字段信息！”） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L335-L338`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L337` |
+| 2 | 无条件（前置校验通过后执行） | 控制器 new XhyFormField() 并设置 shId、id、canExport（请求未传 canExport 时取默认值 true） | XhyFormField | 得到仅含定位与目标值的更新实体 | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L269-L279`, `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L273-L276` |
+| 3 | 无条件（前置校验通过后执行） | formService.updateField(formField)：先 setUpdateTime(new Date())，再 fieldMapper.updateByPrimaryKeySelective(formField) 按主键选择性更新 xhy_form_field，写入 can_export 与 update_time | xhy_form_field | 字段的导出开关落库 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3575-L3579`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3578` |
+| 4 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() 通用成功响应 | ResponseUtil | HTTP 200、业务码 0、data 为空的 JSON | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L278`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_field`：fieldMapper.updateByPrimaryKeySelective(formField) 按主键更新 xhy_form_field 的 can_export 与 update_time（选择性字段更新）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3578`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 id → HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 非数字，或 canExport 无法转换为 Boolean → HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 按 id+sh_id 查不到字段（含跨协会字段） → HTTP 200、业务码 447，提示“未找到字段信息！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L337`）
+- @RequestShId 上下文注入缺失（如未登录或无租户身份） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 请求未传 canExport 参数 → 按 @RequestParam(defaultValue = "true") 取 true，字段被置为可导出，返回 HTTP 200、业务码 0（`xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L271`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 按主键 id 选择性更新，shId 是否参与 WHERE 条件未在 digest 的 XML 证据中给出。
+- 显式传空 canExport 时可能被非 String @RequestParam 空白串转 null 解析器置 null，选择性更新将跳过 can_export 列。
+- XhyFormField 中 can_export 的列名与默认值未在 digest 中直接给出，仅由实体字段名推定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

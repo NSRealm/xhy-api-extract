@@ -52,7 +52,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /server/aiAgent/verifySuperAdmin 校验调用方是否为平台超管，供 AI 咨询记录等内部接口使用；路径在安全链白名单中完全跳过认证与主体校验。控制器从 Authorization 头解析 Bearer token，经 Redis 登录态取管理员类型，仅 adminType 等于 SUPER_ADMIN(3) 时 valid=true 并回传 adminType，恒为 HTTP 200；无写库、无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 本路径命中安全链白名单跳过认证；调用 TokenUtils.resolveBearerToken(request) 从 Authorization 头解析 Bearer token，缺失或格式异常返回 null | Authorization 请求头, Bearer token | 得到 token；解析失败时为 null，继续后续判定 | `xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L43-L64`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200` |
+| 2 | 无条件（前置校验通过后执行） | token 非空时调用 redisTokenStore.readAccessToken(token) 从 Redis 登录态读取 AccessToken，不本地验签，登出/踢下线后立即失效 | redisTokenStore, AccessToken | 得到 accessToken 或 null | `xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L43-L64`, `xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L108-L122` |
+| 3 | 无条件（前置校验通过后执行） | 调用 resolveAdminType(accessToken)：内部经 resolvePrincipal 取 XhyPrincipal，token 无效或主体非 XhyPrincipal 时返回 null，否则返回 principal.getIsAdmin() | adminType, XhyPrincipal | 得到管理员类型 adminType 或 null | `xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L109-L116`, `xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L95-L107` |
+| 4 | 无条件（前置校验通过后执行） | 判定 valid = adminType != null && adminType == AdminTypeEnum.SUPER_ADMIN.getKey()，只放行平台超管(3)，不纳入技术支持(4) | valid, AdminTypeEnum.SUPER_ADMIN | 超管 valid=true，其余类型（含 4）valid=false | `xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L43-L64` |
+| 5 | 无条件（前置校验通过后执行） | 用 LinkedHashMap 依次放入 valid 与 adminType 后返回，供调用方区分 token 失效与权限口径不符 | valid, adminType | HTTP 200，JSON body 为 {valid, adminType} | `xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L43-L64` |
+
+### 5.3 边界条件与异常分支
+
+- 请求未携带 Authorization 头或格式异常，或 token 在 Redis 中不存在/已失效 → HTTP 200，body.valid=false，adminType=null（`xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L108-L122`, `xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L43-L64`）
+- 登录主体不是后台管理员（如小程序会员身份），resolvePrincipal 返回 null → HTTP 200，body.valid=false，adminType=null（`xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L95-L107`, `xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L109-L116`）
+- adminType 为技术支持(4) 等非超管管理员类型 → HTTP 200，body.valid=false，adminType 原样返回（`xhy-api/src/main/java/com/shy/server/AiAgentServer.java#L43-L64`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- AdminTypeEnum 的完整枚举定义未在切片中展示，SUPER_ADMIN 数值取自源码注释(3)。
+- redisTokenStore.readAccessToken 的实现与 Redis key 结构未在切片中展示。
+- 安全链白名单的具体匹配规则见 SecurityConfig，本说明仅引用其声明行。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

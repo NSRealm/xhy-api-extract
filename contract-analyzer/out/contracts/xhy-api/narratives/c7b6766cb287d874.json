@@ -1,0 +1,306 @@
+{
+  "summary": "管理端复制考试批次（POST /admin/skillExam/copy），admin_required（Bearer 会话、/admin 主体校验、请求签名与 shId 注入）。先读取校验源批次、报名配置与考卷并生成「源标题-副本」；再在 transactionTemplate 短事务内插入新 xhy_skill_exam，复制报名配置（含表单/页/字段与费用）并回写标题，最后逐张复制考卷及打分表单（use_to=3）并插入 xhy_skill_exam_paper。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验源批次：skillExamMapper.selectByExampleLimitOne(example) 读 xhy_skill_exam（id+shId+deleted=false），getSignUpInfoBySubjectIdAndType 读 xhy_sign_up_info；任一缺失抛业务异常",
+      "targets": [
+        "xhy_skill_exam",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "得到源批次与报名配置；缺失返回 HTTP 200、业务码 447（未找到考试批次！/未找到报名配置！/参数错误-223）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L171-L181",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L73-L84"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L86 if (type == SignUpTypeEnum.ACTIVITY.getType()) 成立时触发读 xhy_activity；仅在 L90 if (type == SignUpTypeEnum.TRAINING.getType()) 成立时触发读 xhy_point_relation",
+      "action": "activityMapper.selectByPrimaryKey(activityId) 读 xhy_activity 回填活动类型/审核状态；pointRelationMapper.selectByExampleLimitOne 读 xhy_point_relation 回填积分规则",
+      "targets": [
+        "xhy_activity",
+        "xhy_point_relation"
+      ],
+      "outcome": "按报名类型补充活动或培训积分扩展信息（本接口 type=3 时不进入）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L35-L40",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L578-L584"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L102 if (signUpInfo.getCertId() != null) 成立时触发读 zp_cert；L259 if (cert != null && Boolean.TRUE.equals(needContent)) 成立时读 zp_cert_page；L336 if (withContent && pages != null && !pages.isEmpty()) 成立时读 zp_cert_page_content",
+      "action": "certService.getCertById 经 CertTemplateServiceImpl 执行 certMapper.selectByPrimaryKey 读 zp_cert 补证书名称；needContent 成立时再读证书页与页内容",
+      "targets": [
+        "zp_cert",
+        "zp_cert_page",
+        "zp_cert_page_content"
+      ],
+      "outcome": "回填证书名称；本流程 getCertById(certId) 传 needContent=false，通常不加载证书页",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L247-L259",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L330-L354"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getPaperList 执行 skillExamPaperMapper.selectByExample(example) 读 xhy_skill_exam_paper；buildCopyTitle 生成「源标题-副本」（超 128 字符截断源名称）",
+      "targets": [
+        "xhy_skill_exam_paper"
+      ],
+      "outcome": "得到源考卷列表与副本标题",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L378-L384",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L275-L286"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "transactionTemplate.execute 短事务内 skillExamMapper.insertSelective(copy) 插入 xhy_skill_exam（新 ID、标题副本名、内容与考试时间复制、publishStatus=false）",
+      "targets": [
+        "xhy_skill_exam"
+      ],
+      "outcome": "生成下线状态的新批次 ID",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L204-L216",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L237"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "copySignUpInfo 内 signUpInfoMapper.selectByPrimaryKey(suId) 读 xhy_sign_up_info（为空抛「报名信息不存在！」），signUpInfoMapper.insertSelective(signUpInfo) 插入新 xhy_sign_up_info，再 getFeeList 经 getFeeBySuIdWithTypeInfo 读 xhy_sign_up_fee、xhy_fee_type",
+      "targets": [
+        "xhy_sign_up_info",
+        "xhy_sign_up_fee",
+        "xhy_fee_type"
+      ],
+      "outcome": "生成新报名配置 newSuId 并取得源费用列表；源记录不存在返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L177-L181",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L198"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L182 if (signUpInfo.getFormId() != null) 成立时触发；其中 L207 if (!fieldList.isEmpty()) 与 L214 if (!pageList.isEmpty()) 成立时才批量写字段/页",
+      "action": "formService.getForm 读 xhy_form 后 copyForm 复制报名表单：formMapper.insertSelective(form) 写 xhy_form，fieldMapper/pageMapper 批量插入 xhy_form_field、xhy_form_page",
+      "targets": [
+        "xhy_form",
+        "xhy_form_field",
+        "xhy_form_page"
+      ],
+      "outcome": "源报名表单连同页、字段复制为新表单并回填 formId",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L182-L188",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L77 if (feeList != null && !feeList.isEmpty()) 成立时触发",
+      "action": "signUpFeeWriteSupport.addFeeList 调 feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量插入 xhy_sign_up_fee",
+      "targets": [
+        "xhy_sign_up_fee"
+      ],
+      "outcome": "费用行复制到新报名配置；费用列表为空则跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L77-L86"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpInfoMapper.updateByPrimaryKeySelective(signUpInfoUpdate) 仅选择性更新 xhy_sign_up_info 的 title/updateTime（避免清空限额与报名时间）",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "新报名配置标题与批次副本名一致",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L242-L246"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L261 if (sourcePaper.getFormId() != null) 成立时触发；其中 L207 if (!fieldList.isEmpty()) 成立时触发 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys，L214 if (!pageList.isEmpty()) 成立时触发 pageMapper.batchInsertSelectiveWithoutGeneratedKeys",
+      "action": "逐张考卷 formService.copyForm 复制打分表单：formMapper.insertSelective(form) 写 xhy_form，批量写 xhy_form_field/xhy_form_page",
+      "targets": [
+        "xhy_form",
+        "xhy_form_field",
+        "xhy_form_page"
+      ],
+      "outcome": "打分表单连同页、字段复制到新表单",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L261-L270",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L207-L215"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L261 if (sourcePaper.getFormId() != null) 成立且 L6378 if (shId == null) 成立时触发",
+      "action": "formService.updateForm 回写 use_to=3 时执行 formMapper.updateByPrimaryKeySelective(form) 更新 xhy_form；L261 分支下 formMapper.updateByExampleSelective(form,example) 为可选回写路径",
+      "targets": [
+        "xhy_form"
+      ],
+      "outcome": "打分表单 use_to 标记为 3",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6378-L6385",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L261-L270"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "逐张 skillExamPaperMapper.insertSelective(paper) 插入 xhy_skill_exam_paper（新 ID、examId=新批次、标题副本名、满分/及格分/排序复制），doCopyExam 返回新批次 ID",
+      "targets": [
+        "xhy_skill_exam_paper"
+      ],
+      "outcome": "考卷全部落库，接口返回 HTTP 200、业务码 0 与新批次 ID",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L270-L272"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_exam",
+      "detail": "skillExamMapper.insertSelective(copy) 插入副本批次",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L237"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_info",
+      "detail": "signUpInfoMapper.insertSelective(signUpInfo) 插入新报名配置；signUpInfoMapper.updateByPrimaryKeySelective(signUpInfoUpdate) 回写标题",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L198",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L246"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_exam_paper",
+      "detail": "skillExamPaperMapper.insertSelective(paper) 逐张插入副本考卷",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L270"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_fee",
+      "detail": "仅在 L77 if (feeList != null && !feeList.isEmpty()) 成立时 feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量复制费用行",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "formMapper.insertSelective(form) 复制表单；use_to=3 回写走 formMapper.updateByPrimaryKeySelective(form)（L6378 分支）或 updateByExampleSelective(form,example)（L261 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6385"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "仅在 L214 if (!pageList.isEmpty()) 成立时 pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量复制表单页",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "仅在 L207 if (!fieldList.isEmpty()) 成立时 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量复制表单字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate",
+      "detail": "写库段通过 transactionTemplate.execute 开短事务，保证批次/报名配置/考卷复制整体原子",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L204-L216"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "源批次不存在（id+shId 下无未删除记录）",
+      "result": "返回 HTTP 200、业务码 447「未找到考试批次！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L176"
+      ]
+    },
+    {
+      "condition": "源批次报名配置不存在（subjectId+type 查无记录）",
+      "result": "返回 HTTP 200、业务码 447（未找到报名配置！/参数错误-223）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L178",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L83"
+      ]
+    },
+    {
+      "condition": "copySignUpInfo 读取的源报名信息为空",
+      "result": "返回 HTTP 200、业务码 447「报名信息不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L180"
+      ]
+    },
+    {
+      "condition": "copyForm/updateForm 表单不存在或更新影响行数为 0",
+      "result": "返回 HTTP 200、业务码 447（未找到表单信息！/表单不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L366",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6386"
+      ]
+    },
+    {
+      "condition": "缺少必填 query 参数 id",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数 id 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（无登录租户）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "ID 生成时系统时钟回拨（L102 if (nowTime < lastStamp)）",
+      "result": "抛 RuntimeException（Clock moved backwards），未映射为业务码",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "copyForm/updateForm 深层实现被切片截断，表单页/字段复制顺序、use_to 回写细节无法完全确认。",
+    "getFeeList 的 SQL 在 XhySignUpFeeMapper.xml 中，费用类型过滤等细节未在切片内展示。",
+    "transactionTemplate 的传播行为与回滚配置未在切片中体现，仅确认使用 execute 短事务。",
+    "getCertById 传 needContent=false 时跳过证书页读取，闭包中 zp_cert_page 等读取本流程通常不触发。",
+    "L6378/L6385 互为 shId 判空分支，updateForm 传 null 时只走 updateByPrimaryKeySelective。"
+  ]
+}

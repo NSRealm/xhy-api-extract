@@ -1,0 +1,370 @@
+{
+  "summary": "会员端（/mina）新增会员证书接口（POST createMemberCert，@Idempotent 防重），准入为 mina 匿名 + Bearer/legacy 令牌并受请求签名与请求体缓存约束。控制器补全 userId/会员信息后进入 MemberCertLifecycleSupport：校验证书与审核配置、重复申请、学时与表单字段、唯一性，生成证书编号并写 zp_member_cert、zp_member_cert_attach、xhy_form_answer 等表，随后写变更/流程表、发布证书事件并清理缓存；业务异常统一返回业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求体绑定与幂等锁校验通过后执行）",
+      "action": "接收 @RequestBody MemberCertDto：userId 为空时回填 uploadUser，仍为空抛 ValidateException；loginService.getByUserId 查 zp_login，为空抛 AuthorityExpiredException，memberId>0 时读取会员并回填 companyId/memberId",
+      "targets": [
+        "certDto.userId",
+        "zp_login",
+        "XhyMember"
+      ],
+      "outcome": "身份补全后调用 certService.createMemberCert(certDto,false)；userId 缺失返回业务码 447，登录失效抛授权过期异常",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L94-L108",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L42"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 createMemberCert 服务后执行）",
+      "action": "getCertByIdAndShId 查 zp_cert，为空抛“未找到证书信息！”；certAuditService.getByCertId 查 xhy_cert_audit，非管理员上传且无审核配置抛“该证书不允许会员上传！”",
+      "targets": [
+        "zp_cert",
+        "xhy_cert_audit"
+      ],
+      "outcome": "校验通过后进入创建流程；证书不存在或无会员上传权限返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L129-L137",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L800"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L139 if (certDto.getChangeId() != null && certDto.getMemberCertId() != null) 成立时触发",
+      "action": "resubmitMemberCert 校验 xhy_member_cert_change 与 zp_member_cert，重算字段与学时后 memberCertMapper.updateByPrimaryKey 更新证书并重提流程，直接返回已有实例",
+      "targets": [
+        "xhy_member_cert_change",
+        "zp_member_cert",
+        "xhy_member_class_hour"
+      ],
+      "outcome": "重提成功返回 memberCert；申请或证书记录不匹配、流程缺失返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L139-L141",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L250"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L135 if (!operateByAdmin) 成立时触发",
+      "action": "checkPendingCertApply 查 zp_member_cert 中同证书进行中申请，存在则抛“该证书已有进行中的申请”；requireClassHourIdsForDefaultCert/resolveClassHourApply 校验学时勾选并读取 xhy_member_class_hour",
+      "targets": [
+        "zp_member_cert",
+        "xhy_member_class_hour"
+      ],
+      "outcome": "重复申请或学时勾选不合规返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L736-L738",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L526"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "resolveFormFields 查 xhy_form_field 完成字段映射，applyMemberCertFormFields 将答案写入 xhy_form_answer（exist 命中走 batchUpdateSelective，未命中走 batchInsertSelectiveWithoutGeneratedKeys）",
+      "targets": [
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "证书字段快照与表单答案落库；字段为空抛“证书字段信息不能为空！”业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L181-L184",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（表单字段映射完成后执行）",
+      "action": "checkMemberCertOnlyOne 校验单位名称、身份证号、证书编号唯一性，冲突时抛对应 ValidateException",
+      "targets": [
+        "zp_member_cert",
+        "zp_cert"
+      ],
+      "outcome": "唯一性冲突返回业务码 447（如“证书单位名称已存在！”“证书身份证号码已存在！”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L702-L717",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L772"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L373 if (StringUtils.isBlank(memberCert.getCertNo())) 成立时触发",
+      "action": "按 xhy_no_rule 规则生成证书编号并递增计数，涉及 xhy_no_job_level_config 的分支/职级/标签计数写库",
+      "targets": [
+        "xhy_no_rule",
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "编号生成成功；未配置可递增编号规则时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L470",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（唯一性与编号校验通过后执行）",
+      "action": "insertMemberCert 以 memberCertMapper.insertSelective 写 zp_member_cert 主记录，并按主键查 zp_member_cert_attach：存在则 updateByPrimaryKeySelective 更新、否则 insertSelective 新增",
+      "targets": [
+        "zp_member_cert",
+        "zp_member_cert_attach"
+      ],
+      "outcome": "证书实例与附件快照落库，返回新建的 ZpMemberCert",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L188",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L775"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（证书主记录写入后执行）",
+      "action": "bindClassHoursIfPresent 通过 classHourMapper.bindByIdsIfFree 占用所选学时并写 xhy_member_class_hour",
+      "targets": [
+        "xhy_member_class_hour"
+      ],
+      "outcome": "学时绑定成功；学时不可用返回业务码 447（所选学时已不可用，请刷新后重选）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L576"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（证书写完且允许通知时执行）",
+      "action": "发布 MemberCertWxNotifyEvent、MemberCertCreateEvent，offerId>0 时发布 MemberCertOfferBindEvent",
+      "targets": [
+        "MemberCertWxNotifyEvent",
+        "MemberCertCreateEvent",
+        "MemberCertOfferBindEvent"
+      ],
+      "outcome": "证书相关领域事件投递完成，由监听方异步处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L192-L210",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L512"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L135 if (!operateByAdmin) 成立时触发",
+      "action": "startProcess 写 xhy_member_cert_change、xhy_cert_change_result 审核快照并创建 xhy_process、xhy_process_log；流程回调内 DeclareClient.getRecordById 远调 xhy-declare",
+      "targets": [
+        "xhy_member_cert_change",
+        "xhy_cert_change_result",
+        "xhy_process"
+      ],
+      "outcome": "流程实例启动并按节点配置流转；节点缺失或配置错误返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L214-L216",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（流程启动后执行）",
+      "action": "redisUtil.batchDel 清理 Constants.MC_COUNT 缓存；控制器 setQrCode 生成小程序码并用 memberCertMapper.updateByPrimaryKeySelective 回写 zp_member_cert 二维码，返回 mc.getId()",
+      "targets": [
+        "Redis MC_COUNT 缓存",
+        "zp_member_cert"
+      ],
+      "outcome": "缓存失效、二维码写入证书后返回 HTTP 200、业务码 0 与新建证书 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L218",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L941"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.insertSelective 新增证书实例、updateByPrimaryKey/updateByPrimaryKeySelective 更新（重提、二维码回写）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L775",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L250",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L941"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert_attach",
+      "detail": "memberCertAttachMapper.updateByPrimaryKeySelective/insertSelective 写证书附件快照",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L679",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L690"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_class_hour",
+      "detail": "classHourMapper.bindByIdsIfFree 占用学时、releaseByMcIds 释放学时",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L576",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L596"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_cert_change",
+      "detail": "memberCertChangeMapper.insertSelective/updateByPrimaryKeySelective 写证书变更申请记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L90",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L484"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_cert_change_result",
+      "detail": "certChangeResultMapper.insertSelective/updateByPrimaryKeySelective 写审核结果快照",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L76",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/support/MemberCertChangeWriteSupport.java#L109"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective 写证书表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "certNoMapper.batchUpdateSelective/noRuleMapper.incrCurrentValue 递增编号规则片段计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue/incrTagCurrentValue/incrBranchCurrentValue/insertSelective 写编号分支计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective/updateByPrimaryKeySelective/updateByExampleSelective 写流程实例",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective 写流程节点日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "流程回调 ProjectDeclareProcessCallback 远程查询 xhy-declare 申报记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CertServiceImpl.createMemberCert / MemberCertLifecycleSupport.createMemberCert",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界；编号分配使用 REQUIRES_NEW 独立事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L318",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberCertWxNotifyEvent / MemberCertCreateEvent / MemberCertOfferBindEvent",
+      "detail": "applicationContext.publishEvent 发布证书通知、创建与 offer 绑定事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L194",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L202"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MC_COUNT + shId 前缀",
+      "detail": "redisUtil.batchDel 清除会员证书计数缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L218"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userId 为空且 uploadUser 也为空",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：创建失败，userId不能为空！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L94-L98"
+      ]
+    },
+    {
+      "condition": "userId 对应登录记录不存在（zp_login 查询为空）",
+      "result": "返回 HTTP 200，抛出 AuthorityExpiredException（授权过期）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L100-L102"
+      ]
+    },
+    {
+      "condition": "证书不存在，或非管理员上传但未配置会员上传审核",
+      "result": "返回 HTTP 200、业务码 447（未找到证书信息！/该证书不允许会员上传！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L130-L137"
+      ]
+    },
+    {
+      "condition": "同一申请人同一证书已有进行中的申请",
+      "result": "返回 HTTP 200、业务码 447（该证书已有进行中的申请，请勿重复申请！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L738"
+      ]
+    },
+    {
+      "condition": "单位名称/身份证号/证书编号重复，或编号为空但未配置可递增编号规则",
+      "result": "返回 HTTP 200、业务码 447（保存失败，证书编号已存在！/请先设置可递增的编号规则！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L772",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "condition": "学时证书未勾选学时，或所选学时非继续教育/年度为空/跨年度/已不可用",
+      "result": "返回 HTTP 200、业务码 447（请选择学时记录/所选学时已不可用，请刷新后重选等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L634",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L645"
+      ]
+    },
+    {
+      "condition": "重提时变更申请/证书记录不匹配或缺少流程 id",
+      "result": "返回 HTTP 200、业务码 447（未找到可重提的申请记录！/当前申请记录不支持重提）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L227",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertLifecycleSupport.java#L235"
+      ]
+    },
+    {
+      "condition": "表单答案写入缺少 recordId/formId/answers 等必填字段",
+      "result": "返回 HTTP 200、业务码 447（recordId不能为空！/表单答案不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3235"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "源码切片截断（保留 24/273 个方法），checkPendingCertApply、applyMemberCertFormFields 等下层实现未展开，内部细节按静态事实推断。",
+    "表单答案三条 mapper 操作标记同一 branch（L3254 exist.containsKey），实际是插入还是更新取决于运行时数据。",
+    "xhy_process/xhy_process_log 的创建与节点流转细节依赖流程模板配置，静态切片未完整展示。",
+    "DeclareClient.getRecordById 仅在流程回调 nodes 非空时触发，是否执行取决于流程节点配置。",
+    "MemberCertCreateEvent 等事件的消费方不在本接口闭包内，副作用结果无法静态确认。"
+  ]
+}

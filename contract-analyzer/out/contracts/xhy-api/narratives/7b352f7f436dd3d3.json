@@ -1,0 +1,143 @@
+{
+  "summary": "POST /qr/verifyEmailCode 为公开的邮箱验证码发送接口，位于安全链白名单（SecurityConfig.java#L197-L200，auth.ignore-path），完全跳过认证与主体校验，仅经请求体缓存与空白参数转 null 横切。流程：校验腾讯云滑块票据 → 可选按 chamberName 查询 zp_chamber 校验协会存在 → 生成 4 位验证码并经 @Async 邮件任务发送 → Redis 缓存验证码 300 秒 → 返回业务码 0；无写库、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "describeCaptchaResult.checkSlid(tcTicket, tcRandStr, term == null ? 1 : term) 校验腾讯云滑块票据；tcTicket 为空或票据校验失败抛 ValidateException。",
+      "targets": ["tcTicket", "tcRandStr", "term"],
+      "outcome": "校验通过后继续；失败返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L86",
+        "xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L146-L151",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L87 if (StringUtils.isNotBlank(chamberName)) 成立时触发",
+      "action": "chamberService.getByName(chamberName) 经 chamberMapper.selectByExampleLimitOne 查询 zp_chamber（name 且 deleted=0）；未命中返回 ResponseUtil.badArgumentValue()。",
+      "targets": ["zp_chamber", "chamberName"],
+      "outcome": "未命中返回业务码 445；命中继续发送。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L87-L91",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L342-L343"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "RandomUtil.randomNumbers(4) 生成 4 位数字验证码。",
+      "targets": ["email"],
+      "outcome": "得到待发送验证码 code。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L94"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "mailUtil.sendVerifyCode(email, code) 以 @Async 异步组装“登录验证码”邮件并调用 javaMailSender.send 发送，异常抛 ValidateException。",
+      "targets": ["MailUtil.sendVerifyCode", "email"],
+      "outcome": "异步投递邮件；发送异常返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L41-L46",
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L71-L75"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.set(Constants.REDIS_EMAIL_CODE_PREFIX + email, code, 300) 将验证码写入 Redis 并设置 300 秒过期。",
+      "targets": ["Redis REDIS_EMAIL_CODE_PREFIX:{email}"],
+      "outcome": "邮箱验证码缓存 300 秒。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L96",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L186-L189"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "return ResponseUtil.ok() 返回统一成功响应。",
+      "targets": ["响应体"],
+      "outcome": "HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L97-L98",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "REDIS_EMAIL_CODE_PREFIX:{email}",
+      "detail": "redisUtil.set(Constants.REDIS_EMAIL_CODE_PREFIX + email, code, 300) 缓存邮箱验证码 300 秒。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L96",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L186-L189"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MailUtil.sendVerifyCode",
+      "detail": "@Async 异步发送“登录验证码”邮件（sendMail），发送异常抛 ValidateException。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L41-L46",
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L73-L75"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带必填参数 email",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 或 term 等非 String 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数绑定/校验失败）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "tcTicket 为空（未完成滑块验证）",
+      "result": "返回 HTTP 200、业务码 447，提示请刷新页面后重试。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L146-L147"
+      ]
+    },
+    {
+      "condition": "腾讯云滑块票据校验失败",
+      "result": "返回 HTTP 200、业务码 447，提示滑动验证失败。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L150-L151"
+      ]
+    },
+    {
+      "condition": "chamberName 非空但查无对应协会",
+      "result": "返回 HTTP 200、业务码 445（badArgumentValue）。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L88-L90",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "邮件发送过程抛出异常（SMTP/构造邮件失败）",
+      "result": "返回 HTTP 200、业务码 447（邮件发送失败）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L73-L75"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "邮件在 @Async 异步线程发送，接口返回与投递结果无同步关联。",
+    "checkTicketLogic/checkTicketMnp 的腾讯云返回成功判定源码被截断，细节未静态确认。",
+    "JavaMailSender、fromMail 等邮件配置未在 digest 中给出，实际 SMTP 行为未知。"
+  ]
+}

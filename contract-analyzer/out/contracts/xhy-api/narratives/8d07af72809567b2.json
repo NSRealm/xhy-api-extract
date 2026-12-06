@@ -1,0 +1,168 @@
+{
+  "summary": "管理端展会商品发布接口（POST /admin/exhibition/addProducts），需管理端登录与请求签名校验，租户 shId 由 @RequestShId 注入。先用 assertExhibitionTenant 校验展会归属（不存在抛 447），再校验 productIds 非空并只查 shId 相同、已上线、未删除、审核通过的 xhy_product；随后与 zp_exhibition_product 已选产品取差集，批量插入新增关联（L543 分支）并删除被取消的关联（L548 分支）。单表写入，无事务与 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器绑定 @RequestShId shId 与必填参数 exhibitionId、productIds、companyId，调用 exhibitionService.assertExhibitionTenant(exhibitionId, shId) 校验展会归属并进入 addProducts",
+      "targets": [
+        "/admin/exhibition/addProducts",
+        "zp_exhibition"
+      ],
+      "outcome": "进入展会归属校验与产品发布流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExhibitionController.java#L101-L107"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertExhibitionTenant 调用 exhibitionMapper.selectByPrimaryKeyWithTenant(id,shId) 查询 zp_exhibition，为 null 时抛出 ValidateException“展会不存在！”",
+      "targets": [
+        "zp_exhibition"
+      ],
+      "outcome": "展会存在且属于当前租户时继续，否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L324-L330"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "当 productIds 为 null 或空集合时",
+      "action": "addProducts 抛出 ValidateException“请选择需要发布的产品”",
+      "targets": [
+        "productIds"
+      ],
+      "outcome": "HTTP 200、业务码 447，不进入后续查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L507-L511"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（productIds 非空时执行）",
+      "action": "productService.findByProductIds(shId,productIds) 调用 productMapper.selectByExample(example) 查询 xhy_product，条件为 shId、id in、online=true、deleted=0、audit=1；结果为空抛 447“当前选中产品都不能发布…”",
+      "targets": [
+        "xhy_product"
+      ],
+      "outcome": "得到可发布的商品集合并按有效 id 重写 productIds",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L272-L278",
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L512-L517"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（可发布商品校验通过后执行）",
+      "action": "exhibitionProductMapper.getSelectedProductIds(shId,companyId,exhibitionId) 查询 zp_exhibition_product（联查 xhy_product）中该展会该公司已选产品，并与入参取交集、新增差集、删除差集",
+      "targets": [
+        "zp_exhibition_product",
+        "xhy_product"
+      ],
+      "outcome": "得到需要新增的 productIds 与需要删除的关联 id 集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L521-L531",
+        "xhy-biz/xhy-biz-exhibition/src/main/resources/com/shy/db/dao/ZpExhibitionProductMapper.xml#L16-L24"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L543 if (!exhibitionProducts.isEmpty()) 成立时触发",
+      "action": "循环构建 ZpExhibitionProduct（exhibitionId、productId、shId、createTime、updateTime）后调用 exhibitionProductMapper.batchInsertSelective(exhibitionProducts) 批量插入 zp_exhibition_product",
+      "targets": [
+        "zp_exhibition_product"
+      ],
+      "outcome": "新增的展会商品关联批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L533-L545"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L548 if (!dbExhibitionProductIds.isEmpty()) 成立时触发",
+      "action": "deleteExhibitionProducts 按 shId+exhibitionId+productId in 构造 ZPExample，调用 exhibitionProductMapper.deleteByExample(example) 删除 zp_exhibition_product 中被取消的关联",
+      "targets": [
+        "zp_exhibition_product"
+      ],
+      "outcome": "被取消的展会商品关联从库中删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L547-L557"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（新增/删除关联流程结束后执行）",
+      "action": "控制器 return ResponseUtil.ok()",
+      "targets": [
+        "/admin/exhibition/addProducts"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExhibitionController.java#L105-L106"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_exhibition_product",
+      "detail": "exhibitionProductMapper.batchInsertSelective 批量插入新增关联，deleteByExample 删除被取消关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L544",
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L556"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "展会不存在或不属于当前租户（selectByPrimaryKeyWithTenant 返回 null）",
+      "result": "HTTP 200、业务码 447，消息“展会不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L328"
+      ]
+    },
+    {
+      "condition": "productIds 为 null 或空集合",
+      "result": "HTTP 200、业务码 447，消息“请选择需要发布的产品”",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L510"
+      ]
+    },
+    {
+      "condition": "所选产品均不满足 shId 相同、online=true、deleted=0、audit=1",
+      "result": "HTTP 200、业务码 447，消息“当前选中产品都不能发布，请检查审核状态和上线状态”",
+      "evidence": [
+        "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L516"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 exhibitionId、productIds 或 companyId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（exhibitionId/companyId 非数字或 productIds 元素非整数）",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getSelectedProductIds 的 XML 联查 xhy_product 的完整过滤条件未展示，仅按表名与调用点描述。",
+    "新增/删除按差集执行但无事务，若批量插入后删除失败可能残留旧关联。",
+    "productIds 是否为展会全量选择（删除语义依赖前端传全量集合）无法静态确认。"
+  ]
+}

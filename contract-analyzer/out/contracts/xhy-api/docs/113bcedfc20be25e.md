@@ -48,8 +48,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -74,7 +74,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端表决结果阅读回执接口，经 Bearer/会员端匿名准入与请求签名防重放校验后进入 WxVoteController，由路径参数 id 与查询参数 shId、userId 定位表决。服务层先按 userId 查询 zp_login 登录记录，再按 shId、id、userId（必要时含 memberId）查询 zp_vote_user 表决记录，不存在时返回 447；存在时把 deal_result 置 1 并执行 updateByPrimaryKeySelective 更新该记录，最后返回成功。无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（准入校验通过后执行） | Bearer/会员端匿名准入与请求签名防重放校验通过后进入 WxVoteController，绑定路径参数 id 与必填参数 shId、userId | WxVoteController | 进入 dealResult 处理流程并取得 id、shId、userId | `xhy-api/src/main/java/com/shy/wx/controller/WxVoteController.java#L103-L108`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 无条件（前置校验通过后执行） | 调用 loginService.getByUserId(userId)，由 loginMapper.selectByExampleLimitOne(example) 按 userId 查询未删除的 zp_login 登录记录 | zp_login | 得到 ZpLogin；userId 为空或 0 时返回 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L36-L42`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1473-L1474` |
+| 3 | 无条件（前置校验通过后执行） | getVoteRecord(shId,id,userId,login.getMemberId()) 由 voteUserMapper.selectByExampleLimitOne(example) 按 shId、voteId、userId 查 zp_vote_user | zp_vote_user | 得到当前用户在该表决下的表决记录或 null | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1474`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1092-L1099` |
+| 4 | 仅在 L1475 if (voteUser == null) 时触发 | 表决记录为空时抛出 ValidateException("表决不存在！") |  | 返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1475-L1476` |
+| 5 | 无条件（前置校验通过后执行） | voteUser.setDealResult(1) 后调用 voteUserMapper.updateByPrimaryKeySelective(voteUser) 更新 zp_vote_user | zp_vote_user | 该表决记录的 deal_result 字段置为 1 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1478-L1479`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L201-L203` |
+| 6 | 无条件（更新完成后执行） | ResponseUtil.ok() 返回成功结果 |  | HTTP 200、业务码 0，body 为空 data 的成功响应 | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_vote_user`：voteUserMapper.updateByPrimaryKeySelective(voteUser) 按主键选择性更新 zp_vote_user，将 deal_result 置为 1（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L203`）
+
+### 5.3 边界条件与异常分支
+
+- 按 shId、id、userId 未查到表决记录（voteUser == null，L1475） → HTTP 200、业务码 447；提示表决不存在！（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1475-L1476`）
+- 缺少必填参数 shId 或 userId（路径参数 id 缺失由路由匹配处理） → HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id/shId/userId 参数类型转换失败或传空白串 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- userId 为 0 或无效且无 zp_login 记录时，L1474 直接调用 login.getMemberId() 可能空指针，digest 未给出该异常映射。
+- deal_result 置 1 的阅读状态语义及是否联动消息/前端未在 digest 中说明。
+- getVoteRecord 仅当 memberId>0 时追加 memberId 过滤条件，memberId 为 0/null 时的匹配范围未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

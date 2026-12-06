@@ -1,0 +1,116 @@
+{
+  "summary": "会员端新增诚信评价并维护被评价用户的诚信标签计数（POST /mina/wx/my/addUserHonestyPoint）。会员端 /mina/** 走 Bearer 或开发内网免登准入并做请求签名校验；先校验 shId/targetUid/reviewUid，再生成雪花 ID 写入 zp_honesty_wx_evaluate，随后按 record.tags 读取 zp_honesty_user_tags 并批量累加计数或插入新标签。主要副作用为两张表写库，无 Feign 与事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 modelAttribute 绑定 TKHonestyWxEvaluate record，校验 shId、targetUid、reviewUid 非空，缺失时返回 ResponseUtil.badArgument()",
+      "targets": ["TKHonestyWxEvaluate", "ResponseUtil.badArgument"],
+      "outcome": "校验通过后调用 userHonestyWxService.addWxUserHonestyEvaluate(record)；缺失时 HTTP 200、业务码 443",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L401-L407"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 SequenceUtils.getLongSequence() 生成评价 ID，并执行 honestyWxEvaluateMapper.insertSelective(record) 写入 zp_honesty_wx_evaluate",
+      "targets": ["zp_honesty_wx_evaluate", "honestyWxEvaluateMapper.insertSelective"],
+      "outcome": "评价记录落库；影响行数小于 1 时直接返回 0，不处理标签",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L97-L101"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（评价记录写入成功后执行）",
+      "action": "解析 record.tags 逗号分隔的标签 ID；tags 为空或解析结果为空时直接返回 result",
+      "targets": ["TKHonestyWxEvaluate.tags"],
+      "outcome": "无有效标签时仅保留评价记录，返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L103-L112"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（存在有效标签时执行）",
+      "action": "执行 honestyUserTagsMapper.selectByExample(example) 按 shId+userId+deleted=0 读取 zp_honesty_user_tags 已有标签",
+      "targets": ["zp_honesty_user_tags", "honestyUserTagsMapper.selectByExample"],
+      "outcome": "得到用户已有标签列表，用于区分全量插入与计数累加",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L86-L89"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L116 if (null == userTagsList || userTagsList.isEmpty()) 时触发",
+      "action": "执行 honestyUserTagsMapper.batchInsertSelectiveWithoutGeneratedKeys(userTagsListForInsert) 批量插入 zp_honesty_user_tags，total 初始为 1",
+      "targets": ["zp_honesty_user_tags", "honestyUserTagsMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "标签记录全量插入后返回 result",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L115-L118"]
+    },
+    {
+      "order": 6,
+      "condition": "在 L116 if (null == userTagsList || userTagsList.isEmpty()) 不成立（已有标签记录）时触发",
+      "action": "对命中本次标签的已有记录 total+1，执行 honestyUserTagsMapper.batchUpdateSelective(userTagsList) 更新 zp_honesty_user_tags",
+      "targets": ["zp_honesty_user_tags", "honestyUserTagsMapper.batchUpdateSelective"],
+      "outcome": "已有标签计数累加落库",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L122-L134"]
+    },
+    {
+      "order": 7,
+      "condition": "在标签差值 differentTagIds 非空时触发",
+      "action": "计算本次新增标签后执行 honestyUserTagsMapper.batchInsertSelectiveWithoutGeneratedKeys(userTagsListForInsert) 插入 zp_honesty_user_tags 新标签",
+      "targets": ["zp_honesty_user_tags", "honestyUserTagsMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "新增标签落库；无新增时提前返回 result",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L136-L144"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（处理结束后执行）",
+      "action": "返回 ResponseUtil.ok(result)，result 为评价插入影响行数",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为影响行数",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L407-L408"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_honesty_wx_evaluate",
+      "detail": "honestyWxEvaluateMapper.insertSelective(record) 插入诚信评价记录",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L97-L99"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_honesty_user_tags",
+      "detail": "honestyUserTagsMapper.batchInsertSelectiveWithoutGeneratedKeys 批量插入标签（L118/L144），honestyUserTagsMapper.batchUpdateSelective 累加已有标签计数（L134）",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L116-L118", "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L128-L134", "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L142-L144"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId、targetUid、reviewUid 任一为 null",
+      "result": "返回 HTTP 200、业务码 443（ResponseUtil.badArgument）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L403-L404", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "record.tags 为空或解析后标签列表为空",
+      "result": "仅插入评价记录后返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L103-L106"]
+    },
+    {
+      "condition": "该用户尚无任何标签记录",
+      "result": "批量插入全部标签后返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L115-L119"]
+    },
+    {
+      "condition": "本次标签均已有记录（differentTagIds 为空）",
+      "result": "仅累加已有标签计数后返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L137-L141"]
+    },
+    {
+      "condition": "评价记录 insertSelective 影响行数小于 1",
+      "result": "直接返回 0（业务码 0），不继续处理标签",
+      "evidence": ["xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/UserHonestyWxServiceImpl.java#L98-L101"]
+    }
+  ],
+  "uncertainties": [
+    "record.tags 中存在非数字 ID 时 Integer::valueOf 抛 NumberFormatException，digest 未给出业务码映射。",
+    "SequenceUtils 时钟回拨时抛 RuntimeException，未在 digest 中体现业务码映射。",
+    "评价插入与标签维护之间无事务注解，失败时不保证原子性。",
+    "modelAttribute 为空（record 为 null）时 controller 直接调用 getShId 的异常行为未静态确认。"
+  ]
+}

@@ -1,0 +1,122 @@
+{
+  "summary": "管理端上报前端异常日志，需 admin 主体 Bearer 令牌，并受请求签名、全局 IP+URI 频控等横切约束；请求体 IP 为空时自动取 X-Real-IP 或 remoteAddr 回填。服务端以雪花 ID 作 traceId，先在进程内最近 N 条异常缓存按类型、消息前 5 行哈希、请求地址去重，未命中才向 xhy_exception_log 插入记录，命中则复用旧 traceId；最终返回 traceId。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L42 if (exceptionLog != null && StringUtils.isBlank(exceptionLog.getIpAddress())) 成立时触发",
+      "action": "IpUtil.getClientIp() 优先取 X-Real-IP 请求头，否则取 remoteAddr，回填 exceptionLog.ipAddress",
+      "targets": [
+        "X-Real-IP",
+        "ipAddress"
+      ],
+      "outcome": "异常日志的客户端 IP 被补全",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminExceptionLogController.java#L42-L44",
+        "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L27-L33"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 exceptionLog.getId() == null 时触发",
+      "action": "SequenceUtils.getLongSequence() 生成雪花 ID 作为 traceId；时钟回拨时抛 RuntimeException(\"Clock moved backwards. Refusing to generate id\")",
+      "targets": [
+        "traceId"
+      ],
+      "outcome": "得到新 traceId，或抛出运行时异常",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L72-L75",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkAndUpdateExceptionCache 在 exceptionCacheLock 同步块内比对最近 N 条异常的 exceptionType、message 前 5 行哈希与 requestUrl，命中返回旧 traceId",
+      "targets": [
+        "exceptionCacheList"
+      ],
+      "outcome": "命中则复用旧 traceId；未命中则把新异常加入缓存并返回新 traceId",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L107-L132"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L79 if (traceId.equals(newTraceId)) 成立时触发",
+      "action": "exceptionLogMapper.insertSelective(exceptionLog) 写入 xhy_exception_log；写入失败仅记录 error 日志、不向外抛出",
+      "targets": [
+        "xhy_exception_log"
+      ],
+      "outcome": "异常日志落库；失败时仍按 traceId 返回",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L79-L85"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ApiResult.ok(traceId)，HTTP 200、业务码 0",
+      "targets": [
+        "traceId"
+      ],
+      "outcome": "响应体携带 traceId",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminExceptionLogController.java#L45",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_exception_log",
+      "detail": "exceptionLogMapper.insertSelective(exceptionLog) 记录异常日志；仅当 traceId.equals(newTraceId)（未命中最近 N 条异常缓存）时执行；branch=L79 if (traceId.equals(newTraceId))",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L82"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "exceptionCacheList（进程内异常去重缓存）",
+      "detail": "synchronized(exceptionCacheLock) 更新最近 MAX_CACHE_SIZE 条 ExceptionCache，超出时移除最旧；命中相同异常则不写库",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L112-L128"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "与最近 N 条异常相同（exceptionType、message 前 5 行哈希、requestUrl 均一致）",
+      "result": "复用旧 traceId，跳过 xhy_exception_log 写入，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L86-L90"
+      ]
+    },
+    {
+      "condition": "xhy_exception_log 插入抛异常",
+      "result": "异常被 catch，仅记录 error 日志，仍返回 traceId，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")；HTTP 状态与业务码未在 digest 中给出",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    },
+    {
+      "condition": "无 Web 请求上下文导致 IpUtil.getClientIp() 返回 null",
+      "result": "ipAddress 保持为空，后续仍按流程去重与落库",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L23-L26"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "MAX_CACHE_SIZE 与 exceptionCacheList 的初始化值未在切片中展示。",
+    "Clock moved backwards 及通用 RuntimeException 对应的全局 HTTP 状态/业务码未在 digest 中给出。",
+    "请求体不满足 Valid.Create 校验时由 @Validated 触发参数校验失败，具体错误码未在 digest 中给出。"
+  ]
+}

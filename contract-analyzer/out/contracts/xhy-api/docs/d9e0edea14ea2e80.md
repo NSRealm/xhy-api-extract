@@ -59,6 +59,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（7 处） |
 
@@ -84,7 +85,55 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /mina/wx/signUp/companyPre/reject，单位管理员拒绝预报名；/mina/** 匿名准入但需 Bearer/旧版令牌会话，@RequestUser 注入操作人，请求签名与请求体缓存等横切规则生效。服务在 @Transactional 中加锁读预报名、校验报名信息与单位管理员身份及 PENDING 状态，条件更新预报名为 REJECTED 并把报名用户置 CANCEL，退回代金券占用，source==0 时异步推送审核未通过通知并写用户消息。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | requestPreMapper.selectByIdForUpdate(dto.getPreId()) 加锁读取 xhy_sign_up_request_pre 预报名记录 | xhy_sign_up_request_pre | 得到预报名记录（或 null），进入存在性校验 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L421` |
+| 2 | 无条件（读取预报名记录后执行） | 校验 pre == null \|\| Boolean.TRUE.equals(pre.getDeleted())，命中则抛 ValidateException 中断 | xhy_sign_up_request_pre | 命中时返回业务码 447“预报名记录不存在！”，否则继续 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L422-L423` |
+| 3 | 无条件（读取预报名记录后执行） | signUpInfoService.getSignUpInfoById(pre.getSuId()) 调 signUpInfoMapper.selectByPrimaryKey 读取 xhy_sign_up_info，signUpInfo 为 null 时抛 ValidateException | xhy_sign_up_info | 无报名信息时返回业务码 447“报名信息不存在！”，否则继续 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L61`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L427` |
+| 4 | 无条件（读取预报名记录后执行） | assertCompanyAdmin 调 memberCompanyQueryService.getAdminIds 读 xhy_member 与 xhy_company，校验 adminIds.contains(adminUserId) 与单位 shId 归属 | xhy_member, xhy_company | 非管理员返回 447“无操作权限！”；单位不存在或归属不符返回 447“单位不存在！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L459-L460`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L593-L598` |
+| 5 | 无条件（前置校验通过后执行） | 校验 pre.getStatus() 必须等于 RequestPreStatusEnum.PENDING.getStatus() | xhy_sign_up_request_pre | 状态非 PENDING 时返回业务码 447“当前状态不可拒绝！” | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L430-L431` |
+| 6 | 无条件（前置校验通过后执行） | requestPreMapper.updateStatusByIdAndStatus(pre.getId(),PENDING,REJECTED,null,dto.getRejectReason(),adminUserId,now,now) 更新 xhy_sign_up_request_pre 状态与拒绝信息 | xhy_sign_up_request_pre | 影响行数 != 1 时返回业务码 447“预报名状态已变化，请刷新后重试！” | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L434`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L438` |
+| 7 | 无条件（预报名状态更新成功后执行） | signUpUserMapper.updateByPrimaryKeySelective(updateUser) 将 xhy_sign_up_user 的 registrationStatus 置为 RegistrationStatusEnum.CANCEL | xhy_sign_up_user | 预报名关联的报名用户状态标记为取消 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L445` |
+| 8 | 无条件（报名用户状态更新后执行） | voucherSpi.releaseVoucherBySignUsers 内先用 voucherRecordMapper.selectByExample 读 xhy_voucher_record，再用 updateByExampleSelective 把 USED 占用记录 CAS 更新为 CANCELLED | xhy_voucher_record | 更新成功才继续退券，更新行数 != 1 的记录被 continue 跳过 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L451`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L466` |
+| 9 | 仅在 L470 if (recoverNum > 0 && record.getVoucherId() != null) 成立时触发 | recoverVoucherQuantity 调 voucherMapper.recoverVoucherQuantity(voucherId,recoverNum) 恢复 xhy_voucher 可使用数量 | xhy_voucher | 占用次数回补到代金券余量 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L594` |
+| 10 | 仅在 L449 if (pre.getSource() != null && pre.getSource() == 0) 成立时触发 | 组装 VarReplaceBo（auditResult=未通过）并调 subscribeTemplateService.push 异步通知；push 内 userMessageMapper.insertSelective(message) 写 xhy_user_message | xhy_user_message | @Async 异步投递系统消息/订阅模板通知，失败不阻断拒绝主流程 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L455`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_up_request_pre`：requestPreMapper.updateStatusByIdAndStatus 条件更新 PENDING→REJECTED 并写拒绝原因/操作人/时间（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L434`）
+- **db_write** `xhy_sign_up_user`：signUpUserMapper.updateByPrimaryKeySelective 置 registrationStatus=CANCEL（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L445`）
+- **db_write** `xhy_voucher_record`：voucherRecordMapper.updateByExampleSelective 将 USED 记录 CAS 更新为 CANCELLED（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L466`）
+- **db_write** `xhy_voucher`：voucherMapper.recoverVoucherQuantity 恢复券数量（仅在 L470 if (recoverNum > 0 && record.getVoucherId() != null) 成立时触发）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L594`）
+- **db_write** `xhy_user_message`：userMessageMapper.insertSelective 写用户消息（仅在 L151 if (messageType != null) 成立时触发）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164`）
+- **transaction** `SignUpRequestPreServiceImpl.rejectCompanyPre / VoucherServiceImpl.releaseVoucherBySignUsers`：@Transactional(rollbackFor=Exception.class) 事务边界，拒绝状态与退券操作同事务提交（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L419`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L441`）
+- **other** `subscribeTemplateService.push(@Async)`：source==0 时异步推送审核未通过通知（@Async 独立线程，不参与主事务）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85`）
+- **redis** `Redis（Constants.MINA_TOKEN 等）`：通知/二维码链路仅在 L449 if (pre.getSource() != null && pre.getSource() == 0) 成立时触发：读取 MINA_TOKEN 缓存，time>0 时 set(key,value,7000) 否则 set(key,value)（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78`）
+
+### 5.3 边界条件与异常分支
+
+- 预报名记录为 null 或已逻辑删除（pre == null || TRUE.equals(pre.getDeleted())） → 返回 HTTP 200、业务码 447，提示“预报名记录不存在！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L423`）
+- 报名信息 signUpInfo 为 null → 返回 HTTP 200、业务码 447，提示“报名信息不存在！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L427`）
+- 当前用户不在单位管理员列表（!adminIds.contains(adminUserId)） → 返回 HTTP 200、业务码 447，提示“无操作权限！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L594`）
+- 单位不存在或单位 shId 与预报名记录不一致 → 返回 HTTP 200、业务码 447，提示“单位不存在！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L598`）
+- 预报名状态不是 PENDING → 返回 HTTP 200、业务码 447，提示“当前状态不可拒绝！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L431`）
+- updateStatusByIdAndStatus 影响行数 != 1（并发下状态已变化） → 返回 HTTP 200、业务码 447，提示“预报名状态已变化，请刷新后重试！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L438`）
+- @RequestUser 上下文注入缺失（如 NoAuthorityException） → 返回 HTTP 200、业务码 426（全局异常处理器统一包装）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- source==0 通知链路内邮件发送失败（L449 分支下） → 抛出 HTTP 200、业务码 447“邮件发送失败!”，异常发生在 @Async 通知线程（`xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateStatusByIdAndStatus 使用 if/set 动态 SQL，未提供字段以 null 跳过，实际写入列依赖运行时参数。
+- 通知链路下层方法被截断（WxOpenReadSpiImpl、CompositeNoticeHandler.notice、resolveNoticeLink 等），模板与授权配置分支无法静态确认。
+- zp_login、zp_chamber、zp_subscribe_template、zp_wx_mp_authorize、zp_wx_open_fans 仅在 source==0 通知链路内读取，是否执行取决于模板与授权数据。
+- releaseVoucherBySignUsers 对券记录做 CAS 更新，并发下更新行数 != 1 会 continue，券余量是否最终恢复取决于并发状态。
+- Redis 键前缀与 TTL（Constants.MINA_TOKEN、7000ms）取自源码常量，运行时实际配置未静态确认。
+- selectByIdForUpdate 的行锁语义依赖数据库与事务隔离级别，XML 动态 SQL 明细未完全展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

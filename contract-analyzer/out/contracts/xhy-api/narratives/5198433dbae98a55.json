@@ -1,0 +1,115 @@
+{
+  "summary": "GET /mms/activity_user/getThirdAuthToken 为当前登录用户生成第三方对接用的一次性 token。需 Bearer 令牌认证；先经 Redis 会话校验登录主体，再读取 zp_open_account 取 appSecret，生成 27 位随机串并以 THIRD_AUTH_TOKEN 前缀写入 Redis（TTL 120 秒），最后用 appSecret 做 AES 加密后返回，只读库但会写 Redis。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（Bearer 鉴权与参数绑定通过后执行）",
+      "action": "Controller 将 HttpServletRequest 交给 activityService.getThirdAuthToken(request)",
+      "targets": ["MmsActivityUserController#getThirdAuthToken"],
+      "outcome": "得到加密后的 token 字符串或抛出异常",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L306-L310"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（请求进入服务层后执行）",
+      "action": "tokenUtils.getPrincipal(request)：resolveBearerToken 解析 Authorization 头，缺失 token 抛 AuthorityExpiredException；redisTokenStore.readAuthentication(tokenKey) 读 Redis 会话，无认证同样抛 AuthorityExpiredException",
+      "targets": ["Bearer 令牌", "Redis 会话"],
+      "outcome": "得到 XhyPrincipal 登录主体；token 缺失/失效时抛 AuthorityExpiredException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L124-L138",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 principal 为空或 principal.getId() 为空时触发",
+      "action": "抛出 new ValidateException(\"非法请求！\")",
+      "targets": ["登录主体校验"],
+      "outcome": "HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L897-L900"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（登录主体校验通过后执行）",
+      "action": "openAccountService.getOpenAccount() 执行 openAccountMapper.selectByExampleLimitOne(example) 读 zp_open_account（deleted=0）；为空或 appSecret 空白时抛 ValidateException(\"未找到开放的三方账户信息！\")",
+      "targets": ["zp_open_account"],
+      "outcome": "得到含 appSecret 的三方账户；缺失时 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/OpenAccountService.java#L70-L74",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L903-L906"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（appSecret 校验通过后执行）",
+      "action": "RandomUtil 生成 27 位随机 tokenValue，执行 redisUtil.set(Constants.THIRD_AUTH_TOKEN + tokenValue, principal.getUserId(), 2 * 60)",
+      "targets": ["Redis THIRD_AUTH_TOKEN 前缀", "redisUtil.set"],
+      "outcome": "Redis 写入 token→userId 映射，TTL 120 秒；写失败由 RedisUtil 捕获异常并记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L909-L911",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L184-L198"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（Redis 写入后执行）",
+      "action": "用 openAccount.getAppSecret() 构造 SymmetricCrypto(AES) 对 tokenValue 加密返回 encryptHex；Controller 用 ResponseUtil.ok(token) 包装",
+      "targets": ["AES 加密", "响应体"],
+      "outcome": "HTTP 200、业务码 0，data 为十六进制加密 token",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L913-L915",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L308-L309"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.THIRD_AUTH_TOKEN + tokenValue",
+      "detail": "RedisUtil.set 写入随机 token 到用户 id 的映射，过期时间 2*60=120 秒；key 前缀为 Constants.THIRD_AUTH_TOKEN",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L911",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L187"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带 Authorization 或 Bearer 格式异常",
+      "result": "抛 AuthorityExpiredException，按 TokenUtils 注释映射为 errno 401「登录过期！」（HTTP 200）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L132-L136"]
+    },
+    {
+      "condition": "Redis 会话中不存在该 token 对应认证信息",
+      "result": "抛 AuthorityExpiredException，按 TokenUtils 注释为登录过期（HTTP 200，errno 401）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62"]
+    },
+    {
+      "condition": "principal 为空或 principal.getId() 为空",
+      "result": "HTTP 200、业务码 447，提示「非法请求！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L897-L900",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "zp_open_account 无可用记录或 appSecret 为空",
+      "result": "HTTP 200、业务码 447，提示「未找到开放的三方账户信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L903-L906",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "Redis 写入异常",
+      "result": "RedisUtil.set 捕获异常返回 false，流程继续走加密返回，token 实际不可用",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L192-L197"]
+    }
+  ],
+  "uncertainties": [
+    "redisTokenStore.readAuthentication 的会话存储结构与续期策略未在 digest 展开。",
+    "zp_open_account 按 deleted=0 limitOne 取账户，多渠道多账户时的选取口径未知。",
+    "AES 加密模式/填充由 hutool SymmetricCrypto 默认实现决定，未在源码中显式指定。",
+    "Constants.THIRD_AUTH_TOKEN 的具体前缀值未在 digest 展开（仅知为常量）。"
+  ]
+}

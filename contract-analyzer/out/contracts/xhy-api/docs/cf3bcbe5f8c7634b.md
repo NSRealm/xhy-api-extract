@@ -58,8 +58,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（7 处） |
 
@@ -150,7 +150,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员动态列表接口（GET /mina/wx/my/userAttendList）：shId 必填，myMemberId 可选，@RequestUser 注入 userId。服务层先经 zp_login 与 xhy_member 校验本人或单位员工身份（不通过抛 447），year 非空时校验 2000~2100 并折算自然年起止；随后按会员类型分页查询 xhy_user_attend（单位会员按 companyId 走 getCompanyAttendList，个人走 getUserAttendList），回填事项标题与参与者姓名后返回业务码 0。只读接口，无写库与 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器时执行） | 接收 shId（必填）、myMemberId/subjectType/year/keyword（可选）、page=1/size=10 默认值及 @RequestUser userId | WxMyInfoController#userAttendList | 参数绑定成功并进入身份校验 | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L564-L578` |
+| 2 | 无条件（前置校验通过后执行） | getSelfMemberId 先 AssertUtils.notNull(shId) 与 AssertUtils.notNull(userId)，再经 loginReadSpi.getByUserId 读 zp_login；memberId 优先取 myMemberId，否则取登录记录 memberId，为空则报「请先登录会员」 | zp_login | 得到目标 memberId；shId/userId 缺失或 memberId 无效时抛 447 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L232-L239`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L36-L42` |
+| 3 | 无条件（前置校验通过后执行） | getMemberById 经 memberReadSpi.getById 主键直查 xhyMemberMapper.selectByPrimaryKey(memberId)，并校验 member 非空且 shId 一致 | xhy_member | 得到会员信息；不存在或跨租户时报「会员信息不存在」447 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L241-L242`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberReadSpiImpl.java#L51-L58` |
+| 4 | 无条件（前置校验通过后执行） | 本人（loginMemberId==memberId 或 member.getUserId()==userId）直接放行；否则 memberUserSpi.getByMemberIdWithCompanyEmployee 读 xhy_member_user/xhy_user 校验单位员工归属，不属于则报「无权查看该会员动态」447 | xhy_member_user, xhy_user | 校验通过返回 memberId，否则抛 447 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L243-L251`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L183-L194` |
+| 5 | 仅在 L317 if (year != null) 成立时触发 | buildYearRange 校验 year 在 2000~2100 之间（否则报「年份不正确」447），并用开始/结束时间构造自然年起止；year 为空则 startTime/endTime 为 null（不限年份） | 年份筛选条件 | 确定 startTime/endTime 或不做年份限制 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L312-L322`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L398-L402` |
+| 6 | 无条件（前置校验通过后执行） | queryAttendList 校验 memberId/userId 至少一个有值；keyword 非空时转义 LIKE 并先按姓名或事项标题受限查询 id 集合，均无匹配则直接返回空分页 | keyword 过滤 | 得到 keyword 命中的 nameUserIds/titleSubjectIds 或空结果 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L174-L190` |
+| 7 | 仅在 L200 if (Objects.equals(member.getMemberType(),MemberTypeEnum.COMPANY.getMemberType())) 成立时触发 | PageHelper.startPage(page,size) 后 userAttendMapper.getCompanyAttendList(shId,companyId,subjectType,startTime,endTime,nameUserIds,titleSubjectIds) 查询 xhy_user_attend | xhy_user_attend | 单位会员按 companyId 返回动态（同参与主体仅展示最新一条），companyId 无效时返回空页 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L200-L208` |
+| 8 | 仅在 L200 else !(Objects.equals(member.getMemberType(),MemberTypeEnum.COMPANY.getMemberType())) 成立时触发 | PageHelper.startPage(page,size) 后 userAttendMapper.getUserAttendList(shId,member.getUserId(),subjectType,startTime,endTime,nameUserIds,titleSubjectIds) 查询 xhy_user_attend | xhy_user_attend | 个人会员按 userId 返回动态，userId 无效时返回空页 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L209-L215` |
+| 9 | 仅在 L194 else !(memberId != null && memberId > 0) 成立时触发 | PageHelper.startPage(page,size) 后 userAttendMapper.getUserAttendList(shId,userId,subjectType,startTime,endTime,nameUserIds,titleSubjectIds) 按传入 userId 直查 xhy_user_attend | xhy_user_attend | 返回该用户的动态分页列表 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L217-L220` |
+| 10 | 无条件（查询结果返回后执行） | 结果非空时按 subjectTypeCode 分组，经 titleProvider 读 zp_training_course/zp_examination/xhy_continue_education/zp_questionnaire 回填标题并读 xhy_member_user/xhy_member 等回填参与者姓名，转 VO 后返回 ok(PageRespVo.page(list)) | xhy_user_attend, zp_training_course, HTTP 响应体 | 返回 HTTP 200、业务码 0，data 为分页后的 UserAttendListVo 列表 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L222-L229`, `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L579-L580` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/subjectType/year/page/size 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 上下文缺失，无法注入 userId → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- shId 或 userId 为空（AssertUtils.notNull 断言失败） → 返回 HTTP 200、业务码 447（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L234-L235`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- myMemberId 与登录记录均拿不到有效 memberId（为空或 <=0） → 返回 HTTP 200、业务码 447，提示「请先登录会员」（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L239`）
+- 按 memberId 查不到会员，或会员 shId 与入参 shId 不一致 → 返回 HTTP 200、业务码 447，提示「会员信息不存在」（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L242`）
+- 既非本人也非该会员的单位员工 → 返回 HTTP 200、业务码 447，提示「无权查看该会员动态」（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L250`）
+- 仅在 L317 if (year != null) 成立且 year < 2000 或 year > 2100 时 → 返回 HTTP 200、业务码 447，提示「年份不正确」（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L399`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 标题回填与参与者姓名填充的下层方法源码被截断，具体 SQL 与动态查询条件无法静态确定。
+- PageHelper 分页参数 page/size 未做范围校验，越界行为由分页插件决定。
+- xhy_user_attend 的两个 XML 查询含 choose/foreach 动态标签，最终 SQL 取决于 memberId/subjectType/keyword 组合。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

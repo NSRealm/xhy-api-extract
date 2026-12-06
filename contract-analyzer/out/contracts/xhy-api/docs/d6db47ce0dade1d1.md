@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.wx.controller.WxUserOldApiController#updateCompanyInfo(com.shy.common.dto.bizForm.CompanyFormDto,java.lang.String)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserOldApiController.java#L237-L244` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：66） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：67） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 ## 2. 安全与横切策略链
@@ -114,6 +114,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（10 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -138,7 +139,56 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：修改单位信息的会员端 POST 接口，路由 /mina/wx/user/updateCompanyInfoNew，入参 CompanyFormDto（自 3.2.3 起标记废弃），命中 /mina/** 匿名准入、Bearer 令牌或内网免登、请求签名防重放与 @OpLogAnnotation 变更日志等横切。控制器把 dto 直接交给 upsertCompanyInfo 事务：按 companyId 是否存在走更新或新建分支，写 xhy_company、zp_company_content、zp_member_industry，同步 xhy_user 与 xhy_form_answer 表单答案，并读写 Redis 表单选项计数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 请求通过 /mina/** 匿名准入、Bearer/内网免登、签名防重放与 @OpLogAnnotation 横切后进入控制器 | 控制器 updateCompanyInfo 直接把 CompanyFormDto 传给 companyService.upsertCompanyInfo，转发至 CompanyWriteServiceImpl.upsertCompanyInfo | CompanyFormDto, companyService.upsertCompanyInfo | 进入带 @Transactional(rollbackFor=Exception.class) 的单位写入流程 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserOldApiController.java#L237-L244`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L168-L171` |
+| 2 | 无条件（前置校验通过后执行） | companyName 为空时抛 ValidateException("单位名称不能为空")；随后 companyQueryService.getExistByCompanyName 查询同租户同名单位（读 xhy_company） | companyName, xhy_company | 名称非空则继续，否则 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L254-L259` |
+| 3 | 仅在 L262 if (companyFormDto.getCompanyId() != null) 成立时触发（L270 密文不一致时才加密） | password 非空时 companyMapper.selectByPrimaryKey(companyFormDto.getCompanyId()) 读 xhy_company 原密文比对，不一致则 AESUtil.aesEncrypt 加密回填 | xhy_company, AESUtil.aesEncrypt | 得到可直接写库的密码密文 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L262-L263`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L270-L272` |
+| 4 | 仅在 L275 if (exist != null && !Objects.equals(exist.getId(), companyFormDto.getCompanyId())) 成立时触发 | 同名单位已存在且不是当前操作单位时抛 ValidateException("该单位已存在") | xhy_company | HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L275-L276` |
+| 5 | 仅在 L274 if (companyFormDto.getCompanyId() != null) 成立时触发 | 更新分支构造 company 并调用 update(company)；update 内 companyMapper.selectByPrimaryKey(company.getId()) 读取 xhy_company 旧记录并 applyGeo 补齐经纬度 | xhy_company, update(company) | 得到 old 旧单位记录，供后续写库与名称变更同步 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L278-L283`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L103-L105` |
+| 6 | 仅在 L274 if (companyFormDto.getCompanyId() != null) 成立时触发（L110 按 content 是否为空分 insert/update） | companyContentMapper.insertSelective 或 updateByPrimaryKeySelective 写 zp_company_content，随后 companyMapper.updateByPrimaryKeySelective(company) 更新 xhy_company | zp_company_content, xhy_company | 单位内容表与单位主表落库 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L109-L116` |
+| 7 | 仅在 L117 if (company.getIndustryIds() != null) 成立时触发（adds 非空时 L71 批量插入） | updateOrInsertUserIndustry 用 memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys 新增、updateByExampleSelective 更新并删除被移除行业，写 zp_member_industry | zp_member_industry | 单位行业关系落库 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L71-L72`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288` |
+| 8 | 仅在 L274 if (companyFormDto.getCompanyId() != null) 成立时触发 | syncOnCompanyNameChange 在名称变化时调用 companyMapper.updateStaffCompanyName 更新 xhy_user、updateRegistrationCompanyName 更新 xhy_form_answer | xhy_user, xhy_form_answer | 单位名称同步到员工用户与注册表单答案 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L177-L185` |
+| 9 | 仅在 L287 if (exist == null) 成立时触发 | 新建单位：SequenceUtils.getLongSequence 生成 id 后调 insert(company)，companyMapper.insertSelective 写 xhy_company、companyContentMapper.insertSelective 写 zp_company_content，密码为空时 initCompanyPassword | xhy_company, zp_company_content | 新单位及内容行落库，companyFormDto 回填新 companyId | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L287-L293`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79-L84` |
+| 10 | 仅在 L294 else !(exist == null) 成立时触发（companyId 为空的新建分支内） | 复用 exist.getId() 调 update(company)，按 L110/L116 分支更新 zp_company_content 与 xhy_company | xhy_company, zp_company_content | 已存在的同名单位被更新 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L294-L298` |
+| 11 | 仅在 L141 if (CollUtil.isNotEmpty(companyFormDto.getFormAnswers())) 成立时触发（否则走 saveUserFieldAnswer 的 L3738 分支） | saveCompanyFormAnswer 以 formConfig.companyPool 为 formId 保存答案：saveAnswers/saveUserFieldAnswer 通过 insertSelective、updateByPrimaryKeySelective、batchInsert/batchUpdate 写 xhy_form_answer | xhy_form_answer, saveAnswers | 单位池表单答案写入或更新 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L135-L148`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456` |
+| 12 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok()，由统一响应包装为业务码 0 的 JSON 响应 | ResponseUtil.ok | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserOldApiController.java#L243` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_company`：companyMapper.insertSelective(company)（L287 新建分支）与 companyMapper.updateByPrimaryKeySelective(company)（L274 更新分支、initCompanyPassword 重置密码）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116`）
+- **db_write** `zp_company_content`：companyContentMapper.insertSelective(companyContent) 与 companyContentMapper.updateByPrimaryKeySelective(companyContent)（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L114`）
+- **db_write** `zp_member_industry`：memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 新增、updateByExampleSelective(memberIndustry,example) 更新、并删除被移除行业（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288`）
+- **db_write** `xhy_user`：companyMapper.updateStaffCompanyName 把新单位名称同步到员工用户（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L181`）
+- **db_write** `xhy_form_answer`：companyMapper.updateStaffCompanyName/updateRegistrationCompanyName 同步表单答案；saveAnswers 的 insertSelective/updateByPrimaryKeySelective/batchInsert/batchUpdate 写答案（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L183`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`）
+- **event** `UserPersonInfoSyncEvent`：SpringUtil.publishEvent 发布人员信息同步事件（L3260 updateUserInfo 成立时）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221`）
+- **redis** `Constants.FIELD_OPTION_COUNT`：RedisUtil.get/incr 读写表单选项计数缓存（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+- **transaction** `CompanyWriteServiceImpl`：@Transactional(rollbackFor=Exception.class) 包裹 upsertCompanyInfo/update/insert 与 FormServiceImpl.saveAnswers（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L252`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 companyName 为空（StringUtils.isBlank） → 返回 HTTP 200、业务码 447，提示「单位名称不能为空」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L254-L255`）
+- 同租户已存在同名单位且其 id 与 companyId 不同 → 返回 HTTP 200、业务码 447，提示「该单位已存在」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L275-L276`）
+- update 入参 company 为 null 或 id 为 null → 返回 HTTP 200、业务码 447，提示「数据异常!」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L100-L101`）
+- SequenceUtils.getLongSequence 检测到时钟回拨（nowTime < lastStamp） → 抛出 RuntimeException（Clock moved backwards. Refusing to generate id），由全局异常处理器返回错误响应（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+- formAnswers 非空但 recordId、shId、formId 或 answers 缺失 → 返回 HTTP 200、业务码 447，提示 recordId/shId/formId/表单答案不能为空（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235`）
+- formAnswers.userId > 0 且该用户已提交过表单 → 返回 HTTP 200、业务码 447，提示「您已提交，请勿重复提交」（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3238-L3240`）
+- 表单选项计数扣减后为负（diff < 0 且库存不足） → 返回 HTTP 200、业务码 447，提示「选项：X，数量已满！」（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296`）
+- updateUserInfo 为 true 且 FunctionUtils 校验失败 → 返回 HTTP 200、业务码 447（new ValidateException(message)）（`xhy-common/src/main/java/com/shy/common/util/FunctionUtils.java#L20`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getExistByCompanyName 的 SQL 与是否过滤已删除单位未在切片中给出。
+- saveAnswers/saveUserFieldAnswer 被截断，L3254/L3738 分支的实际 SQL 与 Redis 键前缀不确定。
+- applyGeo 经 TencentGeoUtil 调外部地理编码服务，未列入 outboundFeign 静态事实，失败策略不确定。
+- initCompanyPassword 的默认密码来源与是否通知用户未在切片中给出。
+- UserPersonInfoSyncEvent 监听方是否再写库或发消息未在闭包中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -203,7 +253,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/66 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/67 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

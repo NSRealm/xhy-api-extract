@@ -1,0 +1,165 @@
+{
+  "summary": "重排同一租户、同一表单、同一页面、同一记录下多份表单答案的展示顺序：先校验问卷是否允许修改，再在事务内校验 answerIds 非空且不重复，按 shId/formId/pageId/recordId 限定查询 xhy_form_answer 并核对份数，随后按请求顺序组装 idx=i+1 批量更新 xhy_form_answer。接口需 Bearer 令牌认证（SecurityConfig），POST 请求体经 @Validated 校验，受请求体缓存、请求签名、慢 SQL 日志等横切规则约束；无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 @RequestBody @Validated FormAnswerReorderDto，先调用 questionnaireService.checkRecordModifiable(shId, formId, recordId)，再调用 formService.reorderPageAnswers(dto)",
+      "targets": [
+        "MmsFormController#reorderAnswers",
+        "FormServiceImpl#reorderPageAnswers"
+      ],
+      "outcome": "完成问卷修改权限校验后进入重排事务方法",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L161-L167"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkRecordModifiable 在 formId 与 recordId 非空时按 shId+formId 查询 zp_questionnaire（questionnaireMapper.selectByExampleLimitOne）；问卷不存在直接返回，allowModify 为 FALSE 时抛业务异常",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "问卷不存在则放行；不允许修改则返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1882-L1892",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2260-L2265"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional(rollbackFor = Exception.class) 的 reorderPageAnswers，校验 answerIds 非空（否则 447“重排参数不能为空”）且元素不重复（否则 447“答案顺序参数有误”）",
+      "targets": [
+        "FormServiceImpl#reorderPageAnswers"
+      ],
+      "outcome": "参数非法时抛出 447 并回滚事务；合法则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2991-L2997"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 shId、formId、pageId、recordId、deleted=0、id in answerIds 构造条件，执行 answerMapper.selectByExample(example) 查询 xhy_form_answer，并校验结果条数等于 answerIds 条数",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "份数不一致时抛 447“表单份数已变化，请刷新后重试”；一致则建立 id→答案映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3000-L3008",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3007"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 answerIds 顺序逐个从 existMap 取原答案，缺失则抛 447“表单答案不存在或已变更”，否则组装 update 对象（id、idx=i+1、updateTime）",
+      "targets": [
+        "XhyFormAnswer"
+      ],
+      "outcome": "生成与请求顺序一致的待更新列表 updateList",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3012-L3021"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 batchUpdateAnswer(updateList) → answerMapper.batchUpdateSelective(updateList) 批量更新 xhy_form_answer 的 idx 与 update_time，事务提交",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "答案 idx 按新顺序覆盖落库；异常时 @Transactional 回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3022-L3023",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3567-L3573"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok() 返回成功响应",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200，业务码 0，无 data",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L166",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchUpdateSelective(updateList) 按请求顺序批量更新 xhy_form_answer 的 idx 与 update_time（callSite FormServiceImpl#L3572）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3567-L3573"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "com.shy.db.service.impl.FormServiceImpl#reorderPageAnswers",
+      "detail": "@Transactional(rollbackFor = Exception.class) 包围参数校验、查询与批量更新，任一异常回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2992"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "问卷存在且 allowModify 为 FALSE（isAllowModify 返回 false）",
+      "result": "返回 HTTP 200、业务码 447，提示“该问卷不允许修改已提交记录”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1891",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "formId 或 recordId 为空",
+      "result": "跳过问卷权限查询直接进入重排逻辑（不校验 allowModify）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1884-L1886"
+      ]
+    },
+    {
+      "condition": "answerIds 为空",
+      "result": "返回 HTTP 200、业务码 447，提示“重排参数不能为空”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2995"
+      ]
+    },
+    {
+      "condition": "answerIds 中存在重复 id",
+      "result": "返回 HTTP 200、业务码 447，提示“答案顺序参数有误”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2997"
+      ]
+    },
+    {
+      "condition": "按 shId/formId/pageId/recordId 查到的答案份数与 answerIds 不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“表单份数已变化，请刷新后重试”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3008"
+      ]
+    },
+    {
+      "condition": "某个 answerId 在查询结果中不存在（exist == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“表单答案不存在或已变更”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3015"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "FormAnswerReorderDto 的字段级约束（如 @NotNull）未在切片展示，@Validated 失败的业务码以全局异常处理为准",
+    "batchUpdateSelective 的 XML 动态 SQL 未展示，是否只更新非空字段无法静态确认",
+    "dto.pageId 由调用方传入，源码未见页面归属的二次校验，仅按 pageId 过滤",
+    "源码注释说明 idx 无唯一索引，并发重排同一批答案时的最终顺序无锁保证",
+    "@Transactional 的传播行为与隔离级别未显式声明，依赖默认配置"
+  ]
+}

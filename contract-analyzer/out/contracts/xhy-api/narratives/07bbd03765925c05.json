@@ -1,0 +1,190 @@
+{
+  "summary": "会员端继续咨询接口：POST /mina/member/service/continueConsult，必填 id 与 question，可选 pics；走 /mina 匿名+Bearer 认证、签名校验与全局频控，并由 @Idempotent 做并发防重。服务层在 @DataSource(WRITE) 下读取并校验咨询记录与服务窗口（含开放时段），向 questionAndAnswerList 追加追问后更新 zp_member_consult，再按接待人类型异步推送通知，最终写入 xhy_user_message 并读写 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入服务层后执行）",
+      "action": "memberConsultMapper.selectByPrimaryKey(id) 读取 zp_member_consult，并校验记录存在且未删除",
+      "targets": ["zp_member_consult", "checkConsultExists"],
+      "outcome": "记录为空或 deleted=true 时抛 ValidateException，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L689",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L579-L581"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberServiceMapper.selectByPrimaryKey(consult.getServiceId()) 读取 zp_member_service，并校验窗口存在、归属协会与提交时段",
+      "targets": ["zp_member_service", "checkSubmitAllowed", "fillSubmitTimeInfo"],
+      "outcome": "任一校验失败抛 ValidateException，返回业务码 447 与对应原因",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L693",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1363-L1369"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "追加 QuestionAndAnswerBo 后调用 memberConsultMapper.updateByExampleSelective(consult,example) 更新 zp_member_consult（status/viewed/replyTime）",
+      "targets": ["zp_member_consult"],
+      "outcome": "影响行数不为 1 时抛 447“咨询记录已变化，请刷新后重试！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L587",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L583-L589"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L723 if (receptionistType == 1 || receptionistType == 4) 时触发",
+      "action": "调用 subscribeTemplateService.push 异步推送 MEMBER_SERVICE_NOTICE；推送链路读取 xhy_user、zp_chamber、zp_wx_mp_authorize 等并读写 Redis 令牌缓存",
+      "targets": ["subscribeTemplateService.push", "SystemMessageTypeEnum.MEMBER_SERVICE_NOTICE"],
+      "outcome": "异步发送站内通知，主流程不等待推送结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L723-L725"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L151 if (messageType != null) 时触发",
+      "action": "推送链路执行 userMessageMapper.insertSelective(message)，向 xhy_user_message 插入站内消息",
+      "targets": ["xhy_user_message"],
+      "outcome": "站内消息写入 xhy_user_message（@Async 异步执行）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L727 if (receptionistType == 3) 时触发",
+      "action": "getCompanyContactUser 查询单位联络人：读取 xhy_user、xhy_member、xhy_member_user 等，排除本人后逐个 push 通知",
+      "targets": ["getCompanyContactUser", "subscribeTemplateService.push"],
+      "outcome": "单位或会员信息缺失时抛 447；否则逐个推送通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L727-L734",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L438-L460"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L737 if (receptionistType == 2) 时触发",
+      "action": "findGroupUserSubjectIds → processTemplateService.findByGroupId 读取 xhy_process_group_user，排除本人后逐个 push 通知",
+      "targets": ["xhy_process_group_user", "findGroupUserSubjectIds"],
+      "outcome": "无用户组成员时返回空列表不推送；否则逐个推送通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L737-L744",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L316-L322"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_consult",
+      "detail": "memberConsultMapper.updateByExampleSelective(consult,example) 更新咨询状态、已读标记、回复时间与问答列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L587"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 在订阅模板推送链路写入站内消息（branch=L151 if (messageType != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@DataSource(DataSourceType.WRITE)",
+      "detail": "MemberServiceServiceImpl#continueConsult 标注 @DataSource(WRITE)，走写库数据源",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L687"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "subscribeTemplateService.push (@Async)",
+      "detail": "按接待人类型异步推送 MEMBER_SERVICE_NOTICE 订阅模板通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L84-L88",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L90-L102"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis（Constants.MINA_TOKEN 等键）",
+      "detail": "通知推送链路涉及 Redis 令牌缓存读取与写入（redisUtil.get/set）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "咨询记录为空或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447，提示“咨询记录不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L580"
+      ]
+    },
+    {
+      "condition": "服务窗口为空或已删除",
+      "result": "返回 HTTP 200、业务码 447，提示“服务窗口不存在，请检查提交信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1364"
+      ]
+    },
+    {
+      "condition": "服务窗口 shId 与咨询记录 shId 不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“服务窗口不属于当前协会！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1365"
+      ]
+    },
+    {
+      "condition": "服务窗口未发布或当前不在咨询提交时段（fillSubmitTimeInfo 计算 submitAllowed=false）",
+      "result": "返回 HTTP 200、业务码 447，并返回 submitUnavailableReason（如“服务窗口已下线，暂不能提交咨询！”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1368",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1348-L1361"
+      ]
+    },
+    {
+      "condition": "更新咨询记录影响行数不为 1（记录已被并发修改）",
+      "result": "返回 HTTP 200、业务码 447，提示“咨询记录已变化，请刷新后重试！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L588"
+      ]
+    },
+    {
+      "condition": "receptionistType=3 时按 receiverId 查不到单位",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到单位信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L442"
+      ]
+    },
+    {
+      "condition": "receptionistType=3 且单位下没有会员",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到单位的会员信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L451"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 id/question，或参数类型转换失败",
+      "result": "返回 HTTP 200，缺参业务码 443，类型/校验失败业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "订阅模板推送 push 的深层实现（SubscribeTemplateServiceImpl#push 7 参）源码被截断，xhy_user_message 的写入细节与模板匹配逻辑无法完全静态确认。",
+    "xhy_user_message 由 @Async 异步任务写入，异步失败是否影响主流程未见完整实现，事务边界无法静态确认。",
+    "微信授权/登录相关深层查询（zp_login、zp_wx_open_fans、zp_wx_mp_authorize）与 Redis 键策略依赖下层工具类，切片未完全展开。",
+    "memberConsultMapper.updateByExampleSelective 的 XML 与 ZPExample 实际 SQL 未在切片中展开，更新字段以实体非空字段为准。"
+  ]
+}

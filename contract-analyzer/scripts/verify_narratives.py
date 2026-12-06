@@ -347,7 +347,81 @@ def verify_one(contract: dict, narrative: dict, *, schema_validator=None, global
 
     if isinstance(steps, list):
         errors.extend(condition_conflicts(bc, steps))
+    errors.extend(exception_mapping_errors(narrative))
     return errors, warnings
+
+
+def exception_mapping_errors(narrative: dict) -> list:
+    """Catch deterministic GlobeExceptionHandler branch/code mismatches in steps and edgeCasesAndErrors."""
+    errors = []
+    if not isinstance(narrative, dict):
+        return errors
+
+    bind_with_445_re = re.compile(
+        r"(?:\b445\b[^。；\n]{0,40}\b(?:BindException|MethodArgumentNotValidException)\b"
+        r"|(?:TypeMismatch|MethodArgumentTypeMismatchException)\s*[/、或]\s*BindException"
+        r"|\bBindException\s*[/、或]\s*(?:TypeMismatch|MethodArgumentTypeMismatchException))",
+        re.IGNORECASE,
+    )
+    zh_val_445_re = re.compile(
+        r"(?:@Valid(?:ated)?(?:\([^)]*\))?[^。；\n]{0,20}(?:校验|绑定)"
+        r"|(?:未通过|不通过)\s*@Valid(?:ated)?(?:\([^)]*\))?"
+        r"|(?:请求体|表单|字段约束)[^。；，\n]{0,24}(?:校验(?:失败|未通过|不通过)|绑定(?:失败|/校验失败)))",
+        re.IGNORECASE,
+    )
+
+    def check_item(loc: str, txt: str, evs: list):
+        has_bind = bool(re.search(r"\b(?:BindException|MethodArgumentNotValidException)\b", txt))
+        has_445 = bool(re.search(r"\b445\b", txt))
+        has_443 = bool(re.search(r"\b443\b", txt))
+        # 1) BindException / MethodArgumentNotValidException 映射为 445（含与 443 并列但把 BindException 归到 445 的混写）
+        if has_bind and has_445 and (not has_443 or bind_with_445_re.search(txt)):
+            errors.append(
+                f"异常业务码错误: {loc} 将 BindException/MethodArgumentNotValidException 归入 445"
+                "（GlobeExceptionHandler#L62-L66 实际返回 443，445 仅对应 MethodArgumentTypeMismatchException）"
+            )
+        # 2) 中文“@Validated/请求体/表单 校验或绑定失败”映射到 445（排除控制器显式调用 ResponseUtil.badArgumentValue 的场景）
+        elif (
+            zh_val_445_re.search(txt)
+            and has_445
+            and not has_443
+            and "badArgumentValue" not in txt
+        ):
+            errors.append(
+                f"异常业务码错误: {loc} 将请求体/表单/@Validated 校验或绑定失败写为 445"
+                "（GlobeExceptionHandler#L62-L66 实际返回 443）"
+            )
+        # 3) MissingServletRequestParameterException 由 GlobeExceptionHandler#L73-L76 处理，不得仅引用 #L62-L66
+        if (
+            re.search(r"\bMissingServletRequestParameterException\b", txt)
+            and not has_bind
+        ):
+            has_62 = False
+            has_73 = False
+            for ev in evs:
+                sp = evidence_span(ev)
+                if sp and sp[0].endswith("GlobeExceptionHandler.java"):
+                    if sp[1] <= 66 and sp[2] >= 62 and sp[2] < 73:
+                        has_62 = True
+                    if sp[1] <= 76 and sp[2] >= 73:
+                        has_73 = True
+            if has_62 and not has_73:
+                errors.append(
+                    f"异常源码证据错位: {loc} 描述 MissingServletRequestParameterException，"
+                    "却仅引用 BindException 分支 GlobeExceptionHandler.java#L62-L66（应引用 #L73-L76）"
+                )
+
+    for i, st in enumerate(narrative.get("steps") or []):
+        if isinstance(st, dict):
+            txt = " ".join(str(st.get(k) or "") for k in ("condition", "action", "outcome"))
+            evs = [e for e in (st.get("evidence") or []) if isinstance(e, str)]
+            check_item(f"steps[{i}]", txt, evs)
+    for i, ee in enumerate(narrative.get("edgeCasesAndErrors") or []):
+        if isinstance(ee, dict):
+            txt = f"{ee.get('condition') or ''} {ee.get('result') or ''}"
+            evs = [e for e in (ee.get("evidence") or []) if isinstance(e, str)]
+            check_item(f"edgeCasesAndErrors[{i}]", txt, evs)
+    return errors
 
 
 def resolve_narrative_file(narratives_root: Path, svc: str, rid: str) -> Path:

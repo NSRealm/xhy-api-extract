@@ -1,0 +1,164 @@
+{
+  "summary": "会员退会申请提交接口（POST /mms/memberDepartApply/submit），需 Bearer 令牌（含开发环境内网免登）、请求签名校验与 @Idempotent 防重，@RequestUser 注入 applyUserId。流程为校验会员归属/有效期/负责人身份→查重进行中申请→写 xhy_member_depart_apply（新增或重新提交更新）→保存 xhy_form_answer→发起流程写 xhy_process 与 xhy_process_log，声明节点再回调 DeclareClient.getRecordById。失败统一 HTTP 200 + 业务码 447/426。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 dto 非空并读取会员，校验会员存在、属于当前协会、未失效，且申请人为该会员负责人或联系人",
+      "targets": ["xhy_member", "xhy_member_user"],
+      "outcome": "校验通过后按 applyId 是否大于 0 进入新增或重新提交分支",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L72-L88", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L251-L265"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L77 if (dto.getApplyId() != null && dto.getApplyId() > 0) 成立时触发",
+      "action": "getById 内 departApplyMapper.selectByExampleLimitOne(example) 查询已有退会申请，并校验其存在性、协会与会员归属",
+      "targets": ["xhy_member_depart_apply"],
+      "outcome": "命中 reSubmit 重新提交分支；归属不符时抛 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L159", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L206-L216"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "departApplyMapper.selectByExample(example) 查询同协会同会员的退会申请，并逐条调用 getCurOperateUserInfo 判断流程是否已结束",
+      "targets": ["xhy_member_depart_apply"],
+      "outcome": "存在未结束申请时抛 447「已存在进行中的退会申请」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L309", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L291-L294"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "resolveFormId 内 departApplyTypeMapper.selectByExampleLimitOne(example) 取退会申请模板表单，再 departApplyMapper.insertSelective(apply) 新增 xhy_member_depart_apply",
+      "targets": ["xhy_member_depart_apply_type", "xhy_member_depart_apply"],
+      "outcome": "生成待审核退会申请主记录（auditStatus=待审核、deleted=false）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyTypeServiceImpl.java#L81", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L85"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L77 if (dto.getApplyId() != null && dto.getApplyId() > 0) 成立时触发",
+      "action": "departApplyMapper.updateByPrimaryKeySelective(update) 与 departApplyMapper.updateByPrimaryKeySelective(statusUpdate) 更新申请内容并将审核状态置为待审核",
+      "targets": ["xhy_member_depart_apply"],
+      "outcome": "重新提交的退会申请内容与审核状态被更新",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L224", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L233"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "formService.saveAnswers 内 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)/batchUpdateSelective(updateList)/updateByExampleSelective(answer,example) 按页写 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "退会申请表单答案按页新增或更新，重复唯一字段提交时抛 447",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "startProcess 先校验退会申请模板已启用、类型正确且绑定审核流程，再经 processApplicationService.start 内 processMapper.insertSelective(process) 创建 xhy_process",
+      "targets": ["xhy_apply_template", "xhy_process"],
+      "outcome": "生成待审批流程实例；模板校验失败抛 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L278-L289", "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L77 if (dto.getApplyId() != null && dto.getApplyId() > 0) 成立时触发",
+      "action": "processLogMapper.insertSelective(processLog) 写入 xhy_process_log 审批流转日志",
+      "targets": ["xhy_process_log"],
+      "outcome": "重新提交触发的审批动作留下流程日志",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发",
+      "action": "声明流程回调调用 DeclareClient.getRecordById 查询声明记录（/admin/declaration/server/getRecordById）",
+      "targets": ["xhy-declare"],
+      "outcome": "流程节点包含声明记录时补查声明数据",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_depart_apply",
+      "detail": "departApplyMapper.insertSelective(apply) 新增退会申请；重新提交分支 departApplyMapper.updateByPrimaryKeySelective(update)/(statusUpdate) 更新内容与审核状态",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L85", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L224"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)/batchUpdateSelective(updateList)/updateByExampleSelective(answer,example) 保存退会申请表单答案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective(process) 创建流程实例，节点流转时 processMapper.updateByPrimaryKeySelective/updateByExampleSelective 更新流程状态；申请回写 processId",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45", "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写入审批/流转日志",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "声明流程回调按流程节点查询声明记录，targetApp=xhy-declare",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberDepartApplyServiceImpl.submit",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹提交主流程，并嵌套 audit/start/saveAnswers 事务方法",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L73"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体 dto 为空",
+      "result": "返回 HTTP 200、业务码 447，提示参数错误",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L75"]
+    },
+    {
+      "condition": "登录/租户上下文注入缺失（@RequestUser 解析失败）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "shId 为空、memberId 为空或为 0、applyUserId 为空",
+      "result": "返回 HTTP 200、业务码 447（协会id不能为空/请先加入会员/用户信息异常）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L252-L254"]
+    },
+    {
+      "condition": "会员不存在或已删除、不属于当前协会、已失效",
+      "result": "返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L257-L260"]
+    },
+    {
+      "condition": "申请入非会员负责人或联系人（仅在 L261 if (!Objects.equals(member.getUserId(),applyUserId)) 成立时触发）",
+      "result": "返回 HTTP 200、业务码 447「只有该会员的负责人或联系人才能申请退会」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L261-L263"]
+    },
+    {
+      "condition": "同协会同会员已存在进行中的退会申请",
+      "result": "返回 HTTP 200、业务码 447「已存在进行中的退会申请，请不要重复提交」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L293"]
+    },
+    {
+      "condition": "重新提交时申请不存在/不匹配/流程不在开始节点，或退会申请模板不存在、未启用、未绑定审核流程",
+      "result": "返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L208-L215", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L279-L286"]
+    },
+    {
+      "condition": "退会申请表单未填写或唯一字段重复提交",
+      "result": "返回 HTTP 200、业务码 447（请填写退会申请表单/您已提交，请勿重复提交）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartApplyServiceImpl.java#L387", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240"]
+    }
+  ],
+  "uncertainties": [
+    "submit 内新增/重新提交两分支由 applyId 控制，startProcess 后回写 processId 的 update 未标注 branch。",
+    "FormServiceImpl.saveAnswers 源码被截断，xhy_form_answer 走新增还是更新由运行期页数据决定。",
+    "xhy_process 的 updateByPrimaryKeySelective/updateByExampleSelective 触发依赖流程引擎运行期等待态（expectedNodeId/isWait）。",
+    "DeclareClient 回调仅在流程节点为声明类型时触发，节点内容为运行期数据。",
+    "动态 SQL findNodeLogs/findByProcessId/getByConditions 的实际结果依赖运行期参数，未展开。"
+  ]
+}

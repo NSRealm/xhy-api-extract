@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -84,7 +84,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端考评记录详情接口：GET /admin/skillExam/score/log/detail，按必填 id 与 @RequestShId 注入的租户 shId 查询 xhy_skill_exam_score_log 日志行，组装评分日志基础信息，并解析变更前/后 JSON 快照生成变更明细（仅列发生变化项，含首次评分标识）。入口需管理端 Bearer 令牌认证、主体类型校验与请求签名校验；只读、无写库、无跨服务调用，校验失败按 443/445/426/447 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端鉴权、签名拦截通过后 @RequestShId 注入租户 shId；控制器 scoreLogDetail 接收 shId、id 并调用 skillExamService.getScoreLogDetail(shId, id)。 | /admin/skillExam/score/log/detail, skillExamService.getScoreLogDetail | 进入业务层读取考评日志详情；认证/签名失败在进入控制器前被拦截。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSkillExamController.java#L256-L260`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 以 id、shId 构造条件，执行 skillExamScoreLogMapper.selectByExampleLimitOne(example) 查询 xhy_skill_exam_score_log，并用 AssertUtils.error 校验日志存在。 | xhy_skill_exam_score_log, skillExamScoreLogMapper.selectByExampleLimitOne | 日志不存在时抛 ValidateException，返回 HTTP 200、业务码 447（考评记录不存在！）。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2265-L2269` |
+| 3 | 无条件（前置校验通过后执行） | 把 id、createTime（格式化为 yyyy-MM-dd HH:mm:ss，空值置 null）、sourceType、operatorName、candidateName、admissionNo、paperTitle、pageName 依次放入有序结果 Map。 | XhySkillExamScoreLog, LinkedHashMap result | 得到评分日志基础信息结果集。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2271-L2280` |
+| 4 | 仅在 beforeSnapshot 非空白时触发（空白或解析失败按无快照处理） | parseScoreSnapshot 调用 JSON.parseObject(beforeSnapshot) 解析变更前快照；解析异常只记 warn 日志并返回 null。 | beforeSnapshot, JSON.parseObject | 得到变更前 JSON 对象，脏数据降级为 null。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2294-L2303`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2282` |
+| 5 | 仅在 afterSnapshot 非空白时触发（空白或解析失败按无快照处理） | parseScoreSnapshot 调用 JSON.parseObject(afterSnapshot) 解析变更后快照；解析异常只记 warn 日志并返回 null。 | afterSnapshot, JSON.parseObject | 得到变更后 JSON 对象，脏数据降级为 null。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2283`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2294-L2303` |
+| 6 | 无条件（前置校验通过后执行） | 写入 hasSnapshot（before 或 after 非 null），并取快照 pageScore 的 double 值写入 pageScoreBefore、pageScoreAfter。 | result.hasSnapshot, result.pageScoreBefore, result.pageScoreAfter | 前端可按是否有快照及页分前后值展示对比。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2284-L2286` |
+| 7 | 仅在 after 快照 fields 非空时触发，否则 changes 为空数组 | buildScoreLogChanges 按 fieldId 比对 before/after 的 answer 与 score（isSameScore 忽略 scale 差异），仅收集变化项，写入 fieldOrder、前后答案与得分及 firstScore。 | buildScoreLogChanges, changes | 得到变更明细列表；无变化项时返回空数组。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2309-L2354`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2357-L2365` |
+| 8 | 无条件（前置校验通过后执行） | 把 changes 放入结果 Map，控制器用 ResponseUtil.ok(result) 返回考评记录详情。 | ResponseUtil.ok, result.changes | 返回 HTTP 200、业务码 0 的 JSON 详情。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2287-L2288`, `xhy-api/src/main/java/com/shy/admin/controller/AdminSkillExamController.java#L258-L259` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 类型转换失败（非数字） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（未携带有效管理端登录态） → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 按 id+shId 未查到考评日志（scoreLog == null） → 返回 HTTP 200、业务码 447，消息「考评记录不存在！」（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2269`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 变更前/后快照为空串或非法 JSON → 不报错，按无快照处理：hasSnapshot=false、页分前后为 null、changes 为空数组，仍返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2294-L2303`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2310-L2313`）
+- 变更后快照无 fields 数组或为空 → changes 返回空数组，其余基础字段照常返回（HTTP 200、业务码 0）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2310-L2313`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 快照 JSON 结构（pageScore、fields[].fieldId/answer/score）由本接口解析代码推断，写入侧生成逻辑不在本接口闭包内。
+- before 快照缺失时 beforeAnswer 记为空串、beforeScore 为 null，历史数据口径依赖数据本身。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

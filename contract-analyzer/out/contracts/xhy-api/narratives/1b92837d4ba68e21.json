@@ -1,0 +1,169 @@
+{
+  "summary": "会员端静默登录：GET /mina/wx/user/loginInfo，参数 shId、openId、needTicket（默认 false），属安全链白名单路径，完全跳过认证与主体校验，仅经签名校验。流程先读发布版本快照（缺失回源 zp_chamber_version 并自愈写回），版本达阈值即返回业务码 509；否则事务内统计登录、按 openId 查 zp_login 并 insert/update，再按 principalType 分支读主体签发 AccessToken、发布加积分事件，needTicket 时按管理员资格写 ticket 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（安全链白名单路径，进入控制器即执行）",
+      "action": "该路径在 SecurityConfig ignorePath 白名单内，完全跳过认证与主体校验；WxUserController.loginInfo 接收 shId、openId、needTicket（默认 false）。",
+      "targets": ["SecurityConfig#ignorePath", "WxUserController#loginInfo"],
+      "outcome": "免认证进入业务逻辑。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200", "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L141-L143"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（控制器内先读发布版本快照，未命中回源 DB）",
+      "action": "readReleaseVersion 先 minaReleaseVersionUtil.getReleaseVersion(shId) 执行 redisUtil.get(Constants.MINA_RELEASE_VERSION + shId) 读快照；未命中时 chamberService.getVersion 执行 chamberVersionMapper.selectByExampleLimitOne(example) 读 zp_chamber_version（shId+deleted=false）。",
+      "targets": ["Constants.MINA_RELEASE_VERSION + shId", "zp_chamber_version"],
+      "outcome": "命中直接返回版本号；未命中得到 ZpChamberVersion 或 null。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/MinaReleaseVersionUtil.java#L40-L46", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L353-L357"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L167 if (version != null && StringUtils.isNotBlank(version.getReleaseVersion())) 成立时触发",
+      "action": "回源结果非空时 minaReleaseVersionUtil.saveReleaseVersion(shId, releaseVersion) 执行 redisUtil.set(Constants.MINA_RELEASE_VERSION + shId, releaseVersion) 写回快照，供只读快照的验签/登录链路复用。",
+      "targets": ["Constants.MINA_RELEASE_VERSION + shId", "MinaReleaseVersionUtil#saveReleaseVersion"],
+      "outcome": "快照自愈写入（参数不完整时不写）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/MinaReleaseVersionUtil.java#L65-L70"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L150 if (StringUtils.isNotBlank(releaseVersion) && StrUtil.compareVersion(releaseVersion, LOGIN_INFO_MIN_VERSION) >= 0) 成立时触发",
+      "action": "直接 ResponseUtil.fail(509, \"请升级最新版本小程序！\") 返回，不再调用 loginService.login，老客户端请求被拒绝。",
+      "targets": ["ResponseUtil.fail", "LOGIN_INFO_MIN_VERSION"],
+      "outcome": "返回 HTTP 200、业务码 509 升级提示。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L149-L152"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（版本校验放行后进入 @Transactional login(java.lang.Integer,java.lang.String,java.lang.String,java.lang.Boolean)）",
+      "action": "statisticsReportTemporaryService.addStatisticsReportTemporaryByShId(shId,1) 经 @Async 写 zp_statistics_report_temporary：当天 statisticsReportTemporaryMapper.updateCountByShIdAndCount(shId,type,count,day)，否则 insertSelective(record)。",
+      "targets": ["zp_statistics_report_temporary", "StatisticsReportTemporaryWriter#add"],
+      "outcome": "登录次数统计异步落库。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L64"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（统计后按 openId 查询登录记录）",
+      "action": "getByOpenId(shId, openid) 执行 loginMapper.selectByExampleLimitOne(example)，按 wxOpenId+shId+deleted=0 读 zp_login。",
+      "targets": ["zp_login", "LoginServiceImpl#getByOpenId"],
+      "outcome": "得到已有登录记录或 null。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L97"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L204 if (login == null) 成立时触发",
+      "action": "首次登录：SequenceUtils.getLongSequence() 生成 id 并补 wxOpenId/unionId/shId 后 insert(login) 内 loginMapper.insertSelective(login) 写 zp_login，再统计新增用户（type=2）。",
+      "targets": ["zp_login", "loginMapper.insertSelective", "SequenceUtils.getLongSequence"],
+      "outcome": "zp_login 新增一行，id/创建时间/登录时间落库。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L105", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L99-L107"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L204 else !(login == null) 成立时触发",
+      "action": "更新已有记录：设置 unionId/loginTime，userId=0 时置 null 避免间隙锁，再 loginMapper.updateByPrimaryKeySelective(login) 更新 zp_login。",
+      "targets": ["zp_login", "loginMapper.updateByPrimaryKeySelective"],
+      "outcome": "zp_login 对应行被更新。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L216-L219"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L44 switch (principalType) 成立时触发",
+      "action": "tokenGenerator.getToken 换 token 时经 XhyPrincipalService.getPrincipal 按 principalType 分支读库：LOGIN→loginMapper.getById4Principal(id) 读 zp_login，USER→userMapper.getById(id) 读 xhy_user，ADMIN→adminService.getPrincipal 读 xhy_admin，default→companyMapper.getById(id) 读 xhy_member/xhy_company。",
+      "targets": ["XhyPrincipalService#getPrincipal", "zp_login", "xhy_user"],
+      "outcome": "取到登录主体；principal 为 null 时抛 AuthenticationCredentialsNotFoundException（用户不存在,id:）。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L44-L55", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L57-L58"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（取得主体后签发 token 并组装响应）",
+      "action": "PrincipalType.LOGIN 主体经 genAccessToken 生成 AccessToken，组装 userId（null 置 0）、token、expireAt；applicationEventPublisher.publishEvent 发布 UserPointAutoGrantEvent（登录事务提交后异步加积分）。",
+      "targets": ["TokenGenerator#genAccessToken", "UserPointAutoGrantEvent"],
+      "outcome": "返回 userId、token、expireAt；积分事件在登录事务提交后处理。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L228-L240", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/TokenGenerator.java#L30-L36"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L244 if (needTicket && login.getUserId() > 0) 成立时触发",
+      "action": "getAdminTicket(shId,userId)：adminService.getByUserId 执行 adminMapper.selectByExampleLimitOne(example) 读 xhy_admin；仅在 L263 if (admin != null && admin.getCanMinaConsole()) 成立时 redisUtil.set(Constants.WX_ADMIN_TICKET + ticket, admin.getId(), 24 * 3600) 并回填 ticket 三件套（异常仅记录日志）。",
+      "targets": ["xhy_admin", "Constants.WX_ADMIN_TICKET + ticket"],
+      "outcome": "返回 ticketExpireTime、minaAdminAppId、minaAdminPagePath；userId<=0 或未开通管理端时为空 Map。",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L70", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L262-L270"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.insertSelective(login)（branch=L204 if (login == null)）新增首次登录记录；loginMapper.updateByPrimaryKeySelective(login)（branch=L204 else !(login == null)）更新 unionId/loginTime。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L105", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L219"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_statistics_report_temporary",
+      "detail": "statisticsReportTemporaryMapper.updateCountByShIdAndCount(shId,type,count,day) 更新当天计数，否则 statisticsReportTemporaryMapper.insertSelective(record) 插入；经 @Async 异步执行。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L64"]
+    },
+    {
+      "kind": "transaction",
+      "target": "LoginServiceImpl.login / XhyPrincipalService.getPrincipal",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹登录统计与 zp_login 写入；getPrincipal 标注 @DataSource(WRITE) 强制走写库。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L198", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L41"]
+    },
+    {
+      "kind": "event",
+      "target": "UserPointAutoGrantEvent",
+      "detail": "applicationEventPublisher.publishEvent 发布登录自动加积分事件，事务提交后由监听器异步加积分。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L239"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_RELEASE_VERSION + shId / Constants.WX_ADMIN_TICKET + ticket / Constants.STATISTICS_REPORT + shId",
+      "detail": "读并回写租户发布版本快照；按管理员资格写 24 小时 ticket；统计计数 hIncr 到 Redis Hash。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/MinaReleaseVersionUtil.java#L69", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L267", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L48"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "租户发布版本已达 LOGIN_INFO_MIN_VERSION 阈值",
+      "result": "返回 HTTP 200、业务码 509，提示 请升级最新版本小程序！，不再执行登录。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L150-L151"]
+    },
+    {
+      "condition": "缺少 shId 或 openId 查询参数",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "shId 或 needTicket 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "getPrincipal 未查到登录主体（principal == null）",
+      "result": "抛出 AuthenticationCredentialsNotFoundException，提示 用户不存在,id:。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L57-L58"]
+    },
+    {
+      "condition": "SequenceUtils 检测到时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException：Clock moved backwards. Refusing to generate id。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"]
+    },
+    {
+      "condition": "needTicket=true 但 userId<=0，或管理员未开通管理端（canMinaConsole=false）",
+      "result": "getAdminTicket 返回空 Map，不写 ticket 缓存，登录结果不含 ticket 三件套。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L258-L263"]
+    },
+    {
+      "condition": "getAdminTicket 内部异常",
+      "result": "异常被 catch 仅记录 error 日志，登录仍正常返回。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L272-L274"]
+    }
+  ],
+  "uncertainties": [
+    "LOGIN_INFO_MIN_VERSION 常量值未在切片中展示。",
+    "genAccessToken 实现被截断，token 生成与写入 Redis 的细节未确认。",
+    "AdminServiceImpl.getByUserId/applyUserInfo 实现被截断。",
+    "StatisticsReportTemporaryWriter.write 内部 Redis hIncr 与 DB 更新的先后及分支细节未完全展示。",
+    "UserPointAutoGrantEvent 监听器的加积分逻辑未在 digest 中。"
+  ]
+}

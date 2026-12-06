@@ -44,8 +44,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（7 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -77,7 +77,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：读取模板签署的承诺书模板（GET /mms/form/signTemplate），需 Bearer 令牌认证与请求签名校验，查询参数为 shId 与 fieldId。流程为按 id+shId 查询 xhy_form_field 校验字段存在且为模板签署，读取字段配置的 signTemplateUrl 并校验可信存储域后从对象存储下载模板字节，Jsoup 白名单 sanitize 后把签名区替换为“【签名区】”占位返回预览；本接口只有读库与对象存储读取，无写库、无事务、无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器以 @RequestParam 绑定 shId 与 fieldId，loadSignField 内 AssertUtils.error(shId == null \|\| fieldId == null,"参数错误") 校验必填参数 | shId, fieldId | 参数非空时进入字段加载 | `xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L63`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L148` |
+| 2 | 无条件（前置校验通过后执行） | 调用 formService.getFieldById 执行 fieldMapper.selectByExampleLimitOne(example) 按 id+shId 查询 xhy_form_field | xhy_form_field | 取得字段实体，未命中时返回 null | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L149`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3480` |
+| 3 | 无条件（前置校验通过后执行） | 校验字段存在（field == null 抛“字段不存在”）且 paramType 为 TEMPLATE_SIGN（否则抛“字段不是模板签署”） | xhy_form_field | 字段为模板签署类型时继续读取模板 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L150-L151` |
+| 4 | 无条件（前置校验通过后执行） | 读取 field.formParamLimit.signTemplateUrl：为空抛“请先配置承诺书模板”，非 https 可信存储地址抛“承诺书模板加载失败，请联系管理员” | signTemplateUrl | 模板地址合法时进入下载 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L137-L139` |
+| 5 | 无条件（前置校验通过后执行） | 调用 cosClientUtils.getFileBytesFromUrl(templateUrl) 下载模板字节（COS 优先、HTTP 兜底限长），为空或超过 MAX_TEMPLATE_BYTES 抛加载失败 | 承诺书模板字节 | 得到模板 HTML 原始字节 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L141-L143`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L557-L559` |
+| 6 | 无条件（前置校验通过后执行） | 调用 sanitize 用 Jsoup Safelist 白名单清洗模板 HTML，并移除命中不安全样式表达式的 style 属性 | 模板 HTML | 得到去除脚本与危险协议的模板 HTML | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L144`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L212-L246` |
+| 7 | 无条件（前置校验通过后执行） | replaceSignerForPreview 把签名区 img 替换为显示 PREVIEW_SIGN_TOKEN 占位的 span，返回预览 HTML | 预览 HTML | 签名区变为文案占位，前端可展示模板位置 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L121-L131` |
+| 8 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok(formSignService.getSignTemplate(shId, fieldId))，响应体为预览模板 HTML | 模板 HTML | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L61-L65`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId 或 fieldId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 查询参数类型转换失败（如 fieldId 非数字） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- shId 或 fieldId 为 null（空白串经解析器转 null） → 返回 HTTP 200、业务码 447，提示“参数错误”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L148`）
+- 按 id+shId 未查到表单字段 → 返回 HTTP 200、业务码 447，提示“字段不存在”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L150`）
+- 字段 paramType 不是模板签署 → 返回 HTTP 200、业务码 447，提示“字段不是模板签署”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L151`）
+- 字段未配置承诺书模板地址（signTemplateUrl 空白） → 返回 HTTP 200、业务码 447，提示“请先配置承诺书模板”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L138`）
+- 模板地址不是 https 可信存储地址 → 返回 HTTP 200、业务码 447，提示“承诺书模板加载失败，请联系管理员”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L139`）
+- 模板字节为空、超过 MAX_TEMPLATE_BYTES 或读取异常（含 blank 地址抛 ValidateException） → 返回 HTTP 200、业务码 447，提示“承诺书模板加载失败，请联系管理员”或“获取图片字节数组失败！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormSignServiceImpl.java#L142`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L572`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- sanitize 的 UNSAFE_STYLE_PATTERN 正则与 Safelist 细节未完全展开
+- TRUSTED_HOSTS 具体域名与 MAX_TEMPLATE_BYTES 常量值未在切片中给出
+- COSClientUtils.getCosFileBytes 与 HTTP 兜底下载实现部分被截断，下载失败细节未完全静态确认
+- PREVIEW_SIGN_TOKEN 占位文案的具体值未在切片中展开
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

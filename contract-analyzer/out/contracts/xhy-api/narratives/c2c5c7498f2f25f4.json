@@ -1,0 +1,186 @@
+{
+  "summary": "管理端新增相册接口（POST /admin/album/addV2），@Validated 绑定 ZpAlbumDetail，需管理端 Bearer 令牌与主体类型校验，叠加 @RequestShId 租户注入与 @AdminOperateLog(PUBLISH_ALBUM) 操作审计。服务层在 @Transactional 内强制以登录租户覆盖 shId，先校验相册标题重复（业务码 447），非视频号合集再统计照片上线数决定发布状态，随后 albumMapper.insertSelective 写入 zp_album；type=3 分支 insertSelective 写 zp_album_photo，否则 batchUpdateSelective 批量挂载照片。无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 POST /admin/album/addV2，@Validated 绑定 ZpAlbumDetail 与 @RequestShId 注入的登录租户 shId；@AdminOperateLog(PUBLISH_ALBUM) 记录管理员操作审计日志。",
+      "targets": [
+        "/admin/album/addV2",
+        "AdminOperateEnum.PUBLISH_ALBUM"
+      ],
+      "outcome": "进入 albumService.addV2(album, shId)",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L79-L82",
+        "xhy-common/src/main/java/com/shy/common/interceptor/OperateLog/AdminOperateLogInterceptor.java#L37-L69"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端新增强制使用登录租户：shId 非空时覆盖 albumDetail.shId，避免请求体伪造租户。",
+      "targets": [
+        "ZpAlbumDetail.shId"
+      ],
+      "outcome": "待新增相册归属为当前登录租户",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L301-L304"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 shId+title+type 调用 getCountByAlbumTitle → albumMapper.selectCountByExample 统计 zp_album 重名数；count>0 抛 ValidateException「相册标题重复」。",
+      "targets": [
+        "zp_album",
+        "albumMapper.selectCountByExample"
+      ],
+      "outcome": "重名时 HTTP 200、业务码 447 并回滚；否则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L305-L308",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L369-L372"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L311 if (albumDetail.getType() == null || albumDetail.getType() != 3) 成立时触发",
+      "action": "调用 getOnlineCountByIds(addPhotoList) → photoMapper.selectCountByExample 统计 zp_album_photo 已上线照片数，为 0 时置 publishStatus=0。",
+      "targets": [
+        "zp_album_photo",
+        "photoMapper.selectCountByExample"
+      ],
+      "outcome": "无上线照片的非视频号相册被置为未发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L311-L316",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L353-L357"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "publishStatus=1 且 publishTime 为空时补写当前发布时间，并把 deleted 置为 0。",
+      "targets": [
+        "publishTime",
+        "deleted"
+      ],
+      "outcome": "待插入相册带发布时间与未删除标记",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L318-L323"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "BeanUtils.copyProperties 后执行 albumMapper.insertSelective(album) 插入 zp_album，并取回自增主键 albumId。",
+      "targets": [
+        "zp_album",
+        "albumMapper.insertSelective"
+      ],
+      "outcome": "相册记录落库并获得 albumId",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L324-L329"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L331 if (albumDetail.getType() == 3) 成立时触发",
+      "action": "构造 TkAlbumPhoto（albumId=新主键、type=3）调用 albumPhotoService.add(photo)，经 add(photo, null) 执行 photoMapper.insertSelective(photo) 写入 zp_album_photo。",
+      "targets": [
+        "zp_album_photo",
+        "photoMapper.insertSelective"
+      ],
+      "outcome": "视频号合集照片记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L331-L342",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L216"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L331 else !(albumDetail.getType() == 3) 成立时触发",
+      "action": "按 addPhotoList 拆分照片 id 生成带 sort_order 的 TkAlbumPhoto 列表，执行 albumPhotoMapper.batchUpdateSelective(addPhotoList) 挂载照片；photoIds 为空则直接返回 albumId。",
+      "targets": [
+        "zp_album_photo",
+        "albumPhotoMapper.batchUpdateSelective"
+      ],
+      "outcome": "已有照片被批量挂到新相册并重排 sort_order",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L343-L362"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ResponseUtil.ok({\"id\": albumId})，以业务码 0 返回新相册主键。",
+      "targets": [
+        "ResponseUtil.ok",
+        "albumId"
+      ],
+      "outcome": "HTTP 200、业务码 0，data.id 为新相册主键",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L84-L86"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_album",
+      "detail": "albumMapper.insertSelective(album) 插入相册；同表 albumMapper.updatePhotoCount(photo.getShId(),1,photo.getAlbumId()) 仅在 L211 if (photo.getType() == 1) 时累加照片数",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L326",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L212"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_album_photo",
+      "detail": "type=3 分支 photoMapper.insertSelective(photo) 直接写入视频照片；否则 albumPhotoMapper.batchUpdateSelective(addPhotoList) 批量更新挂载关系与 sort_order",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L216",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L362"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "AlbumServiceImpl.addV2 / AlbumPhotoServiceImpl.add",
+      "detail": "@Transactional(rollbackFor = Exception.class) 事务边界：addV2 外层事务，视频号分支经 add(photo, shId) 嵌套事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L299",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L190"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一 shId+title+type 下已存在未删除相册（selectCountByExample 计数 > 0）",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException「相册标题重复」并回滚事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L306-L307",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "挂载照片时显式指定 albumId，且该相册不属于当前租户或已删除（requireAlbum 校验）",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException「相册不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L325-L326",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426，上下文缺失提示",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本接口经 add(photo) 单参重载传入 shId=null，requireAlbum 归属校验（L324）实际不会执行。",
+    "getOnlineCountByIds 对 addPhotoList 做逗号分隔解析，空串或非数字的异常映射未在摘要中确认。",
+    "ZPExample 生成 SQL 未展开，selectCountByExample 的租户过滤依赖已覆盖的 shId。",
+    "@Validated ZpAlbumDetail 的具体校验规则与 @AdminOperateLog 审计日志落库方式未在摘要中展开。"
+  ]
+}

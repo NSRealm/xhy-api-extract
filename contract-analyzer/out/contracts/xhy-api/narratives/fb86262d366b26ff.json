@@ -1,0 +1,112 @@
+{
+  "summary": "管理端导入表单接口，需 admin_required 鉴权（Bearer 令牌 + 管理端主体校验），并受请求签名/防重放、开发环境内网免登、@RequestShId 租户注入等横切规则约束。处理流程先按 shId、formId 查询 xhy_form_field 字段定义并回填 Redis 选项计数，再用 EasyExcel 以 FormImportDto 解析上传的 Excel 文件交由 FormImportListener 处理。接口本身无写库、无事务、无跨服务调用，成功返回 HTTP 200、业务码 0。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 importForm 接收 @RequestShId 注入的 shId 与 @RequestParam formId、pageId、@RequestPart file，调用 formDataImportService.importForm(shId, formId, file, pageId)",
+      "targets": [
+        "MultipartFile file",
+        "formId"
+      ],
+      "outcome": "进入业务层，等待字段读取与 Excel 解析结果",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L118-L124",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getFields(shId, formId, false) 经 FormQueryServiceImpl 执行 fieldMapper.selectByExample(example) 查询 xhy_form_field（formId、shId、deleted=0，按 page_id,sort_order 排序），并收集 fieldName 集合",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "得到表单字段定义列表与已有字段名集合 existNames",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormDataImportServiceImpl.java#L36-L37",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "action": "fillOptionCounter 对开启计数的字段执行 redisUtil.get(Constants.FIELD_OPTION_COUNT + e.getId() + “:” + a.getId()) 回填选项计数，读取异常被静默吞掉",
+      "targets": [
+        "Redis 字段选项计数 key"
+      ],
+      "outcome": "字段选项 c 被回填为 Redis 计数或 null，不影响主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L56",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "EasyExcel.read(file.getInputStream(), FormImportDto.class, new FormImportListener(formService, existNames, shId, formId, pageId))，设置 headRowNumber(1)、autoTrim、autoCloseStream 后 read.sheet().doReadSync() 解析 Excel",
+      "targets": [
+        "FormImportDto",
+        "FormImportListener"
+      ],
+      "outcome": "监听器逐行处理导入数据；importForm 无返回值，控制器忽略其结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormDataImportServiceImpl.java#L38-L44"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "importForm 返回后控制器执行 return ResponseUtil.ok()",
+      "targets": [
+        "响应体"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的成功响应",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L122-L124",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 字段选项计数 key（Constants.FIELD_OPTION_COUNT + fieldId + “:” + optionId）",
+      "detail": "只读：fillOptionCounter 逐个 redisUtil.get(...) 读取计数并写入选项 c 字段，仅在 counterEnable 且 option 非空时执行；底层经 RedisConnectionUtils.unbindConnection 释放连接",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数（如 formId、file）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定校验失败（formId/pageId 非数字，空白非 String 参数转 null 后类型错误）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入失败（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "FormImportListener 内部的逐行校验、错误收集与写库行为未在源码切片中展开",
+    "MultipartFile 缺失（MissingServletRequestPartException）及文件读取 IOException 的全局响应映射未在 digest 中给出",
+    "EasyExcel 表头与列映射细节依赖运行期文件内容，静态不可判定"
+  ]
+}

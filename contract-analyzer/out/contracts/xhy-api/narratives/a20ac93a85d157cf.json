@@ -1,0 +1,130 @@
+{
+  "summary": "管理端编辑试卷接口，admin_required 且带 @Idempotent 防重复提交，由 @RequestShId 注入当前租户 shId 覆盖 paper.shId。事务内先按 shId 读取 zp_exam_paper 校验存在、名称唯一与基础分值合法，再更新主表、删除 zp_exam_paper_question 旧关联并校验手动选题总分后批量重建题目关联，最后返回成功。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AdminExamPaperController.update 接收 @RequestBody ZpExamPaper 与 @RequestShId shId，执行 paper.setShId(shId) 后调用 examPaperService.updatePaper(paper)，方法带 @Idempotent。",
+      "targets": ["ZpExamPaper", "examPaperService.updatePaper"],
+      "outcome": "进入服务层处理，控制器最终返回 ResponseUtil.ok()（业务码 0）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminExamPaperController.java#L59-L66"]
+    },
+    {
+      "order": 2,
+      "condition": "按 L137-L139 的分支选择查询方法（paper.getShId() 为 null 时走 selectByPrimaryKey）",
+      "action": "examPaperMapper.selectByPrimaryKey(paper.getId()) 或 selectByPrimaryKeyWithTenant(paper.getId(),paper.getShId()) 读取 zp_exam_paper，并校验 db 为空或已删除时抛「未找到试卷！」。",
+      "targets": ["zp_exam_paper"],
+      "outcome": "记录存在且未删除则继续；否则返回业务码 447「未找到试卷！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L137-L140"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "paper.setComposeType(db.getComposeType()) 沿用组卷方式，再执行 validateBase 校验标题/满分/及格分/题库，并由 checkTitleExist 以 selectCountByExample 检查同租户标题重复。",
+      "targets": ["zp_exam_paper"],
+      "outcome": "校验失败返回业务码 447（如「请输入试卷名称！」「试卷名称已存在！」）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L143-L145", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L486-L501"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 updateTime 后调用 examPaperMapper.updateByPrimaryKeySelective(paper) 更新 zp_exam_paper 主表。",
+      "targets": ["zp_exam_paper"],
+      "outcome": "试卷主表字段被更新（事务内生效）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L145-L146"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "clearPaperContent 组装 ZPExample 后调用 examPaperQuestionMapper.deleteByExample(questionExample) 删除 zp_exam_paper_question 中该试卷的旧题目关联。",
+      "targets": ["zp_exam_paper_question"],
+      "outcome": "旧题目关联被删除，准备按新选题重建。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L414-L417"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "parseIds 解析 questionnaireId 得到题目 id，为空抛「请选择关联题库！」；buildManualQuestions 校验 questionIds 与 typeScoreList，以 questionnaireService.getQuestionList 查询 zp_questionnaire_questions 并校验题目存在、题型分值、总分等于满分。",
+      "targets": ["zp_questionnaire_questions", "zp_exam_paper_question"],
+      "outcome": "通过则生成待插入题目行；否则返回业务码 447。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L150-L151", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L278-L305"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L153 if (!rows.isEmpty()) 成立时触发",
+      "action": "examPaperQuestionMapper.batchInsertSelectiveWithoutGeneratedKeys(rows) 批量插入 zp_exam_paper_question，重建题目、题型、分值与顺序。",
+      "targets": ["zp_exam_paper_question"],
+      "outcome": "题目关联重建完成；rows 为空时跳过插入。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L152-L154"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_exam_paper",
+      "detail": "examPaperMapper.updateByPrimaryKeySelective(paper) 更新试卷主表字段（标题、满分、及格分、题库、composeType、updateTime 等）",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L146"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_exam_paper_question",
+      "detail": "clearPaperContent 中 examPaperQuestionMapper.deleteByExample(questionExample) 删除旧题目关联，随后 examPaperQuestionMapper.batchInsertSelectiveWithoutGeneratedKeys(rows) 批量重建",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L414-L417", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L152-L154"]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExamPaperServiceImpl.updatePaper",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖读取校验、主表更新与题目删除/重建",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L135"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未完成登录或 @RequestShId 上下文注入失败（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "试卷不存在或已逻辑删除（db == null || deleted=true）",
+      "result": "返回 HTTP 200、业务码 447「未找到试卷！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L140"]
+    },
+    {
+      "condition": "标题为空白 / 满分为空或 <=0 / 及格分为空或 <0 / 及格分大于满分",
+      "result": "返回 HTTP 200、业务码 447，提示对应的参数校验错误。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L486-L489"]
+    },
+    {
+      "condition": "questionnaireId 为空白，或解析后题目 id 列表为空",
+      "result": "返回 HTTP 200、业务码 447「请选择关联题库！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L490", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L151"]
+    },
+    {
+      "condition": "同租户下已存在同标题且未删除的其他试卷（checkTitleExist 计数 > 0）",
+      "result": "返回 HTTP 200、业务码 447「试卷名称已存在！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L501"]
+    },
+    {
+      "condition": "未手动选题 / 未设置题型分值 / 部分题目不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447，提示对应的选题或分值校验错误。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L281-L282", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L291"]
+    },
+    {
+      "condition": "题目分值合计与试卷满分不相等",
+      "result": "返回 HTTP 200、业务码 447「题目总分…与试卷满分…不相等，保存失败！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L304-L305"]
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence 检测到系统时钟回拨（nowTime < lastStamp）",
+      "result": "返回 HTTP 200（异常分支），抛出 RuntimeException「Clock moved backwards」，本次保存失败。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"]
+    }
+  ],
+  "uncertainties": [
+    "ZPExample 动态条件与 selectByPrimaryKeyWithTenant 的 SQL 未展开，租户隔离列无法确认。",
+    "questionIds、typeScoreList 等请求体内部结构依赖前端，@Validated(Update) 分组约束未在切片中展示。",
+    "@Idempotent 锁 key 的生成规则与并发窗口未展开。",
+    "composeType 沿用库值后编辑统一按手动选题重建，对随机组卷历史数据的影响未静态确认。",
+    "zp_questionnaire_options 仅在 needOptions=true 时读取，本接口调用 getQuestionList(...,false) 不读取选项。"
+  ]
+}

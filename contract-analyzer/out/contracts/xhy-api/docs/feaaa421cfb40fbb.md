@@ -55,8 +55,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -84,7 +84,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除代金券：POST /admin/voucher/delete 需 admin 主体 Bearer 令牌认证，@RequestUser 注入操作人、@RequestShId 注入登录租户。服务端先按 voucherId+租户校验券归属（不存在/已删除抛 447），再以 updateByPrimaryKeySelective 把 xhy_voucher.deleted 置为 true 完成逻辑删除，同时记录 updateTime 与 updateUserId。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（参数绑定后执行） | 按 id 与登录租户查询代金券：voucherMapper.selectByPrimaryKeyWithTenant(voucherId, shId)，查无结果或 deleted 为 true 时抛代金券不存在异常 | xhy_voucher | 券存在且未删除则继续；否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L267-L275`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L271` |
+| 2 | 无条件（前置校验通过后执行） | 构造逻辑删除对象 XhyVoucher：id=voucherId、deleted=true、updateTime=当前时间、updateUserId=optUserId，不携带其它字段 | xhy_voucher | 得到只含删除标记与审计字段的更新对象 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L245-L249` |
+| 3 | 无条件（前置校验通过后执行） | 执行 voucherMapper.updateByPrimaryKeySelective(voucher) 按主键选择性更新 xhy_voucher，将 deleted 置为 true | xhy_voucher | 逻辑删除成功，返回 ApiResult.ok()，HTTP 200、业务码 0 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L250` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_voucher`：voucherMapper.updateByPrimaryKeySelective(voucher) 将 deleted 置 true，并更新 updateTime、updateUserId（逻辑删除，不物理删除）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L250`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L245-L249`）
+
+### 5.3 边界条件与异常分支
+
+- 代金券不存在、不属于登录租户或已被逻辑删除（重复删除） → 返回 HTTP 200、业务码 447，提示代金券不存在（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L272-L273`）
+- 缺少必填请求参数 voucherId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- voucherId 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 登录上下文缺失导致 @RequestUser/@RequestShId 注入抛 NoAuthorityException → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 券已存在但已被其它事务删除（并发删除） → 仍需依赖 selectByPrimaryKeyWithTenant 的读取结果，后写者按 deleted=true 重复更新，接口可能仍返回成功（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L241-L251`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的租户过滤 SQL 条件未在切片中展开。
+- 方法未加事务与数据源注解，物理库路由由上层框架配置决定。
+- 并发删除时无版本号或行数校验，重复更新的影响行数未校验。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

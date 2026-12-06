@@ -57,7 +57,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -87,7 +87,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取职务列表（GET /admin/job/listV2）。需管理端 Bearer 令牌认证（/admin 主体类型校验、请求签名防重放），shId 由 @RequestShId 注入，type 缺省 1。按 shId、deleted=0、roleCode/type 动态条件查询 zp_job；type=2 且 branchType 为空时回查 zp_chamber_branch 取机构类型；type=1 且传入 memberType 时按个人/单位/共用过滤并保留 includeJobIds 回显，结果封装为 list+count 返回。只读接口，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | getByShId 构造 ZPExample：以 shId、deleted=0 为基础，roleCode 非空时追加等值条件，type 非空（缺省 1）时追加 type 条件 | zp_job | 得到职务查询条件对象 example | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L241-L248` |
+| 2 | 仅在 L252 if (branchType == null) 成立时触发（仅 type=2 分支） | 调用 chamberBranchService.getBranchType(branchId)，内部 chamberBranchMapper.selectByPrimaryKey(id) 读 zp_chamber_branch；branchType>0 时追加 branchType 条件并将 branchId 置 0 | zp_chamber_branch | 得到分支机构类型；branchId 为 null 返回 0、为 0 返回 1 时不查库 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L253`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L276` |
+| 3 | 无条件（前置校验通过后执行） | 调用 jobMapper.selectByExample(example) 查询 zp_job，并按 sort_order 升序排序 | zp_job | 返回符合租户/机构/类型条件的职务列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L264-L265` |
+| 4 | 仅在 L203 if (Objects.equals(type, 1) && memberType != null) 成立时触发 | 过滤职务列表：保留 isLevelApplicableToMemberType 判定适用（等级 memberType 为空或 3 共用视为适用）或 id 在 includeJobIds 中的项 | zp_job 查询结果 | 得到按会员类型收敛后的职务列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L203-L209`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L221-L225` |
+| 5 | 无条件（前置校验通过后执行） | 将列表与条数放入 map 的 list、count 字段，控制器调用 ResponseUtil.ok(map) 返回 | HTTP 响应 | 返回 HTTP 200、业务码 0，data 含 list 与 count | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L212-L214`, `xhy-api/src/main/java/com/shy/admin/controller/AdminJobController.java#L41-L43` |
+
+### 5.3 边界条件与异常分支
+
+- type、branchType、memberType 或 includeJobIds 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（无登录租户） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- type 不等于 1 或 memberType 为 null → 跳过会员类型过滤，list/count 为数据库查询全量结果（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L203`）
+- type=2 且 branchType 为空且 branchId 为 null 或 0 → getBranchType 直接返回 0 或 1，不查询 zp_chamber_branch（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L424-L430`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ZPExample 动态条件最终生成的 SQL 未在 digest 中给出，仅静态确认查询 zp_job。
+- branchId/branchType/memberType 的业务含义依赖调用方传值，未静态验证。
+- includeJobIds 回显与等级适用性的组合只覆盖静态切片，数据一致性未验证。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

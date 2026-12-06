@@ -1,0 +1,172 @@
+{
+  "summary": "管理端导出会员证书 Excel 的接口（GET /admin/cert/exportMemberCert），需管理端 Bearer 令牌、管理端主体类型校验与签名拦截，并由 @Idempotent(ttlSeconds=600) 做并发防重，租户 ID 由 @RequestShId 注入。流程为读取 zp_cert 模板与 xhy_form_field 字段、按需读取多模板分页（zp_cert_page/zp_cert_page_content），查询 zp_member_cert 及归属人/表单答案拼装数据行，生成 xlsx 后上传 COS 并返回文件地址。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "certTemplateService.getPermitList(certId,null,false)：certMapper.selectByPrimaryKey(certId) 读 zp_cert 模板；formService.getFields→fieldMapper.selectByExample 读 xhy_form_field 并回填选项计数",
+      "targets": [
+        "zp_cert",
+        "xhy_form_field"
+      ],
+      "outcome": "得到证书名称/类型与字段列表（CertWithFields）；模板不存在返回 HTTP 200、业务码 447「证书模板不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L304-L308",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L324 if (Boolean.TRUE.equals(cert.getMultiTemplate())) 成立时触发（内部 L524 if (defaultPageId == null || defaultPageId == 0) 与 L336 if (withContent && pages != null && !pages.isEmpty()) 分支分别读取分页与页面内容）",
+      "action": "getMultiTemplatePageIds 读取 zp_cert（selectByPrimaryKey / selectByPrimaryKeyWithTenant）、zp_cert_page（certPageMapper.selectByExample）、zp_cert_page_content（certPageContentMapper.selectByExample）与 xhy_form_field.selectByExampleLimitOne，组装多模板分页 ID",
+      "targets": [
+        "zp_cert_page",
+        "zp_cert_page_content",
+        "xhy_form_field"
+      ],
+      "outcome": "多模板证书在 CertWithFields 中补 multPageIds；非多模板跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L324-L326",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L335",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L354"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExportHeads 把 permitList.getFields() 的 fieldName 逐列作为表头，并追加「证书二维码」「证书所属」两列，供 ExcelUtils.writeExcel 使用",
+      "targets": [
+        "Excel 表头 heads"
+      ],
+      "outcome": "得到包含业务字段列与二维码/所属列的导出表头",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L90-L92",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L232-L238"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExportData：certMapper.selectByPrimaryKeyWithTenant(certId,shId) 读 zp_cert 并断言非空；memberCertService.getMemberCertsByCertId→memberCertMapper.selectByExample 读 zp_member_cert（auditStatus=1、deleted=false）",
+      "targets": [
+        "zp_cert",
+        "zp_member_cert"
+      ],
+      "outcome": "证书模板不存在返回 447「未找到证书模板」；无会员证书记录返回 447「暂无该名称的证书记录!」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L241-L245",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L178-L182"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 certType 取归属人（2 用 userService.getByIds 读 xhy_user，否则 companyService.getByIds）；formService.getAnsByRecordIds 先读 xhy_global_form_config，再分批读表单答案并用 xhy_form_field 解析，逐证书拼装导出数据行（日期支持「至今」展示）",
+      "targets": [
+        "xhy_user",
+        "xhy_global_form_config",
+        "xhy_form_field"
+      ],
+      "outcome": "得到每行答案值、证书二维码与证书所属组成的导出行数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L253-L262",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L36"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ExcelUtils.writeExcel(exportData, certName, heads, null) 生成 xlsx 字节数组，cosClientUtils.uploadFile(bytes, shId, certName, CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX) 上传 COS 并返回文件地址",
+      "targets": [
+        "Excel 文件",
+        "COS 对象存储"
+      ],
+      "outcome": "上传成功返回文件名/地址，controller 以 ResponseUtil.ok(filename) 返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L96-L98",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153-L1155"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 对象存储",
+      "detail": "cosClientUtils.uploadFile(bytes, shId, certName, EXCEL, XLSX) 将生成的 Excel 上传 COS 并返回访问地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L98",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L283-L290"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "Redis 选项计数键 Constants.FIELD_OPTION_COUNT",
+      "detail": "FormFieldReadSupport.fillOptionCounter 读取选项计数缓存回填字段只读值（本接口不写该缓存）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L50"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "zp_cert 不存在（getPermitList 单租户查询未命中）",
+      "result": "HTTP 200、业务码 447，「证书模板不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L305-L307"
+      ]
+    },
+    {
+      "condition": "跨租户查询 selectByPrimaryKeyWithTenant 未命中（cert == null）",
+      "result": "HTTP 200、业务码 447，「未找到证书模板」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L241-L242"
+      ]
+    },
+    {
+      "condition": "memberCertList.isEmpty()（该模板下无已审核通过的会员证书）",
+      "result": "HTTP 200、业务码 447，「暂无该名称的证书记录!」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L244-L245"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 certId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "certId 参数类型转换失败",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "Excel 表头为空且 clazz 为空（needHead=true）",
+      "result": "HTTP 200、业务码 447，「excel表头数据不能为空！」；本接口 headers 非空不触发",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@Idempotent(ttlSeconds=600) 命中重复请求时的返回码与提示文案未在切片中给出。",
+    "getAnsByRecordIds 分批读取表单答案的批大小/告警由 BatchExecutor 处理，方法体未完全展开。",
+    "多模板分页读取方法 getMultiTemplatePageIds 主体被截断，条件以静态 branch 标注为准。",
+    "COS 上传返回地址的生成格式依赖 COS 配置，未在切片展开。",
+    "xhy_user getByIds 的查询实现被截断，归属人展示字段以 mobile 为例。"
+  ]
+}

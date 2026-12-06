@@ -59,7 +59,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -89,7 +89,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端已发送通知列表分页查询（GET /admin/receiptMessage/list）。需管理端登录（Bearer 令牌 + /admin 主体校验，开发环境内网直连免登并按 shId 注入租户），并从 @LoginInfo 取 principal.getAdminBranch() 强制收口分支机构可见范围。先分页查询 zp_receipt_message，再按消息 ID 批量查询 xhy_user_message 回填 sendCount/readCount 后返回 total/list，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestShId shId、@LoginInfo principal 及可选 branchId/sendStatus/title/type/page(size 默认 1/10)，调用 receiptMessageService.getList(shId,branchId,principal.getAdminBranch(),sendStatus,type,title,page,size) | shId, branchId | 进入服务层分页查询 | `xhy-api/src/main/java/com/shy/admin/controller/AdminReceiptMessageController.java#L52-L61` |
+| 2 | 无条件（前置校验通过后执行） | 构造 ZPExample（shId、deleted=0；adminBranch>0 按登录身份强制机构，否则按 branchId 过滤；title 模糊、sendStatus 映射 sendTime 空/非空、type 等值，send_time desc 排序）后 PageHelper.startPage(page,size) | zp_receipt_message | 得到分页查询条件 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L117-L140` |
+| 3 | 无条件（前置校验通过后执行） | 执行 receiptMessageMapper.selectByExample(example) 查询 zp_receipt_message | zp_receipt_message | 得到当前页消息列表 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L141` |
+| 4 | 仅在 L142 if (messages.isEmpty()) 成立时触发 | 消息列表为空时直接返回 null，不再查询用户消息 | 返回数据 | HTTP 200、业务码 0，data 为 null | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L142-L144` |
+| 5 | 无条件（前置校验通过后执行） | 取消息 ID 集合调用 messageService.getByReceiptIdsAndType(receiptIds,type)，内部执行 userMessageMapper.selectByExample(example) 查询 xhy_user_message（deleted=0、receiptId in、type 可选） | xhy_user_message | 得到 receiptId 到用户消息列表的映射 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L145-L146`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L126-L135` |
+| 6 | 无条件（前置校验通过后执行） | 按消息回填 sendCount（消息条数）与 readCount（readStatus!=0 计数），组装 total=PageInfo.getTotal()、list=messages 的 Map 返回 | total, list | HTTP 200、业务码 0，返回分页 Map | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L147-L156` |
+
+### 5.3 边界条件与异常分支
+
+- 参数类型转换或绑定失败（如 page/size/sendStatus 非合法值） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 分页后消息列表为空（L142 if (messages.isEmpty())） → 返回 HTTP 200、业务码 0，data 为 null（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L142-L144`）
+- @RequestShId / @LoginInfo 上下文注入缺失 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- principal.getAdminBranch() 的取值来源（登录会话）未在 digest 中展开
+- PageHelper 的 page/size 传入 0 或负数时的分页行为未静态确认
+- title 模糊查询是否受大小写或字符集排序规则影响未确认
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

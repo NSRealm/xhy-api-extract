@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端供求联系方式接口，GET /mina/wx/supplyDemand/{id}/mobile，按路径 id 和必填 query 参数 openId 返回供求联系电话。会员端 /mina/** 走匿名准入，Bearer 令牌或开发环境内网免登注入租户身份，响应经 @DesensitizationData 脱敏。流程为读取 zp_supply_demand、按 openId 查 zp_login，再按会员/任职/单位/专家身份推导 roleCode，最后读 zp_role_resource 的 canContact 决定返回电话或抛“暂无权限”，全程只读无写库与 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | Controller 接收 GET {id}/mobile，@RequestParam String openId 为必填参数，调用 wxSupplyDemandService.mobileDetail(id, openId)。 | WxSupplyDemandController.mobileDetail | 进入服务层联系方式判定；参数绑定失败由全局处理器转 443/445。 | `xhy-api/src/main/java/com/shy/wx/controller/WxSupplyDemandController.java#L65-L73`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 无条件（前置校验通过后执行） | supplyDemandMapper.selectByPrimaryKey(id) 读取 zp_supply_demand 供求记录。 | zp_supply_demand | 得到供求记录或 null。 | `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L234` |
+| 3 | 无条件（前置校验通过后执行） | 校验供求为 null 时抛出 ValidateException("未找到详情!")（业务码 447），否则继续权限判定。 | zp_supply_demand | 存在则继续；不存在返回 HTTP 200、业务码 447。 | `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L236` |
+| 4 | 无条件（前置校验通过后执行） | loginMapper.selectByExampleLimitOne(example) 按 shId + openId 查询 zp_login 登录记录。 | zp_login | 得到登录用户记录或 null。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L96` |
+| 5 | 无条件（前置校验通过后执行） | 用户权限判定：userMapper.selectByPrimaryKey(userId)、memberUserMapper.getMemberInfoByUserId(userId)、memberMapper.selectByExample(example) 读取用户与会员基础数据。 | xhy_user, xhy_member_user, xhy_member | 装配用户会员信息，供职务、单位、专家三级权限判定。 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127` |
+| 6 | 仅在 L49 if (CollUtil.isNotEmpty(user.getMemberInfos())) 成立时触发 | 取会员职务最高职级：jobMapper.selectByExample(example) 查询 zp_job，按 roleCode 升序返回最高职级。 | zp_job | 有会员职务时直接得到 roleCode 并结束角色判定。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L874` |
+| 7 | 仅在 L70 if (user.getCompanyId() != null && user.getCompanyId() != 0L) 成立时触发 | 单位员工权限判定：companyEmployeePermissionMapper.selectByExampleLimitOne(example) 查询 xhy_company_employee_permission。 | xhy_company_employee_permission | 返回单位继承的资源角色 roleCode，默认访客。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyCompanyEmployeePermissionServiceImpl.java#L49` |
+| 8 | 仅在 L106 if (hasAuthority) 成立时触发 | 校验会员单位：memberMapper.selectByExampleLimitOne(example) 查 xhy_member，memberMapper.getRoleByMemberId(shId,memberId) 读 zp_role 角色。 | xhy_member, zp_role | 会员有效则返回其 roleCode，否则按访客处理。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L154`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L35` |
+| 9 | 仅在 L75 if (Objects.equals(roleCode,RoleLevelEnum.GUEST.getRoleCode()) && Objects.equals(resourceId,EmployeeReso...) 成立时触发 | 访客且为文件库资源时查专家身份：expertInfoMapper.selectByExampleLimitOne(example) 读取 zp_expert_info。 | zp_expert_info | 专家记录存在则 roleCode 提升为会员，否则保持访客。 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L76` |
+| 10 | 无条件（前置校验通过后执行） | roleResourceMapper.selectByExampleLimitOne(example) 读 zp_role_resource，canContact 为 true 返回 supplyDemand.getPhone()，否则抛“暂无权限!”。 | zp_role_resource, zp_supply_demand | 成功返回 HTTP 200、业务码 0 的脱敏手机号；无权限返回 200、业务码 447。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleResourceServiceImpl.java#L106`, `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L250` |
+
+### 5.3 边界条件与异常分支
+
+- 按 id 未查到供求记录 → 返回 HTTP 200、业务码 447，提示“未找到详情!”。（`xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L236`）
+- 角色资源权限 zp_role_resource.canContact 为 false → 返回 HTTP 200、业务码 447，提示“暂无权限!”。（`xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L250`）
+- 缺少必填 query 参数 openId（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 路径参数 id 或 openId 绑定类型不匹配（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 抛出 ValidateException 等业务异常 → 由 GlobeExceptionHandler 统一转为 HTTP 200、业务码 447 的 JSON 响应。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- loginService.getByOpenId 返回 null 时 login.getUserId() 可能空指针，切片中未见空值保护。
+- roleResourceService 返回 null 时 resource.getCanContact() 可能空指针，切片中未见保护。
+- 会员职务、单位、专家多级权限判定的下层实现部分被截断。
+- type 非 1 时统一按需求（DEMAND）资源判定，type 为空时的取值未在切片中体现。
+- memberOffer、chamberBranch、job 等深层读取切片按预算截断，具体关联数据细节无法完全静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

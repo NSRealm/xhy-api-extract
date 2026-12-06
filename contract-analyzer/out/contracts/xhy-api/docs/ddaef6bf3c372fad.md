@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminActivityController#addActivityWithAgendaListNew(com.shy.db.entity.XhyActivity,java.lang.Integer,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityController.java#L120-L136` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：120） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：122） |
 
 ## 2. 安全与横切策略链
 
@@ -122,6 +122,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（22 处） |
 
@@ -156,7 +157,68 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端新增活动（含议程）接口，admin_required：需 Bearer 会话、管理端主体校验、@RequestShId/@RequestUser 注入租户与操作人，并受 @AdminOperateLog、@AuditOperate 及签名/请求体过滤链约束。核心在 @Transactional 的 addActivityWithAgenda 中落库：写 xhy_activity、报名配置与表单、组织者、免责声明、议程、现场、费用、腾讯会议、跳转、分组，初始化 zp_activity_resource 与积分关系，最后更新活动并发布微信码生成事件。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器（@Validated 入参）覆盖 shId/createUserId 后调用 addActivityWithAgenda：activityMapper.insertSelective(activity) 写入 xhy_activity，随后 signUpInfoMapper.insertSelective 写入 xhy_sign_up_info | xhy_activity, xhy_sign_up_info | 活动主记录与报名配置主键生成，suId 回填活动 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityController.java#L120-L130`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1203-L1207` |
+| 2 | 仅在 L207 if (!fieldList.isEmpty()) 及 L214 if (!pageList.isEmpty()) 成立时触发 | dealForm/createForm 调用 formMapper.insertSelective(form) 写 xhy_form，并批量写入 xhy_form_field 与 xhy_form_page | xhy_form, xhy_form_field, xhy_form_page | 报名表单、字段、分页落库，formId/expertForm 回填报名配置 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208` |
+| 3 | 仅在 L58 if (exist == null) 或 L58 else !(exist == null) 或 L65 if (setting.getCompanyDiscount() == null) 成立时触发 | savePayForNewActivity 对 zp_pay_invoice_setting 按存在与否 insertSelective 或 updateByPrimaryKeySelective，companyDiscount 为空时 clearCompanyDiscount | zp_pay_invoice_setting | 活动收款/发票设置写入或更新 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L58-L66` |
+| 4 | 仅在 L1212 if (activity.getOrganizersConfigs() != null && !activity.getOrganizersConfigs().isEmpty()) 成立时触发 | organizersConfigService.batchInsert 过滤 organizersName 非空后调用 organizersConfigMapper.batchInsertSelective(configs) 写入 zp_activity_organizers_config | zp_activity_organizers_config | 组织者自定义配置批量落库 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1211-L1216`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityOrganizersConfigServiceImpl.java#L29-L39` |
+| 5 | 仅在活动信息不存在且免责声明/报名须知/取消须知非空（L1473 if 分支）或活动信息已存在（L1472 else !(activityInfo == null)）时触发 | saveOrUpdateDisclaimer 按 xhy_activity_info 是否存在调用 activityInfoMapper.insertSelective 插入或 updateDisclaimerAndNotice 更新 | xhy_activity_info | 免责声明、报名须知、取消须知写入或更新 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1470-L1497` |
+| 6 | 仅在 L1600 if (agendaList != null && !agendaList.isEmpty()) 成立时触发 | addAgendaIfNecessary 补 shId/activityId/主键后 activityAgendaMapper.batchInsertSelectiveWithoutGeneratedKeys(agendaList) 写入 zp_activity_agenda | zp_activity_agenda | 议程批量落库；赛事类型发布态无议程则抛 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1589-L1610`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L409-L412` |
+| 7 | 仅在 L1579 if (activity.getActivityLive() != null) 及 L1613 if (activity.getFeeList() != null && !activity.getFeeList().isEmpty()) 各自成立时触发 | addLiveIfNecessary 以 activityLiveMapper.insertSelective 写 zp_activity_live；addActivityFeeIfNecessary 批量写 xhy_sign_up_fee | zp_activity_live, xhy_sign_up_fee | 现场信息与报名费用批量落库 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1578-L1587`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1612-L1627` |
+| 8 | 仅在 L1571 if (tencentMeeting != null) 成立，或活动类型为考级/棋类且非复制时按 L1551 if (existJumpSetting == null)/L1551 else !(existJumpSetting == null) 分支触发 | addTencentMeetingIfNecessary 调 tencentMeetingService.create 写 zp_tencent_meeting；addOrUpdateJumpIfNecessary 按存在与否写 zp_activity_jump | zp_tencent_meeting, zp_activity_jump | 腾讯会议配置与活动跳转配置落库；考级缺跳转配置抛 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1569-L1576`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1554` |
+| 9 | 仅在 L1516 if (groupList != null && !groupList.isEmpty()) 成立时触发 | addGroupIfNecessary 对支持分组的活动类型补 id/shId/suId 后 groupMapper.batchInsertSelectiveWithoutGeneratedKeys(groupList) 写入 xhy_sign_up_group | xhy_sign_up_group | 报名分组批量落库；发布态无分组抛 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1506-L1527` |
+| 10 | 无条件（前置校验通过后执行） | initActivityResource 以 @DataSource(WRITE) 调用 activityResourceMapper.batchInsertSelective(resourceList) 批量写入 zp_activity_resource | zp_activity_resource | 活动资源初始化数据落库 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L573`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L582` |
+| 11 | 仅在 L596 if (userPointEnum != null)、L607 if (relation == null)、L613 if (!relation.getPointRuleId().equals(pointRuleId)) 成立时触发 | addPointRelation 先 clearPointRelation 清理，再按需 pointRelationMapper.insertSelective 或 updateByPrimaryKeySelective 写 xhy_point_relation | xhy_point_relation | 活动积分关系清理/新增/更新完成 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L596-L615` |
+| 12 | 仅在 L244 if (activity.getId() != null) 成立时触发（首页图标批量写入）；活动主表更新与事件发布随主流程执行 | activityMapper.updateByPrimaryKeySelective 更新 xhy_activity，homeIconMapper.batchInsertSelective 写 xhy_home_icon，并发布 WxCodeGenEvent 异步生成微信码 | xhy_activity, xhy_home_icon | 事务提交后返回活动 id，接口返回 map{id,messageNotice=0}、HTTP 200、业务码 0 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1239-L1244`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L276` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_activity`：activityMapper.insertSelective(activity) 插入活动主记录；activityMapper.updateByPrimaryKeySelective(activity) 在末尾更新同一活动（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1205`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1239`）
+- **db_write** `xhy_sign_up_info`：signUpInfoMapper.insertSelective(signUpInfo) 新增活动报名配置并回填 suId（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1272`）
+- **db_write** `xhy_form`：formMapper.insertSelective(form) 创建报名表单与专家表单（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166`）
+- **db_write** `xhy_form_field`：fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入表单字段（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208`）
+- **db_write** `xhy_form_page`：pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量写入表单分页（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215`）
+- **db_write** `zp_pay_invoice_setting`：settingMapper.insertSelective/updateByPrimaryKeySelective 维护发票设置，companyDiscount 为空时 clearCompanyDiscount（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L60`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L63`）
+- **db_write** `zp_activity_organizers_config`：organizersConfigMapper.batchInsertSelective(configs) 批量写入活动组织者配置（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityOrganizersConfigServiceImpl.java#L38`）
+- **db_write** `xhy_activity_info`：activityInfoMapper.insertSelective(activityInfo) 或 updateDisclaimerAndNotice(...) 维护免责声明/报名须知（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1485`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1489`）
+- **db_write** `zp_activity_agenda`：activityAgendaMapper.batchInsertSelectiveWithoutGeneratedKeys(agendaList) 批量写入活动议程（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L411`）
+- **db_write** `zp_activity_live`：activityLiveMapper.insertSelective(activityLive) 写入活动现场信息（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1585`）
+- **db_write** `xhy_sign_up_fee`：feeMapper.batchInsertSelectiveWithoutGeneratedKeys(activity.getFeeList()) 批量写入报名费用（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1625`）
+- **db_write** `zp_tencent_meeting`：tencentMeetingMapper.insertSelective(meeting) 写入活动腾讯会议配置（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/TencentMeetingServiceImpl.java#L71`）
+- **db_write** `zp_activity_jump`：activityJumpMapper.insertSelective/updateByPrimaryKeySelective 维护活动跳转配置（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1554`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1558`）
+- **db_write** `xhy_sign_up_group`：groupMapper.batchInsertSelectiveWithoutGeneratedKeys(groupList) 批量写入报名分组（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1525`）
+- **db_write** `zp_activity_resource`：activityResourceMapper.batchInsertSelective(resourceList) 初始化活动资源数据（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L582`）
+- **db_write** `xhy_point_relation`：pointRelationMapper.clearPointRelation/insertSelective/updateByPrimaryKeySelective 维护活动积分规则关系（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612`）
+- **db_write** `xhy_home_icon`：homeIconMapper.batchInsertSelective(targetList) 批量写入活动首页工具栏图标（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L276`）
+- **transaction** `ActivityServiceImpl.addActivityWithAgenda`：@Transactional(rollbackFor = Exception.class) 包裹活动创建全流程；initActivityResource 另标注 @DataSource(WRITE)（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1186`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L573`）
+- **event** `WxCodeGenEvent`：applicationContext.publishEvent(new WxCodeGenEvent(shId, WX_CODE_ACTIVITY, id)) 在事务提交后异步生成活动微信码（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1243`）
+
+### 5.3 边界条件与异常分支
+
+- 赛事类型且 publishStatus == 1 但 agendaList 为空 → 返回 HTTP 200、业务码 447，ValidateException「未添加赛事项目，活动无法发布上线！」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1592-L1596`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 活动类型为考级且 activityJump 为空 → 返回 HTTP 200、业务码 447，ValidateException「请配置跳转内容！」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1531-L1539`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- 支持分组的活动类型且 publishStatus == 1 但 groupList 为空 → 返回 HTTP 200、业务码 447，ValidateException「未添加赛事分组，活动无法发布上线！」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1507-L1514`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 报名缴费时段未成对填写、格式非 HH:mm 或结束时间不晚于开始时间 → 返回 HTTP 200、业务码 447，RegPayTimeUtils 抛出对应 ValidateException（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/util/RegPayTimeUtils.java#L49-L55`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/util/RegPayTimeUtils.java#L104-L105`）
+- 活动自动发证条件 certAwardCondition 不属于 0/1/3 → 返回 HTTP 200、业务码 447，「活动自动发证条件不正确」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1380`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 同一活动已存在腾讯会议配置时再次添加 → 返回 HTTP 200、业务码 447，ValidateException「活动腾讯会议配置已存在，请勿重复添加！」（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/TencentMeetingServiceImpl.java#L64-L65`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 设置模板不存在、所属与当前身份不符或活动类别与模板不符 → 返回 HTTP 200、业务码 447（模板不存在或无权查看/模板所属与当前身份不符/模板活动类别与当前创建类型不符）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L578-L586`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- @RequestShId/@RequestUser 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- digest 源码切片仅保留 24/120 个方法，saveNewActivitySettings、initSignUpInfoFromAddPage、dealForm 等内部细节未完整展示。
+- xhy_home_icon 批量写入的确切调用入口在截断切片中，仅能确认 branch=L244 if (activity.getId() != null)。
+- xhy_form_field/xhy_form_page 写入点来自 FormServiceImpl 闭包，具体由哪个上层方法触发未在切片中展示。
+- WxCodeGenEvent 的监听方与微信码生成/COS 上传为异步外部调用，digest 未给出细节。
+- initActivityResource 的 @DataSource(WRITE) 与主事务是否同一数据源未在 digest 中说明。
+- 共 26 条 businessThrows，仅择要列出关键分支，其余校验收敛在各自步骤与 summary 中。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -239,7 +301,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/120 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/122 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

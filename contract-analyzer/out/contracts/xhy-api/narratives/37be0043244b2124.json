@@ -1,0 +1,126 @@
+{
+  "summary": "管理端获取会员申请表单答卷详情（GET /admin/user_apply_config/getAnswerDetail），需管理端 Bearer 会话、/admin 主体校验与请求签名，shId 由 @RequestShId 注入。按 applyId+shId 读 xhy_member_apply 后分支解析表单ID，再读表单配置、页面、字段与答案组装 ansMap/pageList/userApply，并补充岗位名与流程操作人。全流程只读，无写库与 Feign，仅条件读 Redis。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器即执行）",
+      "action": "@RequestShId 注入 shId，@RequestParam 必填 applyId、showAll 默认 false，调用 userApplyService.getAnswerListByApplyId。",
+      "targets": ["AdminMemberApplyConfigController#getAnswerListByOpenId", "userApplyService.getAnswerListByApplyId"],
+      "outcome": "进入服务层；applyId 缺失或类型错误映射业务码 443/445。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyConfigController.java#L79-L83"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getByIdAndShId 经 memberApplyMapper.selectByPrimaryKeyWithTenant(applyId,shId) 读 xhy_member_apply，fillApplyDetail 补主体与表单ID。",
+      "targets": ["xhy_member_apply", "UserApplyServiceImpl#getByIdAndShId"],
+      "outcome": "得到申请记录；applyId 或 shId 为空返回 null，apply 为空抛 447（未找到申请记录！）。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1220-L1226", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1181-L1184"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L709 if (apply.getApplyType() == 12) 成立时触发",
+      "action": "getApplyFormId 经 getGlobalFormConfig → formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config，取 settleApplyForm。",
+      "targets": ["xhy_global_form_config", "UserApplyAuditServiceImpl#getApplyFormId"],
+      "outcome": "取得结算申请表单ID后继续读取页面与答案。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L712 else !(apply.getApplyType() == 13) 成立时触发",
+      "action": "else 分支 getMemberApplyFormId：memberApplyTypeMapper.selectByExampleLimitOne(example) 读 xhy_member_apply_type，断言后返回 formId。",
+      "targets": ["xhy_member_apply_type", "UserApplyConfigServiceImpl#getMemberApplyFormId"],
+      "outcome": "取得会员类型表单ID；无匹配或 formId=0 抛 447（未找到对应会员类型的申请表单！）。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L300-L309"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1235 if (apply.getPractitionerType() != null && apply.getPractitionerType() > 0) 成立时触发",
+      "action": "getTypeInfo 经 practitionerTypeConfigMapper.getTypeInfo 读 xhy_actor_type、xhy_practitioner_type_config、zp_cert，回填 practitionerFormId。",
+      "targets": ["xhy_actor_type", "xhy_practitioner_type_config", "zp_cert"],
+      "outcome": "申请记录带从业类型表单ID；typeInfo 为空时置 null。",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerServiceImpl.java#L87-L91", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L89"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 成立时触发",
+      "action": "联络人表单改走 getBizFormAnswers：getPageList 读 xhy_form_page、getFields 读 xhy_form_field、getAnsByRecordId 读 xhy_form_answer 组装 FormPageBo。",
+      "targets": ["xhy_global_form_config", "xhy_form_answer", "FormServiceImpl#getBizFormAnswers"],
+      "outcome": "返回联络人表单答卷；composite.formId 为空抛 447（表单id不能为空！）。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5224-L5238", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1213-L1231"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 不成立时触发",
+      "action": "普通路径走 5 参 getPagesWithAnswer：getPageListWithDefault 经 pageMapper.selectByExample 读 xhy_form_page（无页补默认页）后组装 FormPageBo。",
+      "targets": ["xhy_form_page", "FormServiceImpl#getPagesWithAnswer"],
+      "outcome": "生成普通表单页面答卷列表，作为 ansMap 返回。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1619-L1633", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1668-L1682"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1187 if (apply.getApplyJob() != null) 成立时触发",
+      "action": "jobService.findById 经 jobMapper.selectByPrimaryKey(jobId) 读 zp_job 回填 applyJobName；查询异常仅记日志后继续。",
+      "targets": ["zp_job", "JobServiceImpl#findById"],
+      "outcome": "applyJobName 补齐（job 为空置空串），异常被吞掉不影响主流程。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1187-L1193", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L273-L276"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 map：ansMap、pageList、userApply，并调 getCurOperateUserInfo 查当前流程操作人（findNodeLogs 读 xhy_process_log、xhy_process、xhy_process_node）。",
+      "targets": ["ProcessApplicationService#getCurOperateUserInfo", "xhy_process_log", "xhy_process_node"],
+      "outcome": "返回体含答卷、页面、申请与 processUserBo；流程不存在时 processUserBo 为 null。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1196-L1202", "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L42-L102"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1205 if (apply.getPayId() != null) 成立时触发",
+      "action": "payNotifyService.getById 经 payNotifyMapper.selectByPrimaryKey(notifyId) 读 zp_pay_notify，非空时回填 payAuditStatus；最后 ResponseUtil.ok(map)。",
+      "targets": ["zp_pay_notify", "PayNotifyServiceImpl#getById"],
+      "outcome": "返回体可含 payAuditStatus，接口返回 HTTP 200、业务码 0。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1205-L1210", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT:<fieldId>:<optionId>",
+      "detail": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时 redisUtil.get 读取选项计数缓存，无写入。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 applyId",
+      "result": "HTTP 200、业务码 443（参数不对）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "applyId/showAll 参数类型转换失败",
+      "result": "HTTP 200、业务码 445（参数值不对）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@RequestShId 无法注入 shId",
+      "result": "HTTP 200、业务码 426（无访问权限）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "applyId+shId 查不到申请记录",
+      "result": "HTTP 200、业务码 447（未找到申请记录！）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1183"]
+    },
+    {
+      "condition": "else 分支无匹配会员申请类型或 formId=0",
+      "result": "HTTP 200、业务码 447（未找到对应会员类型的申请表单！）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L307"]
+    },
+    {
+      "condition": "联络人分支 composite.formId 为空",
+      "result": "HTTP 200、业务码 447（表单id不能为空！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227"]
+    }
+  ],
+  "uncertainties": ["ProcessOperateUserServiceImpl#L42-L102 依赖被截断方法，候选人解析细节无法静态确认。", "dealPageFieldMap、buildPageFieldAnswer 被截断，字段过滤与计数展示细节未展开。", "setApplySubject 对企业的 companyService 查询实现未展示。", "表单答案读取用 ZPExample 动态条件，完整 SQL 未在切片中展示。", "慢 SQL、请求签名、内网免登等横切规则由全局组件生效，未逐步展开。"]
+}

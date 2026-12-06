@@ -1,0 +1,105 @@
+{
+  "summary": "会员端 /mina/** 的邮箱验证码发送接口（匿名准入、可带 Bearer）。按 shId+email 查询 xhy_user，仅当邮箱已绑定本租户用户时才调用 mailUtil.sendVerifyCode 发送验证码邮件并把 4 位验证码写入 Redis（TTL 300 秒）；邮箱未绑定时静默返回成功防探测。另受 @TokenRateLimit(5 次/60 秒)、请求签名与全局异常处理约束，无数据库写入。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器并完成参数绑定后执行）",
+      "action": "接收 @RequestParam 必填的 shId、email 与 @RequestUser(false) 的 userId 完成绑定；缺失或类型错误由全局异常处理器返回 443/445。",
+      "targets": ["WxSmsController#sendMailByEmail"],
+      "outcome": "参数绑定成功后进入业务逻辑",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L115-L117"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定通过后执行）",
+      "action": "调用 userService.findByEmail(shId, email)，最终执行 userMapper.selectByExample(example) 读取 xhy_user（shId+email+deleted=0）。",
+      "targets": ["xhy_user"],
+      "outcome": "得到该租户下绑定此邮箱的用户列表",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L143", "xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L120"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L120 if (userService.findByEmail(shId, email).isEmpty()) 成立时触发",
+      "action": "查询结果为空时直接 return ResponseUtil.ok()，不发送邮件、不写 Redis，避免调用方通过响应差异探测邮箱是否已注册。",
+      "targets": ["邮箱未绑定分支"],
+      "outcome": "返回业务码 0 的成功响应",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L120-L123"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（邮箱已绑定本租户用户后执行）",
+      "action": "调用 mailUtil.sendVerifyCode(email) 生成 4 位随机验证码并经 sendMail 发送验证码邮件；发送异常时抛 ValidateException(\"邮件发送失败!\")。",
+      "targets": ["验证码邮件", "MailUtil"],
+      "outcome": "邮件发送成功并返回验证码；失败则中断并抛 447",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L32-L39", "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L50-L77"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（邮件发送成功后执行）",
+      "action": "调用 redisUtil.set(Constants.REDIS_EMAIL_CODE_PREFIX + email, code, 300) 将验证码写入 Redis 并设置 300 秒过期。",
+      "targets": ["Redis", "REDIS_EMAIL_CODE_PREFIX+email"],
+      "outcome": "验证码缓存写入（RedisUtil 内部异常被捕获返回 false，不影响响应）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L125", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（验证码写入缓存后执行）",
+      "action": "return ResponseUtil.ok() 返回标准成功响应。",
+      "targets": ["响应体"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L126", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 邮箱验证码缓存",
+      "detail": "redisUtil.set(Constants.REDIS_EMAIL_CODE_PREFIX + email, code, 300) 写入邮箱验证码，TTL 300 秒",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L125"]
+    },
+    {
+      "kind": "other",
+      "target": "邮件通道",
+      "detail": "MailUtil.sendVerifyCode 经 javaMailSender.send 发送「登录验证码」邮件，失败转 ValidateException",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L50-L77"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求缺少必填参数 shId 或 email",
+      "result": "HTTP 200、业务码 443",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "参数类型转换/绑定失败（如 shId 非整数）",
+      "result": "HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "邮箱未绑定本租户用户（L120 isEmpty 成立）",
+      "result": "HTTP 200、业务码 0（静默成功，不发信不缓存）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSmsController.java#L120-L123"]
+    },
+    {
+      "condition": "邮件发送过程抛异常（sendMail catch 分支）",
+      "result": "HTTP 200、业务码 447，提示「邮件发送失败!」",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L73-L75", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "上下文注入缺失（如 @RequestUser 解析抛异常）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "同一 Token 超过 @TokenRateLimit(limit=5, window=60, key=\"mailSend\") 限速阈值",
+      "result": "HTTP 200，由 TokenRateLimitAspect 返回限速错误响应（具体业务码由切面实现决定）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/mybatis/aspect/TokenRateLimitAspect.java#L24-L64"]
+    }
+  ],
+  "uncertainties": [
+    "userId 虽由 @RequestUser(false) 注入，但方法体内未使用，不参与邮箱归属校验。",
+    "RedisUtil.set 内部 Redis 异常会被 catch 并返回 false，接口仍返回成功，缓存可能未实际写入。",
+    "fromMail、emailHtml 等邮件配置来自外部配置，digest 未给出具体取值。",
+    "TokenRateLimitAspect 超限时的具体响应状态码/业务码 digest 未给出。"
+  ]
+}

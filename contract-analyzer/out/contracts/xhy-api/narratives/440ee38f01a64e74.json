@@ -1,0 +1,201 @@
+{
+  "summary": "会员端提交咨询接口：POST /mina/member/service/consultCommit，走 /mina/** 匿名准入，由 @RequestUser 注入登录用户、@Idempotent 并发防重后进入业务层。服务层校验用户与服务窗口提交规则、确定接待人并写入 zp_member_consult，随后按接待人类型异步推送订阅通知落库 xhy_user_message；携带问卷答案时再写 xhy_form_answer。整体由 @Transactional(rollbackFor=Exception.class) 包裹，业务校验失败统一映射为 HTTP 200、业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "@RequestUser 注入当前登录用户 ID 并 consult.setUserId(userId)，@Idempotent 防重校验后调用 memberServiceService.consultCommit(consult)",
+      "targets": ["ZpMemberConsult.userId", "memberServiceService.consultCommit"],
+      "outcome": "进入业务层，后续校验均基于上下文注入的登录用户",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxMemberServiceController.java#L46-L53"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 createConsultNew 后首先执行）",
+      "action": "校验 consult.getUserId() 为空或 0 时抛 ValidateException「请先登录系统！」",
+      "targets": ["consult.userId"],
+      "outcome": "userId 合法则继续，否则返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1028-L1031"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（userId 校验通过后执行）",
+      "action": "MemberUserService.getByIdWithMemberInfo(userId) 读取会员用户信息，user 为 null 时抛 ValidateException「用户不存在！」",
+      "targets": ["xhy_member_user", "xhy_user", "MemberUserService.getByIdWithMemberInfo"],
+      "outcome": "返回可用的 XhyUser 继续流程，否则 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1032-L1035",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（用户校验通过后执行）",
+      "action": "memberServiceMapper.selectByPrimaryKey(consult.getServiceId()) 读取 zp_member_service，再由 checkSubmitAllowed 校验窗口存在、属于当前协会且处于可提交时段",
+      "targets": ["zp_member_service", "checkSubmitAllowed"],
+      "outcome": "校验通过继续提交，失败抛 ValidateException（HTTP 200、447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1038-L1039",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1363-L1369"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（服务窗口校验通过后执行）",
+      "action": "按 receptionistType 设置 receiverId（1 取 adminId、2 取 receptionistGroupId），为空或 <=0 抛「未找到接待人信息」异常，与咨询人相同抛「不支持自我咨询！」",
+      "targets": ["consult.receiverId"],
+      "outcome": "确定合法接待人后继续，否则 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1041-L1052"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（接待人校验通过后执行）",
+      "action": "initConsultQuestionAndAnswer 组装首个问答，填充用户名/手机号/岗位/雪花 ID（SequenceUtils.getLongSequence）/formId/status，再 memberConsultMapper.insertSelective(consult) 写入 zp_member_consult",
+      "targets": ["zp_member_consult", "SequenceUtils.getLongSequence"],
+      "outcome": "咨询记录落库（status：单位会员接待为 2，其余为 0），返回带 id 的 ZpMemberConsult",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1055-L1070"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L723 if (receptionistType == 1 || receptionistType == 4)、L727 if (receptionistType == 3) 或 L737 if (receptionistType == 2) 成立时触发",
+      "action": "sendSms 按接待人类型调用 subscribeTemplateService.push(...,MEMBER_SERVICE_NOTICE)：1/4 推管理员，3 推单位联络人，2 推用户组成员，异步落库 xhy_user_message",
+      "targets": ["subscribeTemplateService.push", "xhy_user_message"],
+      "outcome": "通知消息异步写入消息表，发送结果不在本接口同步返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L721-L746",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1296 if (CollUtil.isNotEmpty(consult.getAnswers())) 成立时触发",
+      "action": "formService.saveAnswers(formAnswer,false) 先断言 recordId/shId/formId/answers 非空，userId 有效时做字段唯一性校验，读取 xhy_form_answer 已有答案并填充 xhy_form_field",
+      "targets": ["xhy_form_answer", "xhy_form_field", "formService.saveAnswers"],
+      "outcome": "校验通过进入分页答案写库，失败抛 ValidateException（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1296-L1302",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3229-L3245"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "doUpdatePageAns 对已存在的分页答案调用 answerMapper.batchUpdateSelective(updateList) 与 updateByExampleSelective(answer,example) 更新 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "该分页已有答案被更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3254-L3258",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3254 else !(exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "doAddPageAns 调用 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量插入 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "该分页答案被批量新增",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3254-L3258"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_consult",
+      "detail": "memberConsultMapper.insertSelective(consult) 新增咨询服务记录",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1070"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 按分页新增或更新问卷答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 订阅通知消息落库（由 subscribeTemplateService.push 异步触发）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberServiceServiceImpl#consultCommit/createConsultNew",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务包裹咨询落库与问卷答案保存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1293",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1027"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 表单选项计数",
+      "detail": "redisUtil.get/incr 读取并递增选项已填数量，超限时抛「数量已满！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "subscribeTemplateService.push (@Async)",
+      "detail": "异步推送 MEMBER_SERVICE_NOTICE 订阅模板消息给接待人",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "consult.getUserId() 为空或 0（未登录）",
+      "result": "返回 HTTP 200、业务码 447，抛 ValidateException「请先登录系统！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1029-L1031"]
+    },
+    {
+      "condition": "userId 对应会员用户不存在（getByIdWithMemberInfo 返回 null）",
+      "result": "返回 HTTP 200、业务码 447「用户不存在！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1033-L1034"]
+    },
+    {
+      "condition": "服务窗口不存在或 deleted=true",
+      "result": "返回 HTTP 200、业务码 447「服务窗口不存在，请检查提交信息！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1364"]
+    },
+    {
+      "condition": "服务窗口 shId 与咨询 shId 不一致",
+      "result": "返回 HTTP 200、业务码 447「服务窗口不属于当前协会！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1365"]
+    },
+    {
+      "condition": "服务窗口已下线或当前时间不在提交时段内（fillSubmitTimeInfo 判定 submitAllowed=false）",
+      "result": "返回 HTTP 200、业务码 447，message 为 submitUnavailableReason（如「服务窗口已下线，暂不能提交咨询！」「当前不在咨询提交时间内，请在开放时段提交！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1352-L1358",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1367-L1368"
+      ]
+    },
+    {
+      "condition": "receiverId 为空或 <=0（未找到接待人）",
+      "result": "返回 HTTP 200、业务码 447「未找到接待人信息，请联系秘书处或系统管理员！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1046-L1047"]
+    },
+    {
+      "condition": "receiverId 与咨询人 userId 相同（自我咨询）",
+      "result": "返回 HTTP 200、业务码 447「不支持自我咨询！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1050-L1051"]
+    },
+    {
+      "condition": "问卷答案命中唯一性字段且已存在相同值记录",
+      "result": "返回 HTTP 200、业务码 447「您已提交，请勿重复提交」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3238-L3240"]
+    }
+  ],
+  "uncertainties": [
+    "doAddPageAns/doUpdatePageAns 源码切片被截断，分页答案写库细节依据 dbOps 静态事实概括。",
+    "subscribeTemplateService.push 为 @Async，消息表插入与短信实际发送的先后时序无法静态确定。",
+    "字段唯一性校验使用动态 SQL（foreach/if），具体生效的条件组合未完全展开。",
+    "分页答案按 pageAnswerMap 遍历，各分页插入/更新的先后顺序取决于 Map 遍历顺序。"
+  ]
+}

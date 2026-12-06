@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -173,7 +173,28 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端查询入会申请首页说明：按 shId 从 zp_apply_describe 中取 describeType=DESCRIBE_TYPE_JOIN、deleted=0 的单条说明记录，用 ResponseUtil.ok 原样返回。纯只读单查询，无写库、Feign 与事务副作用；/mina 匿名准入之外仍受 Bearer/内网租户身份与请求签名校验，缺失参数或类型错误由全局异常处理器统一返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 接收必填查询参数 shId（@RequestParam Integer shId） |  | 参数绑定完成；缺失返回 443，非整数返回 445 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserApplyConfigController.java#L67-L71` |
+| 2 | 无条件（前置校验通过后执行） | 以 TkApplyDescribe.DESCRIBE_TYPE_JOIN 作为 describeType 调用 getApplyDescribeByShId，describeType 为空时回退该默认值 |  | 确定查询用的说明类型 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L94-L98` |
+| 3 | 无条件（前置校验通过后执行） | describeMapper.selectByExampleLimitOne(example) 按 shId、describeType、deleted=0 查询 zp_apply_describe 单条记录 | zp_apply_describe | 得到申请说明 desc，无匹配记录时为 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L67-L73` |
+| 4 | 无条件（前置校验通过后执行） | ResponseUtil.ok(desc) 将说明对象包装为 code=0 的统一 JSON 返回 | ResponseUtil | HTTP 200 返回说明详情，desc 为 null 时 data 为空 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserApplyConfigController.java#L69-L70`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 非整数导致参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- TkApplyDescribe.DESCRIBE_TYPE_JOIN 的常量值未在切片中展示。
+- 查不到记录时 data 为 null 的客户端展示行为未在契约中定义。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

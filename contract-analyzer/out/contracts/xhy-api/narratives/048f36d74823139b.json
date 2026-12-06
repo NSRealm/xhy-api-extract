@@ -1,0 +1,166 @@
+{
+  "summary": "POST /mms/activity_user/sign 为协会活动签到接口，需 Bearer 令牌并由 @LoginInfo 注入 XhyPrincipal；控制器校验 shId/userId 后调用 ActivityUserServiceImpl.sign（@Transactional）。服务校验报名与审核状态、重复签到、活动结束时间后，写签到记录、更新报名用户、异步发积分、条件入队证书奖励、批量更新参与时间并尝试自动排座。主要写库为 xhy_check_record、xhy_sign_up_user、xhy_point、xhy_user_attend、xhy_meeting_seat、xhy_meeting_seat_layout。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器绑定 @RequestParam activityId，requirePrincipalShId/requirePrincipalUserId 校验登录主体后调用 activityUserService.sign",
+      "targets": ["MmsActivityUserController.check", "XhyPrincipal"],
+      "outcome": "通过则进入签到服务；缺参走 443、无协会走 447、无用户抛 NeedLoginException",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L170-L174"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpInfoMapper.selectByExampleLimitOne(example) 读 xhy_sign_up_info、signUpUserMapper.selectByExampleLimitOne(example) 读 xhy_sign_up_user、activityMapper.selectByPrimaryKey(activityId) 读 xhy_activity",
+      "targets": ["xhy_sign_up_info", "xhy_sign_up_user", "xhy_activity"],
+      "outcome": "报名配置/活动不存在抛 ValidateException；报名人为空或 registrationStatus!=1 抛 BizException（447）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L453"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L1313 if (StrUtil.isNotBlank(signPic)) 成立时触发",
+      "action": "重复签到且 signPic 非空时 updateById→signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 仅补写 xhy_sign_up_user 签名图并提前返回",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "返回受影响行数、业务码 0；signPic 为空抛「请勿重复签到！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L36-L38"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 checkStatus=1、checkTime 后调用 addCheckRecord，checkRecordMapper.insertSelective(checkRecord) 写 xhy_check_record 签到流水（type=1）",
+      "targets": ["xhy_check_record"],
+      "outcome": "新增一条签到记录",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L129"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "L1329 调用 @Async addUserPoint 异步发积分，任务内按规则判重后 pointMapper.insertSelective(record) 写 xhy_point",
+      "targets": ["xhy_point", "xhy_point_rule_new"],
+      "outcome": "score!=0 时新增积分记录；非会员或无规则直接返回不写库",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L104-L106"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1312 if (activity.getCheckRepeat() && signUpUser.getCheckStatus() == 1) 不成立时触发（签到主流程）",
+      "action": "主流程 L1331 调 signUpUserService.updateById(signUpUser)，内部 signUpUserMapper.updateByPrimaryKeySelective 更新 xhy_sign_up_user 签到状态与时间",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "返回受影响行数，签到状态落库",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1331"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1333 if (needSignCreditAfterSign(activity)) 成立时触发",
+      "action": "signUpCertService.enqueueCertAward 于事务提交后 redisUtil.sSet(Constants.SIGN_CERT_AWARD, signUpUserId)",
+      "targets": ["Redis 集合 Constants.SIGN_CERT_AWARD"],
+      "outcome": "用户 ID 写入证书奖励待处理集合，由异步消费方发放证书",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "updateAttendTime 过滤有效 userId 后 userAttendMapper.batchUpdateSelective(attends) 批量更新 xhy_user_attend 签到时间",
+      "targets": ["xhy_user_attend"],
+      "outcome": "批量更新参与记录；无记录或异常仅记日志，不影响签到",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L392 if (seat != null) 或 L594 if (next == null) 或 L599 if (nextAvailable == null) 或 L599 else !(nextAvailable == null) 成立时触发",
+      "action": "自动排座：seatMapper.updateByPrimaryKeySelective/updateByPrimaryKey 写 xhy_meeting_seat，layoutMapper.clearCheckInAnchorById/updateCheckInAnchorById 写 xhy_meeting_seat_layout",
+      "targets": ["xhy_meeting_seat", "xhy_meeting_seat_layout"],
+      "outcome": "座位占用与签到锚点被更新；排座异常仅记 warn 日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L318",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L534-L536"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_check_record",
+      "detail": "checkRecordMapper.insertSelective(checkRecord) 新增签到流水",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L129"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByPrimaryKeySelective(signUpUser)，含 L1313 if (StrUtil.isNotBlank(signPic)) 补签名图与 L1331 主流程更新",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 写积分，受 L104 if (score != 0) 控制",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(attends) 批量更新签到时间",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat",
+      "detail": "seatMapper.updateByPrimaryKeySelective(targetSeat)（L318）与 updateByPrimaryKey(seat)（L392 if (seat != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L318",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L395"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat_layout",
+      "detail": "layoutMapper.clearCheckInAnchorById（L594 if (next == null)、L599 if (nextAvailable == null)）与 updateCheckInAnchorById（L599 else !(nextAvailable == null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L595",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L602"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ActivityUserServiceImpl.sign",
+      "detail": "@Transactional(rollbackFor = Exception.class) 事务边界",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1304"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.SIGN_CERT_AWARD",
+      "detail": "redisUtil.sSet 入队证书奖励用户（事务提交后执行）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 activityId 或参数类型错误",
+      "result": "返回 HTTP 200、业务码 443（缺参）/ 445（类型转换失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"]
+    },
+    {
+      "condition": "登录主体缺失、无 shId 或无有效 userId",
+      "result": "上下文注入缺失返回 HTTP 200、业务码 426；无 shId 返回 447「未找到当前登录协会！」；无 userId 抛 NeedLoginException（由全局异常处理统一返回）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L346-L356",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "未报名或审核未通过、已签到未传 signPic、活动已结束",
+      "result": "返回 HTTP 200、业务码 447：「您未报名或审核未通过，无法签到！」「请勿重复签到！」「活动已结束，无法签到！」",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1307-L1322"]
+    },
+    {
+      "condition": "活动不存在或报名配置不存在",
+      "result": "返回 HTTP 200、业务码 447「未找到活动信息！」「未找到报名配置！」",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1849-L1851"]
+    }
+  ],
+  "uncertainties": [
+    "addUserPoint 为 @Async，getPointRuleId/addPoint 实现被截断，规则命中与 score 计算细节无法静态确认。",
+    "autoAssignOnCheckIn 座位选择与锚点迁移算法未完整展示，仅确认写库操作。",
+    "signUpUserMapper.updateByPrimaryKeySelective 的静态 branch 仅登记 L1313 补签名图路径，主流程 L1331 与补签名图共用同一写实现，分支归属以 digest 为准。"
+  ]
+}

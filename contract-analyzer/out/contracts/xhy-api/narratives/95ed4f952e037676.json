@@ -1,0 +1,111 @@
+{
+  "summary": "POST /mms/activity_user/addIntendedUser 增加活动意向报名用户。接口需 Bearer 令牌，并受请求签名、响应脱敏、请求体缓存等横切规则约束；流程为先读 xhy_user 及会员信息校验协会归属、读 xhy_activity 确认活动存在，再按 zp_intended_user 是否已存在分别 insertSelective 新增或 updateClickNum 累加点击次数，无 Feign 与事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求参数绑定成功后执行）",
+      "action": "getByIdWithMemberInfo 先 userQueryService.getById 读 xhy_user，再 setMemberInfos 查 xhy_member_user、xhy_member、xhy_member_offer 等会员任职信息。",
+      "targets": ["xhy_user", "xhy_member", "xhy_member_offer"],
+      "outcome": "返回含会员信息与职务的用户对象；用户不存在时为 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L42-L50"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（用户信息读取后执行）",
+      "action": "校验 user == null 或 !shId.equals(user.getShId())，命中则直接 return，不进入写库。",
+      "targets": ["xhy_user"],
+      "outcome": "用户不存在或协会不匹配时静默结束，controller 仍返回成功。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L41-L45"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（用户归属校验通过后执行）",
+      "action": "activitySignUpReadSpi.getSignUpInfo 调 activityMapper.selectByPrimaryKey(activityId) 读 xhy_activity 并 toBo 映射；activity == null 时 return。",
+      "targets": ["xhy_activity"],
+      "outcome": "活动不存在则静默结束；存在则继续查询意向记录。",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L35-L40"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（活动校验通过后执行）",
+      "action": "getIntendedUser 以 shId、activityId、userId、deleted=0 构造 ZPExample，调 zpIntendedUserMapper.selectByExampleLimitOne 读 zp_intended_user。",
+      "targets": ["zp_intended_user"],
+      "outcome": "返回已有意向用户记录或 null。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L95"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L53 if (theUser == null) 成立时触发",
+      "action": "insertUser 组装 ZpIntendedUser（clickNum=1，jobName 取首个会员职务或 GUEST_OTHER）后 zpIntendedUserMapper.insertSelective 写 zp_intended_user。",
+      "targets": ["zp_intended_user"],
+      "outcome": "新增一条意向报名记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L61-L81"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L53 else !(theUser == null) 成立时触发",
+      "action": "调 zpIntendedUserMapper.updateClickNum(theUser.getId()) 更新 zp_intended_user 点击次数。",
+      "targets": ["zp_intended_user"],
+      "outcome": "已有记录点击次数自增。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L57",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/ZpIntendedUserMapper.xml#L21-25"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_intended_user",
+      "detail": "不存在时 zpIntendedUserMapper.insertSelective(newUser) 插入意向用户（clickNum=1）；已存在时 zpIntendedUserMapper.updateClickNum(theUser.getId()) 累加点击次数。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L57",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/ZpIntendedUserMapper.xml#L21-25"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId/activityId/userId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"]
+    },
+    {
+      "condition": "参数类型转换失败（如 userId 非 Long）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    },
+    {
+      "condition": "用户不存在或 shId 与用户所属协会不一致",
+      "result": "静默返回，HTTP 200 业务码 0，不写 zp_intended_user。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L41-L45"]
+    },
+    {
+      "condition": "活动不存在或已不可用",
+      "result": "静默返回，HTTP 200 业务码 0，不写库。",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L35-L40"]
+    },
+    {
+      "condition": "意向用户记录已存在",
+      "result": "不重复插入，仅 updateClickNum 累加点击次数，返回 HTTP 200 业务码 0。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/IntendedUserServiceImpl.java#L57"]
+    },
+    {
+      "condition": "服务内部抛出任意 Exception",
+      "result": "controller catch 后仅 log.error，仍返回 HTTP 200 业务码 0，客户端无法感知失败。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L283-L297"]
+    }
+  ],
+  "uncertainties": [
+    "会员任职信息由 setMemberInfos/offer 填充触发，源码切片保留 24/31，具体查询顺序无法完全确认。",
+    "ZPExample 动态条件最终生成的 SQL 细节依赖 MyBatis 框架拼接，切片未展示。",
+    "开发环境内网免登 filter 的启用条件依赖部署配置，无法静态判定。"
+  ]
+}

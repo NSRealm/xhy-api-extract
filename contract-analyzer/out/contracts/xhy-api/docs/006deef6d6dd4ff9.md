@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（8 处） |
 
@@ -212,7 +212,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /admin/questionnaire/optionDetail 由管理端获取问卷选项详情，需 Bearer 令牌且主体类型为 admin，@RequestShId 注入登录租户。控制器先以 optionId 校验选项租户归属，再读取选项（optionsMapper.selectByPrimaryKey）设置 content 后返回。控制器固定传 needRank=false，排名计算与问卷状态校验分支不执行；接口只读、无写库与 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 questionnaireService.assertOptionTenant：shId 为空抛 447；optionsMapper.selectByPrimaryKeyWithTenant(optionId,shId) 校验选项归属，不存在抛 447“未找到选项信息！” | zp_questionnaire_options | 选项存在且属于当前租户，进入详情查询 | `xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L330`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L281-L286` |
+| 2 | 无条件（前置校验通过后执行） | 调用 questionnaireService.getOptionDetail(optionId,false)：optionsMapper.selectByPrimaryKey(optionId) 读取选项，空抛 447“未找到选项！”，并赋 content=articleContent() | zp_questionnaire_options | 得到含 content 字段的选项详情对象 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1276-L1280` |
+| 3 | 仅在 L1281 if (needRank) 成立时触发 | 若需排名：validQuestionnaire 经 questionsMapper.selectByPrimaryKey(questionId)、questionnaireMapper.selectByPrimaryKey(id) 校验问卷状态，getOptionsByQuestionIds 经 optionsMapper.selectByExample(example) 计算 rank；本路由传入 needRank=false 故不触发 | zp_questionnaire_questions, zp_questionnaire, zp_questionnaire_options | needRank=false 时跳过排名计算与问卷上线状态校验 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1298`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1131` |
+| 4 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok(optionDetail) | HTTP 响应 | 返回 HTTP 200、业务码 0，body 为选项详情 | `xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L331-L332`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 optionId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（如 optionId 非整数） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入失败（登录态缺失） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- shId 为空 → 返回 HTTP 200、业务码 447（shId不能为空）（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L282`）
+- 选项不存在或不属于当前租户 → 返回 HTTP 200、业务码 447（未找到选项信息！）（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L286`）
+- needRank=true 且选项重复查询时选项已不存在 → 返回 HTTP 200、业务码 447（未找到选项！）（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1278`）
+- needRank=true 且关联问卷已删除或已下线 → 返回 HTTP 200、业务码 447（已下线!）（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2526`）
+- needRank=true 且关联问卷已结束 → 返回 HTTP 200、业务码 447（该内容已结束）（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1946`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 本路由固定传 needRank=false，排名与问卷状态校验分支实际不执行；其它调用方可能传 true。
+- options.articleContent() 组装 content 字段的具体规则未在切片中展示。
+- optionsMapper.selectByPrimaryKey 未带租户条件，租户隔离依赖前置 assertOptionTenant 校验。
+- needRank=false 时返回对象中 rank/selectCount 等字段的取值语义未展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

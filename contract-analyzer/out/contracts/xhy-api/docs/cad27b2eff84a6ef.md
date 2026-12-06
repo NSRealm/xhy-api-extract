@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -81,7 +81,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理后台修改报名的渠道来源：先按 requestId+shId 校验报名请求存在，再校验目标 shareUser 用户存在，最后以选择性更新把 share_user 写入 xhy_sign_up_request。接口为 admin_required（Bearer 令牌、管理端主体类型校验、请求签名与租户上下文注入），仅写 xhy_sign_up_request 一行。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | signUpTenantGuard.requireRequest(requestId,shId) 调 getByIdAndShId -> requestMapper.selectByPrimaryKeyWithTenant 读取 xhy_sign_up_request，为空抛 ValidateException | xhy_sign_up_request | 报名请求存在则继续，否则返回 HTTP 200、业务码 447“报名请求不存在！” | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L39-L43`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L412` |
+| 2 | 无条件（前置校验通过后执行） | userService.getById(shareUser) -> userMapper.selectByPrimaryKey 读取 xhy_user，并用 AssertUtils.error(user == null,“用户不存在”) 校验 | xhy_user | 用户存在则继续，否则返回 HTTP 200、业务码 447“用户不存在” | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L557-L558`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 3 | 无条件（前置校验通过后执行） | 新建 XhySignUpRequest 仅设置 id=requestId、shareUser=shareUserId，经 updateRequest 设置 updateTime 后 requestMapper.updateByPrimaryKeySelective(request) 更新 xhy_sign_up_request | xhy_sign_up_request | 渠道来源 share_user 与 update_time 选择性落库 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L560-L563`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L967-L969` |
+| 4 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() |  | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L309-L312` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_up_request`：requestMapper.updateByPrimaryKeySelective(request)：按主键选择性更新 xhy_sign_up_request 的 share_user 与 update_time（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L969`）
+
+### 5.3 边界条件与异常分支
+
+- requestId 对应报名请求不存在或不属于当前 shId → 返回 HTTP 200、业务码 447，提示“报名请求不存在！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L41-L42`）
+- shareUserId 对应用户不存在 → 返回 HTTP 200、业务码 447，提示“用户不存在”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L558`）
+- 缺少必填请求参数 requestId 或 shareUserId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- requestId/shareUserId 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 租户上下文注入缺失 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- shareUserId 只校验用户全局存在，未校验其属于当前协会或账号状态。
+- updateByPrimaryKeySelective 仅传入 id/shareUser/updateTime，其它列不更新；是否有缓存或事件刷新无法从闭包判定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,160 @@
+{
+  "summary": "会员端会费缴纳场景的“可选职务列表”查询接口：先校验登录记录，再按会员当前职务排序取出可升级且收费的职务；会费会员可选项开启时为每个职务附加价格选项。鉴权为 /mina/** 匿名准入加 Bearer 会话（开发环境内网直连可免登并注入租户身份），并受请求签名校验。全程只读 xhy_member、zp_job 等表，无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loginService.getByUserId(userId) 经 LoginQuerySupport 用 loginMapper.selectByExampleLimitOne(example) 查 zp_login（userId 匹配且 deleted=0）",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "登录记录存在则继续；login 为空时直接返回 unauthorized（业务码 401）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L526-L529",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L36-L43"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 memberId != null && memberId > 0 时触发",
+      "action": "代缴场景以 login.setMemberId(memberId) 用请求 memberId 覆盖登录记录上的会员 ID",
+      "targets": [
+        "ZpLogin.memberId"
+      ],
+      "outcome": "后续职务查询按被代缴会员的 memberId 进行",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L531-L533"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "jobService.getLevelUpJobs 入口先 memberQueryService.getMemberById 读取 login.getMemberId() 对应 xhy_member，得到当前会员 xhyMember",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "得到 xhyMember（可能为 null），决定后续职务查询分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L793-L796"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L797 if (xhyMember != null) 成立时触发",
+      "action": "jobMapper.selectByPrimaryKey(xhyMember.getJobId()) 读当前职级；再 jobMapper.selectByExample(example) 查同 shId/branchId/type、未删除未禁用、sortOrder<=当前且会员费>0 的 zp_job",
+      "targets": [
+        "zp_job"
+      ],
+      "outcome": "返回可升级职务列表（按 sort_order 排序）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L797-L806"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L797 if (xhyMember != null) 不成立时触发",
+      "action": "会员不存在时调用 getApplyJobs(shId, branchId, 1, 1)→findByShId→getByShId，jobMapper.selectByExample(example) 查 zp_job 并按 canApply 与会员类型过滤",
+      "targets": [
+        "zp_job"
+      ],
+      "outcome": "返回入会申请口径的职务列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L808",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L239-L265"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberConfigService.getGlobalConfig(shId) 经 globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config 会费/会员设置",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "得到 chamberSetting，可能为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L537 if (member != null && chamberSetting != null && Boolean.TRUE.equals(chamberSetting.getMemberFeeChosen())) 成立时触发",
+      "action": "对每个职务调用 memberFeeService.attachJobChangeMemberFeePriceOptions(member, job, chamberSetting)，内部 memberRoleService.getRoleByMemberId 经 memberMapper.getRoleByMemberId 读 xhy_member 并关联 zp_role",
+      "targets": [
+        "xhy_member",
+        "zp_role"
+      ],
+      "outcome": "取得会员角色；角色为空时默认 memberModel=1、roleCode=GUEST",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L464-L473",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L33-L42"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L537 if (member != null && chamberSetting != null && Boolean.TRUE.equals(chamberSetting.getMemberFeeChosen())) 成立时触发",
+      "action": "resolveRecommendedPayYear/calcDefaultPayYearsByOffers 读 xhy_member_offer 与任职分支机构当前届（经 zp_chamber、xhy_org_session），attachMemberFeePriceOptions 写入 job.memberFeePriceOptions",
+      "targets": [
+        "xhy_member_offer",
+        "zp_chamber_branch"
+      ],
+      "outcome": "职务对象带上 V2 会员费价格选项",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1203-L1211",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1008-L1013"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok(levelUpJobs) 返回可升级职务列表",
+      "targets": [
+        "响应体 list"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L545",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "登录记录不存在（loginService.getByUserId 返回 null）",
+      "result": "HTTP 200、业务码 401（ResponseUtil.unauthorized）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L527-L529",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L79-L81"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 shId",
+      "result": "HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（如 shId、branchId 非整数）",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestUser 当前用户解析失败）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "MemberFeeServiceImpl 的 buildMemberFeePriceOptions、resolveOfferValidityEndByBranchSession 等下层方法被切片截断，价格选项细节未完全静态确认。",
+    "职务查询由 ZPExample 动态拼条件，最终 SQL 以 XhyMemberMapper.xml 等 XML 为准。",
+    "xhy_org_session 与分支当前届的关联规则未在摘要切片中展开。"
+  ]
+}

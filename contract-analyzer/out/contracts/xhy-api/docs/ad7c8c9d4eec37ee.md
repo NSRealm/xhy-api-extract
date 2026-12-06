@@ -47,8 +47,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `443` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -72,7 +72,28 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端相册图片详情接口：GET /minaAdmin/albumPhoto/{id}/detail，要求管理端 Bearer 登录并通过 /minaAdmin 主体类型校验，同时受全局 IP+URI 限流、请求签名与慢 SQL 监控约束。控制器校验 id 后调用 albumPhotoService.getDetail，经 photoMapper.selectByPrimaryKey(id) 按主键读取 zp_album_photo，并以 ResponseUtil.ok(photo) 返回。只读接口，无写库、无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 请求进入控制器时 | 校验路径参数 id 非空；为 null 时调用 ResponseUtil.badArgument()。 | /minaAdmin/albumPhoto/{id}/detail | 返回 HTTP 200、业务码 443；否则继续查询。 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAlbumPhotoController.java#L52-L55` |
+| 2 | 无条件（前置校验通过后执行） | albumPhotoService.getDetail(id) 调 photoMapper.selectByPrimaryKey(id) 按主键查询 zp_album_photo。 | zp_album_photo | 得到 TkAlbumPhoto，可能为 null。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L160-L163` |
+| 3 | 无条件（查询完成后执行） | 控制器调用 ResponseUtil.ok(photo) 返回照片实体。 | /minaAdmin/albumPhoto/{id}/detail | HTTP 200、业务码 0；记录不存在时 data 为 null。 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAlbumPhotoController.java#L57-L58`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 路径参数 id 缺失（id 为 null） → 返回 HTTP 200、业务码 443（badArgument / MissingServletRequestParameter 映射）（`xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAlbumPhotoController.java#L53-L55`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- id 参数类型转换失败（如传入非整数） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- id 对应记录不存在 → 返回 HTTP 200、业务码 0，data 为 null（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L161-L162`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAlbumPhotoController.java#L57-L58`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getDetail 直接 photoMapper.selectByPrimaryKey(id)，不校验 deleted 与租户归属，逻辑删除的记录仍可能被返回。
+- selectByPrimaryKey 的 SQL 映射未在 digest 中给出，查询列无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

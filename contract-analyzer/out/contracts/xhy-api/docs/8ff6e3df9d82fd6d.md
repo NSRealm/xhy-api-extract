@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -79,7 +79,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mina/wx/dataSource/getDataById 用于会员端按数据源类型与 subjectId 获取数据名称：必填 query 参数 shId、dataSourceType、subjectId。鉴权为 mina_bearer_or_legacy（/mina/** 匿名准入、Bearer 令牌兜底，开发环境内网直连可按 shId 注入租户身份），并受请求签名与防重放等全局拦截器约束。流程为按 dataSourceType 经 SubjectSearchContext 取得 SubjectSearchHandler 策略实现（未注册类型抛 BizException），再由具体 Handler 返回名称（企业类型经 companyService.findById 查询企业名），最后以 ResponseUtil.ok(title) 返回；无写库、无 Feign 跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET 请求绑定必填参数 shId、dataSourceType、subjectId，调用 dataSourceService.getDataById(shId, dataSourceType, subjectId) 进入数据源名称查询 | shId, dataSourceType, subjectId | 进入按数据源类型取名称的流程 | `xhy-api/src/main/java/com/shy/wx/controller/WxDataSourceController.java#L36-L41` |
+| 2 | 无条件（前置校验通过后执行） | 调用 getSearchHandler(dataSourceType)，经 SubjectSearchEnum.getInstance(dataSourceType) 转换后执行 subjectSearchContext.getSubjectSearchHandler(subjectType)；当内部 map 不包含该类型 key 时抛出 BizException，提示“不支持搜索该类型” | SubjectSearchHandler, SubjectSearchEnum | 得到对应数据源的策略处理器；不支持的类型返回 HTTP 200 业务异常 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DataSourceServiceImpl.java#L40-L43`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/context/SubjectSearchContext.java#L46-L51` |
+| 3 | 无条件（前置校验通过后执行） | 调用 searchHandler.getDataById(shId, subjectId)：企业类型由 CompanySearchHandler 经 companyService.findById(dataSourceId, false) 查询企业并返回 companyName，查不到返回 null；分类类型由 ClassificationSearchHandler 固定返回 null | XhyCompany, SubjectSearchHandler | 得到数据名称字符串或 null | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/abstracts/search/handler/CompanySearchHandler.java#L47-L51`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L28-L31`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/abstracts/search/handler/ClassificationSearchHandler.java#L43-L46` |
+| 4 | 无条件（前置校验通过后执行） | 控制器将 Handler 返回的 title 直接交给 ResponseUtil.ok(title) 包装为统一响应体返回 | title | 返回 HTTP 200、业务码 0，data 为名称字符串或 null | `xhy-api/src/main/java/com/shy/wx/controller/WxDataSourceController.java#L39-L40` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId、dataSourceType 或 subjectId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 转换）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型无法转换（如 dataSourceType 非数字） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 分支）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- dataSourceType 未注册对应搜索类型（SubjectSearchContext 内部 map 不含该 key） → 返回 HTTP 200，抛出 BizException 提示“不支持搜索该类型”（digest 未给出业务码）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/context/SubjectSearchContext.java#L48`）
+- 企业类型且 subjectId 对应企业不存在 → 返回 HTTP 200、业务码 0，data 为 null（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/abstracts/search/handler/CompanySearchHandler.java#L49-L50`）
+- 分类类型（ClassificationSearchHandler） → 返回 HTTP 200、业务码 0，data 为 null（实现固定返回 null）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/abstracts/search/handler/ClassificationSearchHandler.java#L43-L46`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 企业查询底层实现（companyQueryService.findById）未在 digest 展开，tablesRead 为空。
+- SubjectSearchEnum 的枚举值与 dataSourceType 的映射关系未在切片中展开。
+- 其它 SubjectSearchHandler 实现（如组织、党员等类型）未在切片展示，返回值随类型而异。
+- BizException 的全局业务码映射未在 digest 给出。
+- 请求签名与防重放等全局拦截器规则未在 digest 展开。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 **业务异常 / 校验抛出**：

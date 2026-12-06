@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：我的任务（待办）数量统计接口（GET /mms/process/countMyTask），Bearer 令牌鉴权，shId 为必填 query 参数，userId 由 @RequestUser 从登录上下文注入。先按 userId 查 zp_login 取登录记录与会员 id，再调用 countMyPendingTaskForUser 动态 SQL 统计 xhy_task_executor、xhy_task、xhy_member_offer、xhy_org_session_member 中属于当前用户的待办数量；纯读接口，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收必填 query 参数 shId 与 @RequestUser 注入的 userId，调用 taskService.countMyTask(shId, userId, true)，结果经 ResponseUtil.ok 包装返回 | MmsProcessController#countMyTask, TaskServiceImpl.countMyTask | 进入服务层计数逻辑 | `xhy-api/src/main/java/com/shy/mms/controller/MmsProcessController.java#L49-L53`, `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L305-L311` |
+| 2 | 无条件（前置校验通过后执行） | loginService.getByUserId(userId) 转 LoginQuerySupport.getByUserId：userId 为 null 或 0 直接返回 null，否则以 loginMapper.selectByExampleLimitOne 查 zp_login（userId、deleted=0） | zp_login | 取得登录记录，缺失时 memberId 为 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L42` |
+| 3 | 无条件（前置校验通过后执行） | 取 login.getMemberId() 后调用 executionMapper.countMyPendingTaskForUser(shId, userId, memberId, true)，由 XhyTaskExecutorMapper.xml 动态 SQL 统计 my 待办数量 | xhy_task_executor, xhy_task, xhy_member_offer | 返回 int 计数，HTTP 200、业务码 0 | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L309`, `xhy-biz/xhy-biz-task/src/main/resources/com/shy/db/dao/XhyTaskExecutorMapper.xml#L92-132` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 参数类型转换或绑定失败 → 返回 HTTP 200、业务码 445（参数类型转换/校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 上下文注入缺失（未登录或令牌无效） → 返回 HTTP 200、业务码 426（NoAuthorityException 由全局异常处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- countMyPendingTaskForUser 的 XML 含 if/foreach 动态条件，待办状态与任职过滤口径无法静态穷尽。
+- 无 zp_login 记录时 memberId 为 null，该参数在动态 SQL 中的处理未静态确定。
+- shId 与 userId 的归属一致性未在方法内校验，越权读取依赖上层鉴权。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,128 @@
+{
+  "summary": "管理端超管删除会员动态接口（POST /admin/user/deleteUserAttend）。请求经 Bearer/管理端主体鉴权与签名校验后，处理器先校验 principal.getIsAdmin() 为超管，否则返回业务码 -1“无权操作”。删除在 UserAttendServiceImpl.deleteByAdmin 事务内执行：按主键读 xhy_user_attend 校验存在性与租户归属，memberId>0 时经 MemberReadSpi 读 xhy_member 校验归属；命中单位会员 companyId 分支则按主体批量逻辑删除，否则单条逻辑删除，最终返回 ok。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入处理器后首先执行）",
+      "action": "校验 principal.getIsAdmin() 是否为超管（AdminTypeEnum.isSuper），非超管直接 ResponseUtil.fail(-1,“无权操作”)",
+      "targets": ["XhyPrincipal 超管校验"],
+      "outcome": "非超管返回 HTTP 200、业务码 -1，消息“无权操作”，不调用 Service",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L189-L191"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（超管校验通过后执行）",
+      "action": "userAttendService.deleteByAdmin(shId,id,memberId)；事务方法内先 userAttendMapper.selectByPrimaryKey(id) 读 xhy_user_attend",
+      "targets": ["xhy_user_attend"],
+      "outcome": "得到动态记录及 shId/deleted/companyId/subjectType/subjectId 字段",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L561"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（动态记录读取后执行）",
+      "action": "AssertUtils.error 校验记录非空且未逻辑删除、attend.getShId() 与登录租户 shId 一致",
+      "targets": ["xhy_user_attend 记录校验"],
+      "outcome": "不满足抛 ValidateException，返回 HTTP 200、业务码 447（“记录不存在”/“无权操作”）",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L562-L563"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L564 if (memberId != null && memberId > 0) 时触发",
+      "action": "getMemberById 经 memberReadSpi.getById 调 xhyMemberMapper.selectByPrimaryKey(memberId) 读 xhy_member（主键直查不过滤 deleted）",
+      "targets": ["xhy_member"],
+      "outcome": "得到 MemberBo，用于会员租户与单位归属校验",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberReadSpiImpl.java#L57", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L565"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L564 if (memberId != null && memberId > 0) 时触发",
+      "action": "AssertUtils.error 校验会员存在（“会员不存在”）且 member.getShId() 与登录租户一致（“无权操作”）",
+      "targets": ["会员归属校验"],
+      "outcome": "不满足返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L566-L567"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L568 if (Objects.equals(member.getMemberType(),MemberTypeEnum.COMPANY.getMemberType()) && member.getCompanyId...) 时触发",
+      "action": "校验动态 companyId 与会员 companyId 一致后调 deleteCompanySubjectAttends，userAttendMapper.updateByExampleSelective(update,example) 批量逻辑删除同一主体下全部动态",
+      "targets": ["xhy_user_attend"],
+      "outcome": "该主体下动态 deleted=true，方法 return，不再执行单条删除",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L571", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L525"]
+    },
+    {
+      "order": 7,
+      "condition": "前置校验通过且未进入单位会员批量删除分支时执行",
+      "action": "userAttendMapper.logicDeleteById(id) 逻辑删除该条动态，处理器随后返回 ResponseUtil.ok()",
+      "targets": ["xhy_user_attend"],
+      "outcome": "HTTP 200、业务码 0，该动态 deleted=true",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L575", "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L192-L193"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.logicDeleteById(id) 单条逻辑删除（未命中单位会员批量删除分支时）",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L575"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "deleteCompanySubjectAttends 用 userAttendMapper.updateByExampleSelective(update,example) 将同一主体下动态批量置 deleted=true（L568 单位会员分支）",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L525"]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserAttendServiceImpl.deleteByAdmin",
+      "detail": "@Transactional(rollbackFor=Exception.class)，读校验与逻辑删除在同一事务内提交或回滚",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L559"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "调用者非超管（AdminTypeEnum.isSuper 为 false）",
+      "result": "返回 HTTP 200、业务码 -1，消息“无权操作”",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L189-L191"]
+    },
+    {
+      "condition": "未传必填参数 id 或 id 非数字",
+      "result": "返回 HTTP 200、业务码 443（缺少必填参数）或 445（类型转换失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    },
+    {
+      "condition": "id 对应动态不存在或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447，消息“记录不存在”",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L562"]
+    },
+    {
+      "condition": "动态 shId 与登录租户不一致",
+      "result": "返回 HTTP 200、业务码 447，消息“无权操作”",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L563"]
+    },
+    {
+      "condition": "memberId>0 但该会员不存在",
+      "result": "返回 HTTP 200、业务码 447，消息“会员不存在”",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L566"]
+    },
+    {
+      "condition": "会员 shId 与登录租户不一致",
+      "result": "返回 HTTP 200、业务码 447，消息“无权操作”",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L567"]
+    },
+    {
+      "condition": "单位会员分支下动态 companyId 与会员 companyId 不一致",
+      "result": "返回 HTTP 200、业务码 447，消息“无权操作”",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L570"]
+    },
+    {
+      "condition": "单位会员分支下动态 subjectType 或 subjectId 为空",
+      "result": "返回 HTTP 200、业务码 447，消息“参数错误”",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/UserAttendServiceImpl.java#L515"]
+    }
+  ],
+  "uncertainties": [
+    "AdminTypeEnum.isSuper 的具体取值判定与 ResponseUtil.fail/ok 响应体结构未在摘要中展开。",
+    "updateByExampleSelective 的 SET 字段由 XhyUserAttend 实体与 Mapper 动态生成，摘要未给出 XML 细节。",
+    "deleteCompanySubjectAttends 的批量匹配依赖 shId/companyId/subjectType/subjectId/deleted 条件，命中数据条数无法静态确定。"
+  ]
+}

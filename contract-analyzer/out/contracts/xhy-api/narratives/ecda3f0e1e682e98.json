@@ -1,0 +1,153 @@
+{
+  "summary": "会员端（白名单匿名路径）获取单位工商信息接口：按 companyName 先查本地表 xhy_company_business（模糊匹配、限 20 条），未命中则调用外部企业信息查询接口，把结果用序列号生成主键后去重批量写入 xhy_company_business 并返回完整搜索结果。方法带 @Idempotent(uniqSufIdx={0}) 幂等锁与 @DataSource(WRITE) 写库标记，无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收必填 query 参数 companyName；@Idempotent(uniqSufIdx={0}) 以 companyName 生成幂等键防并发重复，白名单路径跳过认证，调用 companyBusinessQueryService.getCompanyBusiness(companyName)。",
+      "targets": ["WxPayController#companyBusiness", "Idempotent"],
+      "outcome": "进入工商信息查询与写库流程（@DataSource(WRITE) 指定写数据源）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L71-L76",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L57"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PageHelper.startPage(1,20) 后调用 selectCompanyBusinessByName → companyBusinessMapper.selectByExample 按 companyName like 查本地缓存表 xhy_company_business。",
+      "targets": ["xhy_company_business"],
+      "outcome": "命中本地记录时直接返回该列表，不再访问外部接口",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L112",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L61-L63"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "本地未命中时调用 CompanyInfoQuery.searchByCompanyName 以 HTTP GET 请求外部企业信息接口（appKey/timestamp/sign 鉴权，超时 SHORT_API_MS），异常吞掉返回 null。",
+      "targets": ["CompanyInfoQuery.searchByCompanyName"],
+      "outcome": "得到外部企业工商信息列表；接口异常或无结果时整个接口返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L64-L67",
+        "xhy-common/src/main/java/com/shy/common/util/CompanyInfoQuery.java#L41-L53"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 SequenceUtils.getLongSequence() 生成主键，把外部字段映射为 XhyCompanyBusiness 列表（companyName/creditCode/registerNo 等）。",
+      "targets": ["XhyCompanyBusiness"],
+      "outcome": "得到待落库实体列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L69-L83",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 selectCompanyBusinessByCreditCodes → companyBusinessMapper.selectByExample 按 creditCode in 批量查询本地已存在记录。",
+      "targets": ["xhy_company_business"],
+      "outcome": "得到已存在的 creditCode 集合用于去重",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L115-L121"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "对 businessList 执行 removeIf：剔除 creditCode 为空、已存在于库、以及同批次内重复的记录，仅保留待新增项。",
+      "targets": ["XhyCompanyBusiness"],
+      "outcome": "得到需要写入的增量子集",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L94-L102"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L103 if (!businessList.isEmpty()) 成立时触发",
+      "action": "调用 companyBusinessMapper.batchInsertSelectiveWithoutGeneratedKeys(businessList) 批量插入 xhy_company_business。",
+      "targets": ["xhy_company_business"],
+      "outcome": "新增工商信息缓存记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L104"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回外部检索结果 result（包含因重复而未落库的记录），由控制器包装为 ResponseUtil.ok。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 为企业工商信息列表（无结果时为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L84",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L106"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_company_business",
+      "detail": "companyBusinessMapper.batchInsertSelectiveWithoutGeneratedKeys(businessList) 批量写入外部查得的工商信息（去重后）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L104"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@DataSource(DataSourceType.WRITE) CompanyBusinessQueryServiceImpl.getCompanyBusiness",
+      "detail": "方法级写数据源标记，批量插入走主库（未见 @Transactional 注解）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/CompanyBusinessQueryServiceImpl.java#L57"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "CompanyInfoQuery.searchByCompanyName 外部 HTTP 查询",
+      "detail": "本地未命中时请求外部企业信息接口 SEARCH_URL（带 appKey/timestamp/sign），异常或失败返回 null",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/CompanyInfoQuery.java#L41-L53"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 companyName",
+      "result": "返回 HTTP 200、业务码 443，提示缺少必填请求参数",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "外部企业信息查询接口异常或超时",
+      "result": "记录 error 日志并返回 null，接口返回 HTTP 200、业务码 0、data=null",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/CompanyInfoQuery.java#L50-L53"
+      ]
+    },
+    {
+      "condition": "外部接口返回 code 非 0",
+      "result": "记录 info 日志并返回 null，接口返回 HTTP 200、业务码 0、data=null",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/CompanyInfoQuery.java#L59-L63"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨导致序列号生成失败（getLongSequence 内部 L102）",
+      "result": "抛出 RuntimeException（Clock moved backwards. Refusing to generate id），请求失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "外部企业信息查询的 SEARCH_URL/APP_KEY/APP_SECRET 为配置项，查询可用性依赖外部服务。",
+    "@Idempotent(uniqSufIdx={0}) 的幂等键构造与过期时间由 IdempotentKeyUtil 公共逻辑决定。",
+    "写库使用 @DataSource(WRITE) 但未见 @Transactional，批量插入失败后的回滚行为不可静态判定。",
+    "本地表命中即直接返回缓存，缓存时效与外部数据更新策略不可静态判定。"
+  ]
+}

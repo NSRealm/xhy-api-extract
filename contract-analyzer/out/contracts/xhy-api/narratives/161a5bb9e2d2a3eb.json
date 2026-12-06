@@ -1,0 +1,243 @@
+{
+  "summary": "管理端新增或编辑表单题目接口：MinaAdminFormController#upsertField 以 @Validated 请求体接收 XhyFormField，交由 FormServiceImpl#upsertField 在 @Transactional 中完成示例文件打包与字段类型/选项/字段名唯一等校验，再按 id 是否为空分流为新增（可先创建子表单 xhy_form）或编辑（校验存在性、formId 一致与字段池同步），最终写 xhy_form_field 并把选项计数写入 Redis。接口需管理端 Bearer 会话与 /minaAdmin 主体类型校验，并受全局频控和请求签名约束。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@Validated 绑定 XhyFormField 请求体并调用 formService.upsertField(formField)",
+      "targets": [
+        "XhyFormField",
+        "FormServiceImpl.upsertField"
+      ],
+      "outcome": "请求体通过基础校验后进入 service 事务方法",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminFormController.java#L55-L60"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "packMultiSampleFiles 合并示例文件地址（≤10 个且总长≤1024），再由 valid(formField) 校验字段类型、选项、字段名唯一及自动计算/统计/承诺书规则",
+      "targets": [
+        "FormServiceImpl.packMultiSampleFiles",
+        "FormServiceImpl.valid"
+      ],
+      "outcome": "非法入参抛 ValidateException 业务码 447，不产生任何写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L641-L643",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6598-L6599"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L645 if (formField.getId() == null) 成立时触发",
+      "action": "新增分支：SequenceUtils.getLongSequence 生成主键，fieldMapper.getMaxSortOrder(shId,formId,pageId) 查当前最大排序并 +1，设置创建/更新时间",
+      "targets": [
+        "SequenceUtils.getLongSequence",
+        "fieldMapper.getMaxSortOrder(shId,formId,pageId)"
+      ],
+      "outcome": "得到 id、sortOrder、createTime、updateTime，供后续插入使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L645-L651",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6602-L6604"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L653 if (formField.getRefForm() == null) 成立时触发",
+      "action": "子表单题目未携带 refForm 时 createForm 生成子表单，formMapper.insertSelective(form) 新增表 xhy_form 记录",
+      "targets": [
+        "xhy_form",
+        "formMapper.insertSelective(form)"
+      ],
+      "outcome": "返回新子表单 id 并回填到 formField.refForm",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L652-L656",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L645 if (formField.getId() == null) 成立时触发",
+      "action": "fieldMapper.insertSelective(formField) 新增表 xhy_form_field 记录（使用步骤 3 生成的 id 与 sortOrder）",
+      "targets": [
+        "xhy_form_field",
+        "fieldMapper.insertSelective(formField)"
+      ],
+      "outcome": "题目字段落库，后续同事务内可能继续写字段池引用",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L658"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L645 else !(formField.getId() == null) 成立时触发",
+      "action": "编辑分支先 checkId：fieldMapper.selectByPrimaryKey(id) 读 xhy_form_field，不存在或 formId 不一致抛 447；再保留 originFieldName 并设置 updateTime",
+      "targets": [
+        "xhy_form_field",
+        "FormServiceImpl.checkId"
+      ],
+      "outcome": "校验通过得到旧字段数据；校验失败返回 447 且不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L659-L667",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L730-L736"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L645 else !(formField.getId() == null) 成立时触发",
+      "action": "fieldMapper.updateByPrimaryKeySelective(formField) 按主键选择性更新表 xhy_form_field",
+      "targets": [
+        "xhy_form_field",
+        "fieldMapper.updateByPrimaryKeySelective(formField)"
+      ],
+      "outcome": "题目字段更新落库；未传字段保持原值",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L669"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L671 if (formConfig.inPoolField(field.getFormId())) 成立时触发",
+      "action": "getGlobalFormConfig 读 xhy_global_form_config 判字段池；在池中时 updateRefField 用 fieldMapper.updateByExampleSelective(update,example) 同步引用字段到 xhy_form_field",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_field",
+        "fieldMapper.updateByExampleSelective(update,example)"
+      ],
+      "outcome": "字段池引用字段的题型/名称/选项等被批量同步",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L670-L673",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L712-L728"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L676 if (formField.getCounterEnable() != null && formField.getCounterEnable()) 成立时触发",
+      "action": "遍历选项执行 redisUtil.set(Constants.FIELD_OPTION_COUNT+字段id+\":\"+选项id, 计数值)，写入 Redis 选项计数",
+      "targets": [
+        "Constants.FIELD_OPTION_COUNT",
+        "RedisUtil.set"
+      ],
+      "outcome": "选项计数值以字段 id+选项 id 为键写入 Redis；RedisUtil 内部异常仅记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L676-L678",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L163-L172"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ResponseUtil.ok() 统一响应体",
+      "targets": [
+        "ResponseUtil.ok()"
+      ],
+      "outcome": "HTTP 200，业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminFormController.java#L58-L59",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "fieldMapper.insertSelective / fieldMapper.updateByPrimaryKeySelective / fieldMapper.updateByExampleSelective 新增或更新 xhy_form_field 记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L658",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L669",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L727"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "子表单新增时 createForm 内 formMapper.insertSelective(form) 向表 xhy_form 插入一行",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#upsertField",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹整个 upsertField，字段写库与字段池同步在同一事务内",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L639"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + 字段id + \":\" + 选项id",
+      "detail": "counterEnable 为真时通过 redisUtil.set 写入选项计数键值",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L677"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "多文件题型的示例文件超过 10 个",
+      "result": "返回 HTTP 200、业务码 447（示例文件最多 10 个），事务回滚不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L702-L703"
+      ]
+    },
+    {
+      "condition": "示例文件地址拼接后超过 1024 字符",
+      "result": "返回 HTTP 200、业务码 447（示例文件地址过长，请减少示例文件）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L706-L707"
+      ]
+    },
+    {
+      "condition": "paramType 不在 FormFieldTypeEnum 支持范围内",
+      "result": "返回 HTTP 200、业务码 447（字段类型错误！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L739-L740"
+      ]
+    },
+    {
+      "condition": "选项类题型未传选项或选项题目为空",
+      "result": "返回 HTTP 200、业务码 447（请传入选项！或选项题目不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L742-L746"
+      ]
+    },
+    {
+      "condition": "counterEnable 为真但字段类型不支持计数，或选项计数值为空",
+      "result": "返回 HTTP 200、业务码 447（当前字段类型不支持计数！/计数值不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L751-L754"
+      ]
+    },
+    {
+      "condition": "同表单同页下字段名或 fieldProperty 已存在",
+      "result": "返回 HTTP 200、业务码 447（字段已存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6598-L6599"
+      ]
+    },
+    {
+      "condition": "编辑时字段不存在，或字段 formId 与请求 formId 不一致",
+      "result": "返回 HTTP 200、业务码 447（未找到字段信息！/添加失败，请刷新页面后重试！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L731-L734"
+      ]
+    },
+    {
+      "condition": "自动计算/统计题型的公式未填写、非法或循环引用（含承诺书模板未配置）",
+      "result": "返回 HTTP 200、业务码 447（请填写自动计算公式/自动计算字段不能循环引用/承诺书字段请先配置模板等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L926-L938",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L776-L782"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "validStatField 与 validTemplateSignField 方法体已按预算截断，其内部校验顺序未完全展开",
+    "getAutoCalcFields 等自动计算白名单查询的具体 SQL 未在切片中展示",
+    "RedisUtil.set 内部异常被捕获仅记日志，选项计数写入失败不影响主流程",
+    "多示例文件打包仅对 MULTI_FILE_UPLOAD 类型生效，其它类型直接跳过"
+  ]
+}

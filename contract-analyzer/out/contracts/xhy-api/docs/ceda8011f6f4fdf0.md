@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -159,7 +159,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mms/oa/apply/list 返回当前租户已上线（online=true）的 OA 申请模板列表。需 Bearer 令牌认证（开发环境内网直连免登）与请求签名校验；shId 为必填查询参数，@LoginInfo 注入完整登录主体 XhyPrincipal。流程为 userId>0 时实时查 xhy_admin 判定管理员并结合 principal.memberId 判定会员，据此为 xhy_oa_template 查询追加 applyRole 过滤（0/1/2），按 create_time desc 返回；全程只读、无写库与 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器、前置校验通过后执行） | 接收必填 @RequestParam shId(Integer) 与 @LoginInfo 注入的 XhyPrincipal principal。 | shId, principal | 参数与登录主体就绪后调用 oaApplyService.getEnableTemplate(shId, principal)；绑定失败映射 443/445/426。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsOaApplyController.java#L29-L33` |
+| 2 | 仅在 L490 userId > 0 成立时触发（游客 userId=0 跳过查库） | adminService.getByUserId(userId) 以 adminMapper.selectByExampleLimitOne 按 userId、deleted=false、sh_id asc,id asc 读 xhy_admin，并 userMapper.selectByPrimaryKey 读 xhy_user 回填 username/mobile。 | xhy_admin, xhy_user | 得到 XhyAdmin；为 null 或 isAdmin<=0 时 isAdmin 判定为 false。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L489-L491`, `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L76` |
+| 3 | 无条件（身份判定完成后执行） | 构造 ZPExample：shId、online=true、deleted=false；再按 isAdmin/isMember 组合追加 applyRole 条件（普通用户=0；仅管理员 in(0,2)；仅会员 in(0,1)；两者皆是则不加限制）。 | xhy_oa_template | 得到带身份过滤的查询条件，写入 example.criteria。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L481-L503` |
+| 4 | 无条件（查询条件就绪后执行） | templateMapper.selectByExample(example) 读 xhy_oa_template，排序 create_time desc。 | xhy_oa_template | 返回 XhyOaTemplate 列表，无匹配时为空列表。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L505-L506` |
+| 5 | 无条件（查询返回后执行） | 控制器以 ResponseUtil.ok(List<XhyOaTemplate>) 包装并返回列表。 | 响应体 data | HTTP 200、业务码 0。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsOaApplyController.java#L31-L32`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少 shId 请求参数 → HTTP 200、业务码 443（MissingServletRequestParameterException 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 非数字、类型转换失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @LoginInfo 上下文注入缺失 → HTTP 200、业务码 426（NoAuthorityException 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 游客登录（principal.userId 为 0 或空） → 不查 xhy_admin，按普通用户仅返回 applyRole=0 的模板。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L489-L496`）
+- 在册管理员但 isAdmin<=0（普通员工账号） → 按非管理员处理，按会员身份走 in(0,1) 或 applyRole=0。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L491-L502`）
+- 既是管理员又是会员 → 不追加 applyRole 条件，返回 shId 下全部上线模板。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L494-L503`）
+- 该租户无已上线模板 → HTTP 200、业务码 0，data 为空数组。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L505-L506`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- principal.getMemberId() 的来源（会话快照）与多协会场景下的取值未在闭包中展开。
+- applyRole=0/1/2 的业务含义（面向哪类申请人）未在闭包中定义。
+- getByUserId 仅按 userId 且按 sh_id asc,id asc 取一条，多协会管理员的判定准确性无法静态确认。
+- XhyOaTemplate 的字段集合与前端消费方式未在切片中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

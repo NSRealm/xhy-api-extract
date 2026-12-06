@@ -54,8 +54,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端批量删除专家库接口（POST /admin/expert/batchDelete），需管理端 Bearer 令牌、admin 主体类型或开发环境内网直连鉴权，并由 @RequestShId 注入当前租户 shId。ids 为空时直接返回业务码 456；否则在 ExpertCoreServiceImpl.batchDelete 事务内依次软删除专家标签、重排专家、软删除并重排专家攻略、最后软删除专家主记录。成功返回业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 仅在 ids 为空时触发 | 校验 @RequestParam List<Long> ids，为空时短路返回，不进入业务层 | ids | 返回 HTTP 200、业务码 456，提示请选择需要删除的数据 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L107-L109` |
+| 2 | 无条件（前置校验通过后执行） | 在 @Transactional(rollbackFor=Exception.class) 事务内调用 expertTagService.deleteExpertTags，按 expertId in ids 将 zp_expert_tag 置 deleted=1 | zp_expert_tag | 专家标签关联被逻辑删除 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L60`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L101` |
+| 3 | 无条件（前置校验通过后执行） | 调用 reSortExpert：expertInfoMapper.selectByExample 查 shId 下 deleted=0、状态正常的 zp_expert_info（只取 id，按 sort_order），非空时 expertInfoMapper.batchUpdateSelective 重置 sort_order | zp_expert_info | 剩余专家排序号被重排为 1..n | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L263`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L269` |
+| 4 | 无条件（前置校验通过后执行） | 调用 expertGuideService.deleteExpertGuideByExpertIds：expertGuideMapper.updateByExampleSelective 将 shId 下 expertId in ids 的 zp_expert_guide 置 deleted=true 并刷新 updateTime，返回影响行数 update | zp_expert_guide | 返回受影响行数 update | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L361`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L65` |
+| 5 | 仅在 L66 if (update > 0) 时触发 | 调用 reSortGuide：expertGuideMapper.selectByExample 查询 shId 下 deleted=0 的 zp_expert_guide，非空时 expertGuideMapper.batchUpdateSelective 重置 sort_order | zp_expert_guide | 专家攻略排序号被重排 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L380`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L386` |
+| 6 | 无条件（前置校验通过后执行） | 调用 deleteExpertByIds：expertInfoMapper.updateByExampleSelective 按 id in ids 将 zp_expert_info 置 deleted=true 并更新 updateTime | zp_expert_info | 专家主记录逻辑删除 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L312-L315` |
+| 7 | 无条件（前置校验通过后执行） | 事务提交后控制器统一封装成功响应 | /admin/expert/batchDelete | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L110-L111` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_expert_tag`：expertTagMapper.updateByExampleSelective(expertTag,example)：按 expertId in ids 将 deleted 置 1（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L101`）
+- **db_write** `zp_expert_info`：expertInfoMapper.batchUpdateSelective(expertInfos) 重排 sort_order；expertInfoMapper.updateByExampleSelective(expertInfo,example) 按 id in ids 置 deleted=true 并更新 updateTime（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L269`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L315`）
+- **db_write** `zp_expert_guide`：expertGuideMapper.updateByExampleSelective(guide,example) 按 expertId in ids + shId 置 deleted=true；仅在 L66 if (update > 0) 时 expertGuideMapper.batchUpdateSelective(expertGuides) 重排 sort_order（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L361`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L386`）
+- **transaction** `ExpertCoreServiceImpl.batchDelete`：@Transactional(rollbackFor=Exception.class) 覆盖标签删除、专家与攻略排序重排及逻辑删除（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L60`）
+
+### 5.3 边界条件与异常分支
+
+- ids 为空 → 返回 HTTP 200、业务码 456，提示请选择需要删除的数据（`xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L107-L109`）
+- 缺少必填请求参数 ids → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- ids 参数类型转换失败（非 Long 列表） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- reSortExpert/reSortGuide 在查询结果为空时直接返回、不产生重排写库，是否为空依赖运行时数据。
+- deleteExpertTags 仅按 expertId in ids 过滤，未附加 shId 条件，跨租户隔离依赖上层入参校验。
+- 删除逻辑未校验专家 status，非正常状态专家是否可被批量删除由前端/上层约束，静态切片无法确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

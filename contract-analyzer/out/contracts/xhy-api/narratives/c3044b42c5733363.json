@@ -1,0 +1,328 @@
+{
+  "summary": "管理端「会员批量退会」接口（POST /admin/user/batchDepart），要求 admin_required 管理端主体鉴权、Bearer 会话、请求签名校验，并由 @RequestShId 注入租户、@RequestUser 注入操作人，入口带 @AdminOperateLog 审计。控制器先把每行 departUserList 的 shId 覆盖为登录租户并校验 memberId 非空，随后在 MemberWriteServiceImpl#batchDepart 的 @Transactional 事务内完成会员/负责人/单位校验、任职正式离任、写退会记录与档案、逻辑删除会员、清理登录、发事件清缓存并删除绑定会员证，最终返回成功。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "管理端主体类型校验、Bearer 会话与请求签名校验通过后执行",
+      "action": "切入 @AdminOperateLog(BATCH_DEPART_MEMBER) 审计；遍历 departUserList 将每行 shId 覆盖为登录租户，memberId 为空则直接返回 badArgument",
+      "targets": [
+        "/admin/user/batchDepart",
+        "departUserList"
+      ],
+      "outcome": "任一 memberId 为空时返回 HTTP 200、业务码 443；否则进入下一步",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L450-L461"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "列表遍历校验通过后执行",
+      "action": "departUserList 为空直接返回 ResponseUtil.ok()；否则 memberService.batchDepart 透传到 MemberWriteServiceImpl#batchDepart",
+      "targets": [
+        "memberService.batchDepart"
+      ],
+      "outcome": "进入 @Transactional(rollbackFor=Exception.class) 批量退会写入流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L462-L465",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L803-L806"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "事务开启且入参非空时执行",
+      "action": "去重 shIds/memberIds 后读取 xhy_member（关联 xhy_user、xhy_company）、xhy_member_user、zp_job、xhy_company，校验会员、负责人与单位均存在",
+      "targets": [
+        "xhy_member",
+        "xhy_member_user",
+        "xhy_company"
+      ],
+      "outcome": "会员、负责人或单位缺失时抛 ValidateException，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L544-L590"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "前置会员/负责人/单位校验通过后执行",
+      "action": "解析退会备注 noteMap，并按 shId 分组 collectMcIdsForDepart 收集会员证与任职证 mcId（读 xhy_member、xhy_member_offer）",
+      "targets": [
+        "noteMap",
+        "mcIds"
+      ],
+      "outcome": "得到后续离任与证书删除所需的备注及 mcId 集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L592-L607",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartOrchestrationSupport.java#L74-L89"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "前置校验与 mcId 收集完成后执行",
+      "action": "逐会员 formalDepartByMemberIds：读取 xhy_member_offer 后 memberOfferMapper.updateByPrimaryKeySelective(patch) 更新任职离任信息",
+      "targets": [
+        "xhy_member_offer",
+        "memberOfferMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "任职记录在事务内被更新（子方法自带 @Transactional）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L613-L619",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L1021-L1034"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "退会联动表单答案分支命中时触发（源码切片未展示上层判定入口）",
+      "action": "answerMapper.upsertSingleFieldAnswer(shId,formId,recordId,staticFieldId,answerJson) 更新 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案静态字段被覆盖写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L365 if (!CollectionUtils.isEmpty(saveMemberSessionList)) 成立时触发插入，仅在 L368 if (!CollectionUtils.isEmpty(updateMemberSessionList)) 成立时触发更新",
+      "action": "batchAddSessionOnDepart 写 zp_member_session（先读 zp_member_session、zp_chamber_session_setting、xhy_global_config）",
+      "targets": [
+        "zp_member_session"
+      ],
+      "outcome": "届次任职会话记录批量插入/更新；届数校验失败返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L621",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L350-L369"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "退会会话处理完成后执行",
+      "action": "memberMapper.batchDeleteByLogical(memberIds) 逻辑删除 xhy_member，并逐条 updateSortByDelete(shId,branchId,sortOrder) 重排",
+      "targets": [
+        "xhy_member",
+        "memberMapper.batchDeleteByLogical"
+      ],
+      "outcome": "会员记录标记删除并刷新同单位排序",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L622-L634"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "会员逻辑删除后执行",
+      "action": "batchInsertDepartRecords 调 userDepartMapper.batchInsertSelective(departUserList) 写 zp_user_depart 退会记录",
+      "targets": [
+        "zp_user_depart"
+      ],
+      "outcome": "退会明细批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L635",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L101"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L133 if (!CollectionUtils.isEmpty(archivesList)) 成立时触发",
+      "action": "异步 batchAddArchivesOnDepart 调 archivesMapper.batchInsertSelectiveWithoutGeneratedKeys 写 zp_user_archives",
+      "targets": [
+        "zp_user_archives"
+      ],
+      "outcome": "异步批量补写用户档案（@Async 在事务外执行）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L636",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserArchivesServiceImpl.java#L106-L119"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "退会明细落库后执行",
+      "action": "batchDeleteUserMember 调 memberUserMapper.updateByExampleSelective 更新 xhy_member_user；cleanLoginForUsers 调 loginMapper.updateByExampleSelective 更新 zp_login",
+      "targets": [
+        "xhy_member_user",
+        "zp_login"
+      ],
+      "outcome": "解除会员-用户关联并清理登录信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1122",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "全部退会写入完成后执行",
+      "action": "发布 MemberDeleteEvent/MemberModifyEvent；清 Redis MEMBER_COUNT 缓存；deleteDefaultBoundCerts 更新 zp_member_cert 并发布 MemberCertDeleteEvent",
+      "targets": [
+        "MemberDeleteEvent",
+        "zp_member_cert",
+        "Redis MEMBER_COUNT"
+      ],
+      "outcome": "事件与缓存副作用完成，控制器最终返回 ResponseUtil.ok()（HTTP 200、业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174-L189",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L751-L752"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.batchDeleteByLogical(memberIds) 逻辑删除；memberMapper.updateSortByDelete(shId,branchId,sortOrder) 重排",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L622",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L627"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.updateByPrimaryKeySelective(patch) 更新任职离任状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L1034"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_user",
+      "detail": "memberUserMapper.updateByExampleSelective(record,example) 解除会员-用户关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1122"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_session",
+      "detail": "memberSessionMapper.batchInsertSelective(saveMemberSessionList) 与 memberSessionMapper.batchUpdateSelective(updateMemberSessionList) 写届次任职会话",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L366",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L369"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_user_depart",
+      "detail": "userDepartMapper.batchInsertSelective(departUserList) 批量写退会明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L101"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.upsertSingleFieldAnswer(shId,formId,recordId,staticField.getId(),JsonUtils.objectToJson(answer)) 更新表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_user_archives",
+      "detail": "archivesMapper.batchInsertSelectiveWithoutGeneratedKeys(archivesList) 异步补写用户档案",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserArchivesServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.updateByExampleSelective(login,example) 清理退会用户登录信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.updateByExampleSelective(record,example) 删除绑定的会员证/任职证",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L751"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberWriteServiceImpl#batchDepart",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，覆盖会员删除、退会记录、档案、登录清理等写操作，校验失败 447 时回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L544",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L1010"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberDeleteEvent/MemberModifyEvent/MemberCertDeleteEvent",
+      "detail": "applicationContext.publishEvent(MemberDeleteEvent)、SpringUtil.publishEvent(MemberModifyEvent)、publishEvent(MemberCertDeleteEvent) 发布领域事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L189",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L752"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MEMBER_COUNT + shId",
+      "detail": "clearMemberCountCache 调 redisUtil.del(Constants.MEMBER_COUNT + shId) 清除会员计数缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L95"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体 departUserList 中任一元素 memberId 为空",
+      "result": "返回 HTTP 200、业务码 443（ResponseUtil.badArgument）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L458-L460",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "按 memberIds 查询 xhy_member 未命中（会员不存在）",
+      "result": "抛 ValidateException，返回 HTTP 200、业务码 447「退会失败，未找到负责人信息」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L554-L556"
+      ]
+    },
+    {
+      "condition": "会员缺少负责人（UserType=CHARGE_PERSON）信息",
+      "result": "返回 HTTP 200、业务码 447，文案同为「退会失败，未找到负责人信息」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L566-L568"
+      ]
+    },
+    {
+      "condition": "单位会员对应的单位信息缺失",
+      "result": "返回 HTTP 200、业务码 447「退会失败，未找到单位信息」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L588-L589"
+      ]
+    },
+    {
+      "condition": "退会用户加入协会的届数晚于当前届次",
+      "result": "抛 ValidateException「该用户在第N届才加入协会」，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L283-L284"
+      ]
+    },
+    {
+      "condition": "departUserList 为空列表",
+      "result": "跳过业务处理，直接返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L462-L464"
+      ]
+    },
+    {
+      "condition": "@RequestShId/@RequestUser 上下文缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "xhy_form_answer 由 upsertSingleFieldAnswer 写入，具体触发入口在源码切片中被截断，无法确认判定条件。",
+    "zp_member_cert 的 deleteDefaultBoundCerts 内部读取与更新明细被截断，仅确证最终 updateByExampleSelective。",
+    "退会主流程及多个子方法分别标注 @Transactional，嵌套事务传播级别未在 digest 中给出。",
+    "多 shId 分组退会时跨租户数据的一致性依赖各子流程，代码未做显式跨租户校验。"
+  ]
+}

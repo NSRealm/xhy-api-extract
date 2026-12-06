@@ -1,0 +1,114 @@
+{
+  "summary": "POST /mms/viewRecords/add 记录用户对文章/课时的观看互动，需 Bearer 令牌并经 @RequestUser 注入登录用户 ID。控制器校验 articleId/type/loginUserId（缺失返回业务码 443）并用登录用户覆盖请求体 userId；服务按 type=7 判定课时观看，校验课时归属与课程引用后按三种口径判重，命中则更新 views（重复学时抛 447），未命中则插入，最后回读记录并发布学习时间变更事件。主要写库为 zp_article_interactive。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器绑定 @Validated ZpArticleInteractive records 与 @RequestUser Long loginUserId，校验 articleId/type/loginUserId 后 records.setUserId(loginUserId) 并调用 addInteractive",
+      "targets": ["MmsArticleController.add", "ZpArticleInteractive"],
+      "outcome": "参数缺失直接返回 HTTP 200、业务码 443；校验通过进入服务",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsArticleController.java#L26-L35"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L90 else !(!isLessonInteractive(record.getType())) 时触发",
+      "action": "课时观看（type=7）时 onlineClassroomMapper.selectByPrimaryKey(record.getArticleId()) 读 zp_online_classroom，校验课时存在并把 shId 覆盖为课时所属协会",
+      "targets": ["zp_online_classroom"],
+      "outcome": "articleId 为空或课时不存在抛 ValidateException「课时不存在」（447）",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L90-L98"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L102 if (record.getCourseId() != null && record.getCourseId() > 0) 或 L111 if (record.getCourseId() == null) 时触发",
+      "action": "courseId>0 时 resolveContentCourseId→getCourse 读 zp_training_course 校验课程与课时匹配；courseId 为空时 countByContentSourceId 统计引用，无引用才回填课时所属课程",
+      "targets": ["zp_training_course"],
+      "outcome": "不匹配抛「课程与课时不匹配」；课程不存在抛「未找到课程！」；二级引用抛「被引用的课程不能再引用其他课程」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L116-L133"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 userId>0、openId 非空、否则 userId=0 三种口径调用 articleInteractiveMapper.selectByExampleLimitOne(example) 查 zp_article_interactive 判重",
+      "targets": ["zp_article_interactive"],
+      "outcome": "得到已存在互动记录或 null，决定后续更新还是插入",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L119-L128"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L129 if (exist != null) 时触发",
+      "action": "命中判重记录：exist.hoursAdd 且本次 hoursAdd 为真时抛 ValidateException；否则 articleInteractiveMapper.updateByPrimaryKeySelective(record) 更新 zp_article_interactive 并累加 views",
+      "targets": ["zp_article_interactive"],
+      "outcome": "记录被更新 views/updateTime；重复添加学时返回 447「请勿重复添加学时！」",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L129-L136"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L129 else !(exist != null) 时触发",
+      "action": "未命中时 SequenceUtils.getLongSequence 生成主键，articleInteractiveMapper.insertSelective(record) 插入 zp_article_interactive",
+      "targets": ["zp_article_interactive"],
+      "outcome": "新增一条互动观看记录",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L137-L140"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按主键回读 articleInteractiveMapper.selectByPrimaryKey(record.getId())，type=7 且 userId>0 时 eventPublisher.publishEvent(TrainingStudentChangedEvent.studyTime(...))",
+      "targets": ["TrainingStudentChangedEvent.studyTime"],
+      "outcome": "发布学习时间变更事件；非观看互动不发布；接口返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L338-L347"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_article_interactive",
+      "detail": "命中判重记录时 articleInteractiveMapper.updateByPrimaryKeySelective(record)（L129 if (exist != null)）；否则 insertSelective(record)（L129 else !(exist != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L136",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L139"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "TrainingStudentChangedEvent.studyTime",
+      "detail": "type=7 且 userId>0 时 eventPublisher.publishEvent 发布学习时间变更事件",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L345"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "articleId、type 或 @RequestUser loginUserId 缺失",
+      "result": "直接返回 HTTP 200、业务码 443（ResponseUtil.badArgument 短路返回）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsArticleController.java#L28-L30"]
+    },
+    {
+      "condition": "@RequestUser 登录用户上下文缺失",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException → noResource）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "课时互动（type=7）但 articleId 为空或课时不存在",
+      "result": "返回 HTTP 200、业务码 447「课时不存在」",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L95-L97"]
+    },
+    {
+      "condition": "客户端 courseId 与课时所属课程不匹配",
+      "result": "返回 HTTP 200、业务码 447「课程与课时不匹配」",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L102-L105"]
+    },
+    {
+      "condition": "已存在记录的学时已添加且本次再次请求添加学时",
+      "result": "返回 HTTP 200、业务码 447「请勿重复添加学时！」",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L130-L131"]
+    },
+    {
+      "condition": "课程归属校验时课程不存在或被引用课程自身还引用了其他课程",
+      "result": "返回 HTTP 200、业务码 447「未找到课程！」或「被引用的课程不能再引用其他课程」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L44-L62"]
+    }
+  ],
+  "uncertainties": [
+    "isLessonInteractive 仅按 type=7 判定；其它互动类型（点赞、收藏等）语义由客户端约定，闭包内未展开。",
+    "学习时间事件由培训域消费，最终是否写学员表不在本接口闭包内，无法静态确认。"
+  ]
+}

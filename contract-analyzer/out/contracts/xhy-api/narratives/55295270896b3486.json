@@ -1,0 +1,280 @@
+{
+  "summary": "MMS 微信支付预下单接口：在 Bearer 令牌、请求签名与 @Idempotent 幂等锁保护下校验 MinaPreOrderDto，报名订单会用登录主体覆盖 shId/userId/memberId 并校验报名记录归属；随后按订单类型选择支付处理器，在事务内完成业务数据（xhy_form_answer 报名答案、zp_invoice_record 发票记录、zp_pay_notify 支付单）落库，事务提交后再按商户类型调用支付网关返回预支付参数。无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "入口完成 Bearer 令牌与请求签名校验，@Idempotent 并发防重、@Validated 绑定 MinaPreOrderDto 并注入 @LoginInfo XhyPrincipal，同时开启 memberFeePricingV2Supported",
+      "targets": [
+        "MmsPayController#wxPrePay"
+      ],
+      "outcome": "进入报名类型判定与登录校验",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L185-L191",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L439 if (!signUpOrder) 不成立即判定为报名订单（signUpOrder=true）时触发",
+      "action": "applySignUpOrderPrincipal 对报名订单校验 requestId 并读取 xhy_sign_up_request，用登录主体 shId/userId/memberId 覆盖 body，防止 signType 别名绕过主体绑定",
+      "targets": [
+        "xhy_sign_up_request"
+      ],
+      "outcome": "报名订单强制绑定当前登录主体；非报名类型却传 signType 返回 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L436-L454"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userId 为空或 <=0 抛 NeedLoginException；按 userId 经 loginMapper.selectByExampleLimitOne 查 zp_login，无记录时补建并读取 xhy_user，用户不存在抛 NeedLoginException",
+      "targets": [
+        "zp_login",
+        "xhy_user"
+      ],
+      "outcome": "得到含 wxOpenId、memberId 的登录上下文",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L196-L219",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L36-L43"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 orderType 从 payHandlerContext.getPayHandler 取支付处理器（报名类型统一映射 signUpPayHandler），为空返回 badArgument；覆写 openId 后调用 payHandler.preOrder(preOrderDto, login, true)",
+      "targets": [
+        "PayHandlerContext#getPayHandler",
+        "AbstractPayHandler#preOrder"
+      ],
+      "outcome": "无对应处理器时返回 HTTP 200、业务码 443「参数不对」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L221-L227",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-L49"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "preOrder 事务外读取 zp_pay_mch（getByShId）与 zp_pay_invoice_setting；发票必填未提供抛 447、payMch 为空抛 447，随后执行 valid 校验",
+      "targets": [
+        "zp_pay_mch",
+        "zp_pay_invoice_setting"
+      ],
+      "outcome": "校验失败返回 447「发票信息必填！」或「没有开通支付功能」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L105-L127",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L35-L40"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "在 transactionTemplate 事务段内执行 doSelf(order, login) 生成业务数据，若返回支付单 payStatus==1 抛 447「订单已支付，请刷新页面查看！」",
+      "targets": [
+        "AbstractPayHandler#transactionTemplate",
+        "AbstractPayHandler#doSelf"
+      ],
+      "outcome": "已支付订单被拦截，业务数据在事务内生成",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L132-L140"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 时触发",
+      "action": "报名表单保存链路按答案是否已存在分别调用 answerMapper.batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective 与 updateByExampleSelective 写 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "报名表单答案新增或更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在订单勾选发票并进入 setInvoiceInfo 时触发（AbstractPayHandler#L217-L236 内部逻辑被截断）",
+      "action": "setInvoiceInfo 保存发票头信息，最终由 invoiceRecordMapper.insertSelective(record) 写入 zp_invoice_record 并把 invoiceId 回填到支付单",
+      "targets": [
+        "zp_invoice_record"
+      ],
+      "outcome": "发票记录落库；开票项目名称不正确等校验失败返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86-L89",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L217-L236"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L183 if (payNotify.getId() == null) 时触发",
+      "action": "先调 genOutTradeNo() 重置 outTradeNo，再经 payNotifyService.saveOrUpdate 在 id 为空时调用 payNotifyMapper.insertSelective(payNotify) 新增 zp_pay_notify",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "支付单新增；生成订单号重试超过 5 次返回 447「生成订单号失败！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L181-L188",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L521-L538"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L183 else !(payNotify.getId() == null) 时触发",
+      "action": "已有支付单时调用 payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify 的 payType、payAccountId、invoiceId 与 outTradeNo",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "支付单刷新为本次预下单参数",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L181-L188"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（事务提交后执行）",
+      "action": "事务提交后按 payMch.type 选择支付渠道：5 汇付 HfPayUtil、6 移领、7 富友、494 华夏，其余走微信 Native/JSAPI，成功返回 ResponseUtil.ok(payInfo)",
+      "targets": [
+        "HfPayUtil#prePay",
+        "WxPayProperties"
+      ],
+      "outcome": "返回预支付参数；网页端（isNative）不支持的渠道返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L153-L207"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "L183 分支：id 为空走 payNotifyMapper.insertSelective(payNotify) 新增，否则走 payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify（outTradeNo 由 genOutTradeNo 重置）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L181-L188"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量插入、batchUpdateSelective(updateList) 批量更新、updateByExampleSelective(answer,example) 条件更新 xhy_form_answer（L3254 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.insertSelective(record) 写入发票申请记录 zp_invoice_record",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L89"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "InvoiceServiceImpl#addRecord",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹发票记录写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹报名表单答案保存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "仅在 L3260 if (updateUserInfo) 时触发 SpringUtil.publishEvent 发布用户资料同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "Constants.FIELD_OPTION_COUNT",
+      "detail": "表单选项计数缓存 redisUtil.get/incr（L1294 if (diff < 0) 与 L1304 if (diff != 0) 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体绑定或 @Validated 校验失败",
+      "result": "HTTP 200、业务码 443「参数不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "body.userId 为空或 <=0，或登录记录补齐时 xhy_user 不存在",
+      "result": "HTTP 200、业务码 449「请先登录」（老客户端 401「登录过期！」）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L196-L209",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L118-L123"
+      ]
+    },
+    {
+      "condition": "非报名订单类型却传入 signType",
+      "result": "HTTP 200、业务码 447「订单类型与报名类型不匹配！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L438"
+      ]
+    },
+    {
+      "condition": "报名订单 requestId 为空",
+      "result": "HTTP 200、业务码 447「报名请求ID不能为空！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L444"
+      ]
+    },
+    {
+      "condition": "报名请求不存在、已删除、跨协会或非当前登录用户所有",
+      "result": "HTTP 200、业务码 447「未找到当前用户的报名记录！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L446-L449"
+      ]
+    },
+    {
+      "condition": "orderType 未匹配到任何支付处理器",
+      "result": "HTTP 200、业务码 443「参数不对」（ResponseUtil.badArgument）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L221-L224",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "发票必填未提供、协会未开通支付或订单已支付",
+      "result": "HTTP 200、业务码 447「发票信息必填！」/「没有开通支付功能」/「订单已支付，请刷新页面查看！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L120",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L123",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L139"
+      ]
+    },
+    {
+      "condition": "genOutTradeNo 生成订单号重试超过 5 次",
+      "result": "HTTP 200、业务码 447「生成订单号失败！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L532-L533"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "各具体 PayHandler（如 SignUpPayHandler）的 doSelf/valid 实现被截断，按订单类型写入的业务数据细节无法完全确认。",
+    "transactionTemplate 的事务传播与回滚配置未在切片中体现，仅注释说明事务段只包写。",
+    "支付网关（汇付/移领/富友/华夏/微信 Native）的调用参数与响应结构未展开，仅知返回 ResponseUtil.ok(payInfo)。",
+    "zp_invoice_record 是否仅在订单勾选发票时写入取决于 setInvoiceInfo（L217-L236）内部逻辑，该实现已被截断。",
+    "genOutTradeNo 的 @DataSource(WRITE) 与重试上限的具体实现未完全展开。",
+    "用户资料同步事件的监听方，以及 Redis 选项计数增减的键与阈值未在切片中展开。"
+  ]
+}

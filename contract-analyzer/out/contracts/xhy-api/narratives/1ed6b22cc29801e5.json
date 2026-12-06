@@ -1,0 +1,114 @@
+{
+  "summary": "管理端发布/上下架相册接口：先校验 id 与 publishStatus 必填，再按 shId 分支读取旧相册并校验租户归属，统计相册下已上线照片数；发布且无上线内容时抛业务异常，否则更新 zp_album 发布状态并返回 1。接口要求管理端 Bearer 令牌与主体类型校验，shId 由 @RequestShId 注入，并以 @AdminOperateLog(PUBLISH_ALBUM) 记录操作审计。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "请求进入控制器后执行",
+      "action": "校验 album.getId() 与 album.getPublishStatus()，任一为空直接返回 ResponseUtil.badArgument()",
+      "targets": ["TkAlbum#id", "TkAlbum#publishStatus"],
+      "outcome": "缺失时返回 HTTP 200、业务码 443，不进入 service",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L111-L116",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L243 else !(shId == null) 时触发",
+      "action": "requireAlbum(album.getId(),shId) 调用 albumMapper.selectByPrimaryKeyWithTenant(id,shId) 读 zp_album 校验归属，并 album.setShId(shId)",
+      "targets": ["zp_album", "albumMapper.selectByPrimaryKeyWithTenant(id,shId)"],
+      "outcome": "得到旧相册；不存在或已删除抛 ValidateException(相册不存在！)，业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L626",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L243-L248"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L243 if (shId == null) 时触发",
+      "action": "findById(album.getId()) 走 findById(articleId,null)：albumMapper.selectByPrimaryKey(articleId) 读 zp_album（三元表达式同时含 selectByPrimaryKeyWithTenant(articleId,shId) 行）",
+      "targets": ["zp_album", "albumMapper.selectByPrimaryKey(articleId)"],
+      "outcome": "得到旧相册记录，用于后续 type 判断",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L288",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L285-L289"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "albumPhotoService.getOnlineCountByAlbumId(album.getId()) 调用 photoMapper.selectCountByExample(example) 统计 zp_album_photo 中 albumId 相同、deleted=0、online=1 的照片数",
+      "targets": ["zp_album_photo", "photoMapper.selectCountByExample(example)"],
+      "outcome": "得到相册已上线照片数 onlineCount",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L349"]
+    },
+    {
+      "order": 5,
+      "condition": "onlineCount == 0 且 album.publishStatus == 1 且 old.type == 1（L251）",
+      "action": "抛出 ValidateException(\"相册暂无上线的内容，请先前往相册添加！\")，终止本次发布更新",
+      "targets": ["ValidateException"],
+      "outcome": "HTTP 200、业务码 447，返回该错误提示",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L250-L252"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "album.setUpdateTime(new Date()) 后调用 albumMapper.updateByPrimaryKeySelective(album) 选择性更新 zp_album 的发布状态等字段",
+      "targets": ["zp_album", "albumMapper.updateByPrimaryKeySelective(album)"],
+      "outcome": "zp_album 对应记录被更新，service 返回 1",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L254-L255"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok(num)，num 为 publish 返回值 1",
+      "targets": ["ResponseUtil.ok(num)"],
+      "outcome": "HTTP 200、业务码 0、data=1",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L117-L119",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_album",
+      "detail": "albumMapper.updateByPrimaryKeySelective(album) 选择性更新 zp_album 的 publishStatus、updateTime 等字段",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L254-L255"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "album.id 或 album.publishStatus 为空",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminAlbumController.java#L114-L116",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "相册不存在、不属于当前租户或已删除（requireAlbum 校验失败）",
+      "result": "返回 HTTP 200、业务码 447，提示「相册不存在！」",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L626-L628"]
+    },
+    {
+      "condition": "发布（publishStatus=1）且相册 type=1 但没有任何 online=1 的照片",
+      "result": "返回 HTTP 200、业务码 447，提示「相册暂无上线的内容，请先前往相册添加！」",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L250-L252"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（未登录或租户缺失）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "shId 为 null 时走 findById 分支的运行时场景由鉴权过滤器决定，digest 未展开",
+    "publishStatus 允许的取值域（上架/下架）未在 digest 给出枚举",
+    "@AdminOperateLog 审计日志的落库或上报细节未在 digest 展开"
+  ]
+}

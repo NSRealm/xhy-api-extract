@@ -1,0 +1,111 @@
+{
+  "summary": "管理端报名审核列表接口（GET /minaAdmin/signUp/requestList），要求管理端 Bearer 令牌鉴权与 /minaAdmin 主体类型校验，并受全局 IP+URI 频控与请求签名拦截。先按 keyword/keyType 反查报名申请或用户 id，再分页查询报名审核数据并批量回填报名人、审核人、职位、分销渠道与票种费用信息。接口仅读库，无写库、无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L172 if (keyType == 2) 且 L438 if (StringUtils.isNotBlank(keyword)) 成立时触发",
+      "action": "按关键字反查用户：payNotifyService.getUserIdsByCondition(keyword,shId,null) 经 UserPoolSpi 调 userService.getIdsByUsernameOrCompanyName，最终 userMapper.selectByExample 读取 xhy_user；结果为空直接返回空 HashMap。",
+      "targets": ["xhy_user"],
+      "outcome": "得到 userIds；为空时接口返回 HTTP 200、业务码 0 且 body 为空对象。",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L438-L443", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L184"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L177 if (keyType == 1) 成立时触发",
+      "action": "按关键字反查报名申请：signUpUserMapper.getRequestIdByCondition(keyword,shId,suId) 读取 xhy_sign_up_user；结果为空时直接返回空 HashMap。",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "得到 requestIds；为空时接口返回 HTTP 200、业务码 0 且 body 为空对象。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L177-L181", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L86-L88"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（关键字反查未提前返回时执行）",
+      "action": "分页并执行主查询：PageHelper.startPage(page,size) 后调用 requestMapper.getActivityAuditing(shId,suId,userIds,auditStatus,type,requestIds,feeId)，联查 xhy_sign_request_fee、xhy_sign_up_request、xhy_sign_up_info、xhy_user、xhy_member、zp_pay_notify。",
+      "targets": ["xhy_sign_up_request", "xhy_sign_request_fee"],
+      "outcome": "得到当前页 ActivityFeeAuditingExportBo 审核列表。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L184-L185"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（主查询完成后执行）",
+      "action": "回填报名人姓名 setSignUpUsername：按 requestIds 批量查 xhy_sign_up_user（requestId in、deleted=0），同一申请的多个 username 用逗号拼接写入 signUpUsername。",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "列表项的 signUpUsername 被填充，无匹配记录时保持空。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L201-L209", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L73-L77"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（报名人回填后执行）",
+      "action": "回填审核人姓名 fillAuditUserNames：过滤 auditUserId>0 去重后调用 MemberUserService.getByIds → userQueryService.getByIds 查 xhy_user，按\"姓名(手机号)\"或\"-\"回填 auditUserName。",
+      "targets": ["xhy_user"],
+      "outcome": "列表项 auditUserName 被填充，用户存在但无姓名时置 \"-\"。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L216-L245", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L144-L146"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L55 if (!users.isEmpty()) 成立时触发",
+      "action": "补全职位信息 MemberUserService.disposeJobName(shId,list)：按用户批量装配 xhy_member_user、xhy_member、xhy_member_offer、zp_chamber_branch、zp_job，回填 jobName 等会员任职字段。",
+      "targets": ["xhy_member_user", "xhy_member", "xhy_member_offer"],
+      "outcome": "列表项会员与职位展示字段被补全。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1444-L1447", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（职位信息回填后执行）",
+      "action": "标记分销码 setSignUpCodePro：getCodeByIds → codeMapper.selectByExample(example) 读 xhy_sign_up_code，MemberUserService.getByIds(shareUserIds) 读 xhy_user，回填 signByDisCode 与 channelSource。",
+      "targets": ["xhy_sign_up_code", "xhy_user"],
+      "outcome": "列表项带分销码标识，渠道来源优先取分销单位名，其次分享人\"姓名(手机号)\"。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L251-L280", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L972-L979"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L311 if (!requestIds.isEmpty()) 成立时触发",
+      "action": "回填票种名 setFeeName：requestFeeMapper.getFeeListByRequestIds(requestIds) 读取 xhy_sign_request_fee、xhy_sign_up_fee，用 feeNameWithNum 逗号拼接；totalFee 为空时汇总各票种费用。",
+      "targets": ["xhy_sign_request_fee", "xhy_sign_up_fee"],
+      "outcome": "列表项 feeName 与 totalFee 被填充（无费用记录时 feeName 为空串）。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L309-L325", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L328"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（全部信息回填完成后执行）",
+      "action": "组装返回 map（list=当前页审核列表、total=PageInfo.of(list).getTotal()），控制器用 ResponseUtil.ok(map) 返回。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0，body 为 {list,total}。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L195-L197", "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L125-L126"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 shId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "page/size/keyType/suId/feeId 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "keyword 非空白且 keyType==2，但按关键字查不到任何用户",
+      "result": "直接返回 HTTP 200、业务码 0，body 为空 HashMap（不含 list/total）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L172-L176"]
+    },
+    {
+      "condition": "keyword 非空白且 keyType==1，但按关键字反查不到报名申请",
+      "result": "直接返回 HTTP 200、业务码 0，body 为空 HashMap（不含 list/total）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L177-L181"]
+    },
+    {
+      "condition": "非 String 类型参数传空白串（如 shId=）",
+      "result": "空白串被解析为 null，随后按缺少必填参数返回 HTTP 200、业务码 443",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L44-L54", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"]
+    }
+  ],
+  "uncertainties": [
+    "getActivityAuditing 的 XML（L53-152）含 foreach/if/trim 动态条件，具体 SQL 拼接组合未逐行展开。",
+    "静态事实中 L445 if (adminId != null) 管理员范围分支：本接口调用 getUserIdsByCondition 时 adminId 传 null，实际不会触发。",
+    "disposeJobName 实现源码被截断（L1449-L1512），zp_chamber_branch、zp_job 等职位读取的触发点无法确认。",
+    "xhy_member、zp_expert_info 两条读取（dbOps #13/#14）由哪个装配方法内部触发未在摘要中明示。"
+  ]
+}

@@ -1,0 +1,95 @@
+{
+  "summary": "管理端编辑会员关系接口，需管理端 Bearer 令牌、请求体签名校验与登录租户 shId 覆盖（TenantBodyShIdAdvice）。控制器先校验 r1/r2 不能全为空，否则返回业务码 456；服务层在 @Transactional(rollbackFor=Exception.class) 内校验 shId 非空、按 id+shId 回查 zp_relation（不存在返回 447），再 updateByPrimaryKeySelective 更新，若 deleted=true 则级联逻辑删除 zp_member_user_relation。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "update 接收 @RequestBody @Validated(Valid.Update.class) ZpRelation，r1 与 r2 同时为空时 ResponseUtil.fail(456,\"双向关系名称不能全为空！\") 直接返回，否则调用 updateRelation。",
+      "targets": ["ZpRelation", "/admin/relation/update"],
+      "outcome": "全空时返回 HTTP 200、业务码 456 并终止；否则进入服务层",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberRelationController.java#L48-L55"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "在 @Transactional(rollbackFor=Exception.class) 事务内读取 relation.getShId()，为 null 时抛 ValidateException“协会ID不能为空！”。",
+      "targets": ["@Transactional(rollbackFor=Exception.class)"],
+      "outcome": "事务开启；shId 为空返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L72-L77"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "relationMapper.selectByPrimaryKeyWithTenant(relation.getId(),shId) 按主键与租户回查 zp_relation；不存在或已删除抛 ValidateException“关系不存在！”。",
+      "targets": ["zp_relation", "relationMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "关系存在则继续；否则返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L79-L81"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 relation.setUpdateTime(new Date()) 后执行 relationMapper.updateByPrimaryKeySelective(relation) 更新 zp_relation 非空字段。",
+      "targets": ["zp_relation", "relationMapper.updateByPrimaryKeySelective(relation)"],
+      "outcome": "zp_relation 对应关系记录被选择性更新",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L83-L84"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L85 if (relation.getDeleted() != null && relation.getDeleted()) 成立时触发",
+      "action": "调用 deleteUserRelationByRelationId(relation.getId(),shId)：按 relationId(+shId) 构造条件，userRelationMapper.updateByExampleSelective(userRelation,example) 将 zp_member_user_relation 的 deleted 置 true 并更新 updateTime。",
+      "targets": ["zp_member_user_relation", "userRelationMapper.updateByExampleSelective(userRelation,example)"],
+      "outcome": "该关系下已绑定的会员关系被逻辑删除",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L85-L86", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L217-L226"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()，不返回业务数据体。",
+      "targets": ["ResponseUtil"],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberRelationController.java#L56"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_relation",
+      "detail": "relationMapper.updateByPrimaryKeySelective(relation) 在 updateRelation 中按主键选择性更新关系记录",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L84"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_user_relation",
+      "detail": "仅在 L85 if (relation.getDeleted() != null && relation.getDeleted()) 成立时，userRelationMapper.updateByExampleSelective(userRelation,example) 按 relationId 批量逻辑删除会员关系",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L226"]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberRelationServiceImpl.updateRelation",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹回查、主表更新与级联逻辑删除，异常时整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L72"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体 r1 与 r2 均为空白",
+      "result": "返回 HTTP 200、业务码 456，提示“双向关系名称不能全为空！”且不进入服务层",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberRelationController.java#L51-L53"]
+    },
+    {
+      "condition": "relation.shId 为 null（租户未覆盖或未注入）",
+      "result": "返回 HTTP 200、业务码 447，抛出 ValidateException“协会ID不能为空！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L76-L77", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    },
+    {
+      "condition": "按 id+shId 回查关系不存在或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447，抛出 ValidateException“关系不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L80-L81", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    }
+  ],
+  "uncertainties": [
+    "TenantBodyShIdAdvice 覆盖 body shId 的生效条件（是否为 TenantShIdBody、@KeepBodyShId 例外）未在实体切片中给出。",
+    "级联逻辑删除仅覆盖 zp_member_user_relation，其它引用该关系的表是否需同步处理静态事实未体现。",
+    "updateByPrimaryKeySelective 不更新 null 字段，入参部分字段为空时的最终存储值依赖请求体。"
+  ]
+}

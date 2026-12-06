@@ -1,0 +1,206 @@
+{
+  "summary": "POST /server/process/start 启动流程实例：安全链白名单接口完全跳过认证，请求体经 RequestBodyFilter 缓存。ProcessApplicationService.start 在事务内查询开始节点、插入 xhy_process、写启动审核日志 xhy_process_log，再交由 ProcessPipelineEngine 逐节点执行 NodeHandler；wait 时条件更新流程并发布节点事件，流程结束时发布批准/驳回事件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 processType 解析枚举并查开始节点：processTemplateService.findNodesByTemplateIdAndNodeType 走 processNodeMapper.selectByExampleLimitOne(example)",
+      "targets": ["xhy_process_node"],
+      "outcome": "得到 START 类型 startNode；为空抛 447「没有找到开始节点」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L619-L621",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1418"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构建 XhyProcess（shId/subjectId/processType/templateId/nodeId 等）后 processInstanceSupport.addProcess，processMapper.insertSelective(process) 插入流程",
+      "targets": ["xhy_process"],
+      "outcome": "新增一条 AUDITING、未删除的流程实例记录，主键由 SequenceUtils 生成",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L394",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "genProcessLog 生成启动审核日志（auditStatus=1），processLogSupport.addAuditLog → processLogMapper.insertSelective(processLog)",
+      "targets": ["xhy_process_log"],
+      "outcome": "插入一条启动审核日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L397-L398",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 ProcessContext（phase=AUDIT、auditDto）并调用 pipelineEngine.execute(ctx) 进入 Pipeline 节点循环",
+      "targets": ["ProcessPipelineEngine"],
+      "outcome": "流程按节点图推进；返回结束时的节点（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L407-L414",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L44-L45"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "Pipeline 循环内从 startNode 起逐节点执行，直至 END 节点",
+      "action": "nodeHandlerRegistry.get(node.getType()) 分派 NodeHandler，handler.execute(ctx) 得到 NodeResult（skip/wait/nextNodeId）",
+      "targets": ["NodeHandlerRegistry", "NodeHandler"],
+      "outcome": "未知节点类型抛 447，无对应 Handler 抛 BizException",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L52-L60",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/node/NodeHandlerRegistry.java#L74-L82"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L64 if (result.isWait()) 成立时触发",
+      "action": "nodeTransition.persistWaitAndNotify 更新流程 nodeId，transitProcess 以 processMapper.updateByExampleSelective(update,example) 条件落库并发布 NodeEntered",
+      "targets": ["xhy_process", "ProcessNodeTransition"],
+      "outcome": "流程停在当前节点等待审批；并发抢占失败抛 447「流程已被他人处理」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L65-L73",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L73 if (expectedNodeId == null) 成立时触发",
+      "action": "processInstanceSupport.transitProcess 在未传期望节点时调用 processMapper.updateByPrimaryKeySelective(process) 更新流程状态",
+      "targets": ["xhy_process"],
+      "outcome": "按主键条件更新流程行，返回是否更新成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "在非 wait 结果下继续流转，且下一节点为 END 类型时结束流程",
+      "action": "requireNodeById 取下一节点，leaveNode 发布 NodeLeft，terminationService.finishFromPipeline 落终态并发布结束事件",
+      "targets": ["xhy_process", "ProcessTerminationService"],
+      "outcome": "流程结束，触发批准/驳回事件发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L69-L78",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L30-L50"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "未到 END 且下一节点存在时继续循环（下一节点为空则直接结束）",
+      "action": "skipOnceNodeIfPassed 跳过已处理的一次性节点，prepareEnterNext 进入下一节点并发布 NodeEntered 事件",
+      "targets": ["ProcessNodeTransition"],
+      "outcome": "流程进入下一节点继续审批，或按 resolveEndNode 直接结束",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L81-L90",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L167-L171"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective(process) 新增流程实例；processMapper.updateByPrimaryKeySelective / processMapper.updateByExampleSelective 流转与结束状态更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写启动日志及流转/自动跳过审核日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProcessApplicationService.start / ProcessPipelineEngine.execute",
+      "detail": "@Transactional(rollbackFor=Exception.class) 嵌套事务覆盖流程、日志写入与事件发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L386",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L44"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher",
+      "detail": "wait 发 NodeEntered、离开发 NodeLeft、结束发 ProcessApprovedEvent/ProcessRejectedEvent",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L171",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "模板下未配置 START 类型开始节点（startNode==null）",
+      "result": "返回 HTTP 200、业务码 447，提示「没有找到开始节点，请联系秘书处检查流程配置！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L619-L621"
+      ]
+    },
+    {
+      "condition": "流程节点图存在环形引用，流转深度超过 MAX_TRANSIT_DEPTH",
+      "result": "返回 HTTP 200、业务码 447，提示「流程节点图可能存在环形引用，请联系管理员检查！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L53-L54"
+      ]
+    },
+    {
+      "condition": "当前节点计算出的下一节点 id 为空",
+      "result": "返回 HTTP 200、业务码 447，提示「下一个节点未找到，请联系秘书处检查流程设置！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L69-L70"
+      ]
+    },
+    {
+      "condition": "节点类型编码未知，或节点类型没有注册 NodeHandler",
+      "result": "返回 HTTP 200，抛 ValidateException（447）或 BizException「没有对应的 NodeHandler」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/node/NodeHandlerRegistry.java#L76-L77",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/node/NodeHandlerRegistry.java#L80-L81"
+      ]
+    },
+    {
+      "condition": "并发审批导致等待落库的条件更新失败（transitProcess 返回 false）",
+      "result": "返回 HTTP 200、业务码 447，提示「流程已被他人处理，请刷新后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L71-L72"
+      ]
+    },
+    {
+      "condition": "按 nextNodeId 查不到下一节点",
+      "result": "返回 HTTP 200、业务码 447，提示「下一个节点未找到，请联系秘书处检查流程设置！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L117-L119"
+      ]
+    },
+    {
+      "condition": "会签（and）节点解析不到任何操作人",
+      "result": "返回 HTTP 200、业务码 447，提示由 operateUserResolverRegistry 的缺人消息给出",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/node/OperationNodeHandler.java#L77-L79"
+      ]
+    },
+    {
+      "condition": "序列号生成检测到系统时钟回拨（nowTime < lastStamp）",
+      "result": "返回 HTTP 200，抛 RuntimeException「Clock moved backwards. Refusing to generate id」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ProcessNodeTransition、ProcessTerminationService 等部分方法源码切片被截断，wait 与结束分支的内部实现细节未完整展开。",
+    "各 NodeHandler 类型（operation/end 等）的完整业务副作用未在切片中全部呈现。",
+    "事件发布后的监听方（业务回调、通知、抄送）不在本接口闭包内，实际效果未静态确认。",
+    "processLogMapper.findByProcessId 的动态 SQL 多表关联结果与调用位置需结合 XML 确认。"
+  ]
+}

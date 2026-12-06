@@ -54,7 +54,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -80,7 +80,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：批量生成会员风采接口（POST /admin/member_guide/batchCreateMemberGuide），需管理端 Bearer 令牌、/admin 主体类型与请求签名校验，租户 shId 由 @RequestShId 注入。流程为：事务内查询本分支会员与已有风采并剔除已生成会员，批量读取人员/单位信息，按岗位分组校验后维护排序并批量插入 zp_member_guide，最后删除会员风采 Redis 缓存。无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 注入 @RequestShId 租户 shId，绑定 branchId（默认 0）与 jobId 参数后调用 memberGuideService.batchCreateMemberGuide(shId, branchId, jobId) | AdminMemberGuideController#batchCreateMemberGuide, branchId, jobId | 进入批量生成流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L131-L136` |
+| 2 | 无条件（前置校验通过后执行） | memberQueryService.getByShIdAndBranchId(shId, branchId, jobId) 经 memberMapper.getByShIdAnBranchId 查询待处理 xhy_member 会员列表 | xhy_member, memberMapper.getByShIdAnBranchId | 得到待处理会员列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L366`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L188-L191` |
+| 3 | 无条件（前置校验通过后执行） | memberGuideMapper.getWithBranchV2(shId,null,branchId,null,null) 查询已有 zp_member_guide，剔除已生成风采的会员；剔除后列表为空则直接 return | zp_member_guide, memberGuideMapper.getWithBranchV2 | 过滤后无待生成会员时提前结束并返回成功 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L367-L376` |
+| 4 | 无条件（前置校验通过后执行） | 批量读取 XhyUser（userService.getListByIds）与 XhyCompany（companyService.findByIds），并按 jobId 将会员分组 | xhy_user, xhy_company, memberMapByJobId | 人员/单位映射与岗位分组就绪 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L377-L387` |
+| 5 | 仅在 L389 if (jobId != null) 取到非空岗位分组或 L394 else 遍历到非空分组时触发 | 调用 insertMemberGuide 处理目标会员分组；循环中 memberType 为 1 但人员信息缺失、memberType 为 2 但单位信息缺失时抛出 ValidateException | MemberGuideServiceImpl.insertMemberGuide, ValidateException | 会员信息不全时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L389-L400`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L417-L421` |
+| 6 | 仅在 L391 if (memberList != null && !memberList.isEmpty()) 成立时触发 | getMaxSortByJobId：jobService.findById(jobId) 经 jobMapper.selectByPrimaryKey 查 zp_job，再调用 memberGuideMapper.getMaxSortByJob 取该岗位当前最大排序号 | zp_job, memberGuideMapper.getMaxSortByJob | 排序基准就绪 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L405-L407`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L199-L202` |
+| 7 | 无条件（insertMemberGuide 处理会员时执行） | 循环构造 TkMemberGuide：复制单位/人员/会员属性，设置缩略图、sortOrder、contentStyle=3、publishStatus=0、branchId、deleted=0 及创建/发布时间 | TkMemberGuide | 待插入风采对象列表就绪 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L408-L449` |
+| 8 | 仅在 L450 if (!list.isEmpty()) 成立时触发 | 先调用 memberGuideMapper.updateSort(shId,maxSortByJobId,list.size(),branchId) 维护排序，再调用 memberGuideMapper.batchInsertSelective(list) 批量插入 zp_member_guide | zp_member_guide, memberGuideMapper.updateSort, memberGuideMapper.batchInsertSelective | 会员风采批量落库 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L450-L453` |
+| 9 | 仅在 L391 if (memberList != null && !memberList.isEmpty()) 成立时触发 | redisUtil.batchDel(Constants.PC_MEMBER_GUIDE + shId) 按前缀删除会员风采缓存 | Redis PC_MEMBER_GUIDE:{shId} | 会员风采缓存失效 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L455`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L128` |
+| 10 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() | ResponseUtil.ok | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L135`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_guide`：memberGuideMapper.updateSort(shId,maxSortByJobId,list.size(),branchId) 与 memberGuideMapper.batchInsertSelective(list)，均受 L450 if (!list.isEmpty()) 控制（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L452`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L453`）
+- **transaction** `MemberGuideServiceImpl.batchCreateMemberGuide`：@Transactional(rollbackFor=Exception.class) 事务边界，批量插入与排序维护一并回滚（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L364`）
+- **redis** `PC_MEMBER_GUIDE:{shId}`：RedisUtil.batchDel 按前缀删除会员风采缓存（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L455`）
+
+### 5.3 边界条件与异常分支
+
+- memberType 为 1 且用户信息缺失 → 返回 HTTP 200、业务码 447，抛出 ValidateException“个人会员信息有误，请检查是否每个会员都有人员信息”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L417-L418`）
+- memberType 为 2 且单位信息缺失 → 返回 HTTP 200、业务码 447，抛出 ValidateException“单位会员信息有误，请检查是否每个会员都有单位信息”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L420-L421`）
+- branchId/jobId 参数类型转换失败或空白串（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- insertMemberGuide 中成员属性复制依赖 BeanUtils，字段覆盖顺序细节未完全展开。
+- getWithBranchV2 的 XML 动态 SQL 仅展示片段，exists 过滤细节不可静态确认。
+- batchInsertSelective 的 SQL 未展示，批量大小与分批策略未在 digest 中体现。
+- jobService.findById 返回 null 时读取 sortOrder 会空指针，digest 未给出显式校验。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

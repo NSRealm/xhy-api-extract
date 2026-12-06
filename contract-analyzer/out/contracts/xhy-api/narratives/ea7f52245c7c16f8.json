@@ -1,0 +1,142 @@
+{
+  "summary": "管理端从业人员评价导出（GET /admin/practitioner/exportEvaluationList），需管理端登录并经过请求签名等横切拦截；控制器经 @RequestShId 注入租户 shId，接收 typeId、auditStatus、keyword 查询参数。服务层用 practitionerMapper.exportEvaluationList 动态联表读取从业人员评价记录，再按 shId 读取 xhy_practitioner_evaluation_level 评价等级配置，等级非空时回填 levelShow，最后生成「从业人员评价记录」Excel 并上传 COS 返回下载地址。接口只读，无写库与跨服务 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入接口后执行）",
+      "action": "控制器注入 @RequestShId Integer shId，接收 query 参数 typeId、auditStatus、keyword，调用 practitionerService.exportEvaluationList(shId，typeId，auditStatus，keyword)",
+      "targets": [],
+      "outcome": "进入服务层，返回值为 Excel 文件地址字符串",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPractitionerController.java#L139-L143",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务层后执行）",
+      "action": "practitionerMapper.exportEvaluationList(shId，typeId，auditStatus，keyword) 动态联表读取 xhy_practitioner、xhy_actor_type_ref、xhy_actor_type、xhy_user、xhy_practitioner_evaluation_record、xhy_company",
+      "targets": [
+        "xhy_practitioner",
+        "xhy_practitioner_evaluation_record",
+        "xhy_actor_type_ref"
+      ],
+      "outcome": "返回从业人员评价记录列表 PractitionerItem；允许为空，本接口不做空数据校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerListServiceImpl.java#L220"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（评价记录查询完成后执行）",
+      "action": "evaluationService.getLevelList(shId)：evaluationLevelMapper.selectByExample 读取 xhy_practitioner_evaluation_level（deleted=0，按 min_point asc 排序）",
+      "targets": [
+        "xhy_practitioner_evaluation_level"
+      ],
+      "outcome": "返回该租户的评价等级配置列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEvaluationServiceImpl.java#L87"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 CommonUtil.collectionIsNotNull(levelList) 时触发",
+      "action": "practitionerList.forEach(e -> e.setLevelShow(levelList)) 为每条评价记录回填评价等级展示文案",
+      "targets": [
+        "xhy_practitioner_evaluation_level"
+      ],
+      "outcome": "列表项 levelShow 就绪；等级列表为空时跳过回填",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerListServiceImpl.java#L218-L229"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（数据准备完成后执行）",
+      "action": "ExcelUtils.writeExcel(practitionerList，“从业人员评价记录”，null，PractitionerItem.class) 以 VO 注解表头生成 xlsx；表头与类型均为空时抛 447",
+      "targets": [],
+      "outcome": "返回 xlsx 字节数组，导出异常时返回空数组",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L96-L98",
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L114"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（Excel 生成后执行）",
+      "action": "cosClientUtils.uploadFile(bytes，shId，CosFilePathEnum.EXCEL，FileSuffixEnum.XLSX) 上传，文件名 shy/{shId}/.../{uuid}.xlsx，返回 CDN 地址",
+      "targets": [
+        "COS 对象（CosFilePathEnum.EXCEL）"
+      ],
+      "outcome": "上传成功返回文件地址；putObject 异常时返回空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（上传动作完成后执行）",
+      "action": "控制器返回 ResponseUtil.ok(文件地址)",
+      "targets": [],
+      "outcome": "HTTP 200、业务码 0，data 为 Excel 下载地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 对象（CosFilePathEnum.EXCEL，shy/{shId}/...xlsx）",
+      "detail": "cosClientUtils.uploadFile 将导出的 xlsx 上传腾讯云 COS 并返回 CDN 地址；putObject 失败仅记录日志并返回空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "typeId、auditStatus 等 query 参数类型转换或绑定失败",
+      "result": "HTTP 200、业务码 445，由 MethodArgumentTypeMismatchException 统一返回",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "导出数据查询结果为空",
+      "result": "HTTP 200、业务码 0，生成空数据 Excel 并正常返回地址（无空数据校验）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerListServiceImpl.java#L220"
+      ]
+    },
+    {
+      "condition": "Excel 表头数据为空（needHead 且 headers 与 clazz 均为 null）",
+      "result": "HTTP 200、业务码 447，提示 excel表头数据不能为空！",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L114"
+      ]
+    },
+    {
+      "condition": "COS putObject 抛 CosClientException",
+      "result": "异常被捕获仅记日志，接口返回 HTTP 200、业务码 0，data 为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426，由 GlobeExceptionHandler 统一返回",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "PractitionerItem 的 @ExcelProperty 表头定义未入包，导出列名与列顺序无法静态确认。",
+    "auditStatus 的业务取值及其与评价记录状态字段的映射未在切片中定义。",
+    "levelShow 的内部展示转换逻辑（模型 getter）未展开。",
+    "COS 上传失败仅返回空串，接口仍返回成功。"
+  ]
+}

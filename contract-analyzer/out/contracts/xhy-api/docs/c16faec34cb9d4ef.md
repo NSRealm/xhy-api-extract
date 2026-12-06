@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（8 处） |
 
@@ -83,7 +83,45 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：专委会活动主题上下线接口（POST /admin/committeeActivityTopic/publish），仅总会身份可操作，需管理端登录身份并校验登录租户。流程为取登录主体、按 topicId 读取 xhy_committee_activity_topic 校验存在与归属、校验 publishStatus 只能是上线或下线；上线时读取 xhy_stage、xhy_stage_task、xhy_form_field 校验阶段与申请表单配置齐全，最后在事务内更新主题上下线状态（上线刷新发布时间）并返回成功。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端 Bearer 令牌鉴权后经 @LoginInfo 注入 XhyPrincipal，控制器把 principal.getShId()、principal.getUserId() 与必填的 topicId、publishStatus 传入 publish。 | /admin/committeeActivityTopic/publish, XhyPrincipal | 参数缺失由绑定异常拦截（业务码 443），类型错误映射 445；参数齐备进入服务层。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityTopicController.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 调用 permissionChecker.currentPrincipal()、currentShId() 取登录身份，并以 permissionChecker.assertSameShId 校验请求携带的 shId 与登录租户一致。 | StagePermissionChecker | 主体缺失或跨租户抛 NoAuthorityException（HTTP 200、业务码 426）。 | `xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L185-L186`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L46-L55` |
+| 3 | 无条件（前置校验通过后执行） | getTopic 校验 topicId 非空后执行 topicMapper.selectByPrimaryKey(topicId) 读取 xhy_committee_activity_topic，校验主题存在、未删除且归属登录租户。 | xhy_committee_activity_topic | 主题为空/已删除抛 447，归属不一致抛 426。 | `xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L250-L259` |
+| 4 | 无条件（前置校验通过后执行） | 调用 permissionChecker.assertHq(principal) 限制仅总会操作，并用 AssertUtils.error 校验 publishStatus 只能是 1（上线）或 0（下线）。 | StagePermissionChecker, publishStatus | 非总会抛 NoAuthorityException（426）；非法状态抛 ValidateException（447，上下线状态不合法）。 | `xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L187-L190`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L84-L93` |
+| 5 | 仅在 L193 if (STATUS_ONLINE.equals(publishStatus)) 成立时触发 | assertConfigReady 调用 getTemplateList，执行 stageMapper.selectByExample(example) 读取 xhy_stage，校验该主题的阶段配置已初始化。 | xhy_stage | 阶段未初始化抛 447（请先完成阶段任务与申请表单配置）。 | `xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L298-L299`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L83-L90` |
+| 6 | 仅在 L193 if (STATUS_ONLINE.equals(publishStatus)) 成立时触发 | 继续执行 stageTaskMapper.selectByExample(example) 读取 xhy_stage_task，取第一个阶段的第一张任务作为申请表单任务。 | xhy_stage_task, firstApplyTask | 无申请表单任务时抛 447（请先完成阶段任务与申请表单配置）。 | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L108-L118`, `xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L300-L301` |
+| 7 | 仅在 L193 if (STATUS_ONLINE.equals(publishStatus)) 成立时触发 | 执行 fieldMapper.selectByExample(example) 读取 xhy_form_field，判断申请表单字段是否已配置。 | xhy_form_field, fieldConfigured | 字段未配置抛 447（请先为申请表单配置字段）。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2936`, `xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L302-L303` |
+| 8 | 无条件（前置校验通过后执行） | 组装 XhyCommitteeActivityTopic（id、publishStatus、updateUserId、updateTime，上线时 publishTime 为当前时间），执行 topicMapper.updateByPrimaryKeySelective(update) 更新 xhy_committee_activity_topic。 | xhy_committee_activity_topic | 在 @Transactional(rollbackFor=Exception.class) 内落库，下线保留上次发布时间；成功返回空结果。 | `xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L196-L205`, `xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L182-L184` |
+| 9 | 无条件（请求处理完成后） | controller 调用 ResponseUtil.ok() 返回成功响应体，data 为空。 | /admin/committeeActivityTopic/publish | HTTP 200、业务码 0。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityTopicController.java#L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_committee_activity_topic`：publish 更新主题上下线状态，上线时刷新 publish_time：topicMapper.updateByPrimaryKeySelective(update)（`xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L196-L205`）
+- **transaction** `xhy_committee_activity_topic`：@Transactional(rollbackFor=Exception.class) 包裹 publish 的校验与状态更新，异常整体回滚（`xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L182-L184`）
+
+### 5.3 边界条件与异常分支
+
+- publishStatus 为 null 或不是 1（上线）/0（下线） → 返回 HTTP 200、业务码 447（上下线状态不合法）。（`xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L188-L190`）
+- topicId 为 null → 返回 HTTP 200、业务码 447（topicId 校验失败）。（`xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L254`）
+- 主题不存在或已被逻辑删除 → 返回 HTTP 200、业务码 447（主题不存在或已被删除）。（`xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L257`）
+- 当前账号非总会身份（adminBranch 非总会值） → 返回 HTTP 200、业务码 426（NoAuthorityException）。（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L87-L93`）
+- 上线时该主题阶段配置未初始化 → 返回 HTTP 200、业务码 447（请先完成阶段任务与申请表单配置）。（`xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L298-L299`）
+- 上线时第一个阶段没有申请表单任务 → 返回 HTTP 200、业务码 447（请先完成阶段任务与申请表单配置）。（`xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L300-L301`）
+- 上线时申请表单任务未配置字段（fieldConfigured 非 true） → 返回 HTTP 200、业务码 447（请先为申请表单配置字段）。（`xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L302-L303`）
+- 缺少必填参数 topicId 或 publishStatus → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- assertConfigReady 使用的 BIZ_TYPE 常量取值与 StageBizTypeEnum 的映射未在 digest 中展示，具体业务类型无法确认。
+- assertConfigReady 内部 findConfiguredFormIds、toTaskVos 源码被截断，字段已配置的判定细节未知。
+- 除更新 xhy_committee_activity_topic 外是否还有审计或缓存类副作用未在 digest 的事件/基础设施事实中出现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

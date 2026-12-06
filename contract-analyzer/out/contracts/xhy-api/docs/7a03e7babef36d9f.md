@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端新增或更新某协会某主体绑定服务窗口的接口（POST），需 admin 主体 Bearer 认证，并受请求体缓存、请求签名防重放与 @RequestShId 租户注入约束。流程为先按 shId+type+deleted=0 读取 xhy_subject_service，不存在则插入新记录（置 shId/subjectType/createTime/deleted=false），存在则按主键选择性更新 serviceId 与 updateTime。主要副作用为写库 xhy_subject_service，无事务、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器经 @RequestShId 注入 shId，读取 type（defaultValue=1）与必填 serviceId 参数 | 登录租户 shId, type 参数, serviceId 参数 | 缺 serviceId 由全局异常处理器映射为业务码 443；类型转换失败为 445 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSubjectServiceController.java#L33-L35` |
+| 2 | 无条件（前置校验通过后执行） | 调用 getSubjectServiceByType 以 shId+deleted=0+subjectType 条件执行 subjectServiceMapper.selectByExampleLimitOne(example) 读取 xhy_subject_service 判断是否已绑定 | xhy_subject_service | 返回已有绑定记录或 null，决定后续插入或更新分支 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhySubjectServiceServiceImpl.java#L37`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhySubjectServiceServiceImpl.java#L27` |
+| 3 | 仅在 L38 if (subjectService == null) 成立时触发 | 补全 shId/subjectType/createTime/deleted=false 后执行 subjectServiceMapper.insertUseGeneratedKeys(record) 新增 xhy_subject_service 记录 | xhy_subject_service | 插入成功并生成主键，控制器随后返回成功 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhySubjectServiceServiceImpl.java#L43`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhySubjectServiceServiceImpl.java#L38-L43` |
+| 4 | 仅在 L38 else !(subjectService == null) 成立时触发 | 将 record.id 设为已有记录 id 后执行 subjectServiceMapper.updateByPrimaryKeySelective(record) 选择性更新 xhy_subject_service 的 serviceId/updateTime | xhy_subject_service | 更新成功，控制器随后返回成功 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhySubjectServiceServiceImpl.java#L46`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhySubjectServiceServiceImpl.java#L44-L46` |
+| 5 | 无条件（前置校验通过后执行） | 控制器以 ResponseUtil.ok() 返回成功响应 | HTTP 响应体 | 返回 HTTP 200、业务码 0，无 data | `xhy-api/src/main/java/com/shy/admin/controller/AdminSubjectServiceController.java#L37`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_subject_service`：subjectServiceMapper.insertUseGeneratedKeys(record)（仅在 L38 if (subjectService == null) 时）新增绑定，或 subjectServiceMapper.updateByPrimaryKeySelective(record)（仅在 L38 else !(subjectService == null) 时）更新绑定（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhySubjectServiceServiceImpl.java#L43`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhySubjectServiceServiceImpl.java#L46`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 serviceId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- type/serviceId 参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

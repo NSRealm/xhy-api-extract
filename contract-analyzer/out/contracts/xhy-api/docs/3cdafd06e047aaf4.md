@@ -118,6 +118,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -151,7 +152,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：创建回执消息接口（管理端 POST /admin/receiptMessage/create）：需 admin 鉴权（Bearer 会话、/admin 主体类型、签名拦截、开发环境内网免登），并通过 @LoginInfo 注入 XhyPrincipal、由 TenantBodyShIdAdvice 用登录租户覆盖请求体 shId。服务层在 @Transactional insert 中填充时间与雪花 ID、按登录身份分支机构 branchId、可选序列化 receiptUserList，最后 insertSelective 写入 zp_receipt_message 并返回新消息 ID。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入接口后执行） | 接收 @RequestBody @Validated(Valid.Create.class) ZpReceiptMessage；@LoginInfo 注入 XhyPrincipal，请求体 shId 被 TenantBodyShIdAdvice 覆盖为登录租户，发送机构不接受前端传值 | AdminReceiptMessageController#create | 上下文缺失映射业务码 426；参数/校验失败由全局异常处理器映射；校验通过继续 | `xhy-api/src/main/java/com/shy/admin/controller/AdminReceiptMessageController.java#L65-L68`, `xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28` |
+| 2 | 无条件（进入 @Transactional insert 后执行） | 设置 createTime/updateTime 为当前时间，并调用 SequenceUtils.getLongSequence() 生成 ID 赋给 message.setId(...) | SequenceUtils.getLongSequence | 正常返回 long 型 ID；时钟回拨（nowTime < lastStamp）时抛 RuntimeException | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L169-L171`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103` |
+| 3 | 无条件（ID 生成后执行） | 根据 principal.getAdminBranch() 设置 branchId：大于 0 记本分支机构，否则记 0（总会），不接收前端传值 | ZpReceiptMessage.branchId | 发送机构由登录身份决定 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L172-L173` |
+| 4 | 仅在 L175 if (receiptUserList != null && !receiptUserList.isEmpty()) 成立时触发 | 通过 JSON.toJSONString(receiptUserList) 把接收人列表序列化后写入 message.receiptUsers，否则保留请求原值 | ZpReceiptMessage.receiptUsers | receiptUsers 落库为 JSON 字符串 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L174-L178` |
+| 5 | 无条件（前序字段填充完成后执行） | 执行 receiptMessageMapper.insertSelective(message) 将回执消息插入 zp_receipt_message | zp_receipt_message | 插入成功；方法返回 void，事务提交后生效 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L179` |
+| 6 | 无条件（插入完成后执行） | 控制器读取 message.getId()，通过 ResponseUtil.ok(message.getId()) 返回新消息 ID | ResponseUtil.ok | HTTP 200、业务码 0，data 为新建消息 ID | `xhy-api/src/main/java/com/shy/admin/controller/AdminReceiptMessageController.java#L68-L69`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_receipt_message`：insertSelective 插入一条回执消息（含雪花 ID、createTime/updateTime、branchId、receiptUsers JSON）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L179`）
+- **transaction** `ReceiptMessageServiceImpl.insert`：@Transactional(rollbackFor=Exception.class) 事务边界，插入失败整体回滚（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L167`）
+
+### 5.3 边界条件与异常分支
+
+- @LoginInfo 上下文注入缺失（XhyPrincipal 无法解析） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- SequenceUtils 检测到时钟回拨（nowTime < lastStamp） → 抛出 RuntimeException("Clock moved backwards. Refusing to generate id")，digest 标注 HTTP 200，未给出具体业务码（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+- 请求体 receiptUserList 为空或未传 → 不覆写 receiptUsers，仍插入消息并正常返回消息 ID（HTTP 200、业务码 0）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L174-L179`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ZpReceiptMessage 的实体字段与 insertSelective 实际生成的 SQL 列未在 digest 中展开。
+- RuntimeException 经全局异常处理器映射的具体业务码未在 digest 中给出。
+- TenantBodyShIdAdvice 覆盖 body.shId 时是否受 @KeepBodyShId 标注影响未在切片中展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

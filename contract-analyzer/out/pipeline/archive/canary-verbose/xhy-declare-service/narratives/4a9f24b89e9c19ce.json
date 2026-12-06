@@ -1,0 +1,469 @@
+{
+  "summary": "管理端编辑申报流程节点接口 POST /admin/declaration/process/updateProcessNode：在管理端 Bearer 认证、主体类型校验、签名防重放、@RequestShId 租户注入与 @AdminOperateLog(EDIT_PROCESS_NODE) 审计等横切规则下，用登录态 shId 覆盖请求体，并在 @Transactional(rollbackFor = Exception.class) 事务中先校验申报属于当前协会、校验材料补充节点填报时间窗，再按节点类型通过 Feign 初始化/更新评分表单或单字段申请表单。随后按 ProcessNodeTypeEnum.supportsNodeForm 分流调用 ProcessClient.updateNodeConfiguration 或 updateProcessNode 更新远端流程节点，并维护本地节点-模板关联（xhy_project_declaration_doc_template_node）及终评默认评审结果类型（xhy_project_declaration_result_type）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "请求通过管理端认证、主体类型校验、签名防重放校验与 @Validated(Valid.Update) 参数校验后进入控制器",
+      "action": "安全链执行 dev 环境内网直连免登（InnerAccessAuthFilter 按 shId 注入租户身份）或 Bearer 令牌认证（Redis 会话），/admin 路径经管理端主体类型校验；随后签名防重放拦截器生效，@RequestShId 注入当前登录租户 shId，@AdminOperateLog(AdminOperateEnum.EDIT_PROCESS_NODE) 记录管理员操作审计日志；控制器用 shId 覆盖 processNodeBo.shId 并调用 processService.updateProcessNode(processNodeBo)",
+      "targets": [
+        "AdminDeclarationProcessController#updateProcessNode",
+        "DeclarationProcessServiceImpl#updateProcessNode"
+      ],
+      "outcome": "进入 @Transactional(rollbackFor = Exception.class) 的 updateProcessNode 事务方法；shId 取不到租户（平台身份/未登录）时抛 NoAuthorityException 经全局异常处理返回业务码 426",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationProcessController.java#L65-L71",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-declare-service/src/main/java/com/declare/config/web/WebMvcConfig.java#L36",
+        "xhy-common/src/main/java/com/shy/common/config/WebConfig.java#L14-L25",
+        "xhy-common/src/main/java/com/shy/common/interceptor/OperateLog/AdminOperateLogInterceptor.java#L37-L69"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 updateProcessNode 事务方法后首先执行租户归属校验）",
+      "action": "调用 assertDeclarationInShId(shId, declareId) -> projectDeclarationService.getDetail(declareId)：projectDeclarationDao.findById(id) 查询表 xhy_project_declaration，再调用 apiClient.getPointRuleId(shId, id, UserPointEnum.PROJECT_DEC_PARTAKE.getAutoType())（Feign 客户端 ApiClient，目标 xhy-api，GET /server/userPoint/getPointRuleId）获取积分规则并查询申报导出模板，最后 AssertUtils.error 校验申报存在且 shId 一致",
+      "targets": [
+        "xhy_project_declaration",
+        "ApiClient#getPointRuleId (/server/userPoint/getPointRuleId)"
+      ],
+      "outcome": "得到申报详情并完成租户归属校验；declaration == null 或 shId 不一致时抛 ValidateException「项目申报不存在或无操作权限」（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L125-L128",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L84-L91",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L397-L406",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationDocTemplateServiceImpl.java#L192-L197"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅当 processNodeBo.getType() 为 MATERIAL_ADD（材料补充节点，L150 判断不满足时直接返回）时触发填报时间窗校验",
+      "action": "调用 validateFillTimeWindow(processNodeBo)：读取 startTime 与 endTime，两个时间均为空视为不限填报时间直接返回；否则 AssertUtils.error 校验两个时间必须同时配置、且 startTime 必须早于 endTime",
+      "targets": [
+        "DeclareProcessNodeBo#startTime",
+        "DeclareProcessNodeBo#endTime"
+      ],
+      "outcome": "校验通过继续；仅配置其一抛 ValidateException「填报开始时间和结束时间必须同时配置！」，startTime 不早于 endTime 抛「填报开始时间必须早于结束时间！」，均为 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L130",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L143-L162"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L170 if (processNodeBo.getId() != null) 成立时触发",
+      "action": "进入 dealSpecialNode：调用 processClient.getNodeByNodeId(processNodeBo.getId())（Feign 客户端 ProcessClient，目标 xhy-api，GET /server/process/getNodeByNodeId）查询编辑前的流程节点详情",
+      "targets": [
+        "ProcessClient#getNodeByNodeId (/server/process/getNodeByNodeId)"
+      ],
+      "outcome": "得到旧流程节点 ProcessNodeBo（可能为 null），供后续判断节点是否已有表单",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L167-L172"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L175 if (node == null || node.getFormId() == null) 成立时触发（进入该分支的前提是 L174 ProcessNodeTypeEnum.isExpertNode(processNodeBo.getType()) 为 true，即专家审批/专家会审节点）",
+      "action": "调用 formClient.addScoreForm(processNodeBo.getShId(), processNodeBo.getName())（Feign 客户端 FormClient，目标 xhy-api，POST /server/form/addScoreForm）初始化评分表单，并把返回的 formId 回填到 processNodeBo.formId",
+      "targets": [
+        "FormClient#addScoreForm (/server/form/addScoreForm)"
+      ],
+      "outcome": "专家节点获得评分表单 formId；节点已存在表单（node != null 且 formId 非空）时跳过该 Feign 调用",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L174-L178"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L101 if (formId == null) 成立时触发（外层 L179 节点类型为 UPLOAD_DECLARE_APPLY_DOC，调用 upsertSingleFieldForm 且旧节点无 formId）",
+      "action": "在 DeclarationFormServiceImpl#upsertSingleFieldForm 的 formId == null 分支中调用 createForm -> formClient.createFormByBo(FormBo)（Feign 客户端 FormClient，目标 xhy-api，POST /server/form/createFormByBo）创建表单",
+      "targets": [
+        "FormClient#createFormByBo (/server/form/createFormByBo)"
+      ],
+      "outcome": "生成新的 formId，用于后续创建分页与字段",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L179-L185",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L98-L104",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L57-L64"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L101 if (formId == null) 成立时触发（外层 L179 节点类型为 UPLOAD_DECLARE_APPLY_DOC，新建表单后继续创建分页）",
+      "action": "在 upsertSingleFieldForm 的 formId == null 分支中调用 createFormPage -> formClient.createPageByBo(FormPageBo)（Feign 客户端 FormClient，目标 xhy-api，POST /server/form/createPageByBo）创建表单分页",
+      "targets": [
+        "FormClient#createPageByBo (/server/form/createPageByBo)"
+      ],
+      "outcome": "表单分页创建成功，返回 pageId 供创建字段使用",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L98-L106",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L66-L73"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L101 if (formId == null) 成立时触发（外层 L179 节点类型为 UPLOAD_DECLARE_APPLY_DOC，新建分页后创建申请表格字段）",
+      "action": "在 upsertSingleFieldForm 的 formId == null 分支中调用 createFormField -> formClient.upsertFieldByBo(FormFieldBo)（Feign 客户端 FormClient，目标 xhy-api，POST /server/form/upsertFieldByBo）创建「申请表格」FILE_UPLOAD 字段",
+      "targets": [
+        "FormClient#upsertFieldByBo (/server/form/upsertFieldByBo)"
+      ],
+      "outcome": "单字段申请表格创建完成，processNodeBo.formId 被回填",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L101-L107",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L75-L91"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L108 if (fieldInfo != null) 成立时触发（外层 L179 节点类型为 UPLOAD_DECLARE_APPLY_DOC 且旧节点已有 formId != null）",
+      "action": "调用 formClient.getFields(shId, formId, false)（Feign 客户端 FormClient，目标 xhy-api，GET /server/form/getFields）查询已有表单字段，并按 fieldProperty 匹配目标字段",
+      "targets": [
+        "FormClient#getFields (/server/form/getFields)"
+      ],
+      "outcome": "得到已有字段列表并匹配出目标字段 fieldBo（可能为 null）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L108-L111"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L112 if (fieldBo != null) 成立时触发（已有表单且 fieldInfo != null 并匹配到目标字段）",
+      "action": "调用 fieldInfo.copyMainProperties(fieldBo) 后调用 formClient.upsertFieldByBo(fieldBo)（Feign 客户端 FormClient，目标 xhy-api，POST /server/form/upsertFieldByBo）更新申请表格字段属性",
+      "targets": [
+        "FormClient#upsertFieldByBo (/server/form/upsertFieldByBo)"
+      ],
+      "outcome": "远端表单字段被更新，方法返回 formId",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L111-L117"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L132 if (ProcessNodeTypeEnum.supportsNodeForm(processNodeBo.getType())) 成立时触发",
+      "action": "调用 validateNodeFormScope(shId, declareId, nodeId)：再次 projectDeclarationService.getDetail(declareId)（SELECT xhy_project_declaration，并调用 apiClient.getPointRuleId 的 Feign GET /server/userPoint/getPointRuleId），校验申报存在且属于当前租户",
+      "targets": [
+        "xhy_project_declaration",
+        "ApiClient#getPointRuleId (/server/userPoint/getPointRuleId)"
+      ],
+      "outcome": "申报存在且租户一致时继续；否则抛 ValidateException「项目申报不存在或无操作权限」（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L132-L134",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L93-L96"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L132 if (ProcessNodeTypeEnum.supportsNodeForm(processNodeBo.getType())) 成立时触发",
+      "action": "在 validateNodeFormScope 中调用 processClient.getNodeByNodeId(nodeId)（Feign 客户端 ProcessClient，目标 xhy-api，GET /server/process/getNodeByNodeId），并断言节点存在、节点 shId 与申报 shId 一致、节点 templateId 与申报 processTemplateId 一致、以及节点类型支持普通表单",
+      "targets": [
+        "ProcessClient#getNodeByNodeId (/server/process/getNodeByNodeId)"
+      ],
+      "outcome": "校验通过时返回 declaration.getProcessTemplateId()；节点不存在/租户或模板不一致抛「节点不属于当前项目申报」，节点类型不支持普通表单抛「当前节点不支持配置普通表单」（均为 HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L97-L102"
+      ]
+    },
+    {
+      "order": 13,
+      "condition": "仅在 L132 if (ProcessNodeTypeEnum.supportsNodeForm(processNodeBo.getType())) 成立时触发",
+      "action": "把 validateNodeFormScope 返回的申报 processTemplateId 回填 processNodeBo.templateId，随后调用 processClient.updateNodeConfiguration(processNodeBo)（Feign 客户端 ProcessClient，目标 xhy-api，POST /server/process/updateNodeConfiguration）更新普通表单节点配置",
+      "targets": [
+        "ProcessClient#updateNodeConfiguration (/server/process/updateNodeConfiguration)"
+      ],
+      "outcome": "远端流程节点的普通表单配置被更新（templateId 使用申报当前模板，而非请求体旧值）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L134-L137"
+      ]
+    },
+    {
+      "order": 14,
+      "condition": "仅在 L132 else !(ProcessNodeTypeEnum.supportsNodeForm(processNodeBo.getType())) 成立时触发",
+      "action": "调用 processClient.updateProcessNode(processNodeBo)（Feign 客户端 ProcessClient，目标 xhy-api，POST /server/process/updateProcessNode）更新不支持普通表单的流程节点",
+      "targets": [
+        "ProcessClient#updateProcessNode (/server/process/updateProcessNode)"
+      ],
+      "outcome": "远端流程节点更新完成",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L137-L139"
+      ]
+    },
+    {
+      "order": 15,
+      "condition": "仅在节点类型为 UPLOAD_DECLARE_APPLY_DOC 且 processNodeBo.getDeclareTemplateBo() 非空、declareTemplateBo.templateId 非空时触发（L194 分支）",
+      "action": "调用 dealSpecialNodeAfter(processNodeBo, false) 中的 templateService.addNodeTemplateRelation：先调用 docTemplateNodeDao.getByNodeId(nodeId)（经 XhyBaseDaoImpl#selectLimitOne 执行 baseMapper.selectOne(queryWrapper)）查询表 xhy_project_declaration_doc_template_node 中已存在的节点-模板关联",
+      "targets": [
+        "xhy_project_declaration_doc_template_node",
+        "XhyProjectDeclarationDocTemplateNodeDaoImpl#getByNodeId"
+      ],
+      "outcome": "得到已存在关联 existBo（可能为 null），决定后续新增还是更新",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L193-L203",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationDocTemplateServiceImpl.java#L249-L253",
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L40-L45"
+      ]
+    },
+    {
+      "order": 16,
+      "condition": "仅在 L255 if (existBo == null) 成立时触发",
+      "action": "templateNodeBo.create() 填充创建信息后调用 docTemplateNodeDao.save(templateNodeBo) 插入表 xhy_project_declaration_doc_template_node 的节点-模板关联记录",
+      "targets": [
+        "xhy_project_declaration_doc_template_node"
+      ],
+      "outcome": "新增一条流程节点与申报文档模板的关联记录",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationDocTemplateServiceImpl.java#L254-L257"
+      ]
+    },
+    {
+      "order": 17,
+      "condition": "仅在 L255 else !(existBo == null) 成立时触发",
+      "action": "existBo.setTemplateId(templateId)、existBo.update() 填充更新信息后调用 docTemplateNodeDao.updateById(existBo) 更新表 xhy_project_declaration_doc_template_node 已有节点-模板关联记录",
+      "targets": [
+        "xhy_project_declaration_doc_template_node"
+      ],
+      "outcome": "已有节点-模板关联记录的 templateId 被更新",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationDocTemplateServiceImpl.java#L258-L262"
+      ]
+    },
+    {
+      "order": 18,
+      "condition": "仅在 L88 if (CollUtil.isEmpty(resultTypeBos)) 成立时触发（L204 节点类型为 FINAL_COMMENT 终评节点时调用 initDefaultType）",
+      "action": "调用 resultTypeService.initDefaultType：先 projectDeclarationResultTypeDao.getByDeclarationId(shId, declareId, nodeId) 查询申报节点已有评审结果类型，为空时遍历 defaultResultTypes 构建记录并调用 projectDeclarationResultTypeDao.batchInsert(saves) 批量插入表 xhy_project_declaration_result_type",
+      "targets": [
+        "xhy_project_declaration_result_type"
+      ],
+      "outcome": "终评节点初始化默认评审结果类型；已有记录时不重复初始化",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L204-L207",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectResultTypeServiceImpl.java#L84-L100"
+      ]
+    },
+    {
+      "order": 19,
+      "condition": "无条件（服务方法正常结束后执行）",
+      "action": "updateProcessNode 返回 void，控制器通过 ApiResult.ok() 组装统一成功响应",
+      "targets": [
+        "ApiResult#ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为 true",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationProcessController.java#L71-L72",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_project_declaration_doc_template_node",
+      "detail": "仅在 L255 if (existBo == null) 成立时触发（UPLOAD_DECLARE_APPLY_DOC 节点且 declareTemplateBo.templateId 非空、节点-模板关联不存在）：templateNodeBo.create() 后 docTemplateNodeDao.save(templateNodeBo) 新增关联记录。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L193-L203",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationDocTemplateServiceImpl.java#L255-L257"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_project_declaration_doc_template_node",
+      "detail": "仅在 L255 else !(existBo == null) 成立时触发：existBo.setTemplateId(templateId)、existBo.update() 后 docTemplateNodeDao.updateById(existBo) 更新已有节点-模板关联记录。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationDocTemplateServiceImpl.java#L258-L262"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_project_declaration_result_type",
+      "detail": "仅在 L88 if (CollUtil.isEmpty(resultTypeBos)) 成立时触发（FINAL_COMMENT 终评节点且尚无评审结果类型记录）：projectDeclarationResultTypeDao.batchInsert(saves) 批量插入默认评审结果类型。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L204-L207",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectResultTypeServiceImpl.java#L84-L99"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.updateNodeConfiguration (/server/process/updateNodeConfiguration)",
+      "detail": "仅在 L132 if (ProcessNodeTypeEnum.supportsNodeForm(processNodeBo.getType())) 成立时触发：调用 com.shy.common.client.ProcessClient#updateNodeConfiguration(ProcessNodeBo)（目标服务 xhy-api，POST /server/process/updateNodeConfiguration）更新普通表单节点配置。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L132-L136"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.updateProcessNode (/server/process/updateProcessNode)",
+      "detail": "仅在 L132 else !(ProcessNodeTypeEnum.supportsNodeForm(processNodeBo.getType())) 成立时触发：调用 com.shy.common.client.ProcessClient#updateProcessNode(ProcessNodeBo)（目标服务 xhy-api，POST /server/process/updateProcessNode）更新流程节点。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L137-L138"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)",
+      "detail": "仅在 L170 if (processNodeBo.getId() != null) 成立时触发：调用 com.shy.common.client.ProcessClient#getNodeByNodeId(Long)（目标服务 xhy-api，GET /server/process/getNodeByNodeId）查询编辑前节点详情。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L169-L171"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.addScoreForm (/server/form/addScoreForm)",
+      "detail": "仅在 L175 if (node == null || node.getFormId() == null) 成立时触发（专家审批/专家会审节点）：调用 com.shy.common.client.FormClient#addScoreForm(Integer,String)（目标服务 xhy-api，POST /server/form/addScoreForm）初始化评分表单。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L174-L178"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)",
+      "detail": "仅在 L132 if (ProcessNodeTypeEnum.supportsNodeForm(processNodeBo.getType())) 成立时触发（validateNodeFormScope 内 L97）：调用 com.shy.common.client.ProcessClient#getNodeByNodeId(Long)（目标服务 xhy-api，GET /server/process/getNodeByNodeId）再次查询节点以校验租户/模板归属。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L97-L99"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.addProcessNode (/server/process/addProcessNode)",
+      "detail": "仅在 L211 if (isSave) 成立时触发：问询节点（INQUIRY_ASK）通过 com.shy.common.client.ProcessClient#addProcessNode(ProcessNodeBo)（目标服务 xhy-api，POST /server/process/addProcessNode）创建回复节点；本接口 L140 固定传入 isSave=false，故实际不触发。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L140",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L208-L224"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.updateProcessNode (/server/process/updateProcessNode)",
+      "detail": "仅在 L211 if (isSave) 成立时触发：问询节点分支回写 processNodeBo.passId 后调用 com.shy.common.client.ProcessClient#updateProcessNode(ProcessNodeBo)（目标服务 xhy-api，POST /server/process/updateProcessNode）；本接口 L140 固定传入 isSave=false，故实际不触发。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L140",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L225-L228"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ApiClient.getPointRuleId (/server/userPoint/getPointRuleId)",
+      "detail": "无分支：projectDeclarationService.getDetail 被 assertDeclarationInShId（必定调用）与 validateNodeFormScope（仅在 supportsNodeForm 成立时）分别调用时，均会调用 com.shy.common.client.ApiClient#getPointRuleId(Integer,Long,Integer)（目标服务 xhy-api，GET /server/userPoint/getPointRuleId）获取项目申报参与积分规则 ID。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L397-L406",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L88",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L94"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.getFields (/server/form/getFields)",
+      "detail": "仅在 L108 if (fieldInfo != null) 成立时触发（UPLOAD_DECLARE_APPLY_DOC 节点已有 formId）：调用 com.shy.common.client.FormClient#getFields(Integer,Long,Boolean)（目标服务 xhy-api，GET /server/form/getFields）查询已有表单字段。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L108-L110"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.upsertFieldByBo (/server/form/upsertFieldByBo)",
+      "detail": "仅在 L112 if (fieldBo != null) 成立时触发：调用 com.shy.common.client.FormClient#upsertFieldByBo(FormFieldBo)（目标服务 xhy-api，POST /server/form/upsertFieldByBo）更新已有表单字段。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L111-L114"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.createFormByBo (/server/form/createFormByBo)",
+      "detail": "仅在 L101 if (formId == null) 成立时触发（UPLOAD_DECLARE_APPLY_DOC 节点无表单）：createForm 内调用 com.shy.common.client.FormClient#createFormByBo(FormBo)（目标服务 xhy-api，POST /server/form/createFormByBo）创建表单。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L101-L103",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L57-L64"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.createPageByBo (/server/form/createPageByBo)",
+      "detail": "仅在 L101 if (formId == null) 成立时触发：createFormPage 内调用 com.shy.common.client.FormClient#createPageByBo(FormPageBo)（目标服务 xhy-api，POST /server/form/createPageByBo）创建表单分页。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L101-L105",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L66-L73"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.upsertFieldByBo (/server/form/upsertFieldByBo)",
+      "detail": "仅在 L101 if (formId == null) 成立时触发：createFormField 内调用 com.shy.common.client.FormClient#upsertFieldByBo(FormFieldBo)（目标服务 xhy-api，POST /server/form/upsertFieldByBo）创建申请表格字段。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L75-L91",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationFormServiceImpl.java#L90"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "xhy-declare-service 本地数据库事务（@Transactional(rollbackFor = Exception.class)）",
+      "detail": "整个 updateProcessNode 方法标注 @Transactional(rollbackFor = Exception.class)：本地表写入（xhy_project_declaration_doc_template_node、xhy_project_declaration_result_type）异常时回滚，但已发出的 Feign 跨服务写调用（表单/流程节点）不受本地事务保护。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L124-L126"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "AdminOperateEnum.EDIT_PROCESS_NODE 管理员操作审计日志",
+      "detail": "控制器方法标注 @AdminOperateLog(AdminOperateEnum.EDIT_PROCESS_NODE)，由审计日志拦截器记录管理员编辑流程节点操作。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationProcessController.java#L67",
+        "xhy-common/src/main/java/com/shy/common/interceptor/OperateLog/AdminOperateLogInterceptor.java#L37-L69"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "@RequestShId 注入缺失（AuthContext.requireShId 取不到租户：未登录或平台身份）",
+      "result": "抛出 NoAuthorityException，由 GlobeExceptionHandler 映射为 HTTP 200、业务码 426「无访问权限！」。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationProcessController.java#L68",
+        "xhy-common/src/main/java/com/shy/common/config/RequestShIdResolver.java#L17-L39",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "assertDeclarationInShId 中 projectDeclarationService.getDetail(declareId) 查不到申报（declaration == null），或申报 declaration.getShId() 与当前登录 shId 不一致",
+      "result": "抛出 ValidateException「项目申报不存在或无操作权限」，由 GlobeExceptionHandler 映射为 HTTP 200、业务码 447；若 declaration 为 null，getDetail 内 L401 直接调用 projectDeclarationBo.getShId() 可能早于断言先抛 NullPointerException。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L87-L91",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L397-L402",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "节点类型为 MATERIAL_ADD（材料补充节点）且 startTime/endTime 仅配置其一，或 startTime 不早于 endTime",
+      "result": "抛出 ValidateException「填报开始时间和结束时间必须同时配置！」或「填报开始时间必须早于结束时间！」，HTTP 200、业务码 447；两者均为空则视为不限填报时间通过。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L149-L162"
+      ]
+    },
+    {
+      "condition": "supportsNodeForm(processNodeBo.getType()) 为 true 且 validateNodeFormScope 校验失败：节点不存在、节点 shId 与申报 shId 不一致、节点 templateId 与申报 processTemplateId 不一致，或节点类型不支持普通表单",
+      "result": "抛出 ValidateException「节点不属于当前项目申报」或「当前节点不支持配置普通表单」，HTTP 200、业务码 447，事务回滚。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L93-L102"
+      ]
+    },
+    {
+      "condition": "节点类型为 INQUIRY_ASK（问询节点）：仅当 dealSpecialNodeAfter 的 isSave == true 时才会创建回复节点并调用 ProcessClient.addProcessNode / updateProcessNode",
+      "result": "本接口 L140 固定传入 isSave=false，因此不创建回复节点、不调用 ProcessClient#addProcessNode 与 ProcessClient#updateProcessNode；updateProcessNode 方法实际只做节点更新。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L140",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L208-L228"
+      ]
+    },
+    {
+      "condition": "本地数据库写操作（节点-模板关联、默认评审结果类型）抛出异常触发 @Transactional(rollbackFor = Exception.class) 回滚",
+      "result": "本地事务回滚 xhy_project_declaration_doc_template_node / xhy_project_declaration_result_type 的写入，但此前已成功发出的 Feign 写操作（表单创建/更新、流程节点更新）不会回滚。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/DeclarationProcessServiceImpl.java#L124-L141"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "DeclarationFormServiceImpl#createForm、createFormPage、createFormField 的完整方法体未出现在源码切片中（仅元数据），其内部对 FormClient#createFormByBo、createPageByBo、upsertFieldByBo 的具体参数构造与异常处理细节仅依据 staticFacts.outboundFeign 确认。",
+    "ProjectDeclarationDocTemplateServiceImpl#fillTemplateDetail、XhyBaseDaoImpl#selectLimitOne、XhyProjectDeclarationDocTemplateNodeDaoImpl#getByNodeId、XhyProjectDeclarationResultTypeDaoImpl#getByDeclarationId、XhyProjectDeclarationDocTemplateDaoImpl#getByDeclarationIdAndType 等下层 DAO/Mapper 的实现与 SQL 未展开，无法静态确认查询条件与返回结构。",
+    "ProjectDeclarationServiceImpl#getDetail 中 docTemplateService.getByDeclarationIdAndType 及积分规则填充的完整逻辑未展开（切片仅显示主体），docTemplates 的组装细节依赖下层实现。",
+    "ProcessNodeTypeEnum#supportsNodeForm、isExpertNode 覆盖的具体节点类型集合，以及 Valid.Update 分组上的 Bean Validation 约束规则未在切片中展开。",
+    "ChamberClient/ProcessClient/FormClient/ApiClient 在提供方 xhy-api 的内部实现、失败/超时处理与返回结构未展开；Feign 调用不随本地 @Transactional 回滚。"
+  ]
+}

@@ -1,0 +1,211 @@
+{
+  "summary": "管理员为专委会活动台账生成 AI 活动草稿的接口（/admin/committeeActivity/activityDraft），只读不落库，返回草稿 VO 供前端弹窗确认后再调 activityCreate。service 内校验租户一致与「仅总会」（失败返回 426），activityId 为必填查询参数（缺失 443、类型错误 445）。流程为读台账活动、主题、申请阶段任务与表单答案、活动分类候选与主题模板，组装提示词后原样转发 Authorization 调外部 AiActivityDraftClient 生成并返回草稿。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求通过认证与签名校验后执行）",
+      "action": "控制器 activityDraft 接收 @RequestParam Long activityId、HttpServletRequest 与 @LoginInfo XhyPrincipal，取 Authorization 请求头，调 committeeActivityService.buildActivityDraft(principal.getShId(), activityId, authorization)，ResponseUtil.ok 包装返回",
+      "targets": [
+        "AdminCommitteeActivityController.activityDraft",
+        "committeeActivityService.buildActivityDraft"
+      ],
+      "outcome": "进入服务层；activityId 缺失返回 443，类型错误返回 445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityController.java#L120-L125"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务方法后先执行）",
+      "action": "permissionChecker.currentPrincipal() 取登录主体，assertSameShId(currentShId(principal), shId) 校验租户一致，assertHq 校验仅总会可执行",
+      "targets": [
+        "StagePermissionChecker.currentPrincipal",
+        "assertSameShId",
+        "assertHq"
+      ],
+      "outcome": "通过则继续；租户不一致或非总会抛 NoAuthorityException（业务码 426）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L383-L386",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L87-L93"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（权限校验通过后执行）",
+      "action": "getActivity：AssertUtils.notNull(activityId)、committeeActivityMapper.selectByPrimaryKey(activityId) 读 xhy_committee_activity，校验未删除且归属同租户；activity.getActivityId()!=null 抛 447「该申请已创建活动，不能重复生成」",
+      "targets": [
+        "xhy_committee_activity",
+        "committeeActivityMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到台账活动；已生成活动时业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1123-L1127",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L387-L388"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（台账校验通过后执行）",
+      "action": "台账 topicId 非空时调 topicService.getTopicOfTenant，经 topicMapper.selectByPrimaryKey 读 xhy_committee_activity_topic 取主题名作为提示词上下文；主题不存在或已删除抛 447",
+      "targets": [
+        "xhy_committee_activity_topic"
+      ],
+      "outcome": "得到主题名（未关联主题时为 null）；主题失效返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L391-L392",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L256"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（主题读取后执行）",
+      "action": "collectApplyFormAnswers 经 stageInstanceService.getInstanceDetail 读 xhy_stage_instance、xhy_stage_instance_stage_snapshot、xhy_stage_instance_task_snapshot，经 getStageTaskList 读 xhy_stage_task_submit，取第一个阶段全部任务及其提交记录",
+      "targets": [
+        "xhy_stage_instance",
+        "xhy_stage_instance_stage_snapshot",
+        "xhy_stage_task_submit"
+      ],
+      "outcome": "得到申请阶段任务与提交记录；无阶段或无任务时返回空答案列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L688-L698",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L154"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（申请阶段任务取得后执行）",
+      "action": "formService.getPagesWithAnswer 按任务批量读 xhy_form_page、xhy_form_field 与任务提交答案，flattenTextAnswers 汇总文本字段并排除文件/图片类；formAnswers 为空抛 447「该申请尚无已提交的表单内容」",
+      "targets": [
+        "xhy_form_page",
+        "xhy_form_field"
+      ],
+      "outcome": "得到非空 formAnswers；为空时业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L711-L726",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L394"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（表单答案收集后执行）",
+      "action": "classificationService.getListByType 读 xhy_classification 得活动分类候选；resolveTopicTemplateOrNull 经 templateMapper.selectByExampleLimitOne 读 xhy_activity_setting_template，模板失效时降级为不锁类别且不报错",
+      "targets": [
+        "xhy_classification",
+        "xhy_activity_setting_template"
+      ],
+      "outcome": "得到分类候选与 lockedActivityType（模板失效时为 null，不阻断起草）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L59",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L1029-L1035"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（提示词上下文组装完成后执行）",
+      "action": "组装 request（shId/topicName/activityTypeOptions/classificationOptions/formAnswers），调 aiActivityDraftClient.generate(authorization, request) 原样转发登录令牌；baseUrl 或 authorization 缺失、非 2xx/空响应、生成失败均转业务提示",
+      "targets": [
+        "AiActivityDraftClient.generate",
+        "AI 智能生成服务"
+      ],
+      "outcome": "成功返回 CommitteeActivityDraftDto；失败抛 ValidateException（447）或 IllegalStateException",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L403-L411",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/client/AiActivityDraftClient.java#L65-L66"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（外部生成成功后执行）",
+      "action": "toDraftVo(activity, draft, classifications, lockedActivityType) 组装草稿，模板锁定时强制覆盖活动类别，控制器 ResponseUtil.ok 返回；全程不写库",
+      "targets": [
+        "CommitteeActivityDraftVo",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0 返回草稿主体字段，供前端确认后调 activityCreate",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L412-L413",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityController.java#L125"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "other",
+      "target": "AI 智能生成服务（AiActivityDraftClient.generate）",
+      "detail": "通过外部 HTTP 调用把申请表单文本答案与原样 Authorization 发给 agent 生成活动草稿；本接口无写库、无事务、无事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/client/AiActivityDraftClient.java#L65-L66",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/client/AiActivityDraftClient.java#L80"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 activityId（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "activityId 参数类型转换或绑定校验失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "登录态缺失或会话已过期（currentPrincipal 取不到主体 / redis 中无认证信息）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException / AuthorityExpiredException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L45"
+      ]
+    },
+    {
+      "condition": "调用方非总会身份（assertHq 不通过）或数据 shId 与登录 shId 不一致",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L92",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L102"
+      ]
+    },
+    {
+      "condition": "台账活动已创建活动（activity.getActivityId()!=null）",
+      "result": "返回 HTTP 200、业务码 447「该申请已创建活动，不能重复生成」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L388"
+      ]
+    },
+    {
+      "condition": "该申请尚无已提交的表单内容（formAnswers 为空）",
+      "result": "返回 HTTP 200、业务码 447「该申请尚无已提交的表单内容，无法智能生成」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L394"
+      ]
+    },
+    {
+      "condition": "智能生成服务未配置（baseUrl 为空）或 Authorization 为空",
+      "result": "返回 HTTP 200、业务码 447（「智能生成服务未配置」/「登录信息已失效，请重新登录后再试」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/client/AiActivityDraftClient.java#L65",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/client/AiActivityDraftClient.java#L66"
+      ]
+    },
+    {
+      "condition": "外部生成服务返回非 2xx 或空响应体，或草稿解析失败（L78 if (!response.getStatusCode().is2xxSuccessful() || body == null)）",
+      "result": "抛出 IllegalStateException 或转 HTTP 200、业务码 447「智能生成失败，可手动创建活动或稍后重试」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/client/AiActivityDraftClient.java#L80",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/client/AiActivityDraftClient.java#L86"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "AiActivityDraftClient 请求体结构、超时与重试策略未见源码切片，仅按静态事实与异常分支推断。",
+    "toDraftVo 与 flattenTextAnswers 源码被预算截断，字段映射与文本过滤细节无法静态确认。",
+    "模板失效时 resolveTopicTemplateOrNull 降级为不锁类别，实际生成结果依赖外部模型行为。",
+    "阶段/表单下层方法（getInstanceDetail/getStageTaskList/getPagesWithAnswer）已截断，具体过滤与分页条件未知。",
+    "提示词由 request 结构决定，agent 端处理逻辑不在本仓库，无法静态验证返回字段全集。"
+  ]
+}

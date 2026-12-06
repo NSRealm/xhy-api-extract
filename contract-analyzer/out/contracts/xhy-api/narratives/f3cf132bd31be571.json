@@ -1,0 +1,181 @@
+{
+  "summary": "管理端增加机构届数：POST /admin/organization/addSession，需 Bearer 管理端令牌、请求签名校验与 @RequestShId 租户注入。先做机构归属收口与届次时间/届号校验，再写入 xhy_org_session；若为首个届，还会把 zp_chamber 或 zp_chamber_branch 的 current_session_id 置为新增届。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 用 @RequestShId 的 shId 覆写 session.shId 后调用 addSession；service 再覆写并执行 branchScopeGuard.assertBranch(session.getBranchId())，分会管理员只能操作本机构。",
+      "targets": [
+        "XhyOrgSession",
+        "MemberBranchScopeGuard"
+      ],
+      "outcome": "机构范围校验通过；越权时抛 NoAuthorityException（426）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L41-L48",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L86"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验届 startTime/endTime 非空且开始早于结束；再以 orgSessionMapper.selectByExample(example) 读取该机构现有届（deleted=false、session_num ASC），由 resolveSessionNum 解析届号（未指定取最大届号+1）。",
+      "targets": [
+        "xhy_org_session"
+      ],
+      "outcome": "时间校验通过并得到唯一届号；时间非法返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L351-L353",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L338"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 assertSessionTimeNotOverlap：按届号定位前后邻届，校验新届开始时间不早于上一届结束、结束时间不晚于下一届开始。",
+      "targets": [
+        "XhyOrgSession 邻届时间约束"
+      ],
+      "outcome": "届期与相邻届无重叠，继续写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L394-L415"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 SequenceUtils.getLongSequence() 生成届主键，再执行 orgSessionMapper.insertSelective(session) 写入 xhy_org_session。",
+      "targets": [
+        "xhy_org_session"
+      ],
+      "outcome": "新增届记录落库（同一事务内）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L359-L360",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L362 if (existSessions.isEmpty()) 成立时触发",
+      "action": "首届时调用 updateCurrentSessionId(shId,branchId,id)；当 branchId 为 0/null（总会）执行 chamberMapper.updateByPrimaryKeySelective(update) 更新 zp_chamber.current_session_id。",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "总会当前届指向新增届",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L362-L364",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1050-L1054"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L362 if (existSessions.isEmpty()) 成立时触发；且仅在 L1046 if (branchId != null && branchId > 0) 成立时触发",
+      "action": "分支场景调用 chamberBranchService.updateCurrentSessionId：findByBranchIdAndShId 读取 zp_chamber_branch，不存在抛 447，再 chamberBranchMapper.updateByPrimaryKeySelective(update) 更新 current_session_id。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "分支机构当前届更新；分支不存在返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L838-L846",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L576"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_org_session",
+      "detail": "orgSessionMapper.insertSelective(session) 写入新增届记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L360"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "首届（L362 if (existSessions.isEmpty())）时 chamberMapper.updateByPrimaryKeySelective(update) 更新 current_session_id",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1054"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_branch",
+      "detail": "首届且 branchId>0（L1046 if (branchId != null && branchId > 0)）时 chamberBranchMapper.updateByPrimaryKeySelective(update) 更新 current_session_id",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L846"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "OrganizationServiceImpl.addSession",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹届新增与当前届更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L367",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L345"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "届开始或结束时间为空，或开始时间不早于结束时间",
+      "result": "返回 HTTP 200、业务码 447（届时间校验失败）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L351-L353"
+      ]
+    },
+    {
+      "condition": "显式传入的届数小于等于 0",
+      "result": "返回 HTTP 200、业务码 447（届数必须为大于 0 的整数）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L387"
+      ]
+    },
+    {
+      "condition": "该机构内已存在相同届号",
+      "result": "返回 HTTP 200、业务码 447（第 N 届已存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L389"
+      ]
+    },
+    {
+      "condition": "新届开始时间早于上一届结束时间",
+      "result": "返回 HTTP 200、业务码 447（新一届开始时间不能早于上一届结束时间）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L408"
+      ]
+    },
+    {
+      "condition": "新届结束时间晚于下一届开始时间",
+      "result": "返回 HTTP 200、业务码 447（新一届结束时间不能晚于下一届开始时间）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L412"
+      ]
+    },
+    {
+      "condition": "分会管理员传入的 branchId 非本机构（L83 判断不通过）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"
+      ]
+    },
+    {
+      "condition": "首届时 branchId>0 但分支机构记录不存在",
+      "result": "返回 HTTP 200、业务码 447（分支机构不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L841"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 检测到时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException，由全局异常处理返回错误（业务码未在 digest 中明确）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "XhyOrgSession 上 @Validated(AddSessionGroup.class) 的具体字段校验规则未在 digest 展开。",
+    "updateCurrentSessionId 对 chamberBranchService 的嵌套调用链未完整展开，仅依据切片推断。",
+    "请求签名、租户 shId 覆盖与慢 SQL 监控等横切规则细节依赖 digest 证据，未展开实现。"
+  ]
+}

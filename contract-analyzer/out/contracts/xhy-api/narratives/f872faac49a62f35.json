@@ -1,0 +1,95 @@
+{
+  "summary": "管理端『修改届数』接口（POST /admin/organization/updateSession），admin_required：Bearer 令牌与管理端主体类型校验，并通过 @RequestShId 注入登录租户 shId；请求体按 XhyOrgSession.UpdateSessionGroup 分组校验。服务层在 @Transactional 内按 id+shId 读取 xhy_org_session 校验届数归属与机构收口，补 updateTime 后以 updateByPrimaryKeySelective 更新；无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "绑定 @RequestBody @Validated(UpdateSessionGroup) XhyOrgSession 并注入 @RequestShId shId，setShId 后调用 organizationService.updateSession(session, shId)",
+      "targets": ["AdminOrganizationController.updateSession", "XhyOrgSession"],
+      "outcome": "分组校验通过后进入服务层事务方法",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L50-L57",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "orgSessionMapper.selectByPrimaryKeyWithTenant(session.getId(),shId) 按 id+租户读取届数",
+      "targets": ["xhy_org_session"],
+      "outcome": "得到 exist 对象或 null",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L428"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（读取后立即校验）",
+      "action": "AssertUtils.error(exist == null,\"届数不存在！\") 校验届数存在且属于当前协会",
+      "targets": ["xhy_org_session"],
+      "outcome": "不满足则抛 ValidateException，返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L429"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "branchScopeGuard.assertBranch(exist.getBranchId()) 做机构收口，分会管理员只能改本机构届数",
+      "targets": ["MemberBranchScopeGuard.assertBranch"],
+      "outcome": "跨机构时抛 NoAuthorityException，返回业务码 426",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L86"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 session.setUpdateTime(new Date()) 后调用 orgSessionMapper.updateByPrimaryKeySelective(session) 更新 xhy_org_session",
+      "targets": ["xhy_org_session"],
+      "outcome": "更新成功，接口返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L421"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_org_session",
+      "detail": "orgSessionMapper.updateByPrimaryKeySelective(session) 按主键选择性更新届数记录",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L421"]
+    },
+    {
+      "kind": "transaction",
+      "target": "OrganizationServiceImpl.updateSession",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹查库校验与 updateByPrimaryKeySelective 写库",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L424"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "届数不存在或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447（届数不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L429"]
+    },
+    {
+      "condition": "分会管理员修改其他机构的届数",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "UpdateSessionGroup 分组参数校验失败",
+      "result": "返回 HTTP 200、业务码 447（参数校验异常）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    },
+    {
+      "condition": "未携带 Authorization 或令牌在 Redis 会话中失效",
+      "result": "返回 HTTP 200、业务码 401（登录过期，客户端需重登后重放）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L136", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"]
+    }
+  ],
+  "uncertainties": [
+    "UpdateSessionGroup 的具体必填与格式约束来自实体注解，digest 未展开。",
+    "内层 updateSession(session) 同样标注 @Transactional，与外层事务的 self-invocation 边界取决于 Spring 代理方式。",
+    "实体含 currentSessionId 字段，但 digest 未限制本次更新是否会改动当前届指针。",
+    "updateByPrimaryKeySelective 的实际更新列由 mapper XML/动态 SQL 决定，digest 未提供。"
+  ]
+}

@@ -1,0 +1,146 @@
+{
+  "summary": "查询指定商会内当前登录用户提交的专家申请记录列表（GET /mms/expertApply/records）。接口要求 Bearer 令牌，开发环境内网直连可按 shId 免登注入租户身份，并受请求签名校验与 @RequestUser 注入约束，shId 缺失或类型错误返回 443/445。核心数据流：先按 shId+applyUser+deleted 查 zp_expert_apply，再在 processIds 非空时批量查 xhy_process、xhy_process_node、xhy_process_log 并回填当前操作人与审批能力字段；无写库、无 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 @RequestParam 解析必填 shId，由 @RequestUser 注入登录用户 userId，调用 expertApplyService.getByApplyUser(shId, userId)",
+      "targets": [
+        "MmsExpertApplyController#getExpertApply"
+      ],
+      "outcome": "进入服务层查询申请记录",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsExpertApplyController.java#L51-L62"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 shId、applyUser=userId、deleted=false 组装 ZPExample 并以 create_time desc 排序，调用 expertApplyMapper.selectByExample(example) 读取 zp_expert_apply",
+      "targets": [
+        "zp_expert_apply"
+      ],
+      "outcome": "得到该用户在该商会的申请记录列表（可能为空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L503"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L505 if (CommonUtil.collectionIsNotNull(processIds)) 成立时触发",
+      "action": "从列表中提取非空 processId 组成 processIds，调用 getCurOperateUserInfoBatch(shId, processIds) 批量获取当前操作人信息",
+      "targets": [
+        "ProcessApplicationService#setProcessUser"
+      ],
+      "outcome": "进入当前操作人批量查询；processIds 为空时跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L502-L514",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L494-L496"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L505 if (CommonUtil.collectionIsNotNull(processIds)) 成立时触发",
+      "action": "调用 processInstanceSupport.findByIds 按 id 集合查询 xhy_process（限定 shId、deleted=false），结果为空则直接返回空 Map",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "得到流程实例列表；为空时不再查询节点与日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L96-L104"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L505 if (CommonUtil.collectionIsNotNull(processIds)) 成立时触发",
+      "action": "按流程模板 id 去重后调用 findNodesByTemplateIdsAndNodeType 查询 xhy_process_node 节点定义并转换为 curNodeMap",
+      "targets": [
+        "xhy_process_node"
+      ],
+      "outcome": "得到当前节点定义映射，供审批能力字段计算",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1421-L1430"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L505 if (CommonUtil.collectionIsNotNull(processIds)) 成立时触发",
+      "action": "调用 processLogMapper.findNodeLogs(shId, processIds) 以 XML foreach 动态条件批量查询 xhy_process_log 流程日志",
+      "targets": [
+        "xhy_process_log"
+      ],
+      "outcome": "按 processId 分组得到各流程的审批日志列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L120",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessLogMapper.xml#L51-65"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L505 if (CommonUtil.collectionIsNotNull(processIds)) 成立时触发",
+      "action": "按操作人类型批量解析候选人（OperateUserResolverRegistry.resolveBatch），回填 ProcessUserBo 的日志操作人、auditResultType、canRevoke、节点时间窗 canAudit 与 pass/reject 节点",
+      "targets": [
+        "ProcessUserBo"
+      ],
+      "outcome": "每条申请记录携带当前操作人与审批能力；未识别操作人类型按无人处理并 warn 一次",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/operator/OperateUserResolverRegistry.java#L78-L111",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L104-L193"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将回填后的申请记录列表通过 ResponseUtil.ok(expertApply) 包装为 JSON 返回",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为申请记录数组（无记录时为空数组）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsExpertApplyController.java#L51-L62"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 shId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 传入非整数值（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录上下文缺失，@RequestUser 参数解析抛出 NoAuthorityException",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "该用户在该商会没有任何专家申请记录",
+      "result": "返回 HTTP 200、业务码 0，data 为空数组，不抛异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L503",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "列表为空时 setProcessUser 直接返回，不会触发 xhy_process/xhy_process_node/xhy_process_log 批量查询。",
+    "findNodeLogs 的 XML foreach 动态 SQL 细节与返回日志条数依赖运行期 processIds。",
+    "ApplyUserResolver 等操作人类型解析器切片被截断，userIds 与展示名的具体取值口径无法静态确认。",
+    "transNode 方法切片被截断，passNode/rejectNode 的字段映射细节未完全展示。"
+  ]
+}

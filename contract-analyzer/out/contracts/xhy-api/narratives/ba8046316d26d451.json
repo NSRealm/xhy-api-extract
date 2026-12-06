@@ -1,0 +1,211 @@
+{
+  "summary": "会员端刷新劳务代开开票状态：按当前用户读取 xhy_invoice_agency 与代开配置，调用票税通 obtainLoginStatus 校验税局登录态，再分页 listAgencyHistory 回填开票状态与税额、下载发票 PDF 上传 COS，最后在 updateList 非空时批量更新 xhy_invoice_agency；同步异常统一返回 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 POST 请求，@RequestUser 注入 userId，调用 invoiceAgencyService.syncInvoiceStatusFromHistoryQuery(userId)",
+      "targets": [
+        "userId"
+      ],
+      "outcome": "进入劳务代开状态同步流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxInvoiceAgentController.java#L63-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L741 if (shId != null) 成立时触发",
+      "action": "userPoolSpi.getById 经 userMapper.selectByPrimaryKey 读取 xhy_user，校验登录用户存在且 shId 与入参一致",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "不满足抛 447 未找到用户信息！；本接口入口传 shId=null，实际跳过该分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L741-L743",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getInvoiceAgencies 调用 invoiceAgencyMapper.selectByExample 按 userId、deleted=0 读取 xhy_invoice_agency，并剔除 requestId 为空的记录",
+      "targets": [
+        "xhy_invoice_agency"
+      ],
+      "outcome": "列表为空则直接 return（返回 code=0 空响应）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L745-L749",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L375-L384"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "再次 userPoolSpi.getById 读取 xhy_user 转 XhyUser，getSettingByShId 调用 settingMapper.selectByExampleLimitOne 读取 xhy_invoice_agency_setting",
+      "targets": [
+        "xhy_user",
+        "xhy_invoice_agency_setting"
+      ],
+      "outcome": "用户或代开配置为 null 时静默 return",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L750-L757",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L473-L477"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PstEleInvoiceUtil.obtainLoginStatus POST TAX_BUREAU_URL/login/obtainLoginStatus 查询税局登录态，success=false 或 code≠S000 抛 BizException(416)",
+      "targets": [
+        "PstEleInvoiceUtil.obtainLoginStatus"
+      ],
+      "outcome": "登录态有效则继续；否则返回 HTTP 200、业务码 416",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L759",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L997-L1016"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "syncUserAgencyStatusFromHistory 分页调用 listAgencyHistory(listFpdksqxx) 拉取历史代开状态，按 requestId 匹配回填 invoiceStatus/taxFee，已开票或待开票时下载发票 PDF 并 uploadPdf2Cos 上传 COS，组装 updateList",
+      "targets": [
+        "PstEleInvoiceUtil.listAgencyHistory",
+        "COS"
+      ],
+      "outcome": "得到待更新列表 updateList；同步异常由外层捕获转 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L769-L826",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1237-L1244"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L827 if (!updateList.isEmpty()) 成立时触发",
+      "action": "invoiceAgencyMapper.batchUpdateSelective(updateList) 批量更新 xhy_invoice_agency 的开票状态、税额、税局受理号与发票文件",
+      "targets": [
+        "xhy_invoice_agency"
+      ],
+      "outcome": "批量更新成功，接口返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L827-L828"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 syncUserAgencyStatusFromHistory 抛出异常时触发",
+      "action": "log.error 记录后统一抛 BizException(\"同步劳务代开状态失败\")",
+      "targets": [
+        "异常分支"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L761-L765"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok() 返回空成功响应",
+      "targets": [
+        "响应 data"
+      ],
+      "outcome": "HTTP 200、code=0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxInvoiceAgentController.java#L67"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_invoice_agency",
+      "detail": "invoiceAgencyMapper.batchUpdateSelective(updateList) 批量更新 xhy_invoice_agency 开票状态/税额/受理号/发票文件；仅在 updateList 非空时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L828"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "PstEleInvoiceUtil 外部 HTTP（税局/票税通）",
+      "detail": "obtainLoginStatus 查询登录态；listAgencyHistory 分页拉取历史代开；getAgencyInvoiceFile/agencyInvoice 下载发票文件；网络异常统一转 BizException",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L997-L1016",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1237-L1244"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 对象存储",
+      "detail": "uploadPdf2Cos 先 HttpRequest 下载第三方 PDF（FILE_MS 超时），再 cosClientUtils.uploadFile 上传至 COS",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L583-L587"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 非空且登录用户缺失或 shId 不匹配（L741 分支）",
+      "result": "返回 HTTP 200、业务码 447，提示未找到用户信息！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L741-L743"
+      ]
+    },
+    {
+      "condition": "无有效代开申请（列表为空或 requestId 全为空）",
+      "result": "返回 HTTP 200、code=0，直接返回且不查询税局",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L746-L749"
+      ]
+    },
+    {
+      "condition": "用户或代开配置为 null",
+      "result": "返回 HTTP 200、code=0，静默返回不做同步",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L750-L757"
+      ]
+    },
+    {
+      "condition": "税局登录态失效：success=false 或 code≠S000（L1011/L1014 分支）",
+      "result": "返回 HTTP 200、业务码 416，提示登录过期，需重新登陆税局！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1011-L1015"
+      ]
+    },
+    {
+      "condition": "syncUserAgencyStatusFromHistory 同步过程抛出异常",
+      "result": "返回 HTTP 200、业务码 447，提示同步劳务代开状态失败",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L763-L765"
+      ]
+    },
+    {
+      "condition": "票税通网关返回 code 非 0000（L1090 分支）",
+      "result": "返回 HTTP 200、业务码 447，BizException 携带返回 msg",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1090-L1091"
+      ]
+    },
+    {
+      "condition": "税局/票税通 HTTP 调用超时或网络异常",
+      "result": "返回 HTTP 200、业务码 447，提示对应动作超时或失败，请稍后重试",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L824-L830"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本接口入口固定传 shId=null，登录用户 shId 校验分支实际不生效。",
+    "listAgencyHistory 分页终止依赖第三方返回 total 字段，分页语义未展开。",
+    "COSClientUtils.uploadFile 实现被截断，上传失败时的行为未知。",
+    "batchUpdateSelective 依赖实体主键 id，未在切片中完整展示。"
+  ]
+}

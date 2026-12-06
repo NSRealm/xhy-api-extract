@@ -1,0 +1,199 @@
+{
+  "summary": "GET /mms/form/bringFieldAnswers 按手机号带出某用户的表单字段答案（用户池优先、会员池补齐）。需 Bearer 令牌（Redis 会话），开发环境支持内网直连免登并按 shId 注入租户身份，另经请求签名与 @RequestUser 注入等横切校验；mobile、formId 必填。流程先读 xhy_form_field 取字段、读 xhy_user 按手机号与 userId 定位用户，通过本人/同单位校验后读 xhy_global_form_config、xhy_form_answer、xhy_member、xhy_member_user 合并答案，仅读库（写库为空）并读 Redis 选项计数，最后用 ResponseUtil.ok 返回 Map。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（Bearer 令牌与请求签名校验通过后执行）",
+      "action": "控制器 bringFieldAnswers 接收 shId、mobile、formId、companyId、memberId 及 @RequestUser 注入的 userId，转交 MemberUserService.bringFieldAnswers",
+      "targets": [
+        "MmsFormController.bringFieldAnswers",
+        "MemberUserService.bringFieldAnswers"
+      ],
+      "outcome": "进入服务层处理，最终由 ResponseUtil.ok 返回字段答案 Map",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L200-L206",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getFields(shId,formId,true) 查询表单字段：FormQueryServiceImpl.getFields 用 fieldMapper.selectByExample 读 xhy_form_field，只取 onShow=1 且未删除字段",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "得到字段列表 fields（按 page_id、sort_order 排序）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "action": "fillOptionCounter 对开启计数的字段选项逐项执行 redisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + \":\" + optionId) 回填选项计数，异常静默吞掉",
+      "targets": [
+        "Redis FIELD_OPTION_COUNT 键"
+      ],
+      "outcome": "选项计数写入返回字段；Redis 读失败不影响主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（字段读取完成后执行）",
+      "action": "userQueryService.getExistMobile(shId,mobile,null) 按 shId、deleted=0、mobile 执行 userMapper.selectByExampleLimitOne 查 xhy_user；查不到用户时直接返回空 Map",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "命中用户则继续；user==null 时服务返回空 HashMap",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L97-L109"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在按 mobile 匹配到用户（user != null）时触发",
+      "action": "userQueryService.getById(userId) 用 userMapper.selectByPrimaryKey 读登录人 xhy_user，并计算 selfUser（登录人与目标用户 id 相同）",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "得到 loginUser 与 selfUser 标记",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L358-L360"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 !selfUser（代他人带出）时触发",
+      "action": "校验双方单位归属：loginUser 或 user 无 companyId、loginUser 单位与传入 companyId 不一致、双方单位不同时返回空 Map",
+      "targets": [
+        "companyId 单位归属校验"
+      ],
+      "outcome": "不满足同单位条件时返回空 HashMap，不带出任何字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L362-L366"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（用户定位与归属校验通过后执行）",
+      "action": "getMemberIdForPersonalBring(user.getId()) 优先取个人会员：先 memberQueryService.getByUserId 读 xhy_member，未命中再 memberUserMapper.getMemberInfoByUserId 读 xhy_member_user/xhy_member",
+      "targets": [
+        "xhy_member",
+        "xhy_member_user"
+      ],
+      "outcome": "得到 userMemberId（无会员时为 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L966-L976",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L127-L132"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（用户与会员标识确定后执行）",
+      "action": "mergeUserAndMemberPoolAnswers 用 formConfigMapper.selectByPrimaryKey 读 xhy_global_form_config，按 userPool 表单经 getAnsByRecordIdLimitOne（answerMapper.selectByExampleLimitOne）读 xhy_form_answer，再经 getFormAllFields 读 xhy_form_field 转答案写入 result",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "用户池答案键值对写入结果 Map",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L520-L539",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 memberId > 0 时触发",
+      "action": "按 memberPool 表单再次调用 getAnsByRecordIdLimitOne 读 xhy_form_answer 取会员池答案，只补充 result 中尚不存在的字段",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "会员池答案补全结果 Map",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L530-L537"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器用 ResponseUtil.ok(fieldAnswers) 包装字段答案 Map 返回",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回字段答案 JSON Map",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L204-L205",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT:<fieldId>:<optionId>",
+      "detail": "fillOptionCounter 在字段 counterEnable 且存在 option 时逐选项调用 redisUtil.get 读取选项计数并回填，异常被静默吞掉；只读不写缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "必需参数 mobile 或 formId 缺失",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId、formId 等参数类型转换失败（如 formId 非数字）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "按 mobile 查不到未删除的 xhy_user 用户",
+      "result": "返回 HTTP 200、业务码 0，字段答案为空 Map",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L354-L357"
+      ]
+    },
+    {
+      "condition": "mobile 为空白串",
+      "result": "返回 HTTP 200、业务码 0：getExistMobile 直接返回 null，最终返回空 Map",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L98-L101"
+      ]
+    },
+    {
+      "condition": "代他人带出但双方不同单位、单位为空或与传入 companyId 不一致",
+      "result": "返回 HTTP 200、业务码 0，返回空 Map 且不带出字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L362-L366"
+      ]
+    },
+    {
+      "condition": "@RequestUser 无法解析当前登录用户（上下文注入缺失）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "答案按 answerMapKey 与字段匹配，历史答案缺少该键时对应字段不会被带出。",
+    "shId 由 query 传入且非必填，与登录上下文租户是否一致未见校验。",
+    "fillOptionCounter 的 Redis 读取异常被静默吞掉，计数缺失不影响接口返回。",
+    "getAnsByRecordIdLimitOne 按 create_time desc 取一条，同一记录存在多份答案时的取值规则未完全展示。"
+  ]
+}

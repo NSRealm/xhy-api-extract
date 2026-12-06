@@ -110,6 +110,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -157,7 +158,43 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端 POST 统计字段预览接口（不落库）：/mina 匿名准入，Bearer 令牌或开发环境内网直连注入租户身份，请求体经缓存过滤器并做 @Validated 校验。按 shId/formId 读取 xhy_form_field 字段定义，把定义合并进请求 answers 后解析统计公式；子表单行缺失时按 recordId 读取 xhy_form_answer 已保存答案，计算 sum/avg 与自动计算字段，最终只返回 paramType 为统计类型的 CalculatedFieldVo 列表。无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestBody @Validated PageFieldBo，调用 formService.previewStatFields(preview) | WxFormV2Controller.previewStatFields, FormServiceImpl.previewStatFields | 进入统计字段预览计算流程 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormV2Controller.java#L121-L125` |
+| 2 | 无条件（前置校验通过后执行） | 读取表单字段定义 getFields(preview.shId, preview.formId, false)，内部 fieldMapper.selectByExample(example) 查询 xhy_form_field 并填充选项计数 | xhy_form_field, fieldMapper.selectByExample | 得到表单全部字段定义，用于补全请求答案的 paramType 与公式配置 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3026-L3039`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98` |
+| 3 | 当 preview.getFields() 为空（CollUtil.isEmpty(answers)）时 | 直接返回 Collections.emptyList()，跳过后续合并与计算 | FormServiceImpl.previewStatFields | HTTP 200、业务码 0，返回空数组 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3026-L3039` |
+| 4 | 无条件（前置校验通过后执行） | 将字段定义中的 paramType、formParamLimit 合并进请求答案 mergeFieldDefsIntoAnswers | FormFieldBo, XhyFormField | 请求答案项具备与字段定义一致的参数类型与公式配置，供后续识别统计字段 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4788-L4806` |
+| 5 | 无条件（前置校验通过后执行） | 收集公式引用的聚合字段 id，按 id 补读 xhy_form_field（listFieldsByIds → fieldMapper.selectByExample(example)）并按 formId 补读字段定义 | xhy_form_field, fieldMapper.selectByExample | 得到聚合字段所属子表单 id 及子表单字段定义分组 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5105-L5112`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5114-L5121` |
+| 6 | 无条件（前置校验通过后执行） | 预览请求未携带某子表单行时，按 recordId 读取已保存子表单答案 answerMapper.selectByExample(example)（getAnswerByFormIds 查询 xhy_form_answer） | xhy_form_answer, answerMapper.selectByExample | 得到子表单行数据，用于 sum/avg 聚合；请求已带行时直接用请求值 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6695-L6705`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4896-L4924` |
+| 7 | 无条件（前置校验通过后执行） | 按公式依赖图 orderStatFields 排序后 writeStatAnswer 逐字段计算 sum/avg 与自动计算值，写回 answers（仅内存，不落库） | StatFormulaUtil, FormFieldBo.answerItems | 统计字段答案被计算值覆盖，未参与排序的统计字段 answerItems 置为 0 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4951-L4989` |
+| 8 | 无条件（前置校验通过后执行） | 过滤 paramType=STATISTICS 的答案并映射为 CalculatedFieldVo(id, trimToEmpty(answer))，由 ResponseUtil.ok 返回 | CalculatedFieldVo, ResponseUtil.ok | HTTP 200、业务码 0，返回统计字段计算结果列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3026-L3039`, `xhy-api/src/main/java/com/shy/wx/controller/WxFormV2Controller.java#L121-L125` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.FIELD_OPTION_COUNT 选项计数缓存`：仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时读取 redisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + ':' + optionId)（RedisUtil.get），本接口只读不写（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`）
+
+### 5.3 边界条件与异常分支
+
+- 统计计算公式存在多余字符（parser.pos != s.length()） → 抛 BizException「统计计算公式解析异常：存在多余字符」，返回 HTTP 200 并走全局异常处理（业务码未静态标注）（`xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L179`）
+- 统计计算公式括号未闭合 → 抛 BizException「统计计算公式：括号未闭合」，返回 HTTP 200 并走全局异常处理（业务码未静态标注）（`xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L310`）
+- 公式中存在无法解析的因子 → 抛 BizException「统计计算公式：无法解析的因子」，返回 HTTP 200 并走全局异常处理（业务码未静态标注）（`xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L318`）
+- 公式中数字格式错误（如多余的符号/小数点位置非法） → 抛 BizException「统计计算公式：数字格式错误」，返回 HTTP 200 并走全局异常处理（业务码未静态标注）（`xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L326`, `xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L347`）
+- 预览请求的 fields 为空 → HTTP 200、业务码 0，返回空列表，不读取子表单答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3026-L3039`）
+- 统计字段公式为空或字段定义缺失导致无法解析 → 该统计字段被跳过，不写回 answer；未进入排序的统计字段最终 answerItems 置为「0」（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4951-L4989`）
+- shId 为空或未收集到聚合字段 id → 跳过子表单聚合读取，仅计算本层自动计算字段，仍返回统计结果（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4823-L4861`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- fillSubFormAggregates、loadSubFormRows、accumulateSubRows 源码切片被截断，sum/avg 的具体聚合口径无法完全静态确认。
+- resolveStatFormula 的公式来源（字段 formParamLimit 与请求答案）优先顺序被截断，无法完全确定。
+- StatFormulaUtil 抛出的 BizException 未标注业务码，实际响应码依赖全局异常处理器映射。
+- orderStatFields 对统计字段循环依赖的处理策略未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

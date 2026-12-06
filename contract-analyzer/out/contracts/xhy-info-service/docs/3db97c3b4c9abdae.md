@@ -51,8 +51,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -314,7 +314,7 @@
 ### 5.3 边界条件与异常分支
 
 - 缺少必填请求参数 shId、page 或 limit（MissingServletRequestParameterException） → 由 GlobeExceptionHandler 拦截返回 HTTP 200、业务码 443（`xhy-info-service/src/main/java/com/info/controller/wx/WxNewsEventsController.java#L96-97`）
-- 参数类型转换或校验失败（TypeMismatch/BindException） → 由 GlobeExceptionHandler 拦截返回 HTTP 200、业务码 445；非 String 类型 @RequestParam 空白串会被解析为 null（`xhy-info-service/src/main/java/com/info/controller/wx/WxNewsEventsController.java#L96-99`）
+- 参数类型转换或校验失败（MethodArgumentTypeMismatchException） → 由 GlobeExceptionHandler 拦截返回 HTTP 200、业务码 445；非 String 类型 @RequestParam 空白串会被解析为 null（`xhy-info-service/src/main/java/com/info/controller/wx/WxNewsEventsController.java#L96-99`）
 - title 为非空白字符串（StringUtils.isNotBlank(title)） → 对 title 前后拼接 % 进行模糊查询参数传入 articleMapper.getByTitle（`xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L163-165`）
 - 查询到的文章列表为空（articles.isEmpty()） → articlePublishRecordDao.getByArticleIds 直接返回空列表（0 容量 ArrayList），articleTagMap 为空，不会调用 apiClient.getTagNameByIds；但仍会执行 getArticleNewFlag 和 chamberClient.getBranchName（`xhy-info-service/src/main/java/com/info/dao/impl/XhyArticlePublishRecordDaoImpl.java#L30-32`, `xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L275`）
 

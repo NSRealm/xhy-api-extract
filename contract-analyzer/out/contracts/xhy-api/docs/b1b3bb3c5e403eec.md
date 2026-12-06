@@ -59,6 +59,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（11 处） |
 
@@ -84,7 +85,48 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端确认考试成绩签名接口（POST /mina/wx/examination/confirmResultSign），@Validated 请求体与 @RequestUser 注入当前用户 ID，处于 /mina/** 匿名+Bearer 令牌与请求签名约束下，方法带 @Transactional 与写库数据源。流程为校验用户、考试结果归属、签名开关/交卷/成绩公布状态及签名图片可信性与归属，随后条件更新 zp_examination_result 签名图片，更新 0 行时当前读确认幂等；失败返回 HTTP 200 业务码 447/426。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | WxExaminationController.confirmResultSign 接收 ExaminationResultSignBo 与 @RequestUser userId，调用 examinationService.confirmResultSign(userId, resultId, signPic)。 | WxExaminationController#confirmResultSign, @RequestUser userId | 进入签名确认服务。 | `xhy-api/src/main/java/com/shy/wx/controller/WxExaminationController.java#L112-L117` |
+| 2 | 无条件（前置校验通过后执行） | userService.getById(userId) 经 userMapper.selectByPrimaryKey 查询 xhy_user，为 null 抛 447「未找到个人信息！」。 | xhy_user, userMapper.selectByPrimaryKey | 取得当前用户及其 shId；用户不存在则 447。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2325-L2327`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 3 | 无条件（前置校验通过后执行） | examinationResultMapper.selectByPrimaryKey(resultId) 查 zp_examination_result，为空或 deleted 抛 447；结果不属于当前用户/租户抛 447「无权操作该考试记录！」。 | zp_examination_result, examinationResultMapper.selectByPrimaryKey | 取得归属校验通过的考试结果记录。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2328-L2331` |
+| 4 | 无条件（前置校验通过后执行） | getExaminationById 查 zp_examination，为空抛 447；exerciseId>0 时再经 exerciseMapper.selectByPrimaryKey 查 xhy_exercise 填充演练配置。 | zp_examination, xhy_exercise, exerciseMapper.selectByPrimaryKey | 取得考试配置（deployType、signConfirm、endTime 等）。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L259-L268`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L114-L123` |
+| 5 | 无条件（前置校验通过后执行） | 校验 isSignConfirmEnabled 且 examinationType==1，否则 447「当前考试无需签名确认！」；再校验已交卷 commited，否则 447「考试尚未交卷！」。 | isSignConfirmEnabled, ZpExaminationResult.commited | 仅正式考试且已交卷才允许签名。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2303-L2305` |
+| 6 | 无条件（前置校验通过后执行） | 校验 needCorrect 非真且 getCanViewExamResult 允许查看成绩，否则抛 447「考试成绩尚未公布！」。 | getCanViewExamResult, needCorrect | 成绩已公布才允许确认签名。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2306-L2307`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3985-L4000` |
+| 7 | 无条件（前置校验通过后执行） | 校验签名图片为可信存储地址且 key 匹配 shy/<shId>/examination/<userId>/..._signa.(png\|jpg\|jpeg)，否则抛 447。 | XhyStorageUrlUtils.isTrustedStorageUrl, COSClientUtils.getKey | 签名图片地址合法且归属当前考生才继续。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2308-L2312`, `xhy-common/src/main/java/com/shy/common/util/XhyStorageUrlUtils.java#L34-L50` |
+| 8 | 仅在 L2313 if (StrUtil.isNotBlank(result.getSignPic())) 成立时触发 | 记录已有签名图片时：图片一致直接 return 幂等成功，不一致抛 447「考试已签名，不能重复签名！」。 | ZpExaminationResult.signPic, StrUtil.isNotBlank | 重复提交同图返回成功，不同图则 447。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2313-L2315` |
+| 9 | 仅在 result.signPic 为空白（尚未签名）时触发 | examinationResultMapper.confirmResultSign(shId,userId,resultId,signPic) 条件更新 zp_examination_result 签名图片（@Transactional @DataSource(WRITE)）。 | zp_examination_result, examinationResultMapper.confirmResultSign | 返回受影响行数 updated，1 行表示签名保存成功。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2317`, `xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L388-393` |
+| 10 | 仅在 L2318 if (updated == 0) 成立时触发 | getResultSignForUpdate 当前读已保存签名图片，与本次不一致则抛 447「考试已签名，不能重复签名！」。 | zp_examination_result, examinationResultMapper.getResultSignForUpdate | 并发下同一图片视为幂等成功；不同图片则 447。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2318-L2321`, `xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L395-399` |
+| 11 | 无条件（前置校验通过后执行） | controller 以 ResponseUtil.ok() 返回成功（无业务数据）。 | ResponseUtil.ok | HTTP 200，业务码 0，返回空成功响应。 | `xhy-api/src/main/java/com/shy/wx/controller/WxExaminationController.java#L116` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_examination_result`：examinationResultMapper.confirmResultSign(result.getShId(),userId,resultId,signPic) 条件更新考试结果签名图片（XML 条件 UPDATE）。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2317`, `xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L388-393`）
+- **transaction** `@Transactional(rollbackFor=Exception.class) + @DataSource(DataSourceType.WRITE) ExaminationServiceImpl.confirmResultSign`：签名确认的校验与条件更新在写库数据源事务内执行，抛出异常时回滚。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2298-L2299`）
+
+### 5.3 边界条件与异常分支
+
+- userId 对应的用户不存在 → 返回 HTTP 200、业务码 447，提示「未找到个人信息！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2327`）
+- resultId 对应考试结果不存在或已删除 → 返回 HTTP 200、业务码 447，提示「未找到考试参与记录！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2329`）
+- 考试结果不属于当前用户或租户不匹配 → 返回 HTTP 200、业务码 447，提示「无权操作该考试记录！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2330`）
+- 考试记录关联的考试不存在 → 返回 HTTP 200、业务码 447，提示「未找到考试信息！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L263`）
+- 考试未开启签名确认或非正式考试（examinationType!=1） → 返回 HTTP 200、业务码 447，提示「当前考试无需签名确认！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2303`）
+- 考试尚未交卷，或成绩未公布（needCorrect 为真 / deployType 不允许查看） → 返回 HTTP 200、业务码 447，提示「考试尚未交卷！」或「考试成绩尚未公布！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2305`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2306`）
+- @RequestUser 上下文缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 签名图片地址不可信、key 不属于当前考生，或已签名后重复提交不同图片 → 返回 HTTP 200、业务码 447，提示「签名图片地址不合法！」「签名图片不属于当前考生！」或「考试已签名，不能重复签名！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2308`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2314`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- isSignConfirmEnabled 依赖考试 type/deployType/signConfirm 配置，具体配置值来源不在本接口闭包内。
+- confirmResultSign 条件 UPDATE 的 WHERE 条件（含签名图片为空）由 XML 给出，完整 SQL 未展开。
+- 已签名同图片分支直接 return，幂等语义依赖事务内快照读取，并发下由 updated==0 分支兜底。
+- getCanViewExamResult 依赖 examination.deployType 与 endTime，未配置时的可见性默认值由源码分支推断。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

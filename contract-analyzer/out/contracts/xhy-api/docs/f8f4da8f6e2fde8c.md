@@ -53,7 +53,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -310,7 +310,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端证书模板列表接口（GET /admin/cert/certList），@RequestShId 注入租户 shId，可选 type、keyword、auditType；admin_required 鉴权、Bearer 令牌与请求签名等横切规则生效。按 auditType 是否为空走 xhy_cert_audit 联接查询或 zp_cert 条件查询，再补审核信息与积分规则后返回列表；无写库与跨服务 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | certList 注入 shId，接收可选 type、keyword、auditType，调用 certService.getCertListWithProcess，由 CertServiceImpl 转发 CertTemplateServiceImpl | shId, type, keyword, auditType | 进入证书模板列表查询服务 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L81-L86`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L296-L299` |
+| 2 | 仅在 L714 if (auditType != null) 时触发 | certAuditMapper.getCertList(shId, auditType, type, keyword) 以 XML 动态 SQL 联接读取 xhy_cert_audit 与 zp_cert，得到 certList | xhy_cert_audit, zp_cert | 得到按审核类型筛选后的证书列表 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L714-L716`, `xhy-biz/xhy-biz-cert/src/main/resources/com/shy/db/dao/XhyCertAuditMapper.xml#L63-L78` |
+| 3 | 仅在 L714 else !(auditType != null) 时触发 | getCertByShId(shId, type, keyword) 转 certList 构造 ZPExample（shId、deleted=0，type 非空按 type，keyword 非空按 certName like）后 certMapper.selectByExample(example) 查询 zp_cert，按 create_time desc 排序 | zp_cert | 得到证书列表 certList（无审核类型过滤） | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L105-L108`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L110-L125` |
+| 4 | certList 非空时触发 | certAuditService.getByCertIds 经 certAuditMapper.selectByExample 读取 xhy_cert_audit 并按 certId 分组；userPointService.findBySubjectIds 经 pointRelationMapper.selectByExample 读取 xhy_point_relation 积分规则 | xhy_cert_audit, xhy_point_relation | 得到 certId 到审核记录列表的映射，并回填每条审核的 pointRule | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAuditServiceImpl.java#L87-L104`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L586-L592` |
+| 5 | 无条件（前置校验通过后执行） | certList.forEach 按 auditMap 回填 auditInfos 后，由 ResponseUtil.ok 包装返回 List<ZpCert> | CertList | HTTP 200、业务码 0，data 为证书模板列表 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L719-L722`, `xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L84-L85` |
+
+### 5.3 边界条件与异常分支
+
+- certList 为空（certIds 为空集合） → getByCertIds 直接返回空 Map，接口返回 HTTP 200、业务码 0，auditInfos 为空（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAuditServiceImpl.java#L89-L91`）
+- auditType 传入非整数（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445，提示参数类型转换或校验失败（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- shId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- xhy_cert_audit 中无对应 certId 的审核记录 → getByCertIds 返回空 Map，该证书 auditInfos 为 null（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAuditServiceImpl.java#L97-L99`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L720-L721`）
+- keyword 非空但无证书名匹配 → 返回 HTTP 200、业务码 0，data 为空数组（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L117-L119`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L124`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- certAuditMapper.getCertList 的动态 SQL 仅保留 xmlEvidence 行号范围，联接与排序细节未展开
+- type 与 auditType 同时传入时的筛选组合语义由 XML 决定，未静态确认优先级
+- UserPointEnum.CERT_COMMIT 对应的 subjectType 取值未在 digest 中展开
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,254 @@
+{
+  "summary": "会员端单位名片接口（GET /mina/wx/companyCard，WxacodeController，@DesensitizationData 脱敏），/mina/** 匿名准入叠加 Bearer/内网免登与请求签名拦截，shId、memberId 必填。先读 xhy_member 校验会员可见性（协会匹配/未删除/分会在线），再校验单位存在与可见，随后组装名片：联系人（xhy_member_user/xhy_user）、分类与角色（xhy_classification/zp_role）、动态表单字段、关联证书（zp_member_cert）、行业标签（zp_member_industry）、职务（zp_job），并读取 Redis 选项计数缓存；全程只读，无写库与 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 getCompanyCard(@RequestParam Integer shId, @RequestParam Long memberId) 以 @DesensitizationData 标记调用 wxUserInfoService.getCompanyCardInfo(shId,memberId)",
+      "targets": [
+        "WxacodeController#getCompanyCard",
+        "getCompanyCardInfo"
+      ],
+      "outcome": "进入单位名片组装流程，响应将做脱敏处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L98-L101"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberService.getMemberById(memberId) 读 xhy_member，isVisibleMember 校验 shId 一致、未删除、分会在线（chamberBranchMapper.selectByPrimaryKey 读 zp_chamber_branch）",
+      "targets": [
+        "xhy_member",
+        "zp_chamber_branch",
+        "isVisibleMember"
+      ],
+      "outcome": "可见则继续，不可见抛 ValidateException(\"未找到会员信息！\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L342-L348",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L477-L500"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "member.getCompanyId 为空或 0 抛 ValidateException(\"未找到单位信息！\")；否则 companyService.findById(companyId,true) 读单位，company 为空或 isVisibleCompany 为 false 再抛同一异常",
+      "targets": [
+        "companyService.findById",
+        "isVisibleCompany"
+      ],
+      "outcome": "单位存在且可见时进入名片数据组装",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L373-L380",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L463-L475"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L795 if (userType == null) 成立时触发",
+      "action": "memberUserMapper.getContactUsers(memberId) 与 getDelegateUser(memberId) 读 xhy_member_user/xhy_user，取联系人+代表人并按 userType 排序放 userList",
+      "targets": [
+        "xhy_member_user",
+        "xhy_user",
+        "getContactUsers"
+      ],
+      "outcome": "得到会员联系人用户列表（含代表人）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L793-L800"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L389 if (member != null) 成立时触发",
+      "action": "reviseJobName 修单位职务；setContactTagName 经 getTagNameByIds 读 xhy_classification 补分类名；memberRoleService.getRoleByMemberId 读 zp_role 取 roleCode（无则 GUEST）",
+      "targets": [
+        "xhy_classification",
+        "zp_role",
+        "getRoleByMemberId"
+      ],
+      "outcome": "userList 带分类标签名，roleCode 取到会员角色或游客兜底",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L389-L396",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L33-L41"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userService.getCompanyEmployeeList(shId,company.getId(),true) 读 xhy_user 取已认证单位员工并置 userType=4，移除与联系人重复的 userId 后并入 userList",
+      "targets": [
+        "xhy_user",
+        "getCompanyEmployeeList",
+        "userList"
+      ],
+      "outcome": "名片联系人包含会员联系人与认证单位员工（去重）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L398-L408"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "dynamicFieldShowService.searchDynamicField(shId,company.getId(),2,memberId) 依次读 xhy_form_field/xhy_global_form_config/xhy_form_answer/xhy_dynamic_field_show 并回填字段答案",
+      "targets": [
+        "xhy_form_field",
+        "xhy_global_form_config",
+        "xhy_form_answer"
+      ],
+      "outcome": "得到带答案的动态字段列表（无字段或无答案时为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L134-L157"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "action": "redisUtil.get(Constants.FIELD_OPTION_COUNT + e.getId() + \":\" + a.getId()) 读取表单选项计数缓存",
+      "targets": [
+        "RedisUtil.get",
+        "Constants.FIELD_OPTION_COUNT"
+      ],
+      "outcome": "只读选项计数（读后 unbindConnection），无缓存写入副作用",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142-L144"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberConfigService.getGlobalConfig(shId) 读 xhy_global_config，取 businessCardConfig 判断是否需要补充单位名片关联证书",
+      "targets": [
+        "xhy_global_config",
+        "getGlobalConfig"
+      ],
+      "outcome": "拿到名片配置（businessCardConfig 可能为空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L241-L246"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L247 if (CollUtil.isNotEmpty(businessCardConfig.getcompanyRelativeCertList())) 成立时触发",
+      "action": "getMemberCertsByCompanyId(shId,companyId,companyRelativeCertList) 读 zp_member_cert，并把关联证书写入 map.memberCerts",
+      "targets": [
+        "zp_member_cert",
+        "getMemberCertsByCompanyId"
+      ],
+      "outcome": "map.memberCerts 为单位名片关联证书列表（未配置时为空列表）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L247-L252",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L224"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userIndustryService.getTagNamesByMemberId 读 zp_member_industry 得行业标签，jobService.dealExternalJobName 读 zp_job 得对外职务，map 写入 industryTag/jobName/company/userList/roleCode/mcId 等",
+      "targets": [
+        "zp_member_industry",
+        "zp_job",
+        "map.industryTag"
+      ],
+      "outcome": "名片返回体字段组装完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L417-L426",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L139"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok(info) 封装统一响应返回（响应对象经 @DesensitizationData 脱敏）",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为单位名片信息",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L101-L102",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT 前缀的表单选项计数键",
+      "detail": "动态字段回显时 RedisUtil.get 读取选项计数（仅 counterEnable 且 option 非空时），纯读无写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "仅在 L345 if (!isVisibleMember(member,shId)) 成立（会员不存在/shId 不符/已删除/分会下线）",
+      "result": "抛 ValidateException(\"未找到会员信息！\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L345-L346",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "仅在 L374 if (member.getCompanyId() == null || member.getCompanyId() == 0) 成立",
+      "result": "抛 ValidateException(\"未找到单位信息！\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L374-L375",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "仅在 L378 if (company == null || !isVisibleCompany(shId,member.getCompanyId())) 成立",
+      "result": "抛 ValidateException(\"未找到单位信息！\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L378-L379",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 shId 或 memberId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L100"
+      ]
+    },
+    {
+      "condition": "memberId/shId 参数类型无法转换",
+      "result": "返回 HTTP 200、业务码 445（TypeMismatch）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L100"
+      ]
+    },
+    {
+      "condition": "仅在 L33 后 getRoleByMemberId 查不到会员角色",
+      "result": "不报错，回退 roleCode=GUEST、memberModel=1 继续返回名片",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L35-L40"
+      ]
+    },
+    {
+      "condition": "动态表单无配置字段或无提交答案",
+      "result": "searchDynamicField 返回 null，dynamicFields 为空，不影响其他名片字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L137-L149"
+      ]
+    },
+    {
+      "condition": "单位无认证员工且会员无联系人",
+      "result": "userList 可能为 null 或空列表，仍正常返回名片",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L401-L408"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "源码切片仅保留 24/49 个核心方法，dealExternalJobName/getTagNamesByMemberId/getMcId 等方法体未展开，字段口径仅按调用点推断。",
+    "isVisibleCompany 依赖 memberService.getByCompanyId(shId,companyId) 结果，其查询条件未在切片展开。",
+    "Redis 选项计数键的实际缓存内容与命中值依赖运行时表单配置。",
+    "@DesensitizationData 的脱敏字段集合由注解与 DesensitizationContextInterceptor 配置决定，静态无法枚举。",
+    "动态字段 type=2 对应的表单类型绑定与字段排序规则未完整展开。"
+  ]
+}

@@ -1,0 +1,159 @@
+{
+  "summary": "修改跟进记录接口（POST /admin/memberFollow/update），管理端 Bearer 令牌、/admin 主体类型、请求签名与租户体 shId 覆盖均生效。流程为：事务内先校验跟进记录、跟进类型与跟进对象归属，读取动态表单字段回填备注，updateByPrimaryKeySelective 更新 zp_member_follow_up，再按页保存动态表单答案写入 xhy_form_answer，并可能读写 Redis 选项计数。无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 @RequestBody 并按 Valid.Update 校验 ZpMemberFollowUp；请求体 shId 经 TenantShIdBody 租户体处理链路按登录租户覆盖",
+      "targets": ["AdminMemberFollowController#update", "ZpMemberFollowUp"],
+      "outcome": "进入修改流程",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberFollowController.java#L86-L91", "xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(followUp.getShId() == null, “协会ID不能为空”) 校验租户 shId",
+      "targets": ["followUp.shId", "AssertUtils.error"],
+      "outcome": "shId 为空返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L488"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireFollowUp(followUp.getId(), shId)：校验 id 非空，调用 memberFollowUpMapper.selectByPrimaryKeyWithTenant 按租户查询 zp_member_follow_up，并校验记录存在且未删除",
+      "targets": ["zp_member_follow_up", "memberFollowUpMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "id 为空或记录不存在/已删除返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L663-L667"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireType(followUp.getTypeId(), shId)：调用 memberFollowTypeMapper.selectByPrimaryKeyWithTenant 查询 xhy_member_follow_type，并校验存在且未删除",
+      "targets": ["xhy_member_follow_type", "memberFollowTypeMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "跟进类型不存在返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L653-L656"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 followUp.getSubjectId() 非空或 subjectIds 非空时触发",
+      "action": "validateSubjects 逐个调用 validateSubjectTenant：单位类型查询单位信息，个人类型调用 userService.getById 查询 xhy_user，校验跟进对象存在且同租户",
+      "targets": ["validateSubjectTenant", "xhy_user"],
+      "outcome": "subjectId 为空或跟进对象不存在/跨租户返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L674-L683", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L685-L692"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getFieldPropertyAnswer 读取 xhy_form_field 得到字段属性答案，取 followUpNote 回填 followUp.note，并设置 updateTime 为当前时间",
+      "targets": ["xhy_form_field", "FormServiceImpl.getFieldPropertyAnswer"],
+      "outcome": "备注与更新时间就绪",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L494-L496", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1485-L1487"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 memberFollowUpMapper.updateByPrimaryKeySelective(followUp) 更新 zp_member_follow_up（note、updateTime 等非空字段）",
+      "targets": ["zp_member_follow_up", "memberFollowUpMapper.updateByPrimaryKeySelective"],
+      "outcome": "跟进记录被更新",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L497", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L486"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 XhyFormAnswer（recordId 取跟进记录 id、formId 取跟进类型 formId）后调用 formService.saveAnswers(answers,false)：校验 recordId/shId/formId/answers 非空，再读取 xhy_global_form_config、xhy_form_answer 与 xhy_form_field 现有答案映射",
+      "targets": ["FormServiceImpl.saveAnswers", "xhy_form_answer", "xhy_form_field"],
+      "outcome": "进入按页保存表单答案分支；userId 大于 0 时还做字段唯一性校验，重复提交返回 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L499-L506", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3231-L3245"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "doUpdatePageAns：对已有答案页调用 answerMapper.updateByExampleSelective 与 answerMapper.batchUpdateSelective 更新 xhy_form_answer",
+      "targets": ["xhy_form_answer", "answerMapper.updateByExampleSelective", "answerMapper.batchUpdateSelective"],
+      "outcome": "已有页答案被更新",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 不成立（else 分支，该页无已有答案）时触发",
+      "action": "doAddPageAns：调用 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量插入 xhy_form_answer",
+      "targets": ["xhy_form_answer", "answerMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "新增页答案落库",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_follow_up",
+      "detail": "memberFollowUpMapper.updateByPrimaryKeySelective(followUp) 更新跟进记录",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L497"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "保存动态表单答案：已有页 answerMapper.updateByExampleSelective / batchUpdateSelective，无答案页 answerMapper.batchInsertSelectiveWithoutGeneratedKeys，均受 L3254 if (exist.containsKey(entry.getKey())) 分支控制",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberFollowServiceImpl.update / FormServiceImpl.saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，跟进记录与表单答案写入同一事务回滚范围",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L486", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT:{fieldId}:{optionId}",
+      "detail": "RedisUtil.get/incr 读写字段选项计数缓存（仅计数开启且选项非空时触发）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "followUp.getShId() 为空",
+      "result": "返回 HTTP 200、业务码 447，提示“协会ID不能为空”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L488"]
+    },
+    {
+      "condition": "跟进记录不存在或 deleted=true（或不属于当前租户）",
+      "result": "返回 HTTP 200、业务码 447，提示“跟进记录不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L667", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "跟进类型不存在或 deleted=true",
+      "result": "返回 HTTP 200、业务码 447，提示“跟进类型不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L656"]
+    },
+    {
+      "condition": "跟进对象 subjectId 为空（validateSubjectTenant 内）",
+      "result": "返回 HTTP 200、业务码 447，提示“跟进对象不能为空！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L686"]
+    },
+    {
+      "condition": "单位类型跟进对象不存在或跨租户",
+      "result": "返回 HTTP 200、业务码 447，提示“跟进对象不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L687-L689"]
+    },
+    {
+      "condition": "个人类型跟进对象不存在或跨租户",
+      "result": "返回 HTTP 200、业务码 447，提示“跟进对象不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L690-L692"]
+    },
+    {
+      "condition": "表单答案必填校验失败（recordId/shId/formId/answers 为空）",
+      "result": "返回 HTTP 200、业务码 447，提示对应“不能为空”文案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"]
+    },
+    {
+      "condition": "表单唯一字段重复提交（userId 大于 0 且已存在同值答案）",
+      "result": "返回 HTTP 200、业务码 447，提示“您已提交，请勿重复提交”",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240"]
+    }
+  ],
+  "uncertainties": [
+    "doUpdatePageAns/doAddPageAns/updateUserInfoByAnswers 源码切片被截断，具体写库细节按静态事实推断。",
+    "update 调用 saveAnswers 时 updateUserInfo=false，故未触发 UserPersonInfoSyncEvent。",
+    "表单答案按页写入的并发与顺序保障未在 digest 中展开。",
+    "Redis 选项计数 key 与 incr 时机仅由 eventsAndInfra 证据推断。"
+  ]
+}

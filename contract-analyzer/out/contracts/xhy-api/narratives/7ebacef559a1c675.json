@@ -1,0 +1,246 @@
+{
+  "summary": "GET /admin/api/auth/jump 是微信开放平台授权回调入口，用回调 auth_code 换取授权账号信息并按账号类型完成公众号/小程序绑定收尾。该路径位于安全链白名单（public_ignore_path），完全跳过认证与主体校验。核心副作用包括：branchId=0 时绑定开放平台账号；公众号授权时插入/更新 zp_wx_mp_authorize 并 Feign 调用 WxMaterialClient.initMenu 初始化菜单；小程序授权时配置隐私与服务器域名、回写 zp_chamber.appid、插入/更新 zp_chamber_version，最后跳转到后台授权设置页。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 auth_code、id 与默认值 0 的 branchId，调用 wxOpenApiService.jump(authorizationCode, id, branchId)",
+      "targets": [
+        "AdminWxMpController#jump"
+      ],
+      "outcome": "进入微信授权信息处理流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminWxMpController.java#L78-L100"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "service 调用 wxOpenService.getWxOpenComponentService().getQueryAuth(authorizationCode) 换取授权信息并取 authorizerAppid，再调用 getAuthorizerInfo(appId) 查询授权账号详情",
+      "targets": [
+        "WxOpenApiServiceImpl#jump"
+      ],
+      "outcome": "得到 appId 与 authorizerInfo；任一步异常由外层 catch 记录日志后终止",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenApiServiceImpl.java#L405-L413"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L414 if (branchId == 0) 成立时触发",
+      "action": "调用 wxOpenService.createAndBindingOpenAccount(appId, id)：先 chamberService.findById(id) 经 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，再获取/创建并绑定开放平台账号；异常仅记日志",
+      "targets": [
+        "zp_chamber",
+        "WxOpenService#createAndBindingOpenAccount"
+      ],
+      "outcome": "完成开放平台账号绑定；失败不中断后续流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/WxOpenService.java#L215-L225",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L421 if (!authorizerInfo.isMiniProgram()) 成立时触发",
+      "action": "调用 wxOpenFansService.insertMpInfo(...)，先 getMpByShIdAndAppId 用 mpAuthorizeMapper.selectByExampleLimitOne(example) 读取 zp_wx_mp_authorize 中该 shId+appId 的授权记录",
+      "targets": [
+        "zp_wx_mp_authorize"
+      ],
+      "outcome": "得到已有授权记录 mpAuthorize（不存在时为 null），决定后续插入或更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenFansServiceImpl.java#L380-L384"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L216 if (mpAuthorize == null) 成立时触发",
+      "action": "mpAuthorizeMapper.insertSelective(mpAuthorize) 向 zp_wx_mp_authorize 新增公众号授权记录（authorized=true、appId、shId、branchId、昵称、头像、类型）",
+      "targets": [
+        "zp_wx_mp_authorize"
+      ],
+      "outcome": "新增一条公众号授权记录并标记为已授权",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenFansServiceImpl.java#L227"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L216 else !(mpAuthorize == null) 成立时触发",
+      "action": "mpAuthorizeMapper.updateByPrimaryKeySelective(mpAuthorize) 更新 zp_wx_mp_authorize 的 authorized、updateTime、nickname、headImg、type 与 branchId",
+      "targets": [
+        "zp_wx_mp_authorize"
+      ],
+      "outcome": "刷新已有公众号授权记录状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenFansServiceImpl.java#L236"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L421 if (!authorizerInfo.isMiniProgram()) 成立时触发",
+      "action": "调用 WxMaterialClient.initMenu(appId) 跨服务初始化公众号菜单（/info/server/wxMaterial/initMenu），异常仅记日志",
+      "targets": [
+        "WxMaterialClient.initMenu (/info/server/wxMaterial/initMenu)"
+      ],
+      "outcome": "xhy-info-service 初始化公众号菜单；失败不中断",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenApiServiceImpl.java#L429"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L421 if (!authorizerInfo.isMiniProgram()) 不成立时触发",
+      "action": "执行 finishMiniProgramSetup：调用微信隐私设置接口 applyPrivacySetting，并用 setMinaDomain 与 setWebViewDomain 设置小程序服务器域名与 web-view 域名",
+      "targets": [
+        "WxOpenApiServiceImpl#finishMiniProgramSetup"
+      ],
+      "outcome": "完成小程序隐私声明与域名配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenApiServiceImpl.java#L959-L966"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1255 if (chamber != null) 成立时触发",
+      "action": "persistChamberMiniAppBinding 中 chamberService.findById(shId) 读 zp_chamber，再 chamberMapper.updateByPrimaryKeySelective(chamber) 回写小程序 appid 与 updateTime",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "zp_chamber.appid 更新为本次授权的小程序 appId",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenApiServiceImpl.java#L1252-L1261",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L288-L291"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L110 if (chamberVersion == null) 成立时触发",
+      "action": "调用 chamberMinaVersionService.addOrUpdateChamberVersion：先 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber、chamberVersionMapper.selectByExampleLimitOne(example) 查 zp_chamber_version，记录为空时 chamberVersionMapper.insertSelective(chamberVersion) 写入 zp_chamber_version",
+      "targets": [
+        "zp_chamber_version"
+      ],
+      "outcome": "新增一条小程序版本记录；chamber 为 null 时抛业务校验异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/ChamberMinaVersionService.java#L121",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/ChamberMinaVersionService.java#L106"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L110 else !(chamberVersion == null) 成立时触发",
+      "action": "chamberVersionMapper.updateByPrimaryKeySelective(chamberVersion) 更新 zp_chamber_version 已有版本记录",
+      "targets": [
+        "zp_chamber_version"
+      ],
+      "outcome": "刷新已有小程序版本记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/ChamberMinaVersionService.java#L130"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器读取 Host/Origin 头（host 最终固定为 openHost），拼接 /console/#/set/Auth 跳转地址并 response.sendRedirect(url)；IOException 被包装为 RuntimeException",
+      "targets": [
+        "HttpServletResponse#sendRedirect"
+      ],
+      "outcome": "重定向到后台授权设置页；IOException 抛 RuntimeException 交全局异常处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminWxMpController.java#L78-L100"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_wx_mp_authorize",
+      "detail": "公众号授权分支下 mpAuthorizeMapper.insertSelective(mpAuthorize)（L216 if (mpAuthorize == null)）或 mpAuthorizeMapper.updateByPrimaryKeySelective(mpAuthorize)（L216 else 分支）写入/更新授权记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenFansServiceImpl.java#L227",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenFansServiceImpl.java#L236"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.updateByPrimaryKeySelective(chamber) 回写小程序 appid（L1255 if (chamber != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L290"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_version",
+      "detail": "chamberVersionMapper.insertSelective(chamberVersion)（L110 if (chamberVersion == null)）或 chamberVersionMapper.updateByPrimaryKeySelective(chamberVersion)（L110 else 分支）写入/更新版本记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/ChamberMinaVersionService.java#L121",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/ChamberMinaVersionService.java#L130"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "WxMaterialClient.initMenu (/info/server/wxMaterial/initMenu)",
+      "detail": "公众号授权成功后调用 xhy-info-service 初始化菜单，异常仅记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenApiServiceImpl.java#L429"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 auth_code 或 id",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（如 id/branchId 非整数）",
+      "result": "HTTP 200、业务码 445（参数类型/绑定异常）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "getQueryAuth/getAuthorizerInfo 抛异常或微信授权码无效",
+      "result": "service 外层 catch(Exception) 仅记录错误日志，不向客户端抛错，后续跳转与绑定流程终止",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenApiServiceImpl.java#L404-L439"
+      ]
+    },
+    {
+      "condition": "WxMaterialClient.initMenu 调用失败",
+      "result": "catch 记录错误日志，不影响公众号授权主流程（随后直接 return，接口继续跳转）",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WxOpenApiServiceImpl.java#L429"
+      ]
+    },
+    {
+      "condition": "ChamberMinaVersionService 处理时 chamber == null（L107 分支）",
+      "result": "抛出 ValidateException(\"未找到协会信息！\")，按全局异常映射为 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/ChamberMinaVersionService.java#L108",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "response.sendRedirect 抛 IOException",
+      "result": "控制器包装为 RuntimeException(e)，全局异常处理返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminWxMpController.java#L98",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "jump 外层 catch(Exception) 仅记日志，447 是否实际返回取决于异常抛出位置，闭包未给出精确时序。",
+    "getUploadDomainList/getRequestDomainList 源码被预算截断，实际配置的服务器域名列表无法静态确认。",
+    "ChamberMinaVersionService.addOrUpdateChamberVersion 源码被截断，version 字段取值与版本号生成规则无法确认。",
+    "applyPrivacySetting/setMinaDomain 依赖微信开放平台接口，失败与返回细节未在闭包展开。",
+    "openHost 为配置值，最终跳转域名无法静态确定；Origin 头为空时使用 openHost。",
+    "createAndBindingOpenAccount 中的微信 SDK 调用异常会被 catch 吞掉，可能留下部分绑定状态。"
+  ]
+}

@@ -1,0 +1,175 @@
+{
+  "summary": "会员端只读接口 GET /mina/wx/user_apply_config/applyFields，返回指定申请表单（formId）的字段结构及（可选）某次申请 answers 的多份渲染结构，归属 WxUserApplyConfigController，并已标注 @ApiDeprecated(version = 3.2.3)。请求经 /mina/** 匿名准入、Bearer 令牌或开发环境内网免登、请求签名防重放与全局 IP+URI 频控；shId、formId 必填，applyId 为空时取当前用户最近一条未完成申请。数据流为读 xhy_member_apply 定位申请，再读 xhy_form_field、xhy_global_form_config、xhy_form_answer 组装 pageId 维度字段与答案，过程中读取 Redis 选项计数缓存，无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "请求通过 /mina/** 匿名准入、签名与频控过滤器后进入控制器",
+      "action": "接收 GET /mina/wx/user_apply_config/applyFields，绑定必填 query 参数 shId（Integer）、formId（Long）与可选 applyId（Long），并由 @RequestUser 注入 myUserId",
+      "targets": [
+        "/mina/wx/user_apply_config/applyFields",
+        "shId",
+        "formId"
+      ],
+      "outcome": "参数绑定成功；缺失必填参数返回 443，类型错误返回 445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserApplyConfigController.java#L52-L58",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L421 if (applyId == null) 时触发",
+      "action": "调用 userApplyQueryService.getLastRecord(shId, myUserId)，用 memberApplyMapper.selectByExampleLimitOne 按 shId+opUser+deleted=0+applyStatus!=COMPLETE、create_time desc 读 xhy_member_apply",
+      "targets": [
+        "xhy_member_apply",
+        "memberApplyMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "取最近一条未完成申请的 id 作为 applyId；无记录时 applyId 保持 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L419-L426",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyQueryServiceImpl.java#L61-L68"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "applyId 确定后",
+      "action": "调用 formService.getFieldsWithAnswer(shId, formId, applyId, true)，先经 getFields→formQueryService.getFields 用 fieldMapper.selectByExample 读 xhy_form_field（formId+shId+deleted=0+onShow=1，page_id、sort_order 排序）",
+      "targets": [
+        "xhy_form_field",
+        "fieldMapper.selectByExample"
+      ],
+      "outcome": "得到需展示的表单字段列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2752-L2755",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "字段列表加载完成后回填选项计数",
+      "action": "对 counterEnable 且 option 非空的字段逐选项调用 redisUtil.get(Constants.FIELD_OPTION_COUNT + 字段id + : + 选项id) 读取 Redis 计数，异常被静默吞掉",
+      "targets": [
+        "Redis",
+        "Constants.FIELD_OPTION_COUNT"
+      ],
+      "outcome": "选项对象回填计数 c；Redis 异常不影响字段返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L56",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "applyId（recordId）非空时；为空则 getAnsByRecordId 直接返回空 Map",
+      "action": "调用 getGlobalFormConfig(shId)，内部用 formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config，再用 subjectPoolForm(formId) 解析实际答案所属的字段池表单 id",
+      "targets": [
+        "xhy_global_form_config",
+        "formConfigMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到字段池表单 id（poolForm），用于后续答案查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1213-L1220",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "poolForm 确定后",
+      "action": "用 answerMapper.selectByExample 按 shId+formId=poolForm+recordId+deleted=0、idx asc, id asc 读 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "answerMapper.selectByExample"
+      ],
+      "outcome": "得到该申请的多份答案记录（可能为空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1222-L1227"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "答案记录加载完成后",
+      "action": "用 formFieldReadSupport.getFormAllFields(shId, formId) 通过 fieldMapper.selectByExample 读 xhy_form_field 全量字段（含 shId=0 系统字段），把答案还原成字段级答案并再次回填选项计数",
+      "targets": [
+        "xhy_form_field",
+        "FormFieldReadSupport#getFormAllFields"
+      ],
+      "outcome": "答案被转换为字段可识别的结构（trans2Answers），并按 pageId 分组",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L30-L39",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1228-L1230"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "字段与答案均加载完成后",
+      "action": "用 getPageFieldStream、ansToFieldList、getPageAnswers、setFieldAnswer 组装 pageId→idx→字段列表结构，并通过 ResponseUtil.ok(Map) 返回",
+      "targets": [
+        "FormFieldBo",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 响应（Map<Long, List<List<FormFieldBo>>>）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2756-L2766",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserApplyConfigController.java#L56-L57"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + 字段id + : + 选项id",
+      "detail": "只读读取选项计数缓存（redisUtil.get → RedisTemplate.opsForValue().get，finally 中 RedisConnectionUtils.unbindConnection），不写缓存；异常被静默吞掉",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L144"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 shId 或 formId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（如 applyId 非数字）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入失败（未登录且不可匿名）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 经 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "applyId 为空且当前用户没有未完成申请（xhy_member_apply 无记录）",
+      "result": "applyId 保持 null，getAnsByRecordId 直接返回空 Map，仅返回字段结构而无答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1215-L1217"
+      ]
+    },
+    {
+      "condition": "Redis 不可用或读取选项计数异常",
+      "result": "异常被静默吞掉，选项计数为 null，字段与答案仍正常返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L54-L55"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "接口标注 @ApiDeprecated(version = 3.2.3)，后续可能下线，当前行为保留。",
+    "xhy_global_form_config.subjectPoolForm(formId) 的字段池映射规则未在 digest 展开。",
+    "Redis 选项计数键的写入方与 TTL 不在本接口范围内，未确认。",
+    "XhyFormField.trans2Bo 与 XhyFormAnswer.trans2Answers 的字段转换细节未展开。"
+  ]
+}

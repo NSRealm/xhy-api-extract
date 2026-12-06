@@ -1,0 +1,170 @@
+{
+  "summary": "项目申报终评等额表决发起接口（POST /finalComment/launch，JSON 请求体），安全链白名单跳过认证。校验 shId 与申报记录后可选级联软删旧分组；新建 xhy_vote_group 并逐条写 zp_vote，再按直接投票人或投票人分组创建 xhy_task/xhy_task_executor 并回填 taskId；事务提交后异步推送通知（写 xhy_user_message、读写 Redis token）。全程 @Transactional，无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestBody FinalCommentVoteLaunchReq，AssertUtils.error 校验 shId 与 records 非空",
+      "targets": ["FinalCommentVoteLaunchReq"],
+      "outcome": "校验失败 HTTP 200、业务码 447；通过则继续",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2043-L2045"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L2047 if (req.getVoteGroupId() != null) 时触发",
+      "action": "cascadeDeleteFinalCommentGroup 级联删除旧分组：读 xhy_vote_group/zp_vote 后软删 zp_vote_user、zp_vote，再 logicDeleteById 软删分组",
+      "targets": ["xhy_vote_group", "zp_vote", "zp_vote_user"],
+      "outcome": "旧分组及其表决、投票用户记录被逻辑删除",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2047-L2049"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L2068 if (CollUtil.isNotEmpty(req.getVoterUserIds())) 时触发",
+      "action": "过滤非空并去重 voterUserIds，voteLimit 取去重人数，过滤后为空抛 447",
+      "targets": ["voteLimit"],
+      "outcome": "空列表 HTTP 200、业务码 447“投票人列表暂无有效成员”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2068-L2072"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L2072 if (req.getUserGroupId() != null) 时触发",
+      "action": "processTemplateService.findByGroupId 读 xhy_process_group_user，按 subjectId 去重计数设 voteLimit",
+      "targets": ["xhy_process_group_user", "voteLimit"],
+      "outcome": "成员为空或计数<=0 时 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2073-L2077", "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L318-L321"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构建 XhyVoteGroup（voteStyle=2、outside=true、起止/赞成数区间），validatePassLimit 校验后 groupMapper.insertSelective(group) 写 xhy_vote_group",
+      "targets": ["xhy_vote_group", "groupMapper.insertSelective"],
+      "outcome": "分组落库；赞成数区间非法时 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2051-L2065"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L730 if (group.getOrgId() != null) 时触发",
+      "action": "organizationService.getById 读 zp_organization，校验组织属于本协会",
+      "targets": ["zp_organization"],
+      "outcome": "缺失或跨协会 HTTP 200、业务码 447“组织架构不存在！请检查提交数据”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L96-L98"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L750 if (organization != null) 时触发",
+      "action": "taskService.createTask：taskMapper.insertSelective(task) 写 xhy_task，insertExecutors 批量写 xhy_task_executor",
+      "targets": ["xhy_task", "xhy_task_executor"],
+      "outcome": "生成组织架构投票任务及执行人",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L97"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历 records：addVote requireGroup 校验后 voteMapper.insertSelective(vote) 写 zp_vote 并回填 voteId",
+      "targets": ["zp_vote", "voteMapper.insertSelective"],
+      "outcome": "每条申报记录对应一条表决事项",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2082-L2090"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L2093 if (CollUtil.isNotEmpty(directVoterUserIds)) 时触发",
+      "action": "createVoteTask：createUserTask 写 xhy_task/xhy_task_executor，updateGroup 回填分组 taskId，并注册 afterCommit 通知",
+      "targets": ["xhy_task", "xhy_task_executor", "xhy_vote_group"],
+      "outcome": "直接投票人任务创建、分组 taskId 回填，事务提交后异步通知",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2094", "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2120-L2124"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_vote_group",
+      "detail": "insertSelective 新增（L748）、updateByIdWithNull 回填 taskId（L884）、logicDeleteById 级联软删旧分组（L787）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L748", "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L884"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "insertSelective 新建（L97/L107）、updateByIdWithNull 更新（L857）、updateByExampleSelective 级联软删（L795）",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L97", "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L857"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "batchInsertSelectiveWithoutGeneratedKeys 批量写（L261）、updateByExampleSelective 级联软删（L802）",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L261", "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L802"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_vote",
+      "detail": "insertSelective 逐条新增（L172）、batchUpdateSelective 级联软删（L2024）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L172"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_vote_user",
+      "detail": "级联删除旧分组时 updateByExampleSelective 软删投票用户记录（L2021）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2021"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "batchInsertSelectiveWithoutGeneratedKeys 批量写通知（L435/L286）、batchUpdateSelective 更新（L283）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435"]
+    },
+    {
+      "kind": "transaction",
+      "target": "VoteServiceImpl.launchFinalComment",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹全部分组、表决、任务与消息写库",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2042"]
+    },
+    {
+      "kind": "event",
+      "target": "voteNoticeSupport.notifyAfterCommit / SubscribeTemplateServiceImpl.batchPush",
+      "detail": "事务提交后经 @Async noticeTaskExecutor 异步推送站内+微信通知",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2124", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L179"]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil / Constants.MINA_TOKEN+appId",
+      "detail": "通知链路 redisUtil.get/set（7000s）读取并缓存微信公众号 token",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体为空或 shId 为空",
+      "result": "HTTP 200、业务码 447“协会不能为空”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2044"]
+    },
+    {
+      "condition": "records 为空",
+      "result": "HTTP 200、业务码 447“当前筛选下无可用申报记录，无法发起表决”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2045"]
+    },
+    {
+      "condition": "voterUserIds 过滤后为空列表",
+      "result": "HTTP 200、业务码 447“投票人列表暂无有效成员，无法发起表决”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2070"]
+    },
+    {
+      "condition": "userGroupId 分组成员为空或去重计数<=0",
+      "result": "HTTP 200、业务码 447“投票人分组下暂无成员/暂无有效成员，无法发起表决”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2074-L2076"]
+    },
+    {
+      "condition": "passLimitMin/passLimitMax 非正整数或 min>max",
+      "result": "HTTP 200、业务码 447（最少/最多赞成数必须为正整数、最少不能大于最多）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L932-L935"]
+    },
+    {
+      "condition": "orgId 非空但组织不存在或不属于当前协会",
+      "result": "HTTP 200、业务码 447“组织架构不存在！请检查提交数据”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L734-L736"]
+    }
+  ],
+  "uncertainties": [
+    "源码切片仅保留 24/105 个方法，通知接收人组装细节未展开。",
+    "通知经 @Async 线程池异步执行，实际送达结果与重试无法静态判定。",
+    "微信 token 依赖 Redis 与 zp_wx_mp_authorize 配置，缓存命中情况不明。"
+  ]
+}

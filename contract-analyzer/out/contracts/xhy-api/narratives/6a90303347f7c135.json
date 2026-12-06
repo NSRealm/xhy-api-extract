@@ -1,0 +1,108 @@
+{
+  "summary": "管理端批量删除主体标签接口（POST /admin/tag/batchDeleteSubjectTags），鉴权为 admin_required：需 Bearer 令牌且主体类型为管理端（/admin），开发环境内网可免登，并受签名防重放与 Body 参数缓存约束。服务层在 shId 非空时先校验标签存在，再查询这批主体与该标签的有效关联，若关联列表非空则逐条置 deleted=true、更新 updateTime，通过 batchUpdateSelective 对 xhy_tag_subject 做逻辑删除。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestBody @Validated 的 SubjectTagDto（tagId/subjectIds/subjectType/shId），经 Bearer 会话认证与管理端主体类型校验后进入 AdminTagController.batchDeleteSubjectTags",
+      "targets": ["AdminTagController.batchDeleteSubjectTags", "SubjectTagDto"],
+      "outcome": "参数绑定通过后调用 tagService.batchDeleteSubjectTags(subjectTagDto)",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminTagController.java#L116-L121",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L396 if (subjectTagDto.getShId() != null) 成立时触发",
+      "action": "调用 requireTag(tagId, shId) → tagMapper.selectByPrimaryKeyWithTenant(tagId, shId) 查询 xhy_tag，校验标签存在且未删除",
+      "targets": ["xhy_tag", "tagMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "标签为 null 或 deleted=true 时抛出 ValidateException；否则继续",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L396-L397",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L446-L455"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getByTagIdAndSubjectIds → subjectMapper.selectByExample(example) 按 shId+subjectType+tagId+subjectId in+deleted=false 查询 xhy_tag_subject 中待删除的关联",
+      "targets": ["xhy_tag_subject", "subjectMapper.selectByExample"],
+      "outcome": "返回匹配的有效关联列表（可能为空）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L428-L433"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L400 if (CommonUtil.collectionIsNotNull(tagSubjects)) 成立时触发",
+      "action": "遍历 tagSubjects 构造 updateItems：setId(原关联 id)、setDeleted(true)、setUpdateTime(new Date())",
+      "targets": ["XhyTagSubject"],
+      "outcome": "得到待逻辑删除的更新列表",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L400-L408"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L400 if (CommonUtil.collectionIsNotNull(tagSubjects)) 成立时触发",
+      "action": "subjectMapper.batchUpdateSelective(updateItems) 批量将 xhy_tag_subject 对应记录置为已删除",
+      "targets": ["xhy_tag_subject"],
+      "outcome": "匹配的关联记录被逻辑删除（deleted=true）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L409"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 return ResponseUtil.ok() 返回统一成功响应",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200，业务码 0，无返回数据",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminTagController.java#L119-L120",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_tag_subject",
+      "detail": "subjectMapper.batchUpdateSelective(updateItems) 将匹配的 xhy_tag_subject 记录 deleted 置 true 并刷新 updateTime（逻辑删除）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L409"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "subjectTagDto.shId 非空，但标签不存在或已被逻辑删除（tag == null || deleted=true）",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到标签！”，不执行删除",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L451-L452",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "L400 if (CommonUtil.collectionIsNotNull(tagSubjects)) 不成立（无匹配关联）",
+      "result": "跳过批量更新，直接返回 HTTP 200、业务码 0（幂等空操作）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L400-L411"
+      ]
+    },
+    {
+      "condition": "subjectTagDto.shId 为 null（不触发 requireTag）",
+      "result": "跳过标签存在性/归属校验，直接按 shId=null 条件查询并逻辑删除匹配关联",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L396-L399"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "CommonUtil.collectionIsNotNull 对空集合的判定未展开（可能仅判 null）",
+    "ZPExample 在 shId 为 null 时 andEqualTo(\"shId\", null) 生成的 SQL 条件未定",
+    "SubjectTagDto 是否实现 TenantShIdBody、shId 是否被登录租户覆盖未在切片中展开",
+    "无事务包裹，批量更新失败时无补偿逻辑"
+  ]
+}

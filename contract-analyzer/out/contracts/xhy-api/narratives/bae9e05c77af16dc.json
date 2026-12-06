@@ -1,0 +1,120 @@
+{
+  "summary": "管理端为指定协会重新生成首页与报名页两张微信小程序码（GET /admin/chamber/createNewWxacode）。需管理端 Bearer 令牌、admin 主体与请求签名，@RequestShId 注入 shId；服务层查 zp_chamber 取 appid/secret，调用微信 getwxacodeunlimit 生成图片并上传 COS，随后 updateByPrimaryKeySelective 写回 zp_chamber 的 wxacode/applyCode，并清理 PC 导航 Redis 缓存；生成结果为空时返回业务码 -1。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端 Bearer 令牌、admin 主体类型与请求签名校验通过后，以 @RequestShId 注入当前租户 shId，调用 chamberService.createNewWxacode(tokenShId)",
+      "targets": ["AdminChamberController#createNewWxAcode", "@RequestShId tokenShId"],
+      "outcome": "进入服务层生成小程序码",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L139-L141", "xhy-common/src/main/java/com/shy/common/config/WebConfig.java#L14-L25"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 chamberMapper.selectByPrimaryKey(id) 读取 zp_chamber 取协会 appid/secret；chamber 为 null 时直接返回 null",
+      "targets": ["zp_chamber"],
+      "outcome": "得到含 appid、secret 的 TkChamber 记录，或直接返回 null",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L175", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L176-L178"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 chamber != null（L176 if (chamber == null) 不成立）时触发",
+      "action": "调用 wxQrCodeUtil.getWxaCodeUnLimit 两次生成小程序码：pages/start/start 得 result、package-member/pages/preface/preface 得 applyCode，内部取微信 access_token 并上传 COS",
+      "targets": ["微信 getwxacodeunlimit", "COS 对象存储"],
+      "outcome": "得到两个图片地址字符串，生成失败时为「」",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L181", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L185-L186"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamber.setWxacode(result)、chamber.setApplyCode(applyCode) 后，调用 chamberMapper.updateByPrimaryKeySelective(chamber) 更新 zp_chamber",
+      "targets": ["zp_chamber"],
+      "outcome": "协会记录的 wxacode 与 applyCode 被覆盖为新地址",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L188-L190"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + id + 「:」) 按前缀扫描并批量删除该协会 PC 导航缓存",
+      "targets": ["Redis Constants.PC_WEB_NAVIGATION 前缀"],
+      "outcome": "匹配前缀的 PC 导航缓存键被删除（无匹配键时仅扫描）",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L192", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L130"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在返回的 wxacode 为空（StringUtils.isEmpty(wxacode)）时触发",
+      "action": "ResponseUtil.fail(-1, 「获取失败」) 返回失败",
+      "targets": ["ResponseUtil.fail"],
+      "outcome": "HTTP 200、业务码 -1，提示获取失败",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L142-L144"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 wxacode 非空时触发",
+      "action": "ResponseUtil.ok(wxacode) 返回首页小程序码地址",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 为小程序码地址",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L146"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.updateByPrimaryKeySelective(chamber) 把新生成的 wxacode、applyCode 更新到 zp_chamber",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L190"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.PC_WEB_NAVIGATION + id + 「:」 前缀",
+      "detail": "redisUtil.batchDel 扫描匹配前缀的键并批量删除 PC 导航缓存",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L192", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L126"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "getAccessToken 先 get 复用缓存，微信接口取到 token 后 set 缓存 7000 秒",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"]
+    },
+    {
+      "kind": "file",
+      "target": "COS 对象存储",
+      "detail": "cosClientUtils.uploadFile 把微信返回的小程序码字节上传 COS，返回 CDN 地址（两次）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L288"]
+    },
+    {
+      "kind": "other",
+      "target": "微信 OpenAPI：stable_token / getwxacodeunlimit",
+      "detail": "restTemplate.postForEntity 出站调用获取 access_token 与小程序码图片",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L65", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L182"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "协会不存在（chamberMapper.selectByPrimaryKey 返回 null）",
+      "result": "服务返回 null，控制器返回 HTTP 200、业务码 -1「获取失败」，不写库",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L175-L178", "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberController.java#L142-L144"]
+    },
+    {
+      "condition": "微信 access_token 获取失败（appid 为空、响应体为空或 token 为空）",
+      "result": "getAccessToken 返回空串，getWxaCodeUnLimit 返回「」，最终走业务码 -1 分支",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L48-L50", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L210-L212"]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestShId 解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "未携带有效管理端 Bearer 令牌、主体非 admin 或请求签名校验失败",
+      "result": "由安全链与签名拦截器拒绝，不进入控制器",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92"]
+    }
+  ],
+  "uncertainties": [
+    "微信 OpenAPI 与 COS 上传抛异常时的终态错误码在 digest 的 responses 中无对应分支，无法静态确认。",
+    "RedisUtil.batchDel 依赖运行期 Redis 键分布，实际删除的键集合无法静态确定。",
+    "updateByPrimaryKeySelective 只更新非空字段，chamber 其它字段是否被连带更新未在切片中给出。"
+  ]
+}

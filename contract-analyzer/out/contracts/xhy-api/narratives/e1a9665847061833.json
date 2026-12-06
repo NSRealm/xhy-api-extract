@@ -1,0 +1,136 @@
+{
+  "summary": "微信小程序登录接口，属安全白名单免登路径。按 shId 查 zp_chamber 后调微信接口用 jsCode 换 openid，再进入 @Transactional 的 loginService.login：异步统计写 zp_statistics_report_temporary、按 openid 新增或更新 zp_login、签发 Redis token 并发布登录积分事件，管理员 needTicket 时另写 WX_ADMIN_TICKET；返回 openid 与登录凭证。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（白名单免登路径，参数绑定通过后执行）",
+      "action": "chamberService.findById(shId) -> chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber；为空返回 ResponseUtil.fail(456, \"未找到主体信息!\")。",
+      "targets": ["zp_chamber"],
+      "outcome": "主体存在则继续，否则 456。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（主体存在后执行）",
+      "action": "WXUtils.getOpenId(appid, secret, jsCode) 重试3次请求微信并解析 openid/unionid；异常或 openid 为空返回 456。",
+      "targets": ["WXUtils.getOpenId"],
+      "outcome": "取得有效 openid，否则 456。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L117-L133"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（取得 openid 后执行）",
+      "action": "loginService.login(shId, openid, unionId, needTicket)（@Transactional）先异步统计登录，再 getByOpenId -> loginMapper.selectByExampleLimitOne(example) 查 zp_login。",
+      "targets": ["zp_statistics_report_temporary", "zp_login"],
+      "outcome": "触发异步登录统计并得到登录记录或 null。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L197-L204"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L204 if (login == null) 成立时触发",
+      "action": "首次登录：生成ID后 loginMapper.insertSelective(login) 写 zp_login，并异步统计新增用户（type=2）。",
+      "targets": ["zp_login", "zp_statistics_report_temporary"],
+      "outcome": "zp_login 新增登录记录。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L99-L108"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L204 else !(login == null) 成立时触发",
+      "action": "更新 unionId/loginTime（userId=0 置 null），loginMapper.updateByPrimaryKeySelective(login) 写 zp_login。",
+      "targets": ["zp_login"],
+      "outcome": "zp_login 更新 unionId 与登录时间。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L211-L219"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（登录记录写入后执行）",
+      "action": "tokenGenerator.getToken 经 getPrincipal 用 loginMapper.getById4Principal(id) 读 zp_login 主体，redisTokenStore.storeAccessToken 写 Redis 会话；结果写 userId/token/expireAt。",
+      "targets": ["zp_login", "Redis 令牌会话"],
+      "outcome": "返回新签发 token 与过期时间戳。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L228-L234"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（token 生成后执行）",
+      "action": "applicationEventPublisher.publishEvent(new UserPointAutoGrantEvent(...)) 发布登录积分自动发放事件。",
+      "targets": ["UserPointAutoGrantEvent"],
+      "outcome": "事务提交后异步发放登录积分。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L236-L240"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L244 if (needTicket && login.getUserId() > 0) 成立时触发",
+      "action": "getAdminTicket：adminMapper.selectByExampleLimitOne 读 xhy_admin、userMapper.selectByPrimaryKey 读 xhy_user；canMinaConsole 时 redisUtil.set(WX_ADMIN_TICKET+ticket, adminId, 24*3600)。",
+      "targets": ["xhy_admin", "xhy_user", "Redis WX_ADMIN_TICKET"],
+      "outcome": "响应附带 ticket 三件套，非管理员返回空 Map。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L262-L267"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（login 返回后执行）",
+      "action": "jsonObject.putAll(login) 后 ResponseUtil.ok(jsonObject.toJSONString()) 返回 JSON 字符串。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0 返回登录凭证。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L135-L138"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "insertSelective(login)（L204 if (login == null)）与 updateByPrimaryKeySelective(login)（L204 else !(login == null)）。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L105", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L219"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_statistics_report_temporary",
+      "detail": "updateCountByShIdAndCount(shId,type,count,day)，无记录时 insertSelective(record)，@Async 异步统计。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L64"]
+    },
+    {
+      "kind": "transaction",
+      "target": "LoginServiceImpl.login",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖统计、登录写库、token 与事件。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L198"]
+    },
+    {
+      "kind": "event",
+      "target": "UserPointAutoGrantEvent",
+      "detail": "publishEvent 发布登录积分事件，事务提交后异步处理。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L239"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis：令牌会话 + Constants.WX_ADMIN_TICKET 键",
+      "detail": "storeAccessToken 存 token；管理员 needTicket 时 redisUtil.set(WX_ADMIN_TICKET+ticket, adminId, 24h)。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/TokenGenerator.java#L60", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L267"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 无对应主体（chamber == null）",
+      "result": "HTTP 200、业务码 456，提示“未找到主体信息!”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L112-L115"]
+    },
+    {
+      "condition": "微信授权调用失败且重试耗尽",
+      "result": "HTTP 200、业务码 456，提示“微信登录服务暂时不可用”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L117-L122"]
+    },
+    {
+      "condition": "微信返回中 openid 为空白",
+      "result": "HTTP 200、业务码 456，提示“获取openId失败!”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L131-L133"]
+    },
+    {
+      "condition": "登录记录ID查不到鉴权主体（principal == null）",
+      "result": "抛 AuthenticationCredentialsNotFoundException（HTTP 200 全局异常响应）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L57-L59"]
+    }
+  ],
+  "uncertainties": [
+    "WXUtils 依赖外部微信接口，实际返回结构与错误码由外部决定。",
+    "StatisticsReportTemporaryWriter.write 源码被截断，update 与 insert 触发条件未完全静态确认。",
+    "登录积分监听器不在本接口闭包内，实际加分细节不可见。"
+  ]
+}

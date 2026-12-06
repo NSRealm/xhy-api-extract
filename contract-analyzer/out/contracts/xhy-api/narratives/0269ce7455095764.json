@@ -1,0 +1,136 @@
+{
+  "summary": "管理端 OA 申请详情接口，按模板返回当前登录用户最后一次申请及其流程节点与动态表单信息。需管理端 Bearer 令牌并通过 /admin 主体校验，另经请求签名校验与 @RequestShId/@RequestUser 注入租户、用户。数据流为联表读取申请列表取首条，再按 processId 装配当前审批人信息并读取动态表单答案，全程只读、无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 GET 请求：templateId 为必填 query 参数，shId/userId 由 @RequestShId、@RequestUser 从登录上下文注入，缺 templateId 由 GlobeExceptionHandler 转 443",
+      "targets": [
+        "GET /admin/oa/apply/getLastApply"
+      ],
+      "outcome": "参数绑定通过后进入服务层；缺参返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOaApplyController.java#L33-L36",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 applyMapper.getMyApply(shId,userId,templateId) 联表查询 xhy_oa_apply 并带出 xhy_oa_template、xhy_process、xhy_user 等信息，取返回列表首条 myApply.get(0)",
+      "targets": [
+        "xhy_oa_apply",
+        "xhy_oa_template",
+        "xhy_process"
+      ],
+      "outcome": "得到该用户在该模板下一条申请记录；列表为空时直接返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L523",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/xhyOaApplyMapper.xml#L84-103"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L299 if (formApplyVo.getProcessId() != null) 成立时触发",
+      "action": "调用 applicationService.getCurOperateUserInfo(shId,processId)，经 ProcessOperateUserServiceImpl 查 xhy_process、xhy_process_node、xhy_process_log 装配当前审批节点与处理人信息",
+      "targets": [
+        "xhy_process",
+        "xhy_process_node",
+        "xhy_process_log"
+      ],
+      "outcome": "回填 processUserBo（节点名、可审批、可撤回、重提标记、时间窗等）；流程不存在时返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L299-L300",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L44-L51"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L86 if (process.getOperateUser() != null && process.getProcessStatus() != 1) 成立时触发",
+      "action": "调用 operateUserResolverRegistry.resolve(buildOperateUserContext(...)) 解析节点候选人，按类型读取 xhy_admin、xhy_admin_user_role、xhy_user、xhy_member_offer、zp_chamber_branch，并剔除不在候选人内的已处理人",
+      "targets": [
+        "xhy_admin",
+        "xhy_admin_user_role",
+        "xhy_member_offer"
+      ],
+      "outcome": "回填 userIds 与展示名 name；未识别的操作人类型按无人处理并打 warn",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L86-L99",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/operator/OperateUserResolverRegistry.java#L44-L53"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 formService.getAnsByRecordIdLimitOne(shId,formId,recordId) 读 xhy_global_form_config 与最近一条 xhy_form_answer，再查 xhy_form_field 填充字段选项（选项计数取自 Redis）",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field",
+        "xhy_global_form_config"
+      ],
+      "outcome": "回填 formAnswers；无答案时返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L303",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L44-L55"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ResponseUtil.ok(record)：record 为 null 时 data 为 null，否则返回申请详情对象",
+      "targets": [
+        "GET /admin/oa/apply/getLastApply"
+      ],
+      "outcome": "HTTP 200、业务码 0；上下文注入失败时由全局异常处理返回 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOaApplyController.java#L35",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 选项计数缓存",
+      "detail": "填充字段选项计数时 redisUtil.get(Constants.FIELD_OPTION_COUNT + 字段 id + : + 答案 id) 只读取缓存，不写缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 templateId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "templateId 参数类型转换失败（非 Long）",
+      "result": "返回 HTTP 200、业务码 445（参数值不对）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId / @RequestUser 上下文注入缺失（如未登录、NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（无访问权限）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "该用户在该模板下没有任何申请记录",
+      "result": "HTTP 200、业务码 0，data 为 null，不抛异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L524-L526"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "xhyOaApplyMapper.getMyApply 的联表 SQL 含 <if> 动态条件，排序与筛选组合无法从切片确定，首条是否为最新申请未静态证实。",
+    "操作人候选人按 operateUserType 策略分发，各解析器的用户组/部门/单位成员范围被截断，未展开。",
+    "源码切片仅保留 24/46 个方法，字段选项计数与用户信息填充的细节未完全展示。"
+  ]
+}

@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -290,7 +290,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：获取名录表头/详情字段：先按 shId 读取专家表单配置定位 formId（type=3），再读取动态字段显示配置与字段元数据，最后以静态列表列配置提供的虚拟字段兜底并按 location 排序返回。会员端 /mina/** 匿名准入，支持 Bearer 令牌或开发环境内网直连免登注入租户；shId、location 为必填 query 参数。接口纯查询，无写库、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 接收 @RequestParam shId、location，调用 dynamicFieldShowService.getShowFieldsByType(shId, 3, location) | WxExpertController#showDirectoryFields, GET /mina/wx/expert/showDirectoryFields | 进入服务层，按专家表单（type=3）组装名录字段 | `xhy-api/src/main/java/com/shy/wx/controller/WxExpertController.java#L79-L83` |
+| 2 | 无条件（前置校验通过后执行） | getFormIdByType 调用 formService.getGlobalFormConfig(shId)，即 formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config，type=3 取 expertForm 作为 formId | xhy_global_form_config, formConfigMapper.selectByPrimaryKey | 返回专家表单 formId | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L383-L394` |
+| 3 | 无条件（前置校验通过后执行） | getByFormIdAndLocation 调用 dynamicFieldShowMapper.selectByExample(example)，按 shId、formId、location、deleted=false 读 xhy_dynamic_field_show 并按 sort 排序 | xhy_dynamic_field_show, dynamicFieldShowMapper.selectByExample | 得到该表单指定位置的字段显示配置列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L67-L75` |
+| 4 | 仅在 L208 if (showList.isEmpty()) 成立时触发 | showList 为空时直接返回 Collections.emptyList()，不再查询字段元数据 | FormFieldBo 列表 | 返回空列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L207-L210` |
+| 5 | 无条件（前置校验通过后执行） | getFieldByIds 调用 fieldMapper.selectByExample(example)（id in fieldIds、deleted=0）读 xhy_form_field，并移除 shId 不匹配的他租户字段 | xhy_form_field, fieldMapper.selectByExample | 得到 fieldId 到字段元数据的映射 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1480-L1488`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L217-L219` |
+| 6 | 无条件（前置校验通过后执行） | virtualTemplateMap 汇总各 VirtualFieldCandidateProvider 模板；Cert 实现调用 staticListColumnConfigMapper.selectByExample 读 xhy_static_list_column_config（listType=CERT、deleted=0） | xhy_static_list_column_config, VirtualFieldCandidateProvider | 得到虚拟字段模板用于兜底 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/virtualfield/CertVirtualFieldCandidateProvider.java#L57-L75`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L256-L266` |
+| 7 | 无条件（前置校验通过后执行） | 对 xhy_form_field 缺失但存在虚拟模板的 fieldId 用 FormFieldBo.copyVirtualTemplate 补回并设置 needCover/markExpired/columnWidth；location 为 2/4 时按 sortMap 排序，否则按 pageId+sortOrder 排序 | FormFieldBo, 排序结果 | 经 ResponseUtil.ok 返回名录表头/详情字段列表（业务码 0） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L229-L254`, `xhy-api/src/main/java/com/shy/wx/controller/WxExpertController.java#L82` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId 或 location → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/location 参数类型转换失败或绑定异常 → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- xhy_dynamic_field_show 无匹配显示配置（showList 为空） → 返回 HTTP 200、业务码 0、data 为空列表，不再查询字段元数据（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L207-L210`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 虚拟字段 Provider 由 Spring 注入的完整实现集合未在切片中展开，digest 仅给出 CertVirtualFieldCandidateProvider 一个实现。
+- location 非 2/4 时按 FormFieldBo.pageId 排序，pageId 为空的虚拟字段排序结果依赖运行时数据。
+- xhy_form_field 中被过滤的他租户字段若也无虚拟模板兜底，则不会出现在返回结果中。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

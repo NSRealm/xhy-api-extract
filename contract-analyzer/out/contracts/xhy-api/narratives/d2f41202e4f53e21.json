@@ -1,0 +1,237 @@
+{
+  "summary": "管理端失败短信重发接口，POST /admin/sms/batch_resend，需管理端登录态，@RequestShId/@RequestUser 注入租户与操作人，并叠加 @AdminOperateLog 审计与 @Idempotent(ttlSeconds=300) 防重。先按协会+批次 id 查 zp_sms_batch 校验未重发过、存在 result=0 失败记录、协会短信服务未关闭，再构建新批次与重发记录、按每 1000 条批量调短信网关，最后在短事务内写 zp_sms_batch、zp_sms_record，扣减 zp_chamber 余量并回写来源批次 resend_batch_id，返回新批次 id。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "参数校验：shId 或 batchId 为空抛 ValidateException；随后 selectBatch 按 shId+id+deleted=false 调 smsBatchMapper.selectByExampleLimitOne 读 zp_sms_batch，并校验 resendBatchId 为空",
+      "targets": [
+        "zp_sms_batch"
+      ],
+      "outcome": "批次不存在/已删除返回 447「批次不存在或已删除！」；已重发过返回 447 并提示已重发批次号",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L257-L268",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L306-L310"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "selectFailedRecords 按 shId+batchId+result=RESULT_FAIL+deleted=0、id asc 调 smsRecordMapper.selectByExample 读 zp_sms_record；列表为空则抛 447",
+      "targets": [
+        "zp_sms_record"
+      ],
+      "outcome": "得到可重发的失败短信记录列表；无失败记录返回 447「该批次没有可重发的失败短信！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L270-L273",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L327-L333"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberSmsValid 调 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，校验协会存在且该 type 未出现在 close_sms 关闭列表中",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "协会不存在抛 447「协会不存在！」；该类型短信已关闭抛 447「此类短信服务已关闭！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L918-L932"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "内存构建新批次：SequenceUtils.getLongSequence 生成 id，沿用来源批次 content/type，记录 sourceBatchId 与 operatorId，operatorName 经 memberUserSpi.getByIds 取（读 xhy_member_user 等）；buildResendRecords 为每条失败记录换新主键与新批次、result 重置",
+      "targets": [
+        "TkSmsBatch 内存对象",
+        "TkSmsRecord 内存对象"
+      ],
+      "outcome": "得到待发送的 newBatch 与 resendRecords，尚未落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L278-L296",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L336-L356"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "sendRecordsByGateway 合计 costCount 与 chamber.smsNumber 比较，不足且非 UnnecessarySend 抛 447、否则返回 false；余额够则按 1000 条分批调 SMSUtil.batchSendSms，回填 result/msgId/description，网关无响应返回 false",
+      "targets": [
+        "SMSUtil.batchSendSms",
+        "zp_chamber 短信余额"
+      ],
+      "outcome": "网关调用完成进入落库；返回 false 时接口抛 447「本次重发未提交（短信余量不足或网关无响应）」",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L510-L551",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L296-L302"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L557 if (newBatch != null) 成立时触发",
+      "action": "transactionTemplate 短事务内回填 totalCount 后 smsBatchMapper.insertSelective(newBatch) 插入新批次到 zp_sms_batch",
+      "targets": [
+        "zp_sms_batch"
+      ],
+      "outcome": "重发新批次行落库，totalCount 与本次记录数一致",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L556-L561"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "smsRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(smsRecords) 批量插入重发记录到 zp_sms_record，主键已在内存生成",
+      "targets": [
+        "zp_sms_record"
+      ],
+      "outcome": "失败记录以新主键、新批次落库，状态为推送前",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L562"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L563 if (finalSmsCostCount > 0) 成立时触发",
+      "action": "chamberMapper.reduceChamberSmsNumber(shId,finalSmsCostCount) 更新 zp_chamber，扣减本次实际发送产生的短信余量",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "协会短信余量按已发送条数扣减",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L563-L564",
+        "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L64-L66"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L566 if (resendSourceBatch != null) 成立时触发",
+      "action": "smsBatchMapper.updateByPrimaryKeySelective(resendSourceBatch) 更新来源批次 zp_sms_batch，仅写 resend_batch_id 标记已重发",
+      "targets": [
+        "zp_sms_batch"
+      ],
+      "outcome": "来源批次标记为已重发，避免同一批失败号码被重复重发与重复扣费",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L566-L568"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 newBatch.getId()，controller 用 ResponseUtil.ok(...) 包装",
+      "targets": [
+        "ResponseUtil.ok",
+        "newBatchId"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data=重发产生的新批次 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L303",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSmsController.java#L181-L183"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_sms_batch",
+      "detail": "事务内 smsBatchMapper.insertSelective(newBatch) 新增重发批次（branch=L557 if (newBatch != null)）；smsBatchMapper.updateByPrimaryKeySelective(resendSourceBatch) 回写来源批次 resend_batch_id（branch=L566 if (resendSourceBatch != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L560",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L568"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_sms_record",
+      "detail": "smsRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(smsRecords) 批量插入重发记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L562"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.reduceChamberSmsNumber(shId,finalSmsCostCount) 扣减协会短信余量（branch=L563 if (finalSmsCostCount > 0)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L564",
+        "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L64-L66"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate 短事务（SmsServiceImpl.sendRecordsByGateway）",
+      "detail": "批次行、重发记录、余量扣减、来源批次标记在同一短事务内原子提交；短信网关外部调用在事务外执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L553-L570"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 或 batchId 为空",
+      "result": "返回 HTTP 200、业务码 447「参数有误，请刷新页面后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L257-L259",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "来源批次不存在或已逻辑删除（同一协会+批次 id 查不到）",
+      "result": "返回 HTTP 200、业务码 447「批次不存在或已删除！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L261-L263"
+      ]
+    },
+    {
+      "condition": "来源批次已有 resend_batch_id（已重发过）",
+      "result": "返回 HTTP 200、业务码 447，提示该批次已重发并给出已重发批次号",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L265-L268"
+      ]
+    },
+    {
+      "condition": "批次内没有 result=0 的失败记录（只有推送中 -1 或成功记录）",
+      "result": "返回 HTTP 200、业务码 447「该批次没有可重发的失败短信！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L270-L272"
+      ]
+    },
+    {
+      "condition": "协会不存在或该短信类型在 close_sms 关闭列表中",
+      "result": "返回 HTTP 200、业务码 447「协会不存在！」或「此类短信服务已关闭！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L920-L928"
+      ]
+    },
+    {
+      "condition": "短信余额不足且该模板 UnnecessarySend=false",
+      "result": "返回 HTTP 200、业务码 447「短信余额不足，无法发送{类型}(短信通知)，请前往充值以免影响正常使用」",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L511-L517"
+      ]
+    },
+    {
+      "condition": "余额不足但模板允许静默跳过，或短信网关无响应（sendRecordsByGateway 返回 false）",
+      "result": "返回 HTTP 200、业务码 447「本次重发未提交（短信余量不足或网关无响应），请稍后重试！」，本次不落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L298-L302",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L535-L538"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 batchId，或 batchId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 443（缺少必填参数）或 445（类型转换失败），由 GlobeExceptionHandler 统一包装",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "SMSUtil.batchSendSms 的成功判定（response.getResult 与 getData 结构）未在 digest 中展开，网关回执码语义无法静态确认。",
+    "operatorName 经 MemberUserSpi/UserQuery 查询链取用户姓名，取不到时返回 null，不影响发送；该链路完整 SQL 未在摘要中展开。",
+    "transactionTemplate 的事务管理器、传播行为与超时配置，以及 @Idempotent 锁键生成规则未在 digest 中给出。",
+    "SequenceUtils.getLongSequence 依赖应用 appId 与系统时钟，时钟回拨会抛无业务码的 RuntimeException，其全局映射未在摘要中体现。"
+  ]
+}

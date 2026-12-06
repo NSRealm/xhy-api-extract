@@ -1,0 +1,208 @@
+{
+  "summary": "会员端新增/编辑从业机构仪器设备接口：POST /mina/practitioner/equipment/upsert，先校验当前会员为单位管理员，再按 dto.id 是否为空分别新增或编辑仪器设备。鉴权为 /mina/** 会员端匿名准入/Bearer 令牌，@RequestUser 注入用户 id，并受全局 IP+URI 频控与请求签名横切约束。数据流为校验 shId/名称/数量、读 xhy_practitioner 校验机构归属，新增时用雪花 id 插入 xhy_practitioner_equipment、编辑时按主键更新该表；整体在事务内，无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "以 @Validated 绑定 PractitionerEquipmentDto，调用 assertCompanyAdmin(userId, dto.getShId(), companyId)，通过后调用 practitionerEquipmentService.upsert(dto) 并包装返回",
+      "targets": [
+        "WxPractitionerController#upsertEquipment"
+      ],
+      "outcome": "权限校验通过后进入新增/编辑流程；否则在后续步骤抛 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L357-L364"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（权限校验前置执行）",
+      "action": "checkIsCompanyAdmin 经 userQueryService.getById 读 xhy_user，再调 getMemberInfoByUserId(userId, 2) 读 xhy_member_user 与 xhy_member 取单位会员公司 id",
+      "targets": [
+        "xhy_user",
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "用户不存在返回 null；否则得到单位会员公司 id 列表，或回退查询 xhy_company.admin_id",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（权限校验前置执行）",
+      "action": "比对管理员公司对象的 shId 与 id 是否等于请求的 shId、companyId，任一不等则抛 ValidateException「无权限操作该单位」",
+      "targets": [
+        "XhyCompany"
+      ],
+      "outcome": "校验通过继续；否则 HTTP 200、业务码 447「无权限操作该单位」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L321-L327",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L397-L416"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（进入事务方法后执行）",
+      "action": "upsert 以 @Transactional(rollbackFor=Exception.class) 开启事务，断言 dto.shId 非空、verificationStatus 枚举合法、设备名称非空、quantity 默认 1 且不小于 1",
+      "targets": [
+        "PractitionerEquipmentServiceImpl#upsert"
+      ],
+      "outcome": "校验通过继续；否则 HTTP 200、业务码 447（shId不能为空/仪器设备名称不能为空/数量不能小于1）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L54-L62"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L65 if (dto.getId() == null) 成立时触发",
+      "action": "新增分支断言 practitionerId 非空，并调 validatePractitioner 经 practitionerMapper.selectByPrimaryKey 读 xhy_practitioner 校验机构存在、未软删且 shId 一致",
+      "targets": [
+        "xhy_practitioner"
+      ],
+      "outcome": "practitionerId 为空抛 447「practitionerId不能为空」；机构不存在或 shId 不一致分别抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L65-L67",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L181-L184"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L65 if (dto.getId() == null) 成立时触发",
+      "action": "SequenceUtils.getLongSequence 生成主键，组装 XhyPractitionerEquipment（deleted=false、create/updateTime=now），调 equipmentMapper.insertSelective(equipment) 插入 xhy_practitioner_equipment",
+      "targets": [
+        "xhy_practitioner_equipment"
+      ],
+      "outcome": "新增记录写入成功，方法 return，控制器返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L69-L82",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L124"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 dto.getId() != null 的编辑分支时触发",
+      "action": "equipmentMapper.selectByPrimaryKey(dto.getId()) 读 xhy_practitioner_equipment，校验存在未删且 shId 一致，再对 dbEquipment.practitionerId 调 validatePractitioner 读 xhy_practitioner",
+      "targets": [
+        "xhy_practitioner_equipment",
+        "xhy_practitioner"
+      ],
+      "outcome": "设备不存在/已删抛 447「仪器设备不存在」；shId 不一致抛 447「无权操作该仪器设备」；机构校验失败抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L86-L89",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L181-L184"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 dto.getId() != null 的编辑分支时触发",
+      "action": "组装仅含 id、equipmentName、specModel、equipmentNo、quantity、verificationStatus、remark、updateTime 的更新对象，调 equipmentMapper.updateByPrimaryKeySelective(update) 更新 xhy_practitioner_equipment",
+      "targets": [
+        "xhy_practitioner_equipment"
+      ],
+      "outcome": "编辑记录选择性更新成功，控制器返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L91-L100"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（新增或编辑成功后执行）",
+      "action": "控制器 ResponseUtil.ok() 返回空成功响应",
+      "targets": [
+        "WxPractitionerController#upsertEquipment"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L362-L363",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_equipment",
+      "detail": "新增分支 equipmentMapper.insertSelective(equipment) 插入记录；编辑分支 equipmentMapper.updateByPrimaryKeySelective(update) 按主键选择性更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L82",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L100"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "PractitionerEquipmentServiceImpl.upsert",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务内完成新增或编辑，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L55"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "用户不是单位管理员，或管理员公司 shId/id 与请求不一致（L323 判断）",
+      "result": "HTTP 200、业务码 447，返回「无权限操作该单位」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L323-L325",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "dto.shId 为空（L57 断言）",
+      "result": "HTTP 200、业务码 447，返回「shId不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L57"
+      ]
+    },
+    {
+      "condition": "设备名称为空白（L59 断言）",
+      "result": "HTTP 200、业务码 447，返回「仪器设备名称不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L59"
+      ]
+    },
+    {
+      "condition": "quantity 传值小于 1（L62 断言）",
+      "result": "HTTP 200、业务码 447，返回「数量不能小于1」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L61-L62"
+      ]
+    },
+    {
+      "condition": "新增分支 practitionerId 为空（L66 断言）",
+      "result": "HTTP 200、业务码 447，返回「practitionerId不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L65-L66"
+      ]
+    },
+    {
+      "condition": "validatePractitioner 校验失败：从业机构不存在/已软删，或 shId 不一致",
+      "result": "HTTP 200、业务码 447，返回「从业机构不存在」或「无权操作该从业机构」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L182-L184"
+      ]
+    },
+    {
+      "condition": "编辑分支设备不存在/已删除，或设备 shId 与请求不一致（L87-L88 断言）",
+      "result": "HTTP 200、业务码 447，返回「仪器设备不存在」或「无权操作该仪器设备」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L86-L88"
+      ]
+    },
+    {
+      "condition": "雪花 id 生成时系统时钟回拨（L102 if (nowTime < lastStamp)）",
+      "result": "抛出 RuntimeException「Clock moved backwards. Refusing to generate id」，事务回滚，请求失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L54-L55"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "PractitionerEquipmentVerificationStatusEnum.validate 的枚举校验细节与被抛异常类型未在切片中展示。",
+    "SequenceUtils 雪花算法 appId/位宽等静态初始化与时钟回拨处理未完整展示。",
+    "checkIsCompanyAdmin 内 xhy_company 查询（findById/getAdminExist）实现被截断。",
+    "PractitionerEquipmentDto 上的 @Validated 约束未在切片中展示，注解校验细节以实体类为准。",
+    "编辑分支以 dto.id 是否存在判定，前端未传 id 时按新增处理；重复新增不去重。"
+  ]
+}

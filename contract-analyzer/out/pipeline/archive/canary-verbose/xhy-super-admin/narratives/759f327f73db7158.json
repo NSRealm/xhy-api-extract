@@ -1,0 +1,469 @@
+{
+  "summary": "信查查（XinChaCha）事件推送回调接口（POST /superAdmin/xinchacha/eventCallback，produces=text/plain），命中安全链 ignore-path 白名单，完全跳过认证与主体校验，仅受全局 IP+URI 频控、请求体缓存与 MyBatis 慢 SQL 监控约束。接口从可选请求头 X-OpenApi-Event-Id/Event-Type/Timestamp/Nonce/Signature 与可选 body 中取事件信息：事件头不全或 HMAC 验签失败直接返回 \"false\"；验签通过后以 Redis 幂等键防重并写入幂等标记，再通过 CompletableFuture 异步处理并立即返回 \"true\"。异步任务按事件类型（订单驳回/域名解析/证书签发/证书撤销）更新 xhy_chamber_order 状态、读取 xhy_chamber_order 与 zp_chamber、调用 InfoClient（xhy-info-service）查询站点信息，并通过 safeSendText 推送运维通知；处理异常时删除幂等键并推送失败通知。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入 Spring MVC 业务方法前的安全过滤器链执行）",
+      "action": "安全链白名单放行：/superAdmin/xinchacha/eventCallback 命中 SecurityConfig 的 ignore-path 配置，完全跳过认证与主体校验。",
+      "targets": ["安全过滤器链", "public_ignore_path 白名单"],
+      "outcome": "authLevel=public_ignore_path，无需登录态即可进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L291"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 controller 前的过滤器链执行）",
+      "action": "全局横切规则生效：全局 IP+URI 频控与官网关闭开关过滤器对请求计数/限流，RequestBodyFilter 缓存请求体并合并 JSON 参数，MyBatis 慢 SQL 监控记录耗时超过 1000ms 的 SQL。",
+      "targets": ["RateLimitConfig 频控过滤器", "RequestBodyFilter", "SlowSqlInterceptor"],
+      "outcome": "频控命中时由过滤器直接处理；正常请求继续进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48",
+        "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L20-L21",
+        "xhy-common/src/main/java/com/shy/common/mybatis/config/MybatisConfig.java#L29-L36",
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/SlowSqlInterceptor.java#L31-L118"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（接口被调用后首先执行）",
+      "action": "controller eventCallback 接收可选请求头 X-OpenApi-Event-Id/Event-Type/Timestamp/Nonce/Signature 与 @RequestBody(required=false) String body，记录日志后调用 xinChaChaEventService.handleCallback(eventId, eventType, timestamp, nonce, signature, body)。",
+      "targets": ["SuperXinChaChaEventController#eventCallback", "X-OpenApi-Event-Id", "body"],
+      "outcome": "进入 handleCallback；返回 boolean ok 后由 controller 转成字符串 \"true\"/\"false\"。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperXinChaChaEventController.java#L28-L40"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（handleCallback 内首先执行）",
+      "action": "调用 parseRoot(body) 解析事件根 JSON：body 为空时返回空 JSONObject，否则 JSON.parseObject(body)，解析结果为 null 时也回退为空 JSONObject。",
+      "targets": ["parseRoot(body)", "JSONObject"],
+      "outcome": "得到事件包 envelope，供回填 eventId/eventType 使用。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L65-L102",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L549-L555"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 eventId 或 eventType 请求头为空时触发（pickString 回填）",
+      "action": "eventId 为空时用 pickString(envelope, \"eventId\", \"event_id\") 回填，eventType 为空时用 pickString(envelope, \"eventType\", \"event_type\") 回填；pickString 依次读取键值并 trim。",
+      "targets": ["eventId", "eventType", "pickString"],
+      "outcome": "事件头缺失字段尽可能从事件包补齐；仍缺失则进入验签头完整性校验。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L65-L102",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L574-L588"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（逐请求校验事件头完整性）",
+      "action": "执行 StringUtils.isAnyBlank(eventId, eventType, timestamp, nonce, signature) 校验；任一为空时记录 log.warn(\"信查查事件回调缺少验签头\") 并 return false。",
+      "targets": ["eventId", "eventType", "timestamp", "nonce", "signature"],
+      "outcome": "事件头不全时不写 Redis、不落库，controller 返回 \"false\"。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L65-L102"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（事件头齐全后执行验签）",
+      "action": "调用 verifySignature(timestamp, nonce, eventId, body, signature)：properties.getAccessKeySecret() 为空时记录 error 并返回 false；否则 signEvent 以 timestamp+\"\\n\"+nonce+\"\\n\"+eventId+\"\\n\"+body 为待签名串计算 HMAC 并 Base64 编码，与 signature 做 equals 比较。",
+      "targets": ["verifySignature", "signEvent", "AccessKeySecret"],
+      "outcome": "验签失败记录 warn 并 return false（controller 返回 \"false\"）；验签通过继续幂等判断。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L475-L484",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L486-L496",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L65-L102"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（验签通过后执行）",
+      "action": "拼接幂等键 EVENT_IDEMPOTENT_KEY + eventId，调用 redisUtil.get(idempotentKey) 查询是否已处理；非 null 时记录 log.info(\"信查查事件已处理过，直接确认\") 并 return true。",
+      "targets": ["EVENT_IDEMPOTENT_KEY + eventId", "redisUtil.get"],
+      "outcome": "重复事件直接确认，不重复执行业务。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L86",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（幂等键不存在时执行）",
+      "action": "调用 redisUtil.set(idempotentKey, \"1\", EVENT_IDEMPOTENT_SECONDS) 写入幂等标记；RedisUtil.set 在 time>0 分支执行 redisTemplate.opsForValue().set(key, value, time, TimeUnit.SECONDS)，未知时 else 分支调用无 TTL 的 set，并在 finally 中 unbindConnection 释放连接。",
+      "targets": ["EVENT_IDEMPOTENT_KEY + eventId", "redisUtil.set(idempotentKey, \"1\", EVENT_IDEMPOTENT_SECONDS)"],
+      "outcome": "幂等键以秒级 TTL 写入 Redis，后续同 eventId 事件会被步骤 8 直接确认。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L90",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L187"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（幂等标记写入后执行）",
+      "action": "调用 XinChaChaEventType.fromCode(eventType) 解析事件类型；type == null（未知类型）时记录 log.warn(\"未知信查查事件类型\") 并 return true。",
+      "targets": ["XinChaChaEventType.fromCode", "eventType"],
+      "outcome": "未知事件类型被直接确认（不进入异步业务处理）。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L65-L102"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（已知事件类型时执行）",
+      "action": "调用 CompletableFuture.runAsync(() -> processEvent(type, body, finalEventId)) 异步处理事件，并立即 return true（注释说明平台 5 秒超时，验签后尽快返回）。",
+      "targets": ["CompletableFuture.runAsync", "processEvent"],
+      "outcome": "HTTP 请求快速返回 \"true\"，业务处理在异步线程执行。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L65-L102"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（异步任务内首先执行）",
+      "action": "processEvent 调用 parseEventBody(body) 解析事件数据：优先取 JSON 的 data，其次 payload，再次 body 嵌套对象，均不是 JSONObject 时返回根对象；随后记录 log.info 事件解析日志。",
+      "targets": ["parseEventBody(body)", "data", "payload"],
+      "outcome": "得到业务数据 JSONObject，进入事件类型分发。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L104-L131",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L557-L572"
+      ]
+    },
+    {
+      "order": 13,
+      "condition": "无条件（processEvent 内按 type 分发）",
+      "action": "执行 switch (type) 分发：ORDER_REJECTED → handleOrderRejected(data, type)；DOMAIN_NAME_RESOLUTION → handleDomainResolution(data, type)；CERT_ISSUED → handleCertIssued(data, type)；CERT_CANCEL → handleCertCancel(data, type)；default 不做处理。",
+      "targets": ["switch (type)", "handleOrderRejected", "handleDomainResolution", "handleCertIssued", "handleCertCancel"],
+      "outcome": "按事件类型进入对应业务处理分支。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L104-L131"
+      ]
+    },
+    {
+      "order": 14,
+      "condition": "仅在 L109 switch (type) 命中 ORDER_REJECTED 分支时触发",
+      "action": "handleOrderRejected：pickString 解析 sslId（sslId/ssl_id/orderId/order_id/id）与 reason（reason/rejectReason/reject_reason/message）→ updateStatusBySslId(sslId, type) 更新订单状态 → resolveChamberName(order) 解析协会名 → safeSendText 推送【SSL订单驳回】通知。",
+      "targets": ["handleOrderRejected", "updateStatusBySslId", "safeSendText"],
+      "outcome": "订单状态按驳回事件更新，并向运维推送驳回原因通知。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L133-L141"
+      ]
+    },
+    {
+      "order": 15,
+      "condition": "仅在 L109 switch (type) 命中 DOMAIN_NAME_RESOLUTION 分支时触发",
+      "action": "handleDomainResolution：解析 sslId/host/code；若 sslId 非空且 host、code 任一为空，则 fillValidationFromApi(sslId, data) 调信查查 OpenAPI 补齐并重新取值 → updateStatusBySslId(sslId, type) → resolveMainSite(order.getShId()) 获取主站信息 → resolveValidationFilePath(host) 计算验证文件路径 → safeSendText 推送验证文件内容、路径与 http 校验地址。",
+      "targets": ["handleDomainResolution", "fillValidationFromApi", "resolveMainSite", "safeSendText"],
+      "outcome": "订单状态更新并推送 SSL 文件验证指引（含校验地址）。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L143-L169"
+      ]
+    },
+    {
+      "order": 16,
+      "condition": "仅在 L109 switch (type) 命中 CERT_ISSUED 分支时触发",
+      "action": "handleCertIssued（源码切片被截断，依据静态闭包）：查询本地订单（缺失抛 IllegalStateException \"未找到本地订单 sslXinOrderId=...\"）→ 校验证书与私钥（为空抛 IllegalStateException \"证书内容或私钥为空...\"）→ 通过 SuperSslConfigService/NginxCosPublishService 部署证书并发布配置清单（AssertUtils.error 校验失败抛 ValidateException，业务码 447）。",
+      "targets": ["handleCertIssued", "SuperSslConfigService", "NginxCosPublishService"],
+      "outcome": "证书签发事件触发证书部署与配置清单发布；校验/部署失败按对应异常分支抛出（447 或 BizException/IllegalStateException）。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L202-L244",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L211",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L234",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperSslConfigService.java#L170-L173"
+      ]
+    },
+    {
+      "order": 17,
+      "condition": "仅在 L109 switch (type) 命中 CERT_CANCEL 分支时触发",
+      "action": "handleCertCancel：解析 sslId 与 reason（cancelReason/cancel_reason/message）→ updateStatusBySslId(sslId, type) 更新订单状态 → resolveChamberName(order) → safeSendText 推送【SSL证书撤销】通知。",
+      "targets": ["handleCertCancel", "updateStatusBySslId", "safeSendText"],
+      "outcome": "订单状态按证书撤销事件更新，并推送撤销通知。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L295-L303"
+      ]
+    },
+    {
+      "order": 18,
+      "condition": "仅在 L109 switch (type) 时触发",
+      "action": "读取订单：getBySslXinOrderId 执行 orderMapper.selectByExampleLimitOne(example)，按 sslXinOrderId 条件查询 xhy_chamber_order。",
+      "targets": ["xhy_chamber_order", "orderMapper.selectByExampleLimitOne(example)"],
+      "outcome": "返回匹配的订单记录；未找到时返回 null（部分事件处理据 order == null 抛 IllegalStateException）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L105-L113",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L112",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L323-L338"
+      ]
+    },
+    {
+      "order": 19,
+      "condition": "仅在 L109 switch (type) 时触发",
+      "action": "读取订单：执行 orderMapper.selectByPrimaryKey(id) 按主键查询 xhy_chamber_order。",
+      "targets": ["xhy_chamber_order", "orderMapper.selectByPrimaryKey(id)"],
+      "outcome": "返回主键对应订单，供状态更新/证书信息保存使用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L95"
+      ]
+    },
+    {
+      "order": 20,
+      "condition": "仅在 L109 switch (type) 时触发",
+      "action": "写订单：OrderWriteSupport 执行 orderMapper.updateByPrimaryKeySelective(order) 更新 xhy_chamber_order 的订单状态/证书字段。",
+      "targets": ["xhy_chamber_order", "orderMapper.updateByPrimaryKeySelective(order)"],
+      "outcome": "订单状态按事件类型（驳回/域名解析/证书签发/撤销）落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L35",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L323-L338"
+      ]
+    },
+    {
+      "order": 21,
+      "condition": "仅在 L109 switch (type) 时触发",
+      "action": "读取商会：resolveChamberName 执行 chamberMapper.selectByPrimaryKey(shId) 查询 zp_chamber，用于拼装协会名称通知。",
+      "targets": ["zp_chamber", "chamberMapper.selectByPrimaryKey(shId)"],
+      "outcome": "返回商会记录并解析协会名（缺失时按实现兜底，具体兜底逻辑被截断）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L112",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L527-L533"
+      ]
+    },
+    {
+      "order": 22,
+      "condition": "仅在 L109 switch (type) 时触发",
+      "action": "跨服务调用：resolveMainSite 调用 InfoClient.getMainSiteByShId（完整路径 /info/server/website/getMainSiteByShId，目标应用 xhy-info-service）查询协会主站。",
+      "targets": ["InfoClient.getMainSiteByShId", "/info/server/website/getMainSiteByShId", "xhy-info-service"],
+      "outcome": "返回主站信息 WebDomainSiteBo，供域名解析事件拼装校验地址。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L503",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L498-L525"
+      ]
+    },
+    {
+      "order": 23,
+      "condition": "仅在 L109 switch (type) 时触发",
+      "action": "跨服务调用：resolveMainSite 继续调用 InfoClient.getSiteByShIds（完整路径 /info/server/website/getSiteByShIds，目标应用 xhy-info-service）批量查询站点。",
+      "targets": ["InfoClient.getSiteByShIds", "/info/server/website/getSiteByShIds", "xhy-info-service"],
+      "outcome": "返回站点列表，用于站点/域名信息补全。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L512",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L498-L525"
+      ]
+    },
+    {
+      "order": 24,
+      "condition": "仅在 L109 switch (type) 时触发",
+      "action": "跨服务调用：SSL 部署流程 SuperSslConfigService 调用 InfoClient.getMainSiteByShId（完整路径 /info/server/website/getMainSiteByShId，目标应用 xhy-info-service）获取协会主站。",
+      "targets": ["InfoClient.getMainSiteByShId", "/info/server/website/getMainSiteByShId", "xhy-info-service"],
+      "outcome": "主站信息用于证书部署前的域名与站点校验。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperSslConfigService.java#L375"
+      ]
+    },
+    {
+      "order": 25,
+      "condition": "仅在 L109 switch (type) 时触发",
+      "action": "跨服务调用：SSL 部署流程 SuperSslConfigService 调用 InfoClient.getSiteByShIds（完整路径 /info/server/website/getSiteByShIds，目标应用 xhy-info-service）批量查询站点。",
+      "targets": ["InfoClient.getSiteByShIds", "/info/server/website/getSiteByShIds", "xhy-info-service"],
+      "outcome": "站点列表用于证书部署/配置清单发布。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperSslConfigService.java#L384"
+      ]
+    },
+    {
+      "order": 26,
+      "condition": "仅在异步 processEvent 处理抛出异常时触发",
+      "action": "catch Exception：记录 log.error，调用 redisUtil.del(EVENT_IDEMPOTENT_KEY + eventId) 删除幂等键，并 safeSendText 推送 \"信查查事件处理失败: ...\" 运维通知（注释说明已返回 true、重试不会再来）。",
+      "targets": ["redisUtil.del(EVENT_IDEMPOTENT_KEY + eventId)", "safeSendText"],
+      "outcome": "异常被吞掉并记录，幂等键被删除，运维收到失败通知；HTTP 响应早已返回 \"true\"。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L104-L131",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L127",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"
+      ]
+    },
+    {
+      "order": 27,
+      "condition": "无条件（handleCallback 返回后执行）",
+      "action": "controller 按 boolean ok 返回字符串：ok 为 true 返回 \"true\"，否则返回 \"false\"（produces=text/plain）。",
+      "targets": ["eventCallback 返回值", "text/plain"],
+      "outcome": "返回 HTTP 200，响应体为 \"true\" 或 \"false\"。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperXinChaChaEventController.java#L28-L40"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_chamber_order",
+      "detail": "OrderWriteSupport 执行 orderMapper.updateByPrimaryKeySelective(order) 更新 xhy_chamber_order 的订单状态/证书字段（仅在 L109 switch (type) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L35"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.getMainSiteByShId (/info/server/website/getMainSiteByShId)",
+      "detail": "resolveMainSite 调用 com.shy.common.client.InfoClient.getMainSiteByShId，目标应用 xhy-info-service（仅在 L109 switch (type) 时触发）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L503"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.getSiteByShIds (/info/server/website/getSiteByShIds)",
+      "detail": "resolveMainSite 调用 com.shy.common.client.InfoClient.getSiteByShIds，目标应用 xhy-info-service（仅在 L109 switch (type) 时触发）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L512"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.getMainSiteByShId (/info/server/website/getMainSiteByShId)",
+      "detail": "SuperSslConfigService 的 SSL 部署流程调用 com.shy.common.client.InfoClient.getMainSiteByShId，目标应用 xhy-info-service（仅在 L109 switch (type) 时触发）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperSslConfigService.java#L375"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.getSiteByShIds (/info/server/website/getSiteByShIds)",
+      "detail": "SuperSslConfigService 的 SSL 部署流程调用 com.shy.common.client.InfoClient.getSiteByShIds，目标应用 xhy-info-service（仅在 L109 switch (type) 时触发）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperSslConfigService.java#L384"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "EVENT_IDEMPOTENT_KEY + eventId 事件幂等键",
+      "detail": "redisUtil.get 查询幂等键；redisUtil.set(idempotentKey, \"1\", EVENT_IDEMPOTENT_SECONDS) 写入带 TTL 的幂等标记（RedisUtil.set 的 time>0 分支）；processEvent 异常时 redisUtil.del(EVENT_IDEMPOTENT_KEY + eventId) 删除标记",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L86",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L90",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L127",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "safeSendText 运维通知推送",
+      "detail": "订单驳回/域名解析/证书签发/证书撤销及异步处理失败时调用 safeSendText 推送文本通知（具体通知通道实现被源码预算截断）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L612-L618",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L104-L131"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "eventId、eventType、timestamp、nonce、signature 任一为空（含请求头缺失且事件包中也取不到）",
+      "result": "记录 warn 后直接返回 false，controller 返回 HTTP 200、响应体 \"false\"；不写 Redis、不落库。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L65-L102"
+      ]
+    },
+    {
+      "condition": "properties.getAccessKeySecret() 为空（未配置信查查 AccessKeySecret）",
+      "result": "verifySignature 记录 error 并返回 false，接口返回 \"false\"。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L475-L484"
+      ]
+    },
+    {
+      "condition": "HMAC 计算出的 Base64 签名与请求头 X-OpenApi-Signature 不相等",
+      "result": "记录 warn 后返回 false，接口返回 \"false\"。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L475-L484",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L486-L496"
+      ]
+    },
+    {
+      "condition": "验签过程中签名计算抛出异常（Mac/SecretKeySpec 初始化失败等）",
+      "result": "抛 IllegalStateException(\"信查查事件签名计算失败\", e)；digest 记录该异常分支 HTTP 状态为 200。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L486-L496"
+      ]
+    },
+    {
+      "condition": "Redis 幂等键 EVENT_IDEMPOTENT_KEY + eventId 已存在（重复推送）",
+      "result": "记录 info 并直接 return true，接口返回 \"true\"，不重复执行业务。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L86",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146"
+      ]
+    },
+    {
+      "condition": "XinChaChaEventType.fromCode(eventType) 返回 null（未知事件类型）",
+      "result": "记录 warn 并 return true，接口返回 \"true\"，不进入异步业务处理。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L65-L102"
+      ]
+    },
+    {
+      "condition": "异步 processEvent 处理过程中抛出任意异常",
+      "result": "catch 记录 error、redisUtil.del 删除幂等键、safeSendText 通知运维；接口已返回 \"true\"，异常不外泄。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L104-L131",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L127"
+      ]
+    },
+    {
+      "condition": "CERT_ISSUED 分支中本地订单不存在（order == null）",
+      "result": "抛 IllegalStateException(\"未找到本地订单 sslXinOrderId=...\")；digest 记录该异常分支 HTTP 状态为 200。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L211"
+      ]
+    },
+    {
+      "condition": "CERT_ISSUED 分支中证书内容或私钥为空",
+      "result": "抛 IllegalStateException(\"证书内容或私钥为空 sslId=...\")；digest 记录该异常分支 HTTP 状态为 200。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/XinChaChaEventService.java#L234"
+      ]
+    },
+    {
+      "condition": "SSL 部署校验失败：协会信息缺失、证书/私钥为空、协会未配置官网域名或站点",
+      "result": "AssertUtils.error 抛 cn.hutool.core.exceptions.ValidateException，映射 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperSslConfigService.java#L170-L173",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "信查查 OpenAPI 返回为空、响应解析失败、code != 200 或签名生成失败",
+      "result": "抛 com.shy.common.exception.BizException（\"信查查接口返回为空\"/\"信查查接口响应解析失败\"/\"信查查接口调用失败\"/\"信查查签名生成失败\" 等），异常在异步任务中被 catch 并推送运维通知。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/xinchacha/XinChaChaOpenApiClient.java#L211",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/xinchacha/XinChaChaOpenApiClient.java#L215",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/xinchacha/XinChaChaOpenApiClient.java#L220",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/xinchacha/XinChaChaOpenApiClient.java#L254"
+      ]
+    },
+    {
+      "condition": "Nginx/COS 证书发布失败：证书或私钥为空、未找到域名对应服务器、域名来源为空/无法识别、域名为空或不合法、证书已过期、配置清单读取/解析/写入校验失败等",
+      "result": "抛 com.shy.common.exception.BizException（各分支具体 message 见源码），异常在异步任务中被 catch 并推送运维通知。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/NginxCosPublishService.java#L132",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/NginxCosPublishService.java#L135",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/NginxCosPublishService.java#L266",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/NginxCosPublishService.java#L278",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/NginxCosPublishService.java#L316",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/NginxCosPublishService.java#L219"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本接口源码切片被预算截断（diagnostics: SLICE_TRUNCATED，仅保留 24/69 个核心方法）：handleCertIssued、updateStatusBySslId、resolveChamberName、fillValidationFromApi、resolveMainSite、resolveValidationFilePath、safeSendText、saveCertId 等实现未完整展示，相关行为依据 dbOps/outboundFeign/businessThrows 静态闭包与已展示切片推断。",
+    "异步处理使用 CompletableFuture.runAsync 且未显式指定线程池（默认 ForkJoinPool），线程池饱和拒绝、任务超时与执行顺序等无法静态确认。",
+    "事件幂等 TTL 常量 EVENT_IDEMPOTENT_SECONDS 的数值与 EVENT_IDEMPOTENT_KEY 前缀字面量、验签 HMAC 算法常量 HMAC_ALG 的具体取值在 digest 中未给出。",
+    "safeSendText 的实际通知通道与实现被源码预算截断，无法静态确认其外部依赖与失败行为。",
+    "CERT_ISSUED 流程会通过 SuperSslConfigService/NginxCosPublishService 读写证书、Nginx 配置清单与 COS 对象（businessThrows 有对应异常），但 digest 的 eventsAndInfra 未登记文件/对象存储副作用，实际 COS 读写范围无法静态确认。",
+    "updateStatusBySslId 等被截断方法的读取与写入先后顺序无法完整确认；步骤 18-25 的顺序按调用闭包推断（先查询订单、再写库，站点 Feign 与商会读取的相对顺序可能随事件分支不同）。",
+    "XinChaChaOpenApiClient 的 HTTP 细节与信查查 OpenAPI 的失败/重试策略不在 digest 静态范围内。",
+    "信查查平台 5 秒超时与事件重推策略属于外部平台行为，源码注释提及但对本接口的实际影响无法静态确认。"
+  ]
+}

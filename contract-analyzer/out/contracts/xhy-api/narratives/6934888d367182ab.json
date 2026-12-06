@@ -1,0 +1,91 @@
+{
+  "summary": "管理端创建产品接口（POST /admin/product/create），需 admin Bearer 令牌认证、/admin 主体类型校验与请求签名校验。控制器先用 @Validated(Valid.Create.class) 校验 @RequestBody XhyProduct，强制覆盖 shId 登录租户并置 audit=1 后调用 productService.insert：@Transactional 内生成唯一主键、插入 xhy_product，并仅在标签列表非空时批量插入 zp_supply_demand_tag，最终返回新生成的产品 ID；无 Feign 侧效应。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "请求经 Bearer 认证、/admin 主体类型校验与签名校验后进入控制器，接收 @Validated(Valid.Create.class) 的 XhyProduct 请求体，并由 @RequestShId 注入租户 shId",
+      "targets": ["XhyProduct 请求体", "shId"],
+      "outcome": "请求体校验通过并获得租户上下文",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminProductController.java#L38-L46", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将 product.shId 覆盖为登录租户 shId、product.audit 置为 1（秘书处添加产品无需审核），调用 productService.insert(product)",
+      "targets": ["product.shId", "product.audit"],
+      "outcome": "待插入产品完成租户与审核状态赋值，进入服务层",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminProductController.java#L38-L46"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional 的 insert 方法，调用 SequenceUtils.getLongSequence() 生成产品主键 ID",
+      "targets": ["产品主键"],
+      "outcome": "获得唯一 long 型 ID；系统时钟回拨时抛 RuntimeException",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L107", "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 productMapper.insertSelective(product) 将产品记录插入 xhy_product",
+      "targets": ["xhy_product"],
+      "outcome": "产品记录写入 xhy_product，后续使用其主键关联标签",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L110"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L81 if (!tagList.isEmpty()) 成立时触发",
+      "action": "调用 sdTagService.addSdTags(supplyTagIds, productId, shId) 组装标签列表，非空时执行 demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量插入 zp_supply_demand_tag",
+      "targets": ["zp_supply_demand_tag"],
+      "outcome": "供需标签关联记录批量落库；标签列表为空则跳过",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "服务层返回后控制器调用 ResponseUtil.ok(product.getId()) 返回新生成的产品 ID",
+      "targets": ["响应 {code, message, data}"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为产品 ID",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminProductController.java#L38-L46"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_product",
+      "detail": "productMapper.insertSelective(product) 插入产品记录（含生成的主键、shId、audit）",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L110"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand_tag",
+      "detail": "demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量插入供需标签关联（受 L81 if (!tagList.isEmpty()) 约束）",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82"]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProductServiceImpl.insert",
+      "detail": "@Transactional 事务边界，产品插入与标签批量插入在同一事务内提交或回滚",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L107"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "仅在 L102 if (nowTime < lastStamp) 成立时触发（系统时钟回拨）",
+      "result": "抛 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，按 digest 记录返回 HTTP 200，未映射业务码",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    },
+    {
+      "condition": "登录上下文缺失，@RequestShId 解析抛 NoAuthorityException",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    }
+  ],
+  "uncertainties": [
+    "@Validated(Valid.Create.class) 的具体校验字段与校验失败返回码未在 digest 中展开。",
+    "时钟回拨 RuntimeException 的全局异常映射与业务码未在 responses 中给出。",
+    "supplyTagIds 为空或格式异常时 CommonUtil.getIdList 的解析行为未展开。",
+    "productMapper.insertSelective 的具体字段与非空约束未在 digest 中展开。"
+  ]
+}

@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -83,7 +83,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：官网供需列表接口（GET /pcWeb/supply/list）：白名单 auth.ignore-path 跳过认证与主体校验，仅受 IP+URI 频控、签名校验与 @DomainMapping 域名映射约束。流程为 PageHelper 分页后调用 supplyDemandMapper.getListByTagId(shId,tagId) 关联查询供需列表（zp_supply_demand、zp_supply_demand_tag、xhy_classification，tagId 可选且由 XML if 动态拼接），再把记录映射为 HomeModuleItem，汇总 total/list 返回业务码 0；无写库与 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（入口即执行） | @DomainMapping 注入 mappingShId，读取可选 tagId 与必填 page/size，调用 supplyDemandService.getListForPc(mappingShId,tagId,page,size) | PcSupplyDemandController#list, mappingShId | 缺 page/size 返回 443、类型错误返回 445；通过则进入服务 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcSupplyDemandController.java#L40-L44` |
+| 2 | 无条件（前置校验通过后执行） | PageHelper.startPage(page, size) 设置分页 | PageHelper | 后续查询按 page/size 分页，PageInfo 可取分页总数 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L591-L602` |
+| 3 | 无条件（前置校验通过后执行） | supplyDemandMapper.getListByTagId(shId,tagId) 关联查询供需列表，tagId 非空时按标签过滤 | zp_supply_demand, zp_supply_demand_tag, xhy_classification | 返回当前页 ZpSupplyDemand 列表 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L594`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/ZpSupplyDemandMapper.xml#L107-129` |
+| 4 | 无条件（查询完成后执行） | 逐条 this.toHomeModuleItem(demand) 映射为 HomeModuleItem，并用 PageInfo.of(demandList).getTotal() 取总数 | HomeModuleItem, PageInfo | 得到首页模块列表 list 与分页总数 total | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L591-L602` |
+| 5 | 无条件（列表组装完成后执行） | 控制器 ResponseUtil.ok(map) 包装 total/list 返回 | ResponseUtil.ok | HTTP 200、业务码 0，返回 total 与 list | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L591-L602`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 page 或 size → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- page/size/tagId 类型转换失败（传非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @DomainMapping 域名无法映射出 shId（上下文注入缺失） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 非 String 类型参数 tagId 传空白串 → 空白串被解析为 null，等同不传标签，不报错，返回业务码 0（`xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L44-L54`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ZpSupplyDemandMapper.xml 中 getListByTagId 的 tagId 等动态 if 条件细节未展开，最终 SQL 以 XML 为准。
+- toHomeModuleItem 的字段映射实现未在源码切片中展示，返回结构以其实现为准。
+- PageHelper 分页的 count 查询由 MyBatis 插件实现，未在源码切片中展示。
+- 供需记录的状态/上下架过滤条件由 XML 动态 SQL 决定，未在静态事实中明确。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

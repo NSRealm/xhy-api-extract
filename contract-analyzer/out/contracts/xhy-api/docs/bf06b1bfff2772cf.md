@@ -57,8 +57,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -283,7 +283,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：小程序端主题帖回帖列表接口（GET /mina/wx/forum/reply/list），mina_bearer_or_legacy 鉴权并叠加请求签名校验；topicId、shId 必填，userId 由 @RequestUser(value=false) 可选注入，pageNum/pageSize 默认 1/10。服务层先校验主题帖归属当前租户，再 PageHelper 分页查询回帖（联查 xhy_forum_reply_post、xhy_user、xhy_forum_like），随后无条件将 xhy_forum_topic_post 浏览量 +1。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入后执行） | 解析 @RequestParam topicId(Long)、shId(Integer)、@RequestUser(value=false) userId、defaultValue="1" 的 pageNum 与 "10" 的 pageSize | topicId, shId, pageNum, pageSize | 缺 topicId/shId 返回 HTTP 200、业务码 443；类型错误返回 445 | `xhy-api/src/main/java/com/shy/wx/controller/WxForumReplyPostController.java#L42-L63` |
+| 2 | 无条件（参数解析完成后执行） | 调用 requireTopic(topicId, shId)：shId 为空走 xhyForumTopicPostMapper.selectByPrimaryKey(topicId)，否则 selectByPrimaryKeyWithTenant(topicId, shId)，判空与 deleted 标志 | xhy_forum_topic_post | 主题帖不存在或已删除时抛 BizException("主题帖不存在")，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L96`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L97` |
+| 3 | 无条件（前置校验通过后执行） | PageHelper.startPage(pageNum, pageSize) 设置分页后调用 xhyForumReplyPostMapper.selectReplyPostsWithLike(shId, topicId, userId) 执行 XML 动态 SQL | xhy_forum_reply_post, xhy_user, xhy_forum_like | 返回当前页回帖列表（含登录用户点赞状态，动态 if 由 XML 控制） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L53-L64`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumReplyPostMapper.xml#L47-69` |
+| 4 | 无条件（查询完成后执行） | 调用 xhyForumTopicPostMapper.incrementViewCount(topicId) 将 xhy_forum_topic_post 的浏览量自增 | xhy_forum_topic_post | 主题帖浏览量 +1（即使本页回帖为空也执行） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L62`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L61-66` |
+| 5 | 无条件（浏览计数更新后执行） | 将查询列表包装为 PageInfo<XhyForumReplyPostDto>，控制器再以 ApiResult.ok(...) 返回 | HTTP 响应体 | HTTP 200、业务码 0，data 为 PageInfo 分页对象 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L53-L64`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_forum_topic_post`：xhyForumTopicPostMapper.incrementViewCount(topicId) 使主题帖浏览量自增（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L62`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L61-66`）
+- **other** `ForumReplyPostServiceImpl.getRepliesByTopicId`：@DataSource(DataSourceType.WRITE) 强制读写路由到主库，查询与浏览量自增均走主库（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L53`）
+
+### 5.3 边界条件与异常分支
+
+- topicId 对应主题帖不存在或已删除 → 返回 HTTP 200、业务码 447，抛 BizException("主题帖不存在")（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L99`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 缺少必填 query 参数 topicId 或 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- topicId/shId/pageNum/pageSize 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException → GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- pageNum/pageSize 传入 0 或负数 → 控制器与 service 无显式校验，直接交给 PageHelper，最终分页行为不确定（`xhy-api/src/main/java/com/shy/wx/controller/WxForumReplyPostController.java#L42-L63`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- PageHelper 分页的 count 查询在 @DataSource(WRITE) 下的执行细节未展开
+- selectReplyPostsWithLike 动态 if（userId 为空时的点赞状态拼接）未展开
+- 是否过滤软删除回帖由 XML 条件决定，切片未展示
+- incrementViewCount 无防刷/去重逻辑（切片未见相关判断），真实调用频次影响不确定
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,84 @@
+{
+  "summary": "管理端编辑报名费用（票种）接口，按 id+shId 校验费用归属后做团购价归一与校验，再选择性更新费用记录。需管理端 Bearer 令牌（admin 主体）鉴权，并经过请求签名防重放、全局 IP+URI 频控与慢 SQL 监控等横切。核心数据流为 AssertUtils.error 校验并读取 xhy_sign_up_fee，团购票种额外读取 xhy_sign_up_info 校验团购价配置，最后 feeMapper.updateByPrimaryKeySelective 写入 xhy_sign_up_fee；无 Feign 与事务声明。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "以 modelAttribute 绑定 XhySignUpFee 并按 @Validated(Valid.Update.class) 触发更新分组校验，随后调用 signUpInfoService.updateFee(fee)。",
+      "targets": ["signUpInfoService.updateFee"],
+      "outcome": "参数绑定校验通过后进入费用编辑流程。",
+      "evidence": ["xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L74-L75"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置参数解析通过后执行）",
+      "action": "AssertUtils.error 校验 fee.id、fee.shId 非空且 feeMapper.selectByPrimaryKeyWithTenant(fee.getId(), fee.getShId()) 能读到 xhy_sign_up_fee，否则抛“未找到费用信息！”。",
+      "targets": ["xhy_sign_up_fee"],
+      "outcome": "校验通过得到本租户费用记录；失败返回业务码 447。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L63-L64"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（归属校验通过后执行）",
+      "action": "normalizeTicketGroupFee：feeType 非 0 时将 groupFee 置 null 并跳过后续团购校验；feeType==0 且 groupFee<0 时 AssertUtils.error 抛“票种团购价不能小于0”。",
+      "targets": ["normalizeTicketGroupFee"],
+      "outcome": "团购价按票种类型归一/校验，非法金额返回业务码 447。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L93-L101"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 fee.getFeeType()==0 且 fee.getSuId()!=null 时触发（源码 L103 不提前 return）",
+      "action": "signUpInfoMapper.selectByPrimaryKey(id) 读取 xhy_sign_up_info 报名活动，校验开启团购价模式（groupDiscountEnable=true 且 groupPreferType=2）时 groupFee 不能为空。",
+      "targets": ["xhy_sign_up_info"],
+      "outcome": "读活动配置用于团购价必填校验；不满足配置时返回业务码 447。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L103-L110", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpInfoQuerySupport.java#L27-L28"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（归一与校验通过后执行）",
+      "action": "设置 fee.updateTime 为当前时间、fee.online 置 null（避免编辑时误改上线状态）后执行 feeMapper.updateByPrimaryKeySelective(fee)。",
+      "targets": ["xhy_sign_up_fee"],
+      "outcome": "按主键选择性更新 xhy_sign_up_fee，仅非 null 字段生效。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L66-L69"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（更新完成后执行）",
+      "action": "通过 ResponseUtil.ok() 返回成功响应。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200，业务码 0。",
+      "evidence": ["xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L76", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_fee",
+      "detail": "feeMapper.updateByPrimaryKeySelective(fee) 按主键选择性更新 xhy_sign_up_fee（只写非 null 字段；online 已置 null 故不改上线状态）。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L69"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "fee.id 或 fee.shId 为空，或 feeMapper.selectByPrimaryKeyWithTenant 查不到该租户费用",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到费用信息！”。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L63-L64", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "feeType==0 且传入的 groupFee 小于 0",
+      "result": "返回 HTTP 200、业务码 447，提示“票种团购价不能小于0”。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L100-L101"]
+    },
+    {
+      "condition": "feeType==0、suId 非空，活动 groupDiscountEnable=true 且 groupPreferType=2 但 groupFee 为空",
+      "result": "返回 HTTP 200、业务码 447，提示“开启团购价格后，票种团购价不能为空”。",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L108-L110"]
+    }
+  ],
+  "uncertainties": [
+    "feeType 使用 Objects.equals 与 0 比较，feeType 为 null 时按非团购票种处理（groupFee 被置空），是否符合预期需确认。",
+    "@Validated(Valid.Update.class) 的分组校验约束定义在 XhySignUpFee 实体，闭包未给出具体规则与失败业务码。",
+    "selectByPrimaryKeyWithTenant 的租户过滤 SQL 位于 DAO 层，闭包未展示其具体条件。",
+    "控制器未使用 @RequestBody，fee 以 modelAttribute 绑定，query 与 form 参数同名时的覆盖优先级未在闭包中体现。"
+  ]
+}

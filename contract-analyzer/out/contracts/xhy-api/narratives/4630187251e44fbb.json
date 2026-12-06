@@ -1,0 +1,291 @@
+{
+  "summary": "POST /mina/wx/company/register/commit 为单位注册提交接口：接收表单答案列表并按 shId 提交注册；接口位于 /mina/** 会员端，采用 mina_bearer_or_legacy 鉴权（Bearer/内网免登/匿名准入）并受请求签名校验与 @Idempotent 并发防重约束。核心流程依次校验「已是管理员、已加入单位、单位名称、重名」，再进入 @Transactional upsertCompanyInfo 写 xhy_company 与 zp_company_content，随后保存表单答案 xhy_form_answer、维护行业标签 zp_member_industry，并按分支同步 xhy_user 单位名称。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 commitRegister 接收 body answers、query shId 与 @RequestUser userId，@Idempotent 防重后调用 companyService.register(answers,shId,userId)",
+      "targets": [
+        "WxCompanyController#commitRegister",
+        "CompanyServiceImpl.register"
+      ],
+      "outcome": "注册链路执行完成后返回 ResponseUtil.ok()",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCompanyController.java#L54-L60",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L178-L181"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "companyQueryService.getAdminExist(shId,userId) 校验当前用户是否已是其它单位管理员",
+      "targets": [
+        "xhy_company",
+        "getAdminExist"
+      ],
+      "outcome": "已管理员时抛 ValidateException，返回 HTTP 200、业务码 447（目前单人仅支持注册一个单位）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L307-L310",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/CompanyQueryService.java#L42"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "companyMapper.getCompanyMemberByUserId(shId,userId) 关联查询 xhy_company、xhy_member、xhy_member_user 判断用户是否已加入单位",
+      "targets": [
+        "xhy_company",
+        "xhy_member",
+        "xhy_member_user"
+      ],
+      "outcome": "已加入单位时抛 ValidateException，返回 HTTP 200、业务码 447（您已加入单位，请勿重复注册）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L311",
+        "xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyCompanyMapper.xml#L438-L452"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 CompanyFormDto：fillPropertyValues() 反射把 answers 映射为实体字段并 setAdminId(userId)；单位名称为空或 getExistByCompanyName 命中重名时抛 ValidateException",
+      "targets": [
+        "CompanyFormDto",
+        "xhy_company"
+      ],
+      "outcome": "校验失败返回 HTTP 200、业务码 447；通过后进入下一事务方法",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L315-L326",
+        "xhy-common/src/main/java/com/shy/common/itfc/BizFormDtoToFieldAnswer.java#L236-L247"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L287 if (exist == null) 时触发",
+      "action": "upsertCompanyInfo 新单位分支：companyMapper.insertSelective(company) 插入 xhy_company（SequenceUtils 生成ID），companyContentMapper.insertSelective(companyContent) 插入 zp_company_content",
+      "targets": [
+        "xhy_company",
+        "zp_company_content"
+      ],
+      "outcome": "新单位及其内容落库，并把生成的公司ID回填 companyFormDto",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L287-L293",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L274 if (companyFormDto.getCompanyId() != null) 时触发",
+      "action": "已有单位更新分支：先 companyMapper.selectByPrimaryKey 读旧单位，再按 companyContentMapper 的 content==null 分支 insertSelective/updateByPrimaryKeySelective 写 zp_company_content，最后 companyMapper.updateByPrimaryKeySelective 更新 xhy_company",
+      "targets": [
+        "xhy_company",
+        "zp_company_content"
+      ],
+      "outcome": "已有单位及其内容被更新，随后继续保存表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L103-L116",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L109-L114"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L274 if (companyFormDto.getCompanyId() != null) 时触发",
+      "action": "syncOnCompanyNameChange：companyMapper.updateStaffCompanyName 更新 xhy_user 与 xhy_form_answer 的单位名称快照，companyMapper.updateRegistrationCompanyName 回写 xhy_form_answer 注册答案",
+      "targets": [
+        "xhy_user",
+        "xhy_form_answer"
+      ],
+      "outcome": "单位名称变更同步到人员单位名与注册答案（关联读取 xhy_company、xhy_practitioner 等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L181",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L183"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L3738 if (exist == null) 时触发",
+      "action": "FormServiceImpl.saveAnswers 在无既有答案时 answerMapper.insertSelective(formAnswer) 插入 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "单位注册表单答案新增落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3738-L3742"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L3738 else !(exist == null) 时触发",
+      "action": "answerMapper.updateByPrimaryKeySelective(exist) 更新 xhy_form_answer；答案项命中时另走 batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective、updateByExampleSelective 批量写 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "既有表单答案被更新或批量覆盖",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L117 if (company.getIndustryIds() != null) 时触发",
+      "action": "updateOrInsertUserIndustry：memberIndustryMapper.selectByExample 后 updateByExampleSelective 更新 zp_member_industry；存在新增项时仅在 L71 if (!adds.isEmpty()) 时批量 batchInsertSelectiveWithoutGeneratedKeys 写 zp_member_industry",
+      "targets": [
+        "zp_member_industry"
+      ],
+      "outcome": "单位行业标签按差量新增/更新落库；无行业ID时跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L83 if (StrUtil.isBlank(company.getPassword())) 时触发",
+      "action": "initCompanyPassword 为单位生成默认密码，并 companyMapper.updateByPrimaryKeySelective(company) 更新 xhy_company",
+      "targets": [
+        "xhy_company"
+      ],
+      "outcome": "单位密码/信息更新落库（密码变更前先读取旧密文比对）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L116",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L108-L117"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（事务提交后执行）",
+      "action": "控制器返回 ResponseUtil.ok()（业务码 0）；register 调用链处于 @Transactional(rollbackFor=Exception.class) 中，任一步抛异常整体回滚",
+      "targets": [
+        "ResponseUtil.ok",
+        "CompanyWriteServiceImpl.register"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCompanyController.java#L58-L59",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L304-L306"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.insertSelective(company) 新增单位（L287 if (exist == null) 分支）、companyMapper.updateByPrimaryKeySelective(company) 更新单位（更新分支与密码初始化）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "companyContentMapper.insertSelective(companyContent) 新增或 updateByPrimaryKeySelective(companyContent) 更新单位内容表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L114"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "saveAnswers 中 answerMapper.insertSelective/updateByPrimaryKeySelective/batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective 写表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "syncOnCompanyNameChange 调用 companyMapper.updateStaffCompanyName 更新 xhy_user 的单位名称快照",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L181"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys / updateByExampleSelective 维护单位行业标签",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CompanyWriteServiceImpl.register / upsertCompanyInfo、FormServiceImpl.saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，注册链路任一异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L305",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "当前用户已是其它单位管理员（adminExist != null）",
+      "result": "返回 HTTP 200、业务码 447，提示「目前单人仅支持注册一个单位，您已是：{单位名}的管理员！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L308-L309"
+      ]
+    },
+    {
+      "condition": "用户已加入其它单位（memberCompany != null）",
+      "result": "返回 HTTP 200、业务码 447，提示「您已加入单位：{单位名}，请勿重复注册！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L312-L313"
+      ]
+    },
+    {
+      "condition": "单位名称为空（StringUtils.isBlank(companyName)）",
+      "result": "返回 HTTP 200、业务码 447，提示「单位名称不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L319-L320"
+      ]
+    },
+    {
+      "condition": "同 shId 下单位名称已存在（exist != null）",
+      "result": "返回 HTTP 200、业务码 447，提示「该单位已存在，如有疑问请联系秘书处！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L322-L324"
+      ]
+    },
+    {
+      "condition": "answers 中同一 fieldProperty 出现重复（mapMergeThrow）",
+      "result": "返回 HTTP 200、业务码 447，提示「字段重复」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/FunctionUtils.java#L18-L22"
+      ]
+    },
+    {
+      "condition": "saveAnswers 参数缺失（recordId/shId/formId/answers 为空）",
+      "result": "返回 HTTP 200、业务码 447，提示对应「不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 shId（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "CompanyWriteServiceImpl 部分下游方法（insert/applyGeo/initCompanyPassword）源码切片被预算截断，具体实现细节仅据静态事实推断。",
+    "register 入口 companyId 为空，L274 更新分支与 L262 旧密码读取在本入口通常不触发，条件分支可达性依赖调用方。",
+    "fillPropertyValues 反射映射依赖表单字段属性，字段缺失或类型不匹配时仅记录日志，最终落库值需按实际表单配置确认。",
+    "saveCompanyFormAnswer/saveAnswers 内部批量分支（L3254 等）的执行顺序依赖下游实现，源码切片未完全展示。",
+    "SequenceUtils.getLongSequence 在时钟回拨（nowTime < lastStamp）时抛 RuntimeException，未映射到业务码。"
+  ]
+}

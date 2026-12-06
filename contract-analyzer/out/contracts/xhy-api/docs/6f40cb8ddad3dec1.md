@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -81,7 +81,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改会员申请渠道来源：按注入租户 shId 与 memberApplyId 查询申请，并按申请类型/会员类型/从业类型分支读取 xhy_user、xhy_global_form_config 等多表组装明细，申请不存在抛 447；最后 updateByPrimaryKeySelective 更新 xhy_member_apply 的 shareUser。需 admin 主体 Bearer 令牌认证及签名防重放。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 shId、memberApplyId、shareUserId，调用 userApplyService.updateShareUser(memberApplyId,shareUserId,shId) | updateShareUser | 进入服务层；缺参或类型错误返回 443/445 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyController.java#L85-L87` |
+| 2 | 无条件（前置校验通过后执行） | getByIdAndShId 按 memberApplyId+shId 调用 memberApplyMapper.selectByPrimaryKeyWithTenant 读取 xhy_member_apply | xhy_member_apply | 得到申请对象并进入 fillApplyDetail 组装明细 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1225` |
+| 3 | 仅在 L746 if (apply.getMemberType() == 1) 成立时触发 | userMapper.selectByPrimaryKey 读取 xhy_user，回填申请人主体名称 | xhy_user | applySubject 取用户名称 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 4 | 仅在 L709 if (apply.getApplyType() == 12) 成立时触发 | formConfigMapper.selectByPrimaryKey 读取 xhy_global_form_config，取 settleApplyForm 为表单 ID | xhy_global_form_config | apply.formId 填充为结算申请表单 ID | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38` |
+| 5 | 仅在 L712 else !(apply.getApplyType() == 13) 成立时触发 | memberApplyTypeMapper.selectByExampleLimitOne 读取 xhy_member_apply_type 取 formId | xhy_member_apply_type | 查不到或 formId==0 时抛 447（未找到对应会员类型的申请表单！） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L306` |
+| 6 | 仅在 L1235 if (apply.getPractitionerType() != null && apply.getPractitionerType() > 0) 成立时触发 | practitionerTypeConfigMapper.getTypeInfo 读取 xhy_actor_type、xhy_practitioner_type_config、zp_cert，回填 practitionerFormId | xhy_actor_type, zp_cert | 补全从业类型表单 ID（可能为 null） | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L89` |
+| 7 | 仅在 L1007 if (exist == null) 成立时触发 | 抛出 ValidateException「未找到申请信息！」并中断流程 | ValidateException | HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1008` |
+| 8 | 无条件（前置校验通过后执行） | 以 id+shareUser 构造补丁，memberApplyMapper.updateByPrimaryKeySelective(memberApply) 更新 xhy_member_apply | xhy_member_apply | 渠道来源落库，返回 ResponseUtil.ok()（业务码 0） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1013` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_member_apply`：updateByPrimaryKeySelective 选择性更新申请记录 share_user（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1013`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 memberApplyId 或 shareUserId → HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换/绑定校验失败 → HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失 → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- L1007 if (exist == null)：按 memberApplyId+shId 未查到申请 → HTTP 200、业务码 447（未找到申请信息！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1008`）
+- L712 else 分支下会员类型配置缺失或 formId 为 0 → HTTP 200、业务码 447（未找到对应会员类型的申请表单！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L307`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- memberType != 1 时机构名称查询的表与 SQL 未纳入静态事实
+- applyType==13 取 offerForm 的配置读取未被单列，表单 ID 用途未展开
+- ZPExample 动态条件与被截断的下层方法细节无法静态判定
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

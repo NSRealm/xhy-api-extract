@@ -1,0 +1,133 @@
+{
+  "summary": "POST /qr/loginByEmail 是 MMS 端邮箱验证码登录接口，位于 SecurityConfig 安全链白名单（public_ignore_path），跳过认证与主体校验。先由 EmailCodeGuard.verify 校验 Redis 邮箱验证码（错误超限锁定），再按 shId+email 查询 xhy_user；未找到用户返回业务码 456，命中则回填会员信息、读取 zp_chamber 并用 tokenGenerator 生成 USER token 返回。成功后 clear 清理验证码、错误计数与锁定三个 Redis 键。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后立即执行）",
+      "action": "emailCodeGuard.verify(email, verifyCode, true) 依次读取 Redis lockKey、errorKey 计数与邮箱验证码缓存并校验，不通过抛异常",
+      "targets": ["Redis 邮箱验证码 lock/error/code 键"],
+      "outcome": "校验通过继续；锁定抛 438，验证码缺失抛 452，验证码错误抛 433（均 HTTP 200）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L31-L56"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "MemberUserService.getOneByEmail(shId, email) 执行 userMapper.selectByExample(example) 按 shId+email+deleted=0 查询 xhy_user",
+      "targets": ["xhy_user"],
+      "outcome": "返回唯一用户或 null；同一邮箱绑定多个用户时抛 ValidateException（447）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L180-L192", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L139-L144"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L150 if (user == null) 时触发",
+      "action": "ResponseUtil.fail(456, \"未找到用户信息！\") 直接返回失败响应，不再回填会员、不生成 token",
+      "targets": ["HTTP 响应体"],
+      "outcome": "HTTP 200、业务码 456，登录结束",
+      "evidence": ["xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L149-L152"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（用户存在时执行）",
+      "action": "memberUserService.setMemberInfos(user) 转发 MemberUserQueryServiceImpl 读取 xhy_member_user、xhy_member、xhy_member_offer 回填会员、offer 与 memberId/userType",
+      "targets": ["xhy_member", "xhy_member_user", "xhy_member_offer"],
+      "outcome": "用户会员上下文补齐，供 token 与登录响应使用",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L627-L631", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L61-L91"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberService.findById(shId) 执行 chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber",
+      "targets": ["zp_chamber"],
+      "outcome": "得到协会对象，作为响应 chamber 与 z-token 加密来源",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberLoginResponseService.putUserLogin(res, user, chamber) 先 disposeJobNameForWxUserInfo 补职务，再 tokenGenerator.getToken(userId, USER) 取 token，写入 token/chamber/users/z-token",
+      "targets": ["AccessToken(USER)", "zp_chamber", "xhy_user"],
+      "outcome": "res 含 USER token、协会、用户信息与 AES 加密 z-token",
+      "evidence": ["xhy-api/src/main/java/com/shy/login/service/MemberLoginResponseService.java#L28-L38"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（登录成功后执行）",
+      "action": "emailCodeGuard.clear(email, true) 调 redisUtil.del 删除邮箱验证码、错误计数与锁定三个 Redis 键",
+      "targets": ["Redis 邮箱验证码 key"],
+      "outcome": "验证码与锁定状态被清理，一次性使用",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L58-L62"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok(res) 返回统一成功响应",
+      "targets": ["HTTP 响应体"],
+      "outcome": "HTTP 200、业务码 0，data 为登录结果",
+      "evidence": ["xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L156-L162", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "邮箱验证码 lock/error/code 键（EMAIL_LOCK_MMS、EMAIL_VERIFY_ERR_COUNT_MMS、REDIS_EMAIL_CODE_PREFIX 前缀）",
+      "detail": "verify 读取锁定键与错误计数、读取验证码缓存；错误次数达 MAX_ERRORS 时 set(lockKey,1,LOCK_SECONDS)；验证码错误时 incr+expire errorKey；clear 删除验证码、errorKey、lockKey",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L31-L62"]
+    },
+    {
+      "kind": "transaction",
+      "target": "@DataSource(DataSourceType.WRITE)",
+      "detail": "控制器 loginByEmail 入口声明写库数据源；token 生成时 XhyPrincipalService.getPrincipal 亦声明 WRITE 数据源",
+      "evidence": ["xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L143", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L41"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "邮箱验证码锁定键已存在（多次错误后锁定）",
+      "result": "HTTP 200、业务码 438（验证码错误次数过多，请30分钟后再试！）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L33-L34", "xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L72-L77"]
+    },
+    {
+      "condition": "errorKey 错误次数达到 MAX_ERRORS",
+      "result": "HTTP 200、业务码 438；同时 set lockKey 并抛锁定异常",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L39-L41"]
+    },
+    {
+      "condition": "邮箱验证码缓存不存在且 responseStyle=true",
+      "result": "HTTP 200、业务码 452（验证码已过期！）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L44-L46"]
+    },
+    {
+      "condition": "验证码缓存为空或与传入 verifyCode 不一致",
+      "result": "HTTP 200、业务码 433（验证码错误！）；errorKey 计数 +1 并设置过期",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/login/EmailCodeGuard.java#L48-L52"]
+    },
+    {
+      "condition": "同一 shId+email 命中多个未删除用户",
+      "result": "HTTP 200、业务码 447（当前邮箱绑定了多个用户！）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L186-L188"]
+    },
+    {
+      "condition": "邮箱在协会下查不到用户",
+      "result": "HTTP 200、业务码 456（未找到用户信息！），不签发 token",
+      "evidence": ["xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L149-L152"]
+    },
+    {
+      "condition": "缺少必填请求参数 shId、verifyCode 或 email",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（如 shId 非整数）",
+      "result": "HTTP 200、业务码 445（参数类型/校验失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    }
+  ],
+  "uncertainties": [
+    "MAX_ERRORS 与 LOCK_SECONDS 常量值未展开（注释称 5 次错误后锁 30 分钟）。",
+    "EMAIL_LOCK_MMS、EMAIL_VERIFY_ERR_COUNT_MMS、REDIS_EMAIL_CODE_PREFIX 常量具体值不可见。",
+    "genAccessToken 内部实现被截断，token 是否落库或写缓存未知。",
+    "XhyPrincipalService.getPrincipal 的 switch(principalType) 分支细节被截断，仅按静态事实列出读取表。",
+    "disposeJobNameForWxUserInfo 中 memberQueryService.getByIds 等下层查询 SQL 未展示。",
+    "全局异常处理器对 438/452/433 等业务码的最终 HTTP 响应对齐细节未展示。"
+  ]
+}

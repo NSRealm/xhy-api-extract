@@ -48,8 +48,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -85,7 +85,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端展会产品查询接口（GET /mina/exhibition/getSelectedProducts），按 shId、companyId、exhibitionId 返回该单位在展会中选中的产品 id 列表。接口走 /mina/** 匿名准入并叠加 Bearer/内网免登、请求签名与全局 IP+URI 频控。数据流为控制器→ExhibitionServiceImpl#getSelectedProductIds→exhibitionProductMapper.getSelectedProductIds 只读查询 zp_exhibition_product 与 xhy_product，无写库、Feign、事务与事件副作用，成功返回 HTTP 200、业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求到达控制器即执行） | 绑定 @RequestParam 必填参数 shId、companyId、exhibitionId，并经过 /mina/** 匿名准入、Bearer/内网免登、请求签名与全局 IP+URI 频控横切。 | WxExhibitionController#getSelectedProducts, shId, companyId, exhibitionId | 参数合法时进入业务逻辑；缺少必填参数映射业务码 443，类型转换失败映射 445。 | `xhy-api/src/main/java/com/shy/wx/controller/WxExhibitionController.java#L75-L79` |
+| 2 | 无条件（前置校验通过后执行） | 控制器调用 exhibitionService.getSelectedProductIds(shId, companyId, exhibitionId)，ExhibitionServiceImpl 原样转发 exhibitionProductMapper.getSelectedProductIds(shId, companyId, exhibitionId)。 | ExhibitionServiceImpl#getSelectedProductIds, exhibitionProductMapper.getSelectedProductIds | 进入只读查询，返回 List<Long> 产品 id 列表。 | `xhy-api/src/main/java/com/shy/wx/controller/WxExhibitionController.java#L77-L78`, `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L690-L693` |
+| 3 | 无条件（前置校验通过后执行） | 执行 exhibitionProductMapper.getSelectedProductIds 对应的 SELECT，从 zp_exhibition_product 关联读取 xhy_product，按 shId、companyId、exhibitionId 过滤选中产品。 | zp_exhibition_product, xhy_product, exhibitionProductMapper.getSelectedProductIds | 返回该单位在指定展会中选中的产品 id 集合（List<Long>）。 | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L692`, `xhy-biz/xhy-biz-exhibition/src/main/resources/com/shy/db/dao/ZpExhibitionProductMapper.xml#L16-L24` |
+| 4 | 无条件（前置校验通过后执行） | 控制器用 ResponseUtil.ok(...) 包装查询结果并返回。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为产品 id 列表。 | `xhy-api/src/main/java/com/shy/wx/controller/WxExhibitionController.java#L78`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId / companyId / exhibitionId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（如 shId 传入非整数） → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 查询无匹配的选中产品记录 → 返回 HTTP 200、业务码 0，data 为空列表，不抛业务异常。（`xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L690-L693`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- digest 仅给出 ZpExhibitionProductMapper.xml#L16-24 的行号范围、未展示 SQL 原文，xhy_product 与 zp_exhibition_product 的关联与过滤细节无法静态确认。
+- 返回 data 为 List<Long> 产品 id 列表，是否去重或按特定顺序返回在切片中未体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,254 @@
+{
+  "summary": "更换代表人接口，管理端 POST，@RequestShId 注入租户 shId，@Idempotent 幂等锁与 @OpLogAnnotation(CHANGE_DELEGATE) 操作日志切面生效。事务内按 memberId 读会员与原代表人，必要时软删无手机号且无用户名的旧用户，按手机号复用或新建 xhy_user，更新会员绑定、重建 zp_login 绑定，企业代表更新 xhy_company.adminId，个人代表校验同分支机构个人会员重复，最后发布 MemberModifyEvent。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AdminMemberController 接收 @RequestShId 注入的 shId、必填 memberId 与 mobile，经 @Idempotent 幂等切面与 @OpLogAnnotation(CHANGE_DELEGATE) 后调用 memberService.changeDelegate。",
+      "targets": [
+        "/admin/user/changeDelegate"
+      ],
+      "outcome": "进入 MemberWriteServiceImpl#changeDelegate 事务方法，成功返回 ResponseUtil.ok()。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L347-L354"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "事务内 memberMapper.selectByPrimaryKey(memberId) 读 xhy_member 取原代表人 userId，再经 userService.getById 读 xhy_user 得到原用户。",
+      "targets": [
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "得到目标会员与原代表人用户（可能为 null）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L294-L295"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L296 if (oldPrimary != null && StringUtils.isBlank(oldPrimary.getMobile()) && StringUtils.isBlank(oldPrimary....) 成立时触发",
+      "action": "旧代表人无手机号且无用户名时 orchestrationHandler.logicDeleteUser → userMapper.logicDeleteById(userId) 逻辑删除 xhy_user，并发布 UserDeletedEvent。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "旧用户被软删，培训域学员在同事务内联动删除。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L101",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L106"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按手机号在 shId 内查用户：getOneByMobile → getOneByMobileWithoutMemberInfo 用 selectByExampleLimitOne 读 xhy_user，再 setMemberInfos 关联会员信息。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "得到 exist（同协会同手机号用户）或 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L299-L300",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L111-L119"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L300 if (exist == null) 成立时触发",
+      "action": "createUserByAuthMobile(shId,mobile) 创建用户，最终 userMapper.insertSelective(user) 新增 xhy_user，并继续写入用户池表单答案。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "手机号无对应用户时新建用户并作为新代表人。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L243"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L300 if (exist == null) 成立时触发",
+      "action": "用户池表单答案：formService 组装后 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量写 xhy_form_answer。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "新建用户的表单答案落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "member.setUserId(exist.getId()) 后 memberMapper.updateByPrimaryKeySelective(member) 写 xhy_member，更新会员所属用户。",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "会员代表人切换为新用户。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L303-L304"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "cleanMemberIdByUserId 与 bindingMemberByUserId 两次 loginMapper.updateByExampleSelective 写 zp_login：清理旧 userId+memberId 绑定，再把 memberId=0 记录绑定到新会员。",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "登录记录的会员绑定被切换到新代表人。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L70"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L307 if (member.getCompanyId() > 0) 成立时触发",
+      "action": "企业代表：updateCompanyAdminId 构造 XhyCompany(adminId=新用户) 调 companyService.simpleUpdate → companyMapper.updateByPrimaryKeySelective(company) 写 xhy_company。",
+      "targets": [
+        "xhy_company"
+      ],
+      "outcome": "企业管理员 adminId 更新为新代表人用户。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L307 else !(member.getCompanyId() > 0) 成立时触发",
+      "action": "个人代表：memberUserService.getMemberInfoByUserId 关联读 xhy_member_user/xhy_member，若新用户在同分支机构已是个人会员则抛 ValidateException。",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "已是同机构个人会员时返回业务码 447，否则继续。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L309-L316"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "orchestrationHandler.publishMemberModify(memberId) → SpringUtil.publishEvent(MemberModifyEvent) 发布会员资料变更事件。",
+      "targets": [
+        "MemberModifyEvent"
+      ],
+      "outcome": "变更事件在事务内发布后接口返回 ok()。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L194"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.logicDeleteById(userId) 软删旧用户，userMapper.insertSelective(user) 新建用户，userMapper.updateByPrimaryKeySelective(user) 更新用户池表单关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L101",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.updateByPrimaryKeySelective(member) 更新会员所属 userId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L304"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.updateByExampleSelective 清理旧绑定并重建会员绑定（两次更新）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L70"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.updateByPrimaryKeySelective(company) 更新企业管理员 adminId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L94"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 写新建用户的表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberWriteServiceImpl#changeDelegate",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹换代表人全流程，失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L292"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent / UserDeletedEvent",
+      "detail": "SpringUtil.publishEvent(MemberModifyEvent) 发布会员变更事件；旧用户软删时 eventPublisher.publishEvent(UserDeletedEvent)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L194",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L106"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "新手机号对应用户已是同分支机构的个人会员",
+      "result": "返回 HTTP 200、业务码 447，提示“该手机号已是个人会员，会员等级：{职务}”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L315"
+      ]
+    },
+    {
+      "condition": "缺少必填 @RequestParam（memberId/mobile）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "memberId 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestShId 解析失败）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "雪花 ID 生成时检测到时钟回拨（nowTime < lastStamp）",
+      "result": "抛出未映射业务码的 RuntimeException：Clock moved backwards. Refusing to generate id",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "并发重复提交相同请求（@Idempotent）",
+      "result": "重复请求被幂等锁拦截，不执行后续事务（响应体由幂等切面决定）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "createUserByAuthMobile 内部新建用户与用户池表单答案写入的完整顺序因切片截断未展开。",
+    "UserDeletedEvent 的监听实现（培训域学员软删）未在 digest 中展开。",
+    "@OpLogAnnotation 记录的操作日志内容与落表细节未在 digest 中说明。",
+    "幂等锁重复请求的具体响应码由 IdempotentAspect 决定，digest 未明确业务码。"
+  ]
+}

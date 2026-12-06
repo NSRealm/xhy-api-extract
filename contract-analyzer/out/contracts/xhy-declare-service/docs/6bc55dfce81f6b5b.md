@@ -49,8 +49,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -103,7 +103,7 @@
 ### 5.3 边界条件与异常分支
 
 - 未传入必填查询参数 recordId 时触发 MissingServletRequestParameterException → 由 GlobeExceptionHandler 处理，返回 HTTP 200、businessCode 443（`xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L335`）
-- recordId 参数类型转换或绑定校验失败时触发 TypeMismatch/BindException → 由 GlobeExceptionHandler 处理，返回 HTTP 200、businessCode 445（`xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L335`）
+- recordId 参数类型转换或绑定校验失败时触发 MethodArgumentTypeMismatchException → 由 GlobeExceptionHandler 处理，返回 HTTP 200、businessCode 445（`xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L335`）
 - @RequestShId 租户上下文注入缺失时抛出 NoAuthorityException → 由 GlobeExceptionHandler 处理，返回 HTTP 200、businessCode 426（`xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L335`）
 - 根据 recordId 未查到申报记录（declareRecordBo == null），或查到记录的 shId 与当前登录租户 shId 不一致（!Objects.equals(declareRecordBo.getShId(), shId)） → 通过 AssertUtils.error 抛出 ValidateException("申报记录不存在或无操作权限")，返回 HTTP 200、businessCode 447（`xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2530-L2532`）
 

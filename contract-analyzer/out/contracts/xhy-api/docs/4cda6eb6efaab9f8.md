@@ -69,7 +69,50 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：接口 POST /server/election/project/commit 接收 ProjectElectionCommitRequest 请求体，位于安全链白名单（SecurityConfig L197-L200 跳过认证），在 commitProjectElection 的 @Transactional(rollbackFor=Exception.class) 内完成投票提交。依次校验请求参数、执行人身份、任务类型、项目选举、时间窗与手签、投票权限与重复提交、选票一致性，再写入 xhy_election_commit_record、批量写入 xhy_election_answer，并调用 completeUserExecutor 更新 xhy_task_executor 完成状态；校验失败统一 HTTP 200、业务码 447。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（接口入口，安全链白名单放行） | 接收 @RequestBody ProjectElectionCommitRequest 并调用 electionService.commitProjectElection(request)，成功后控制器返回 Boolean.TRUE；方法标注 @Transactional(rollbackFor=Exception.class) | ProjectElectionServer#commit, ElectionServiceImpl#commitProjectElection | 进入事务方法；请求体解析失败或参数错误时由 GlobeExceptionHandler 统一返回 JSON 错误 | `xhy-api/src/main/java/com/shy/server/ProjectElectionServer.java#L39-L43`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L764` |
+| 2 | 无条件（进入 service 方法后执行） | AssertUtils.error 校验 request、shId、executorId、userId 均非空，任一为空即抛业务异常 | ProjectElectionCommitRequest | 失败返回 HTTP 200、业务码 447，文案“参数错误” | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L766` |
+| 3 | 无条件（参数非空校验通过后执行） | taskService.getExecutorById 调用 executionMapper.selectByPrimaryKey(executorId) 读取 xhy_task_executor，并校验 executor 非空、shId 一致、subjectId=userId、subjectType=3 | xhy_task_executor | 失败抛 ValidateException（HTTP 200、业务码 447，文案“任务不存在或无提交权限”） | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L742`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L769` |
+| 4 | 无条件（执行人校验通过后执行） | taskService.taskDetail 调用 taskMapper.selectByPrimaryKey(id) 读取 xhy_task，并用 isProjectElectionTask 校验 shId、linkType=ELECTION_NOTICE、sourceBizType、未逻辑删除 | xhy_task | 非项目差额选举任务抛 447，文案“任务不是项目差额选举” | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L731`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L773` |
+| 5 | 无条件（任务校验通过后执行） | getProjectElection 调用 electionMapper.selectByPrimaryKey(electionId) 读取 xhy_election，校验非空、shId 归属、未逻辑删除、sourceBizType 为项目差额选举 | xhy_election | 失败抛 447，文案“项目选举不存在” | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L1002`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L1003` |
+| 6 | 无条件（选举读取成功后执行） | 依次校验开始时间未到、结束时间已过、handSigned=true 但 handSignUrl 为空三种情形 | XhyElection | 分别抛 HTTP 200、业务码 447，文案“选举还未开始”“选举已结束”“请提交签名图片” | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L776`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L778` |
+| 7 | 无条件（时间与签名校验通过后执行） | findByUserId 通过 electionUserMapper.selectByExampleLimitOne 读取 xhy_election_user 判断投票权限；findRecordByUserId 通过 electionCommitRecordMapper.selectByExampleLimitOne 读取 xhy_election_commit_record 判断是否已提交 | xhy_election_user, xhy_election_commit_record | 无选举用户记录抛 447“没有提交权限”，已有提交记录抛 447“您已经提交，请勿重复提交” | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L780`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L782` |
+| 8 | 无条件（权限与重复提交校验通过后执行） | 校验 answers 非空、subjectId/optionId 非空且 subjectId 唯一；findOptions 与 findSubjects 分别读 xhy_election_options、xhy_election_subject 校验归属，并按 option.electionNum 校验各选票分类勾选数量 | xhy_election_options, xhy_election_subject, ProjectElectionAnswerDto | 任一不满足抛 447（如“请选择候选项目”“选票分类不属于当前选举”“%s必须选择%s个”） | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L787`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L216` |
+| 9 | 无条件（全部前置校验通过后执行） | 以 SequenceUtils.getLongSequence 生成 id，装配 shId/electionId/userId/handSignUrl/deleted 后调用 electionCommitRecordMapper.insertSelective(record) 写入 xhy_election_commit_record | xhy_election_commit_record | 投票提交记录落库，作为后续重复提交判断依据 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L816` |
+| 10 | 无条件（提交记录落库后执行） | 将选票映射为 XhyElectionAnswer（recordId 指向上一步记录）后调用 electionAnswerMapper.batchInsertSelectiveWithoutGeneratedKeys(answers) 写入 xhy_election_answer | xhy_election_answer | 选票明细批量落库 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L830` |
+| 11 | 无条件（选票落库后执行） | taskService.completeUserExecutor 执行 executionMapper.completeUserExecutor(shId,taskId,executorId,userId) 更新 xhy_task_executor（SQL 关联 xhy_task），updated != 1 抛错；完成后控制器返回 Boolean.TRUE | xhy_task_executor, xhy_task | 执行人完成状态更新，成功返回 HTTP 200、body=true；更新行数非 1 抛 447“任务状态已变化，请刷新后重试” | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L893`, `xhy-biz/xhy-biz-task/src/main/resources/com/shy/db/dao/XhyTaskExecutorMapper.xml#L341-361` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_election_commit_record`：electionCommitRecordMapper.insertSelective(record)：插入本次投票提交记录（id、shId、electionId、userId、handSignUrl、deleted）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L816`）
+- **db_write** `xhy_election_answer`：electionAnswerMapper.batchInsertSelectiveWithoutGeneratedKeys(answers)：批量插入选票明细，关联 recordId/electionId/subjectId/optionId（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L830`）
+- **db_write** `xhy_task_executor`：executionMapper.completeUserExecutor(shId,taskId,executorId,userId)：更新 xhy_task_executor 完成状态，SQL 同时关联 xhy_task 校验（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L893`, `xhy-biz/xhy-biz-task/src/main/resources/com/shy/db/dao/XhyTaskExecutorMapper.xml#L341-361`）
+- **transaction** `ElectionServiceImpl.commitProjectElection`：@Transactional(rollbackFor=Exception.class)：提交记录、选票明细与执行人完成状态在同一事务内，异常整体回滚（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L764`）
+
+### 5.3 边界条件与异常分支
+
+- request 为 null 或 shId/executorId/userId 任一为空 → HTTP 200、业务码 447，文案“参数错误”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L766`）
+- 执行人不存在、不属于该协会/该用户或 subjectType 不为 3 → HTTP 200、业务码 447，文案“任务不存在或无提交权限”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L769`）
+- 关联任务不是 ELECTION_NOTICE 的项目差额选举任务或已删除 → HTTP 200、业务码 447，文案“任务不是项目差额选举”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L773`）
+- 选举未开始、已结束或需要手签但未提交签名图片 → HTTP 200、业务码 447，文案分别为“选举还未开始”“选举已结束”“请提交签名图片”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L776`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L778`）
+- 用户不在 xhy_election_user 投票名单内，或 xhy_election_commit_record 已存在该用户记录 → HTTP 200、业务码 447，文案“没有提交权限”/“您已经提交，请勿重复提交”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L780`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L782`）
+- answers 为空、subjectId/optionId 缺失、同一候选人重复选择、选项或候选人不在当前选举，或某选票分类勾选数量与 electionNum 不符 → HTTP 200、业务码 447，文案如“请选择候选项目”“候选项目和选票分类不能为空”“选票分类不属于当前选举”“%s必须选择%s个”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L787`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L804`）
+- completeUserExecutor 更新影响行数不为 1（执行人已完成或状态已变化） → HTTP 200、业务码 447，文案“任务状态已变化，请刷新后重试”（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L894`）
+- 雪花 ID 生成时系统时钟回拨（nowTime < lastStamp） → 抛 RuntimeException“Clock moved backwards.  Refusing to generate id”，提交失败（HTTP 200 错误响应）（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- completeUserExecutor 的 XML 未展开，更新条件（执行状态/任务状态）与命中范围无法静态确认。
+- 请求体缺失或 JSON 解析失败时是否映射为 445 未在 digest 的 responses 中给出。
+- 重复提交校验为先读后写，未见唯一索引证据，高并发下可能穿透。
+- answers 的必填性仅由 service 内断言保证，DTO 未体现 Bean 校验注解。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

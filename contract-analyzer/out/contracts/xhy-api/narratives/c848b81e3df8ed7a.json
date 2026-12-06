@@ -1,0 +1,286 @@
+{
+  "summary": "POST /mms/signUp/companyPre/submit 是 MMS 提交单位预报名接口：asAdmin=true 时由单位管理员代加报名人，为 false 时以当前登录人身份提交。接口要求 Bearer 令牌认证并经 @LoginInfo 注入 XhyPrincipal，同时受请求体缓存、请求签名与 @Idempotent 并发防重横切约束。控制器先校验登录协会、报名配置与活动状态，再经 SignUpRequestPreServiceImpl 与 SignUpRegistrationServiceImpl 两个事务创建报名用户、用户档案、费用、表单答案并扣减代金券，最后写入 PENDING 状态的 xhy_sign_up_request_pre 并返回其 id。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "在 Bearer 令牌认证通过且 @LoginInfo 解析出 XhyPrincipal 后执行（控制器入口）",
+      "action": "requirePrincipalShId/requirePrincipalUserId 读取 principal 的 shId 与 userId，并受 @Idempotent 并发防重锁保护",
+      "targets": ["XhyPrincipal", "MmsSignUpController#submitCompanyPre"],
+      "outcome": "principal 或 shId 为空返回 HTTP 200、业务码 447；userId 为空或 <=0 抛 NeedLoginException",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L303-L304",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L445"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "在 dto.suId 与当前 shId 均已取得后执行报名配置与活动状态校验",
+      "action": "requireSignUpInfo 调 signUpInfoMapper.selectByPrimaryKey 读 xhy_sign_up_info；type=ACTIVITY 时 activityService 调 activityMapper.selectByPrimaryKeyWithTenant 读 xhy_activity",
+      "targets": ["xhy_sign_up_info", "xhy_activity"],
+      "outcome": "报名配置缺失/已删除/不属本协会或活动已下线、无需报名时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L61",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L892"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L307 if (!Boolean.TRUE.equals(dto.getAsAdmin())) 成立时触发",
+      "action": "AssertUtils.error 校验 dto.signUpUser 非空，并将 signUpUser 的 userId/memberId 覆盖为当前登录主体，忽略客户端传值",
+      "targets": ["dto.signUpUser", "XhyPrincipal"],
+      "outcome": "signUpUser 为空返回 HTTP 200、业务码 447「报名人员信息不完整！」，否则以登录人身份继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L307-L312"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "进入 SignUpRequestPreServiceImpl.submitCompanyPre 的 @Transactional(rollbackFor=Exception.class) 事务后执行",
+      "action": "再次 signUpInfoMapper.selectByPrimaryKey 读 xhy_sign_up_info 并 isCompanyAuditRequired 判定是否开启单位预报名，不通过即中断事务",
+      "targets": ["xhy_sign_up_info", "SignUpRequestPreServiceImpl#submitCompanyPre"],
+      "outcome": "未开启单位预报名抛 ValidateException（HTTP 200、业务码 447）；通过则按 asAdmin 分支继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L217-L222"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L225 if (asAdmin) 成立时触发",
+      "action": "assertCompanyAdmin 调 memberUserMapper.getUsersByCompanyId 读 xhy_member 获取管理员列表，再 companyMapper.selectByPrimaryKey 读 xhy_company 校验单位归属",
+      "targets": ["xhy_member", "xhy_company"],
+      "outcome": "操作人非单位管理员抛 447「无操作权限！」；单位不存在或不属于当前协会抛 447「单位不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L459-L460",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L594"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L225 else !(asAdmin) 成立时触发",
+      "action": "assertUserBelongsToCompany 读 xhy_company 与 xhy_user 校验单位、用户存在，再 requestPreMapper.getLatestPre 读 xhy_sign_up_request_pre 查是否有待单位审核的预报名",
+      "targets": ["xhy_company", "xhy_user", "xhy_sign_up_request_pre"],
+      "outcome": "单位不存在/用户不存在抛 447；已存在 PENDING 预报名抛 447「您已有预报名待单位审核，请勿重复提交！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L228-L233",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L604-L610"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "在 createCompanyPreUser 的 @Transactional(rollbackFor=Exception.class) 事务内、source 按 asAdmin 取 0/1 后执行",
+      "action": "回填 signUpUser 的 shId/suId/multiFees 后调 signUpUserMapper.insertSelective(signUpUser) 写入 xhy_sign_up_user",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "返回新报名人员主键 signUserId，供后续预报名记录关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1836",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L3871"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L2818 if (CollUtil.isNotEmpty(signUpUser.getMultiFees())) 成立时触发",
+      "action": "signUserFeeMapper.batchInsertSelectiveWithoutGeneratedKeys(list) 批量写入 xhy_sign_user_fee 报名费用明细",
+      "targets": ["xhy_sign_user_fee"],
+      "outcome": "费用明细随报名用户同事务落库；未选费用时跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2834"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L836 if (user == null) 成立时触发",
+      "action": "userMapper.insertSelective(user) 新建 xhy_user，随后 userMapper.updateByPrimaryKeySelective(user) 回填缺省用户信息",
+      "targets": ["xhy_user"],
+      "outcome": "存在则创建报名人用户档案，不存在时按已有用户处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L453",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L525 if (!updates.isEmpty()) 或 L454 if (StringUtils.isBlank(user.getPassword())) 成立时触发",
+      "action": "userMapper.batchUpdateSelective(updates) 批量更新及 userMapper.updateByPrimaryKeySelective(user) 选择性更新 xhy_user 的资料/密码",
+      "targets": ["xhy_user"],
+      "outcome": "已存在的用户档案被批量补齐或密码回填",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L526",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L3738 if (exist == null) 或 L3738 else !(exist == null) 成立时触发",
+      "action": "answerMapper.insertSelective/updateByPrimaryKeySelective 写单条 xhy_form_answer，并配合 answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective 批量落库表单答案",
+      "targets": ["xhy_form_answer"],
+      "outcome": "报名表单答案新增或更新，数量选项校验失败时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "在 createCompanyPreUser 处理完费用/表单后执行；xhy_voucher_record 写入仅在 L373 if (CollUtil.isNotEmpty(saveRecords)) 成立时触发",
+      "action": "voucherMapper.useVoucher(voucherId,usedNum) 更新 xhy_voucher 已用数量、voucherRecordMapper.batchInsertSelective 写 xhy_voucher_record，最后 requestPreMapper.insertSelective(pre) 写 xhy_sign_up_request_pre",
+      "targets": ["xhy_voucher", "xhy_voucher_record", "xhy_sign_up_request_pre"],
+      "outcome": "预报名记录以 RequestPreStatusEnum.PENDING 状态落库，接口返回 ResponseUtil.ok(pre.getId())",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L238",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L257"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request_pre",
+      "detail": "requestPreMapper.insertSelective(pre) 写入单位预报名待审核记录（status=PENDING，source 区分管理员代加/本人提交）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L257"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.insertSelective(signUpUser) 写入报名人员主记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1836"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.insertSelective(user)、batchUpdateSelective(updates)、updateByPrimaryKeySelective(user) 新增或选择性更新用户档案与密码",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L453",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L526"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_user_fee",
+      "detail": "signUserFeeMapper.batchInsertSelectiveWithoutGeneratedKeys(list) 批量写入报名费用明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2834"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_voucher_record",
+      "detail": "voucherRecordMapper.batchInsertSelective(saveRecords) 写入代金券使用记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L374"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/insertSelective/updateByPrimaryKeySelective 新增或更新报名表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_voucher",
+      "detail": "voucherMapper.useVoucher(voucherId,usedNum) 扣减代金券可用数量",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L238"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpRequestPreServiceImpl.submitCompanyPre + SignUpRegistrationServiceImpl.createCompanyPreUser",
+      "detail": "@Transactional(rollbackFor=Exception.class) 嵌套事务，报名用户/费用/用户/表单/代金券写入与预报名记录同批回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L217"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "SignUpSceneEvent / ExhibitionRegistrationRegistrationEvent",
+      "detail": "报名完成后经 SpringUtil.publishEvent 发布报名场景事件；展会类型报名时额外发布 ExhibitionRegistrationRegistrationEvent",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L3630"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT 表单选项计数键",
+      "detail": "表单选项数量校验时 redisUtil.get 读取余量，命中后 redisUtil.incr 预占计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "principal 为空或 principal.shId 为空；或 principal.userId 为空/<=0",
+      "result": "HTTP 200、业务码 447「未找到当前登录协会！」；userId 无效时抛 NeedLoginException 并要求重新登录",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L445",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L451"
+      ]
+    },
+    {
+      "condition": "登录上下文注入缺失（@LoginInfo/@RequestShId 取不到主体抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L445"
+      ]
+    },
+    {
+      "condition": "asAdmin=false（L307 分支）且 dto.signUpUser 为 null",
+      "result": "返回 HTTP 200、业务码 447「报名人员信息不完整！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L309"
+      ]
+    },
+    {
+      "condition": "dto.suId 对应报名配置不存在、已删除或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447「未找到当前协会的报名配置！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L458-L459"
+      ]
+    },
+    {
+      "condition": "报名事项为活动类型，但活动不存在、已删除、未发布或 needRegistration=0",
+      "result": "返回 HTTP 200、业务码 447「活动不存在！/活动已下线，暂不可报名！/该活动无需报名！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L469-L473"
+      ]
+    },
+    {
+      "condition": "报名配置未开启单位报名，或按小程序版本判定应按单位预报名",
+      "result": "返回 HTTP 200、业务码 447「未开启单位预报名！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L222"
+      ]
+    },
+    {
+      "condition": "asAdmin=false 且该用户已存在 PENDING 状态的单位预报名记录",
+      "result": "返回 HTTP 200、业务码 447「您已有预报名待单位审核，请勿重复提交！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L232"
+      ]
+    },
+    {
+      "condition": "asAdmin=true 但操作人不在该单位管理员列表（L593 分支）",
+      "result": "返回 HTTP 200、业务码 447「无操作权限！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L594"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "createCompanyPreUser 源码切片被截断，其内部订单/费用/表单/代金券分支的精确执行顺序无法完全确认。",
+    "底层 SQL 多为 Mapper XML 动态拼接（foreach/if 标签），实际命中条件由上层业务分支决定。",
+    "NeedLoginException 与业务异常最终响应体由 GlobeExceptionHandler 统一封装，字段结构未在 digest 展开。",
+    "本接口调用时 minaVersion 固定传 null 且 mmsSelfService=true，isLegacyMina 老版本判定逻辑不会生效。",
+    "Redis 表单选项计数仅在字段配置 counterEnable 且存在选项时读写，具体键值依赖运行时配置。",
+    "两个 @Transactional 的传播行为与回滚边界依赖 Spring 默认配置与调用方式，静态分析无法完全确认。"
+  ]
+}

@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -81,7 +81,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端活动列表 V3（双轨 VO）接口 GET /mina/wx/activity/list_by_categorySnV3，经会员端匿名准入与 Bearer 令牌认证。内部复用 getListByCategorySn：读 xhy_mina_style_config（缺失抛业务码 447），分页查 xhy_activity 并补全已报名人数（xhy_sign_up_info、xhy_sign_up_request、xhy_sign_request_fee），最后把 list 包装为 ActivityListItemVo：清空 activity 上 legacy 报名 Transient，signUpInfo 独立返回。只读，无写库、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 会员端请求经 /mina/** 匿名准入与 Bearer 令牌认证后进入控制器，绑定必填 shId 及 categorySn、page、branchId、limit、roleCode，并调用 activityService.getListByCategorySnV3(shId, categorySn, roleCode, page, limit, branchId)。 | WxActivityController#getListV3 | 参数进入服务层，开始活动列表 V3 查询。 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityController.java#L69-L71`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | getListByCategorySnV3 委托 getListByCategorySn 完成后续查询，返回后由 wrapMapListWithActivityListItemVos 复制 map 并将 list 替换为 ActivityListItemVo 列表。 | ActivityServiceImpl#getListByCategorySnV3 | map 的 list 被替换为双轨 VO 列表，其余键保留。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L440-L441`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L469-L470` |
+| 3 | 无条件（前置校验通过后执行） | 读取小程序样式配置：chamberConfigService.getMinaStyleConfig(shId) 内部调用 minaStyleConfigMapper.selectByPrimaryKey(shId)，读取 xhy_mina_style_config；为 null 时 throw new ValidateException("参数错误！")。 | xhy_mina_style_config | 配置存在则继续；为 null 时抛 ValidateException，返回业务码 447。 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L63`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1885-L1887` |
+| 4 | 仅在 L1908 if (showOverActivity != null && !showOverActivity) 成立时触发 | PageHelper.startPage(page, limit) 设置分页后，调用 activityMapper.getNotOverActivity(shId,categorySns,title,branchId) 查询未结束活动，读取 xhy_activity 并关联读取 xhy_sign_up_info。 | xhy_activity, xhy_sign_up_info | 返回过滤掉已结束活动的分页结果集。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1908-L1909`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1890-L1891` |
+| 5 | 仅在 L1908 if (showOverActivity != null && !showOverActivity) 不成立时触发（showOverActivity 为 null 或 true） | 调用 activityMapper.selectWxListByCategorySn(shId,categorySns,branchId,title) 查询活动列表，读取 xhy_activity 与 xhy_sign_up_info；categorySn 为空或为 14 时 categorySns 置空。 | xhy_activity, xhy_sign_up_info | 返回包含已结束活动的分页结果集。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1911`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1907` |
+| 6 | 仅在活动列表非空时触发（setAlreadyRegisterCount 对空列表直接返回） | signUpInfoService.getListBySubjectIds(subjectIds, 1) 内部调用 signUpInfoMapper.selectByExample(example) 读取 xhy_sign_up_info，再经 legacyMinaAssembler.mergeToActivities 合并报名配置并回填已报名人数。 | xhy_sign_up_info | 活动对象获得报名配置与 registrationAlready 已报名人数。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1936`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L147` |
+| 7 | 仅在报名单 suIds 非空时触发（getRegisterAlreadyNum 对空 suIds 直接返回空 Map） | signUpRequestQuerySupport.getRequestBySuIds(shId, suIds) 内部调用 requestMapper.selectByExample(example) 读取 xhy_sign_up_request（shId、deleted=0、suId in）。 | xhy_sign_up_request | 按 suId 分组得到各报名单下的报名申请集合。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L71` |
+| 8 | 仅在报名申请 requestIds 非空时触发（getTotalFeeByRequestId 对空列表直接返回空 Map） | requestFeeMapper.getTotalFeeByRequestId(requestIds) 读取 xhy_sign_request_fee 汇总费用，并按取消状态、审核状态与费用是否大于 0 计算有效报名数。 | xhy_sign_request_fee | 得到报名单到已报名人数的映射。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L82`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L483` |
+| 9 | 仅在活动列表非空时触发（buildActivityListItemVos 对空列表直接返回空集合） | 按活动 id 调 loadSignUpInfoMapByActivityIds → signUpInfoService.getListBySubjectIds → signUpInfoMapper.selectByExample 再读 xhy_sign_up_info；对每个活动执行 legacyMinaAssembler.clearSignUpTransientFields(activity) 清空 legacy 报名字段，组装 ActivityListItemVo(activity, signUpInfo)。 | xhy_sign_up_info, ActivityListItemVo | 活动上 legacy 报名 Transient 被置空，报名配置独立放在 signUpInfo 字段。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L428-L433`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L147` |
+| 10 | 无条件（VO 组装完成后执行） | 控制器通过 ResponseUtil.ok(map) 返回结果，map 含 count 与已替换为双轨 VO 的 list。 | ActivityListItemVo | HTTP 200、业务码 0，data 含 total 计数与 ActivityListItemVo 列表。 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityController.java#L71`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L470-L471` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 统一处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 分页/分类等 Integer 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 统一处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- shId 对应的小程序样式配置不存在（minaStyleConfig == null） → 返回 HTTP 200、业务码 447，提示「参数错误！」。（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1886-L1887`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getNotOverActivity 与 selectWxListByCategorySn 的 XML 动态 SQL（foreach/if）细节未完全展开，联表与过滤行为无法逐条确认。
+- 两处 getListBySubjectIds 分别传常量 1 与 SignUpTypeEnum.ACTIVITY.getType()，二者取值是否一致无法静态确认。
+- PageHelper 生成的 count 语句与分页行为未在源码切片中体现。
+- ActivityListItemVo 内部字段结构未在 digest 中展开，返回体字段清单无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

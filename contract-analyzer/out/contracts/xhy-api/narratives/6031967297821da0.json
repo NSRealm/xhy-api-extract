@@ -1,0 +1,221 @@
+{
+  "summary": "报名发起人或报名人本人修改报名详情单个字段的写接口，需 Bearer 令牌、@LoginInfo 登录主体、@Idempotent 幂等与请求签名校验。控制器校验报名用户、报名/预报名记录权限、报名状态与时间窗后，由 SignUpFormServiceImpl 校验字段归属与可编辑性并 upsert xhy_form_answer，再刷新 xhy_sign_up_user、xhy_user_attend 资料快照并发布会员资料变更事件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入后执行）",
+      "action": "requirePrincipalShId/requirePrincipalUserId 从 @LoginInfo XhyPrincipal 取 shId 与 userId，缺失抛 447 或 NeedLoginException",
+      "targets": ["XhyPrincipal"],
+      "outcome": "取得 shId、userId；principal 为空返回 447，用户非法抛 NeedLoginException",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L444-L447",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L449-L454"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 fieldAnswer.recordId 非空后调用 signUpUserService.getById，经 signUpUserMapper.selectByPrimaryKey 读 xhy_sign_up_user，校验存在、未删除、同协会",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "recordId 为空或用户不存在/已删除/跨协会返回 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L231-L234",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L84"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireSignUpInfo 经 signUpInfoMapper.selectByPrimaryKey 读 xhy_sign_up_info 并校验存在、未删除、同协会；再校验报名状态与报名起止时间窗",
+      "targets": ["xhy_sign_up_info"],
+      "outcome": "配置缺失/跨协会、报名已取消、尚未开始或已截止均返回 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L456-L461",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L254-L259"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L236 if (signUpUser.getRequestId() != null) 成立时触发",
+      "action": "signUpRequestService.getRequestById 经 requestMapper.selectByPrimaryKey 读 xhy_sign_up_request，校验存在、未删除、同协会及 requestOwner/recordUser 权限",
+      "targets": ["xhy_sign_up_request"],
+      "outcome": "记录缺失或跨协会返回 447；既非发起人也非记录本人返回 447“无权修改该报名信息！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L236-L242",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L48"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L236 else !(signUpUser.getRequestId() != null) 成立时触发",
+      "action": "以 shId+signUserId+deleted=false 组装 ZPExample，调用 signUpRequestPreMapper.selectByExampleLimitOne(preExample) 查询 xhy_sign_up_request_pre，校验归属本人且状态为 PENDING",
+      "targets": ["xhy_sign_up_request_pre"],
+      "outcome": "预报名不存在或非本人返回 447；状态非待审核返回 447“当前预报名状态不可编辑！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L243-L252"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置权限与时间窗校验通过后执行）",
+      "action": "signUpUserService.updateSingleFieldAns(fieldAnswer,true) 进入 @Transactional 服务：重读报名用户、fieldMapper.selectByPrimaryKey 读 xhy_form_field、重读 xhy_sign_up_info，校验字段归属协会与 editable 可编辑性",
+      "targets": ["xhy_form_field"],
+      "outcome": "字段不存在、不可修改或不属于当前协会/报名表单时返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L346-L367"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L368 if (fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "getAnsByRecordId 经 answerMapper.selectByExample 读 xhy_form_answer，并经 fieldMapper.selectByExample 读 xhy_form_field 翻译答案，校验 answerId 属于该报名人",
+      "targets": ["xhy_form_answer", "xhy_form_field"],
+      "outcome": "答案不属于当前报名人返回 447“未找到当前报名人的表单答案！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L368-L375",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（字段校验通过后执行）",
+      "action": "upsertSingleFieldAnswer 内 answerMapper.updateByPrimaryKeySelective(answer) 更新 xhy_form_answer，并 SpringUtil.publishEvent(MemberModifyEvent)；另一处答案更新在 L4785 执行",
+      "targets": ["xhy_form_answer", "MemberModifyEvent"],
+      "outcome": "答案写库并发布会员资料变更事件；答案不存在或得分计算异常返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134-L4136",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在选项计数发生变化（L1294 if (diff < 0) 或 L1304 if (diff != 0) 成立）时触发",
+      "action": "dealOptionCounter 用 redisUtil.get 读取选项计数，diff!=0 时 redisUtil.incr 调整；diff<0 且计数不足抛 447",
+      "targets": ["Redis FIELD_OPTION_COUNT 选项计数"],
+      "outcome": "选项已选数量同步调整；不满足 count+diff>=0 时返回 447“数量已满！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295-L1296",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（答案与计数处理完成后执行）",
+      "action": "refreshRegistrationProfiles 读取报名/成员等数据后调用 signUpUserMapper.batchUpdateSelective(needUpdates) 更新 xhy_sign_up_user 的姓名/手机/单位/首字母快照",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "报名资料快照重算并批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L380"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L91 if (!updates.isEmpty()) 成立时触发",
+      "action": "userAttendMapper.batchUpdateSelective(updates) 批量更新 xhy_user_attend 参会人资料快照",
+      "targets": ["xhy_user_attend"],
+      "outcome": "参会记录同步更新；updates 为空则跳过写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L92"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.updateByPrimaryKeySelective(answer) 在 upsertSingleFieldAnswer 中更新表单答案（L4134 与 L4785 两处）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.batchUpdateSelective(needUpdates) 刷新报名资料快照",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(updates) 更新参会人资料，仅在 L91 if (!updates.isEmpty()) 成立时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L92"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build())",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis FIELD_OPTION_COUNT",
+      "detail": "dealOptionCounter 通过 redisUtil.get/incr 读取并调整选项已选计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295-L1296",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpFormServiceImpl.updateSingleFieldAns / FormServiceImpl.upsertSingleFieldAnswer / refreshRegistrationProfiles",
+      "detail": "@Transactional(rollbackFor=Exception.class) 三个事务边界",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L346",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4074",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L384"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "fieldAnswer.recordId 为空",
+      "result": "返回 HTTP 200、业务码 447“报名人员ID不能为空！”",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L231"]
+    },
+    {
+      "condition": "报名用户不存在、已删除或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447“未找到当前协会的报名信息！”",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L233-L234"]
+    },
+    {
+      "condition": "存在 requestId 时报名申请缺失/已删除/跨协会，或操作人既非发起人也非记录本人",
+      "result": "返回 HTTP 200、业务码 447（未找到当前协会的报名记录/无权修改该报名信息）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L238-L242"]
+    },
+    {
+      "condition": "无 requestId 的预报名分支中记录缺失、非本人或状态非 PENDING",
+      "result": "返回 HTTP 200、业务码 447（未找到当前用户的报名记录/当前预报名状态不可编辑）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L250-L251"]
+    },
+    {
+      "condition": "报名已取消（registrationStatus=0）、报名未开始或已截止",
+      "result": "返回 HTTP 200、业务码 447（报名已取消/尚未开始/已截止，无法编辑）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L254-L259"]
+    },
+    {
+      "condition": "字段不存在、不可编辑、不属于当前协会或报名表单，或 answerId 不属于该报名人",
+      "result": "返回 HTTP 200、业务码 447（该字段无法修改/字段不属于当前协会/未找到当前报名人的表单答案）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFormServiceImpl.java#L350-L374",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4083"
+      ]
+    },
+    {
+      "condition": "登录上下文注入缺失（@LoginInfo 解析失败）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    }
+  ],
+  "uncertainties": [
+    "FormServiceImpl.upsertSingleFieldAnswer（L4074 起）源码被截断，L4079 if/else 读取已有答案分支（L4081/L1271）未单列步骤。",
+    "@Idempotent 幂等键生成、锁粒度与失效策略未在 digest 源码切片中展开。",
+    "refreshRegistrationProfiles 对 xhy_member/xhy_activity 等读取按 L443 if (!changedCompanies.isEmpty()) 等条件触发，完整条件未展示。",
+    "选项计数 Redis 键为 FIELD_OPTION_COUNT+字段id+':'+答案id，并发一致性依赖 Redis 实现。"
+  ]
+}

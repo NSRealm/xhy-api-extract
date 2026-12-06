@@ -1,0 +1,208 @@
+{
+  "summary": "管理端获取名片小程序码（GET /admin/cert/genUserCardInfoQrCode），需 Bearer 令牌与 /admin 主体类型校验，并受请求签名拦截器约束。memberId 与 offerId 二选一：offerId>0 走任职分支（读 zp_chamber、xhy_member_offer、xhy_user 并校验），否则校验 memberId 后走会员分支（读会员信息）再生成码。生成时按 minaVersion 选择微信 getwxacodeunlimit 或 getwxacode，经 Redis 缓存 access_token 并上传 COS；无写库与跨服务 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestShId shId 与可选 memberId/offerId、默认 cardType=1；offerId>0 且 memberId>0 时返回 ResponseUtil.fail(456)",
+      "targets": [
+        "AdminCertController#genUserCardInfoQrCode"
+      ],
+      "outcome": "参数互斥时 HTTP 200、业务码 456；否则进入对应分支",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L370-L388"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L376 if (offerId != null && offerId > 0) 成立时触发",
+      "action": "genUserCardInfoQrCodeByOffer 调 chamberMapper.getSecretWithMinaVersion(shId) 读取 zp_chamber 与 zp_chamber_version，chamber 为空或已删除则抛异常",
+      "targets": [
+        "zp_chamber",
+        "zp_chamber_version"
+      ],
+      "outcome": "得到协会 appid/secret/minaVersion；无效时抛 ValidateException(\"协会信息有误！\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L97-L102",
+        "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L165-L177"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L376 if (offerId != null && offerId > 0) 成立时触发",
+      "action": "memberOfferQueryService.getById(offerId) 内 memberOfferMapper.selectByPrimaryKey(offerId) 读取 xhy_member_offer，为空、非本租户或已删除抛异常",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "得到任职记录；无效时抛 ValidateException(\"任职信息有误！\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferQueryServiceImpl.java#L79-L85",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L103-L105"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L376 if (offerId != null && offerId > 0) 成立时触发",
+      "action": "userService.getById(offer.getUserId()) 经 userQueryService 内 userMapper.selectByPrimaryKey(userId) 读取 xhy_user，为空抛异常",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "得到用户实体；为空时抛 ValidateException(\"用户信息有误！\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L107-L109"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L376 if (offerId != null && offerId > 0) 成立时触发",
+      "action": "以 user.id 为 userId、user.companyId 为 companyId、type=1；若 offer.memberId>0 且关联会员为会员单位则 type=2 并取其 companyId",
+      "targets": [
+        "MemberCardServiceImpl#genUserCardInfoQrCodeByOffer"
+      ],
+      "outcome": "确定名片类型（个人/单位）、用户 ID 与单位 ID",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L111-L122"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L376 if (offerId != null && offerId > 0) 成立时触发",
+      "action": "genCardQrCode 按 type 选 myCard/companyCard 页面与 scene，minaVersion>3.1.5 调 getWxaCodeUnLimit，否则拼参数调 getWxaCode，再上传 COS",
+      "targets": [
+        "WxQrCodeUtil#getWxaCodeUnLimit",
+        "WxQrCodeUtil#getWxaCode",
+        "COSClientUtils#uploadFile"
+      ],
+      "outcome": "返回小程序码 CDN 地址（access_token 获取失败时为空串）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L226-L241",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L202-L216"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L376 if (offerId != null && offerId > 0) 不成立时触发",
+      "action": "memberId 为空或 <=0 时 ResponseUtil.badArgument()；否则 memberQueryService.getMemberById(memberId) 取会员，为空抛异常",
+      "targets": [
+        "AdminCertController#genUserCardInfoQrCode"
+      ],
+      "outcome": "非法 memberId 返回业务码 443；会员不存在抛 ValidateException(\"会员信息有误！\")",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L383-L386",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L79-L83"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L376 if (offerId != null && offerId > 0) 不成立且 memberId 有效时触发",
+      "action": "genMemberCardQrCode 调 chamberMapper.getSecretWithMinaVersion(shId) 读取 zp_chamber/zp_chamber_version，校验后 genCardQrCode 生成码",
+      "targets": [
+        "zp_chamber",
+        "zp_chamber_version"
+      ],
+      "outcome": "生成名片小程序码并返回地址；chamber 无效抛 ValidateException(\"协会信息有误！\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L88-L95",
+        "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L165-L177"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "getAccessToken 先读取 Redis 缓存的小程序 access_token，未命中时回填并设置 7000 秒过期",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 对象存储",
+      "detail": "getWxaCodeUnLimit/getWxaCode 将微信返回的小程序码字节经 cosClientUtils.uploadFile 上传为 JPG 并返回 CDN 地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L191-L200",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "微信 openapi",
+      "detail": "restTemplate 调 https://api.weixin.qq.com/cgi-bin/stable_token 取 token，并按版本调 /wxa/getwxacodeunlimit 或 /wxa/getwxacode 生成码",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L81",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L142-L183"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "offerId>0 且 memberId>0（L376-L379）",
+      "result": "HTTP 200、业务码 456，提示 memberId 与 offerId 不能同时传入",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L376-L379"
+      ]
+    },
+    {
+      "condition": "offerId 为空或 <=0 且 memberId 为空或 <=0",
+      "result": "HTTP 200、业务码 443（ResponseUtil.badArgument）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L383-L384",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "chamber 为空或 deleted==1（任职分支 L100）",
+      "result": "HTTP 200、业务码 447，提示协会信息有误",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L100-L102"
+      ]
+    },
+    {
+      "condition": "offer 为空、非本租户或已删除（任职分支 L104）",
+      "result": "HTTP 200、业务码 447，提示任职信息有误",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L104-L106"
+      ]
+    },
+    {
+      "condition": "user 为空（任职分支 L108）",
+      "result": "HTTP 200、业务码 447，提示用户信息有误",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L108-L110"
+      ]
+    },
+    {
+      "condition": "member 为空（会员分支 L82）",
+      "result": "HTTP 200、业务码 447，提示会员信息有误",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCardServiceImpl.java#L82-L83"
+      ]
+    },
+    {
+      "condition": "memberId/offerId/cardType 类型转换或绑定校验失败",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（登录上下文缺失）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "memberQueryService.getMemberById 的实现与查询表未出现在 digest 的 tablesRead 中，其读取细节未知。",
+    "按 minaVersion 选择 getwxacode 与 getwxacodeunlimit 的边界（3.1.5）在真实环境中的小程序版本分布未知。",
+    "getwxacode 存在 10 万个小程序码数量上限，超限后的微信返回与降级行为未在 digest 中说明。",
+    "请求签名校验与内网免登放行条件依赖配置，digest 未展开。",
+    "COS 上传异常被捕获后返回空串，是否会把空地址作为成功结果返回无法静态判定。"
+  ]
+}

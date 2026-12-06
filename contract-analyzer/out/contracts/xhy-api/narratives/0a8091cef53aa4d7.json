@@ -1,0 +1,238 @@
+{
+  "summary": "订阅模板消息推送接口：POST /server/message/pushSubscribeTemplate 按 shId、userId、messageType 异步推送一次通知。路由在安全链白名单内（public_ignore_path），跳过认证与主体校验，缺参/类型错误映射 443/445，通知失败可映射 447。push 标 @Async：先查 xhy_user（不存在则 success=false 结束），再读机构、公众号、登录与订阅模板数据，条件读公众号粉丝表，compositeNoticeHandler.notice 后向 xhy_user_message 插入站内消息；控制器返回空体。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后先完成参数绑定）",
+      "action": "@RequestParam 绑定 shId、userId、id、messageType（必填，int）及可选 formatContent，缺失或类型错误在进入业务前被拦截",
+      "targets": [
+        "shId",
+        "userId",
+        "messageType"
+      ],
+      "outcome": "缺参返回 HTTP 200、业务码 443；类型/绑定失败返回 HTTP 200、业务码 445；否则继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/MessageServer.java#L21-L25",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定后执行）",
+      "action": "构造 VarReplaceBo(content=formatContent)，调用 subscribeTemplateService.push(shId,userId,id,SystemMessageTypeEnum.getByType(messageType),varReplaceBo,null)；push 标注 @Async",
+      "targets": [
+        "VarReplaceBo",
+        "subscribeTemplateService.push",
+        "@Async"
+      ],
+      "outcome": "控制器立即返回空体（HTTP 200、empty），推送在异步线程执行",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/MessageServer.java#L21-L25",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L84-L88"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（异步任务开始后）",
+      "action": "userService.getById(userId) → UserQueryServiceImpl 执行 userMapper.selectByPrimaryKey(userId) 读取 xhy_user；用户不存在则记日志并返回 success=false",
+      "targets": [
+        "xhy_user",
+        "userMapper.selectByPrimaryKey"
+      ],
+      "outcome": "用户不存在时结束流程，不发通知、不写消息；存在则带 XhyUser 继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L90-L102",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（用户存在时执行）",
+      "action": "chamberReadSpi.getById(shId) → tkChamberMapper.selectByPrimaryKey(shId) 读 zp_chamber；wxOpenReadSpi.getMpAppIdByShId(shId,2) → zpWxMpAuthorizeMapper.selectOneByExample 读 zp_wx_mp_authorize",
+      "targets": [
+        "zp_chamber",
+        "zp_wx_mp_authorize"
+      ],
+      "outcome": "得到机构信息 ChamberBo 与服务号 appId（未授权时为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L50"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（用户存在时执行）",
+      "action": "loginReadSpi.getByUserId(user.getId()) → LoginQuerySupport 执行 loginMapper.selectByExampleLimitOne(example) 读 zp_login，取 openId 与 unionId",
+      "targets": [
+        "zp_login",
+        "loginMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "得到登录记录 LoginBo（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L42",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/LoginReadSpiImpl.java#L32-L35"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L122 if (CommonUtil.isNotBlank(mpAppId) && CommonUtil.isNotBlank(openId) && CommonUtil.isNotBlank(login.getUn...) 成立时触发",
+      "action": "wxOpenReadSpi.getMpOpenIdByUnionId(unionId,mpAppId) 执行 zpWxOpenFansMapper.selectOneByExample(example) 读 zp_wx_open_fans，并 getMpTemplateId 取公众号模板 id",
+      "targets": [
+        "zp_wx_open_fans",
+        "zpWxOpenFansMapper.selectOneByExample"
+      ],
+      "outcome": "得到公众号 openId 与模板消息 templateId（查询不到时为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L63",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L82-L101"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置数据读取后执行）",
+      "action": "getTemplateIdByScenarioId(shId,3) → templateMapper.selectOneByExample(example) 读 zp_subscribe_template；resolveNoticeLink → shortLinkService.getDefaultLink → chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber",
+      "targets": [
+        "zp_subscribe_template",
+        "zp_chamber"
+      ],
+      "outcome": "得到订阅模板配置与默认跳转链接（纯短信发送类型时链接置空串）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateConfigServiceImpl.java#L30",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ShortLinkServiceImpl.java#L36"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（通知参数组装完成后执行）",
+      "action": "组装 NoticeParam 并调用 compositeNoticeHandler.notice(param)，按机构 noticeOrder 依次执行通知处理器，单处理器异常被捕获置 -1，首个返回 >0 的值即 status",
+      "targets": [
+        "NoticeParam",
+        "compositeNoticeHandler.notice"
+      ],
+      "outcome": "得到通知结果 status（全部失败为 -1）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/notice/handler/CompositeNoticeHandler.java#L52-L68",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L148"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L151 if (messageType != null) 成立时触发",
+      "action": "SequenceUtils.getLongSequence() 生成 messageId，构造 XhyUserMessage（userId、shId、type、subStatus=status、title、linkId、params）并 userMessageMapper.insertSelective(message) 写入 xhy_user_message",
+      "targets": [
+        "xhy_user_message",
+        "userMessageMapper.insertSelective"
+      ],
+      "outcome": "新增一条站内消息，messageId 回填 NoticeResult",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L151-L165"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（推送流程结束时）",
+      "action": "组装 NoticeResult(messageId, success=status>0) 以 CompletableFuture 返回；控制器无返回值，直接结束",
+      "targets": [
+        "NoticeResult",
+        "pushSubscribeTemplate"
+      ],
+      "outcome": "返回 HTTP 200，响应体为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L167-L170",
+        "xhy-api/src/main/java/com/shy/server/MessageServer.java#L21-L25"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message)（SubscribeTemplateServiceImpl#L164）在 L151 if (messageType != null) 分支向 xhy_user_message 插入站内消息，subStatus=通知结果 status",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "Spring @Async 异步线程",
+      "detail": "SubscribeTemplateServiceImpl.push 标注 @Async（#L85、#L91），控制器提交异步任务后立即返回空体，通知发送与落库在异步线程完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L91"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 缓存 Constants.MINA_TOKEN+appId",
+      "detail": "闭包内 RedisUtil.get/set 以 Constants.MINA_TOKEN+appId 读取并缓存微信服务号 token（TTL 7000s）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少 shId、userId、id 或 messageType 请求参数",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "messageType 非整数等参数类型错误或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "userId 对应用户不存在",
+      "result": "异步流程记录日志并返回 success=false，不写 xhy_user_message；接口仍返回 HTTP 200 空体",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L96-L100"
+      ]
+    },
+    {
+      "condition": "邮件通知发送失败（MailUtil 抛出 ValidateException）",
+      "result": "返回 HTTP 200、业务码 447（邮件发送失败!）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "生成 messageId 时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException(Clock moved backwards...)，异步任务失败；接口已返回 HTTP 200 空体",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "SystemMessageTypeEnum.getByType(messageType) 返回 null",
+      "result": "L151 if (messageType != null) 不成立，不插入 xhy_user_message，仍执行通知发送",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L151-L165"
+      ]
+    },
+    {
+      "condition": "所有通知处理器均未返回 >0（status=-1）",
+      "result": "HTTP 200 空体；messageType 非空时仍插入 subStatus=-1 的 xhy_user_message，NoticeResult.success=false",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/notice/handler/CompositeNoticeHandler.java#L52-L68",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L148-L168"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "SystemMessageTypeEnum.getByType 对未知枚举值的具体行为未包含在切片中",
+    "compositeNoticeHandler 按机构 noticeOrder 选出的具体通知处理器由运行时配置决定",
+    "控制器始终传入非 null VarReplaceBo，L129 if (varReplaceBo == null) 分支不会进入",
+    "订阅模板查询与 shortLinkService.getDefaultLink 实现被截断，只能确认读取的表",
+    "通知 status 的具体取值与各渠道失败原因不在接口响应中返回",
+    "邮件失败抛出的 447 异常在异步链路中是否被 CompositeNoticeHandler 捕获未明确"
+  ]
+}

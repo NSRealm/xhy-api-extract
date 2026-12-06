@@ -78,7 +78,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端短信统计接口，GET /admin/sms/getRecordCountByType，需管理端登录态并由 @RequestShId 注入租户，无 query 参数。先按 shId 查 zp_chamber 取短信余额与关闭类型 close_sms，再调 smsRecordMapper.selectRecordTotalByShId 与 getSmsRecordCountByType 统计 zp_sms_record，遍历 SmsTemplateEnum 全量模板组装发送状态、关闭标记与历史发送条数，返回 smsNumber/costCountTotal/recordTotal/resultList。只读接口，无写库、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端鉴权通过后由 @RequestShId 注入 shId，controller 直接调用 smsService.getSmsRecordCountByType(shId)；service 先 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber | zp_chamber | 得到协会实体（余额 smsNumber、close_sms）；chamber 为 null 时直接 return null | `xhy-api/src/main/java/com/shy/admin/controller/AdminSmsController.java#L261-L263`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1099-L1103` |
+| 2 | 无条件（前置校验通过后执行） | SmsTemplateEnum.getAll 取全部短信模板，按 chamber.smsNumber<1 且 overdraft==0 置 sendStatus=0，否则置 1 | SmsTemplateEnum, sendStatus | 得到各模板当前是否可发送的初始状态 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1105-L1110` |
+| 3 | 无条件（前置校验通过后执行） | 调用 smsRecordMapper.selectRecordTotalByShId(shId) 统计 zp_sms_record 该协会发送总条数；并把 chamber.close_sms 按逗号拆分、过滤空白后 parseInt 得到关闭类型列表 | zp_sms_record, chamber.close_sms | 得到 recordTotal 与 closed 关闭类型列表 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1114-L1117`, `xhy-biz/xhy-biz-message/src/main/resources/com/shy/db/dao/TkSmsRecordMapper.xml#L36-L38` |
+| 4 | 无条件（前置校验通过后执行） | 调用 smsRecordMapper.getSmsRecordCountByType(shId) 按短信类型聚合 zp_sms_record，转成 Map<type, 统计对象> | zp_sms_record | 得到各模板类型的历史发送条数映射 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1119-L1120`, `xhy-biz/xhy-biz-message/src/main/resources/com/shy/db/dao/TkSmsRecordMapper.xml#L24-L30` |
+| 5 | 无条件（前置校验通过后执行） | 遍历模板组装 TkSmsTemplateForStatistics（id/type/content/receiver/overdraft/close/total），累计 costCountTotal，当 sendStatus=1 且 close=1 时把 sendStatus 置 2 | resultList, costCountTotal | 得到全部模板的统计行列表，缺省类型 total 记 0 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1122-L1144` |
+| 6 | 无条件（前置校验通过后执行） | map 放入 smsNumber/costCountTotal/recordTotal/resultList，controller 用 ResponseUtil.ok(map) 包装返回 | ResponseUtil.ok, {smsNumber,costCountTotal,recordTotal,resultList} | 返回 HTTP 200、业务码 0，data 为四项统计映射 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1146-L1152`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- shId 对应的协会在 zp_chamber 中不存在 → service 直接 return null，最终返回 HTTP 200、业务码 0、data=null（不抛业务异常）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1100-L1103`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20`）
+- @RequestShId 无法取到当前租户（登录上下文缺失，抛 NoAuthorityException） → 返回 HTTP 200、业务码 426，由 GlobeExceptionHandler 统一包装（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 协会短信余额 smsNumber<1 且模板 overdraft=0（非透支类型） → 该模板 sendStatus=0，前端据此禁止发送该类短信（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1107-L1110`）
+- 模板类型在 close_sms 关闭列表中且 sendStatus 原为 1 → sendStatus 被置为 2（可开通/已关闭态），close 字段为 1（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1135-L1141`）
+- 某短信类型在 zp_sms_record 中无历史发送记录 → countMap 取不到时使用空统计对象，total 记为 0，接口仍返回该模板行（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L1131-L1134`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- close_sms 若含非数字内容，Integer::parseInt 会抛 NumberFormatException，该异常的全局映射未在 digest 中体现。
+- chamber.smsNumber 为 null 时 L1109 的 smsNumber < 1 拆箱可能空指针，digest 未体现该字段的非空约束。
+- TkSmsRecordMapper.xml 中两个统计 SQL 的过滤条件（deleted/result 等）未在摘要中完整展开。
+- SmsTemplateEnum.getAll 的模板全集与 overdraft/receiver 配置来源未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

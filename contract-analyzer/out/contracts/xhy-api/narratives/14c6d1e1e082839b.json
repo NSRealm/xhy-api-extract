@@ -1,0 +1,219 @@
+{
+  "summary": "管理端会员咨询服务列表接口 GET /minaAdmin/member/service/consultList，需管理端 Bearer 令牌、管理端主体类型校验，并受全局 IP+URI 频控与请求签名校验约束。服务按登录租户 shId、状态、服务 ID 分页查询 zp_member_consult（create_time 倒序），再批量回填服务与类型、来源主体、接待单位、岗位及表单字段（含 Redis 选项计数读取）；本接口无写库、无事务、无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（管理端鉴权与签名校验通过后执行）",
+      "action": "控制器 consultList 注入 @RequestShId 的 shId，取 page 默认 1、size 默认 10，status/serviceId 可选，调用 memberServiceService.getConsultList",
+      "targets": [
+        "/minaAdmin/member/service/consultList",
+        "MinaMemberServiceController#consultList"
+      ],
+      "outcome": "参数就绪后进入服务层查询；鉴权/频控/签名由全局过滤器先行处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaMemberServiceController.java#L121-L127",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置参数就绪后执行）",
+      "action": "构造 ZPExample 限定 shId、deleted=0，按 status/serviceId 追加条件，PageHelper.startPage(page,size) 后 memberConsultMapper.selectByExample(example) 按 create_time desc 查询 zp_member_consult",
+      "targets": [
+        "zp_member_consult",
+        "memberConsultMapper.selectByExample"
+      ],
+      "outcome": "得到咨询分页列表；consults 为空时直接返回 null，不再执行后续回填",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L320-L374"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L343 if (type != null && type == 0 && StringUtils.isNotBlank(keyword)) 成立时触发",
+      "action": "调用 getServiceByKeyword：memberServiceMapper.selectByExample(example) 按 serviceTitle like 读取 zp_member_service，命中结果以 serviceId IN 过滤咨询",
+      "targets": [
+        "zp_member_service",
+        "getServiceByKeyword"
+      ],
+      "outcome": "命中服务为空时返回空 Map；否则补充 serviceId IN 条件后继续查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L389-L395",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L343-L351"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L354 if (type != null && type != 0) 成立时触发",
+      "action": "按主体类型从 subjectSearchContext.getSubjectSearchHandler 取处理器查询主体 id，为空则返回空 Map；否则追加 subjectId IN 与 subjectType 条件",
+      "targets": [
+        "SubjectSearchContext",
+        "SubjectSearchEnum"
+      ],
+      "outcome": "主体命中为空时返回空 Map；类型不在支持范围时抛 BizException 终止请求",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L354-L366",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/context/SubjectSearchContext.java#L46-L51"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "setServiceType 先 getServiceByIds 中 memberServiceMapper.selectByExample 读 zp_member_service，再 getTypeByIds 中 serviceTypeMapper.selectByExample 读 zp_member_service_type，回填服务与类型",
+      "targets": [
+        "zp_member_service",
+        "zp_member_service_type"
+      ],
+      "outcome": "咨询记录补充服务名、服务类型等展示字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1155-L1167",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L856-L870"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1122 if (service.getFormId() > 0) 成立时触发",
+      "action": "fillConsultInfo 经 formService.getFields 触发 fieldMapper.selectByExample(example) 读取 xhy_form_field，把表单题目回填到咨询记录",
+      "targets": [
+        "xhy_form_field",
+        "fillConsultInfo"
+      ],
+      "outcome": "咨询记录补充表单字段/题目信息；formId 不大于 0 时不回填",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1109-L1143"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L909 if (service.getReceptionistType() == 1 || service.getReceptionistType() == 4) 或 L919 if (service.getReceptionistType() == 2) 成立时触发",
+      "action": "按接待人类型回填接待信息：memberServiceMapper 所属流程调用 userMapper.selectByPrimaryKey(userId) 读 xhy_user，groupMapper.selectByPrimaryKey(groupId) 读 xhy_process_group",
+      "targets": [
+        "xhy_user",
+        "xhy_process_group",
+        "getReceptionist"
+      ],
+      "outcome": "咨询记录补充接待人/接待组信息；接待人类型不匹配时不回填",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L869"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（consults 非空时执行）",
+      "action": "setOriginSubjectInfo 按 subjectType 分组调用 SubjectSearchHandler.getSubjectMap 取来源主体名称并写入 origin，类型不受支持时抛 BizException",
+      "targets": [
+        "setOriginSubjectInfo",
+        "SubjectSearchHandler"
+      ],
+      "outcome": "咨询记录补充来源主体名称；无有效主体映射时跳过，类型不支持则中断请求",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L404-L472",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/context/SubjectSearchContext.java#L46-L51"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（存在 receptionistType=3 的咨询时执行）",
+      "action": "fillReceptionCompanyInfo 用 companyService.getByIds 与 userQueryService.getReceptionInfoByCompanyIds 回填接待单位名称、接待用户 id/名称",
+      "targets": [
+        "XhyCompany",
+        "XhyUser"
+      ],
+      "outcome": "接待单位为单位的咨询补充 companyName/receptionUserId 等字段；无此类咨询时直接返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L872-L904",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L299-L311"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L55 if (!users.isEmpty()) 成立时触发",
+      "action": "MemberUserService.disposeJobName 批量回填岗位与会员信息，深层批量查询 memberUserMapper.getMemberInfoByUserIds 等读取 xhy_member_user、xhy_member、xhy_member_offer、zp_chamber_branch、zp_job、zp_expert_info",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member",
+        "zp_job"
+      ],
+      "outcome": "咨询记录补充会员/岗位/专家等关联展示字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1444-L1447",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L224-239"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（流程结束前执行）",
+      "action": "汇总 total=PageInfo.of(consults).getTotal() 与 list 放入 Map，经 ResponseUtil.ok(map) 返回统一响应信封",
+      "targets": [
+        "PageInfo",
+        "ResponseUtil"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回 {total,list}",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L383-L386",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT:{formFieldId}:{optionId}",
+      "detail": "回填表单选项计数时经 RedisUtil.get 读取 Redis 缓存，仅当字段 counterEnable 且 option 非空；异常被静默吞掉",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L52",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "page/size/status/serviceId 等 @RequestParam 参数类型非法（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（未登录或主体无租户，抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "查询结果 consults.isEmpty() 为真",
+      "result": "服务返回 null，HTTP 200、业务码 0，data 为 null（非空列表结构）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L372-L374",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    },
+    {
+      "condition": "主体类型不在 SubjectSearchContext 支持范围（L47 if (!map.containsKey(subjectType.getKey()))）",
+      "result": "抛出 BizException「不支持搜索该类型」，由全局异常处理器返回 HTTP 200 错误响应（业务码未在契约中标注）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/context/SubjectSearchContext.java#L47-L48",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "关键字匹配的服务列表或主体 id 列表为空",
+      "result": "直接返回空 Map（无 total/list），HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L346-L348",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L358-L360"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "控制器固定传 type=null，服务内服务标题关键字（L343）与主体搜索（L354）分支在本路由实际不可达，仅静态闭包保留。",
+    "fillConsultInfo、disposeJobName 等深层方法源码被截断，表单/会员/岗位/专家回填细节无法逐行确认。",
+    "SubjectSearchHandler 各实现（企业、专家等）的 getSubjectMap 查询细节未完全展开。",
+    "表单选项计数的 Redis 键值读写异常被 FormFieldReadSupport 静默吞掉，失败时选项计数为 null。"
+  ]
+}

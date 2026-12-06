@@ -1,0 +1,215 @@
+{
+  "summary": "会员端验票/环节入场接口：POST /mina/wx/signUp/checkFee，materialId 必填、userId 取自请求参数（非 @RequestUser 注入），走 mina_bearer_or_legacy 鉴权与请求体缓存、签名横切。先校验登录用户、读取现场码 xhy_sign_up_material 与用户最近报名记录 xhy_sign_up_user，再按现场码类型分发：票种码校验已购票种（xhy_sign_user_fee/xhy_sign_up_fee），环节码校验报名绑定环节（zp_activity_agenda_user），每次扫码都向 xhy_sign_up_material_receive 写入一条入场记录（result=0/1）。无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 POST 参数 materialId（必填）与 userId（可选 queryOrForm），调用 signUpMaterialService.checkFee(materialId,userId)。",
+      "targets": [
+        "WxSignUpController#checkFee"
+      ],
+      "outcome": "进入验票校验；materialId 缺失映射 443，类型错误映射 445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L468-L472"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 userId == null || userId == 0 时触发",
+      "action": "校验 userId，未登录时直接抛出 ValidateException(\"请先登录小程序！\")。",
+      "targets": [
+        "SignUpMaterialServiceImpl#checkFee"
+      ],
+      "outcome": "HTTP 200、业务码 447“请先登录小程序！”，不查询数据库",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L260-L263"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "materialMapper.selectByPrimaryKey(materialId) 读取 xhy_sign_up_material，为空抛 447“未找到小程序码信息！”。",
+      "targets": [
+        "xhy_sign_up_material",
+        "SignUpMaterialServiceImpl#checkFee"
+      ],
+      "outcome": "得到现场码记录（shId、suId、type、feeIds/agendaIds）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L264-L265"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getUserLastSignUp：先按有效报名条件查询 xhy_sign_up_user，未命中再按 registration_time desc 取最新一条；为空抛 447“未找到报名信息！”，registrationStatus != 1 抛 447“未找到有效的报名数据！”。",
+      "targets": [
+        "xhy_sign_up_user",
+        "SignUpUserBasicServiceImpl#getUserLastSignUp"
+      ],
+      "outcome": "得到有效报名记录 lastSignUp，继续类型判断",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L123-L136",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L266-L268"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 materialType 不等于 TYPE_CHECK_FEE 且不等于 TYPE_AGENDA 时触发",
+      "action": "materialType 取 material.getType()（为空按 TYPE_CHECK_FEE），校验类型必须是票种码或环节码，否则抛 447“不支持的现场码类型！”。",
+      "targets": [
+        "materialType"
+      ],
+      "outcome": "HTTP 200、业务码 447，流程终止",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L269-L271"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L272 if (Objects.equals(materialType,TYPE_AGENDA)) 时触发",
+      "action": "环节码进入 checkAgenda：signUpInfoMapper.selectByPrimaryKey(material.getSuId()) 读 xhy_sign_up_info，signUpInfo 为空或 subjectId 为空抛 447“未找到报名配置信息！”。",
+      "targets": [
+        "xhy_sign_up_info",
+        "SignUpMaterialServiceImpl#checkAgenda"
+      ],
+      "outcome": "得到报名配置（subjectId 作为活动 id）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L295-L297",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L61"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L300 if (CollUtil.isNotEmpty(bindAgendaIds)) 时触发",
+      "action": "通过 activityAgendaReadSpi.getByActUserIdsAndActivityId → activityAgendaUserMapper.selectByExample(example) 读 zp_activity_agenda_user，按 actUserId 分组得到用户已绑定环节。",
+      "targets": [
+        "zp_activity_agenda_user",
+        "ActivityAgendaServiceImpl#getByActUserIdsAndActivityId"
+      ],
+      "outcome": "得到 userAgendaIds；bindAgendaIds 为空时不发起该查询、userAgendaIds 为空列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L298-L307",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L361-L369"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L310 if (!matched) 时触发",
+      "action": "环节未匹配时调用 addReceiveRecord(materialId,TYPE_AGENDA,lastSignUp,0) → receiveMapper.insertSelective(receive) 向 xhy_sign_up_material_receive 写入 result=0 记录，再抛 447“报名时未选择该会场，无法入场”。",
+      "targets": [
+        "xhy_sign_up_material_receive",
+        "SignUpMaterialServiceImpl#addReceiveRecord"
+      ],
+      "outcome": "入场失败记录落库（result=0），HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L308-L313",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L176-L188"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在环节码且 matched 为 true 时触发",
+      "action": "环节匹配成功时调用 addReceiveRecord(materialId,TYPE_AGENDA,lastSignUp,1) 写入 result=1 的入场记录到 xhy_sign_up_material_receive，并返回 null。",
+      "targets": [
+        "xhy_sign_up_material_receive"
+      ],
+      "outcome": "成功记录落库（result=1），业务码 0，返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L314",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L274"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "现场码类型为 TYPE_CHECK_FEE（票种码）时触发",
+      "action": "进入 checkTicketFee：signUpUserService.getFeeListBySignUserId → signUserFeeMapper.getFeeListBySignUserId(shId,signUserId) 读 xhy_sign_user_fee、xhy_sign_up_fee，匹配现场码绑定票种。",
+      "targets": [
+        "xhy_sign_user_fee",
+        "xhy_sign_up_fee",
+        "SignUserFeeDto"
+      ],
+      "outcome": "匹配成功写入 result=1 记录并返回该票种；未购票种写 result=0 记录后抛 447“未购买此票种！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L279-L289",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUserFeeMapper.xml#L37-46"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_material_receive",
+      "detail": "每次扫码调用 addReceiveRecord → receiveMapper.insertSelective(receive) 写入入场记录（result=1 成功 / result=0 失败），主键由 SequenceUtils.getLongSequence() 生成。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L187",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L176-L188"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userId 为 null 或 0（未登录）",
+      "result": "返回 HTTP 200、业务码 447，提示“请先登录小程序！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L261-L262"
+      ]
+    },
+    {
+      "condition": "materialId 对应现场码不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到小程序码信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L264-L265"
+      ]
+    },
+    {
+      "condition": "用户无报名记录或报名状态非有效（registrationStatus != 1）",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到报名信息！”或“未找到有效的报名数据！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L266-L268"
+      ]
+    },
+    {
+      "condition": "现场码类型既非 TYPE_CHECK_FEE 也非 TYPE_AGENDA",
+      "result": "返回 HTTP 200、业务码 447，提示“不支持的现场码类型！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L269-L271"
+      ]
+    },
+    {
+      "condition": "环节码对应报名配置缺失（signUpInfo 为空或 subjectId 为空）",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到报名配置信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L296-L297"
+      ]
+    },
+    {
+      "condition": "环节码扫码但用户未报名绑定环节中的任意一个（matched 为 false）",
+      "result": "先写入 result=0 的 xhy_sign_up_material_receive 记录，再返回 HTTP 200、业务码 447“报名时未选择该会场，无法入场”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L310-L312"
+      ]
+    },
+    {
+      "condition": "票种码扫码但用户未购买该现场码绑定的票种",
+      "result": "先写入 result=0 的 xhy_sign_up_material_receive 记录，再返回 HTTP 200、业务码 447“未购买此票种！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L284-L286"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 materialId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "userId 直接取自请求参数未被 @RequestUser 注入，登录态校验依赖调用方传值，存在代传风险。",
+    "addReceiveRecord 用 SequenceUtils.getLongSequence() 生成 id，时钟回拨会抛 RuntimeException（未映射业务码）。",
+    "getFeeListBySignUserId 的 XML 查询条件（是否过滤支付状态）未在包内展开。",
+    "material.getFeeIds()/getAgendaIds() 等 JSON 字段的解析与空值处理未完全展开。",
+    "materialId 类型转换失败时由全局异常映射 445，具体触发点未在包内展开。"
+  ]
+}

@@ -57,8 +57,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
 | `return` | 200 | `404` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -82,7 +82,43 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端软删除论坛回帖：GET /admin/forum/reply/delete，需 /admin 管理端认证与请求签名，并由 @LoginInfo 注入登录主体、@RequestShId 注入登录租户。控制器先按 id+租户读取回帖，不存在返回业务码 404，再校验仅创建者或管理员可操作；随后在 @Transactional 内将 xhy_forum_reply_post 置 deleted=true，并让对应主题帖 xhy_forum_topic_post 的评论数递减。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（鉴权、签名与参数绑定在进入控制器前完成） | 接收 `@RequestParam Long id`、`@LoginInfo XhyPrincipal principal`、`@RequestShId Integer shId` 三个入参。 | id, XhyPrincipal, shId | 认证通过后进入业务逻辑；参数或上下文缺失由全局处理器返回 443/445/426。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L152-L155`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76` |
+| 2 | 仅在 L85 if (shId == null) 成立时触发 | `xhyForumReplyPostMapper.selectReplyById(id)` 关联用户信息读取回帖详情。 | xhy_forum_reply_post, xhy_user | 返回 XhyForumReplyPostDto；为 null 时控制器返回 ApiResult.fail(404,"回帖不存在") 并终止。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L85-L86`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumReplyPostMapper.xml#L96-107` |
+| 3 | 仅在 L85 if (shId == null) 不成立时触发 | `xhyForumReplyPostMapper.selectReplyByIdWithShId(id, shId)` 按登录租户读取回帖详情。 | xhy_forum_reply_post, xhy_user | 返回 DTO；为 null 时返回业务码 404“回帖不存在”。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L87-L88`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumReplyPostMapper.xml#L109-122` |
+| 4 | 仅在 L158 if (existingReply == null) 不成立时触发 | `checkDataAuth(principal, existingReply)` 校验数据权限：仅创建者（userId 相同）或 isAdmin=1 可继续。 | XhyPrincipal | 非创建者且非管理员抛 BizException("无权限操作此回帖")，返回业务码 447。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L158-L161`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L316-L318` |
+| 5 | 无条件（事务内执行） | `deleteReply(id, shId)` 内先 `requireReply` 调 `xhyForumReplyPostMapper.selectByPrimaryKeyWithTenant(id,shId)`（shId 为空时 selectByPrimaryKey）复核回帖。 | xhy_forum_reply_post | 回帖不存在或已删除抛 BizException("回帖不存在")，返回业务码 447。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L107-L112` |
+| 6 | 无条件（事务内执行） | 构造 updatePost（deleted=true、updateTime=now）后执行 `xhyForumReplyPostMapper.updateByExampleSelective(updatePost,example)` 软删除回帖。 | xhy_forum_reply_post | 按 id+shId+deleted=false 条件更新 xhy_forum_reply_post，影响行数未校验。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L234-L244` |
+| 7 | 无条件（事务内执行） | `xhyForumTopicPostMapper.decrementCommentCount(replyPost.getTopicId())` 将主题帖评论数 -1。 | xhy_forum_topic_post | 主题帖 comment_count 递减。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L246-L247`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L37-42` |
+| 8 | 无条件（前置校验通过后执行） | 控制器 `return ApiResult.ok()` 返回删除成功结果。 | ApiResult | HTTP 200、业务码 0、errmsg=成功。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L164-L165`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L12` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_forum_reply_post`：xhyForumReplyPostMapper.updateByExampleSelective(updatePost,example) 软删除回帖（deleted=true）。（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L244`）
+- **db_write** `xhy_forum_topic_post`：xhyForumTopicPostMapper.decrementCommentCount(replyPost.getTopicId()) 主题帖评论数 -1。（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L247`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L37-42`）
+- **transaction** `ForumReplyPostServiceImpl.deleteReply`：@Transactional 包裹回帖复核与软删除、CommentCount 递减，异常时回滚。（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L230`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 id → 返回 HTTP 200、业务码 443，errmsg=参数不对。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 无法转换为 Long（类型不匹配） → 返回 HTTP 200、业务码 445，errmsg=参数值不对。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @LoginInfo/@RequestShId 上下文注入失败（NoAuthorityException） → 返回 HTTP 200、业务码 426，errmsg=无访问权限！。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 按 id+租户读取不到回帖（不存在或跨租户） → 返回 HTTP 200、业务码 404，errmsg=回帖不存在，不执行后续删除。（`xhy-api/src/main/java/com/shy/admin/controller/AdminForumReplyPostController.java#L157-L160`）
+- 操作者非回帖创建者且 isAdmin=0 → 返回 HTTP 200、业务码 447，errmsg=无权限操作此回帖。（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L317-L318`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L80-L84`）
+- deleteReply 内 requireReply 发现回帖不存在或已删除 → 返回 HTTP 200、业务码 447，errmsg=回帖不存在。（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L111-L112`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L80-L84`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- deleteReply 未校验 updateByExampleSelective 的影响行数，条件未命中时仍会递减主题帖评论数。
+- selectReplyById/selectReplyByIdWithShId 的 XML 关联与字段映射未展开，返回字段细节未知。
+- BizException 若带自定义 status 则按 status 返回，digest 未给出各异常 status 取值，此处按默认 447。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

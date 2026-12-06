@@ -1,0 +1,183 @@
+{
+  "summary": "官网会员搜索接口（GET /pcWeb/search/searchMemberSimpleInfo，@DesensitizationData 启用响应脱敏）：白名单 auth.ignore-path 跳过认证，仅受 IP+URI 频控、签名校验与 @DomainMapping 域名映射约束，searchType 越界返回业务码 447。流程为 PageHelper 分页查询会员列表（xhy_member、xhy_user、xhy_company），读取表头配置（xhy_global_form_config、xhy_dynamic_field_show）并填充表单答案与联系人（xhy_member_user、xhy_user、xhy_form_page、xhy_form_field、xhy_global_config 及 Redis 选项计数缓存），按表头字段过滤并脱敏后返回 total/list，业务码 0；无写库与 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（入口即执行）",
+      "action": "@DomainMapping 注入 shIdMapping，解析 keyword/searchType/listType 与默认 page=1/size=10/subType=0，AssertUtils.error 校验后进入 memberService.searchMemberSimpleInfo",
+      "targets": [
+        "PcSearchController#searchMemberSimpleInfo",
+        "@DesensitizationData"
+      ],
+      "outcome": "searchType 越界抛 ValidateException，返回 HTTP 200、业务码 447；通过则进入服务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcSearchController.java#L42-L51"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PageHelper.startPage(page,size) 后 memberMapper.searchMemberSimpleInfo(shId,keyword,searchType) 查询会员列表",
+      "targets": [
+        "xhy_member",
+        "xhy_user",
+        "xhy_company"
+      ],
+      "outcome": "返回当前页 MemberListItem 列表，可计算分页 total",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L384",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1286-1315"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getGlobalFormConfig(shId) 经 formConfigMapper.selectByPrimaryKey(shId) 读取全局表单配置",
+      "targets": [
+        "xhy_global_form_config"
+      ],
+      "outcome": "得到个人/单位会员表单 id，供表头配置与答案查询使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "dynamicFieldShowService.getByFormIdAndLocation(shId, subType==1 取个人表单否则单位表单, 2) 查询表头展示字段",
+      "targets": [
+        "xhy_dynamic_field_show"
+      ],
+      "outcome": "得到 fieldSet 字段 id 集合，用于后续剔除不展示的答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L74"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（fillContactIds 传 userType=3，L869 if (userType == null) 与 L875 if (userType == 1) 分支不成立后执行）",
+      "action": "memberUserService.getByMemberIds(memberIds,3) 经 memberUserMapper.getContactUsersByMemberIds 查询联系人",
+      "targets": [
+        "xhy_member_user",
+        "xhy_user"
+      ],
+      "outcome": "回填各会员 contactIds 联系人 id 列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L878",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L363-375"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（联系人填充完成后执行）",
+      "action": "fillMemberListFieldAnswers 内 formService.getAnsByRecordIds 按 memberPool/userPool/companyPool 读取会员、联系人、单位表单答案",
+      "targets": [
+        "FormFieldBo",
+        "XhyFormAnswer"
+      ],
+      "outcome": "得到 answerKeyItemMap，用于逐会员匹配表单字段答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormServiceImpl.java#L153-L233"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L2870 if (memberType == null || memberType == 0) 成立时触发（subType=0 时成立）",
+      "action": "getMemberPageFields 走默认分支：pageMapper.selectByExample 读 xhy_form_page、fieldMapper.selectByExample 读 xhy_form_field，并读取选项计数缓存",
+      "targets": [
+        "xhy_form_page",
+        "xhy_form_field"
+      ],
+      "outcome": "得到页面字段列表，用于组装 formAnswers 与 fieldAnswers",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（表单字段组装完成后执行）",
+      "action": "chamberConfigService.checkListCoverMobile(shId,true) 读 xhy_global_config 判定手机号/身份证是否遮挡，并按 fieldSet 过滤非表头字段",
+      "targets": [
+        "xhy_global_config",
+        "MOBILE",
+        "ID_CARD"
+      ],
+      "outcome": "敏感字段按配置脱敏，答案仅保留表头展示字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L325-L332",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（列表组装完成后执行）",
+      "action": "汇总 PageInfo total 与 list 返回 map，控制器 ResponseUtil.ok 包装",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回 total 与 list",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L379-L410",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT 选项计数缓存",
+      "detail": "表单字段读取时 FormFieldReadSupport 按 fieldId+optionId 执行 redisUtil.get 读取选项计数（仅 counterEnable 且 option 非空时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "searchType < 0 或 searchType > 2",
+      "result": "AssertUtils.error 抛 ValidateException，返回 HTTP 200、业务码 447，提示“参数错误”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcSearchController.java#L48"
+      ]
+    },
+    {
+      "condition": "缺少必填 query 参数（keyword/searchType/listType）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "query 参数类型转换失败（如 searchType 传非数字）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@DomainMapping 域名无法映射出 shId（上下文注入缺失）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "keyword 无匹配会员",
+      "result": "返回 HTTP 200、业务码 0，total=0、list=[]",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSearchServiceImpl.java#L379-L410"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getAnsByRecordIds、getMemberPageFields、getFields 等下层方法切片被截断，答案与字段组装的精确逻辑未完全展开。",
+    "subType 与 memberType（个人/单位）的取值映射未在切片中直接给出，按 getByFormIdAndLocation 与 fillMemberListFieldAnswers 入参描述。",
+    "表单答案存储的具体表未在 tablesRead 中单列，其查询实现被截断，这里只按调用链描述。",
+    "DesensitizationContextInterceptor 的具体脱敏字段规则未在切片中展开，脱敏仅由 @DesensitizationData 与 coverMobile 分支确认。"
+  ]
+}

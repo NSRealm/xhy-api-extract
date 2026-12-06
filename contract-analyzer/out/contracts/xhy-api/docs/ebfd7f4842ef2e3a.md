@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端接口，按 id 列表批量上/下线专家风采（批量设置 publish_status）。要求 admin_required（Bearer 令牌、管理端主体类型校验，开发环境内网直连按 shId 注入租户）并经请求签名校验；链路为 AdminExpertController → ExpertServiceImpl → ExpertGuideServiceImpl.guideBatchPublish，在 @Transactional 内按 shId、deleted=0、id in ids 组装条件，用 updateByExampleSelective 更新 zp_expert_guide 的 publish_status 与 update_time。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 guideBatchPublish(@RequestShId shId, @RequestParam List<Integer> ids, @RequestParam Boolean publishStatus) 委托 expertService → expertGuideService.guideBatchPublish（@Transactional）。 | AdminExpertController#guideBatchPublish | 进入专家风采批量上下线流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L208-L215`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L209-L211` |
+| 2 | 仅在 L212 if (ids == null \|\| ids.isEmpty()) 成立时触发 | 方法直接 return，不更新任何记录。 | ExpertGuideServiceImpl#guideBatchPublish | 返回业务码 0，无数据变更 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L212-L214` |
+| 3 | 无条件（前置校验通过后执行） | 按 shId、deleted=0、id in ids 构造 ZPExample，组装 record(publishStatus、updateTime) 作为更新值。 | zp_expert_guide | 得到本次上下线的目标记录条件与更新字段 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L216-L224` |
+| 4 | 无条件（前置校验通过后执行） | expertGuideMapper.updateByExampleSelective(record,example) 批量更新 zp_expert_guide 的 publish_status 与 update_time。 | zp_expert_guide | 命中记录的上线状态被批量改为 publishStatus | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L225` |
+| 5 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok()，业务码 0。 | ResponseUtil.ok | HTTP 200、业务码 0，无返回数据 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L214` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_expert_guide`：expertGuideMapper.updateByExampleSelective(record,example) 按 id 集合批量更新 publish_status、update_time（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L225`）
+- **transaction** `ExpertGuideServiceImpl.guideBatchPublish`：方法级 @Transactional(rollbackFor=Exception.class)，批量更新在同一事务内提交或回滚（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L210`）
+
+### 5.3 边界条件与异常分支
+
+- ids 为空列表（ids == null || ids.isEmpty()） → 直接返回，HTTP 200、业务码 0，无任何更新（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L212-L214`）
+- 缺少必填参数 ids 或 publishStatus → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- ids 或 publishStatus 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 无法注入登录租户上下文 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- ids 中的记录已被删除或不属于当前租户（example 条件不匹配） → 更新 0 行，接口仍返回 HTTP 200、业务码 0（静默忽略）（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L216-L225`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- publishStatus 传入 null 时是否被 @RequestParam 判定缺失取决于 Spring 参数解析与 CustomerBeanPostProcessor，无法静态确认。
+- ZPExample.andIn 对空集合的生成语义由通用 Example 实现决定，digest 未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

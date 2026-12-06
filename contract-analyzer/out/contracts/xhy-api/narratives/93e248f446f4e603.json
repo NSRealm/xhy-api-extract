@@ -1,0 +1,180 @@
+{
+  "summary": "官网会员风采列表接口 GET /pcWeb/memberGuide/list，属公开接口：安全链白名单跳过认证与主体校验，但仍受全局 IP+URI 频控与请求签名防重放拦截。接口先按 @DomainMapping 的 shId 读取 xhy_mina_style_config 取会员称谓 memberTitle：等于 2 时把 roleCode 经 zp_job 转为职务 id 后调用 getWithBranchV2 关联查询；否则走 getMemberGuidesByJobId 分支并读写 300 秒 Redis 哈希缓存。两分支都回填职务对外展示名，最终以业务码 0 返回 list/total。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器读取 jobId=0/page=1/memberType=0/branchId=0/size=10 默认参数，调用 chamberConfigService.getMinaStyleConfig(mappingShId) 执行 minaStyleConfigMapper.selectByPrimaryKey(shId) 读取 xhy_mina_style_config，取 memberTitle（缺省 3）",
+      "targets": [
+        "xhy_mina_style_config",
+        "minaStyleConfigMapper.selectByPrimaryKey(shId)"
+      ],
+      "outcome": "得到会员称谓 memberTitle，决定后续走 roleCode 分支还是 jobId 分支",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberGuideController.java#L34-L44",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L61-L64"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L47 if (memberTitle == 2) 成立时触发",
+      "action": "jobId 非 0 时以 jobId 作为 roleCode（否则 roleCode=null），调用 memberGuideService.getMemberGuidesByRoleCode(mappingShId, roleCode, branchId, page, size, null, null, true)",
+      "targets": [
+        "getMemberGuidesByRoleCode",
+        "roleCode"
+      ],
+      "outcome": "进入按职务角色码（roleCode）查询会员风采的分支",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberGuideController.java#L46-L49",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L546-L548"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L552 if (roleCode != null && roleCode != 0) 成立时触发",
+      "action": "jobService.getJobIdsByRoleCode(shId, roleCode, branchId) 执行 jobMapper.selectByExample(example) 读取 zp_job（shId/deleted=0/forbidden=0/roleCode，branchId 非空时附加）得到职务 id 列表 jobIds",
+      "targets": [
+        "zp_job",
+        "jobMapper.selectByExample(example)",
+        "getJobIdsByRoleCode"
+      ],
+      "outcome": "得到 jobIds；列表为空时提前返回 list=[]、total=0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L552-L559",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L654-L666"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L47 if (memberTitle == 2) 成立时触发",
+      "action": "PageHelper.startPage(page, limit) 后执行 memberGuideMapper.getWithBranchV2(shId, jobIds, branchId, 1, keyword) 分页查询，XML 动态条件关联 zp_member_guide、xhy_member、xhy_company、xhy_user",
+      "targets": [
+        "getWithBranchV2",
+        "zp_member_guide",
+        "TkMemberGuideMapper.xml"
+      ],
+      "outcome": "得到当页会员风采 WxMemberGuide 列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L562-L563",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/TkMemberGuideMapper.xml#L145-L194"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L47 if (memberTitle == 2) 成立时触发",
+      "action": "jobService.dealExternalJobName(memberGuideList) 批量回填职务对外展示名（内部读会员并 jobMapper.selectByExample(example) 读 zp_job），再映射 HomeModuleItemSupport.fromMemberGuides 并用 PageInfo 取 total",
+      "targets": [
+        "dealExternalJobName",
+        "zp_job",
+        "HomeModuleItemSupport.fromMemberGuides"
+      ],
+      "outcome": "组装 map（list 为 HomeModuleItem 列表、total 为分页总数）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L564-L568",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L1083-L1094",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L848"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L47 else !(memberTitle == 2) 成立时触发",
+      "action": "拼装 cacheKey=Constants.PC_MEMBER_GUIDE+shId:memberType:jobId:branchId:page:size，redisUtil.hHasKey(cacheKey,\"list\") 命中则 hget list/total、expire 300 秒后直接返回缓存",
+      "targets": [
+        "Constants.PC_MEMBER_GUIDE",
+        "redisUtil.hHasKey(cacheKey,\"list\")",
+        "redisUtil.hget"
+      ],
+      "outcome": "缓存命中时不再查库，返回缓存中的 list/total",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L479-L487",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L354-L359"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L47 else !(memberTitle == 2) 成立时触发",
+      "action": "缓存未命中时 PageHelper.startPage(page, size) 后执行 memberGuideMapper.getMemberGuidesByJobId(shId, jobId, branchId, memberType) 分页查询，XML 动态条件关联 zp_member_guide、xhy_member、xhy_company、xhy_user",
+      "targets": [
+        "getMemberGuidesByJobId",
+        "zp_member_guide",
+        "TkMemberGuideMapper.xml"
+      ],
+      "outcome": "得到当页会员风采 WxMemberGuide 列表与 PageInfo 总数",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L490-L492",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/TkMemberGuideMapper.xml#L202-L239"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L47 else !(memberTitle == 2) 成立时触发",
+      "action": "dealExternalJobName(guideList) 回填职务对外展示名后映射 HomeModuleItem，map 放 total/list，再 redisUtil.hset(cacheKey,\"list\",itemList)、hset total、expire 300 秒写缓存",
+      "targets": [
+        "redisUtil.hset(cacheKey,\"list\",itemList)",
+        "redisUtil.hset(cacheKey,\"total\",total)",
+        "redisUtil.expire(cacheKey,300)"
+      ],
+      "outcome": "返回 list/total，并把结果写入 300 秒 Redis 哈希缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L493-L501",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L297-L305"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.PC_MEMBER_GUIDE + shId:memberType:jobId:branchId:page:size 哈希缓存",
+      "detail": "仅 memberTitle != 2（L47 else）分支：缓存命中时 hget list/total 并 expire 300 秒续期；未命中时 hset list、hset total 后 expire 300 秒写入缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L479-L501",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L297-L305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberTitle==2 且 roleCode 对应 zp_job 查询结果为空",
+      "result": "直接返回 list 为空数组、total=0，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L553-L559"
+      ]
+    },
+    {
+      "condition": "xhy_mina_style_config 无该租户记录或 memberTitle 为空",
+      "result": "memberTitle 取默认值 3，走 getMemberGuidesByJobId 分支",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberGuideController.java#L43-L44"
+      ]
+    },
+    {
+      "condition": "Redis 缓存命中",
+      "result": "HTTP 200、业务码 0，直接返回缓存 list/total，300 秒 TTL 内不查库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L482-L487"
+      ]
+    },
+    {
+      "condition": "请求参数类型转换失败（如 page/size 传入非整数）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 处理）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "域名未映射到租户，@DomainMapping 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 由全局异常处理器映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getWithBranchV2 与 getMemberGuidesByJobId 的动态 SQL（foreach/if）条件未完全展开，keyword 等过滤细节需以 XML 实现为准。",
+    "HomeModuleItemSupport.fromMemberGuides 的字段裁剪与返回结构未在摘要中展示。",
+    "Constants.PC_MEMBER_GUIDE 的实际键前缀值未给出，缓存键与失效范围只能静态推断。",
+    "Redis 连接异常时 hHasKey 无 try/catch 兜底（hset/expire 有捕获），接口降级行为摘要未给出。"
+  ]
+}

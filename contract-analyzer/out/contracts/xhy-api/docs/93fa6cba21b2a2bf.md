@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -321,7 +321,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取申请表单页可添加的字段：GET /admin/form/chosenAbleApplyFields，需管理端 Bearer 令牌、管理端主体类型校验与请求签名防重放，@RequestShId 注入登录租户 shId。先按 shId+formId+pageId 取当前页字段，再按 formId 取已有申请字段，过滤掉已添加与不展示（onShow=0）的字段后返回剩余可选字段；只读无写库。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | formService.getChosenAbleApplyFields 内 getPageFields(shId, formId, pageId)：fieldMapper.selectByExample(example) 按 shId+formId+pageId+deleted=0 查 xhy_form_field，按 sort_order 升序 | xhy_form_field | 得到当前页全部字段列表 pageFields | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2260-L2262`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6509-L6515` |
+| 2 | 无条件（前置校验通过后执行） | getApplyFields(formId)：applyFieldMapper.selectByExample(example) 按 formId+deleted=0 查 xhy_apply_field，取已存在的申请字段 | xhy_apply_field | 得到已添加字段集合 existIds | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2232-L2237`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2236` |
+| 3 | 无条件（前置校验通过后执行） | 对 pageFields 执行 removeIf：字段 id 已在 existIds 中或 e.getOnShow() == 0 的条目被移除，返回剩余字段 | xhy_form_field, xhy_apply_field | 返回当前页可添加到申请表单的字段列表（可能为空数组） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2263-L2266` |
+| 4 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok(chosenAbleFields) | ResponseUtil | HTTP 200、业务码 0，data 为可选字段数组 | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L452-L453`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 formId 或 pageId → HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- formId/pageId 参数类型不匹配（如非数字） → HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（如未登录或无租户身份） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 当前页字段全部已加入申请字段，或全部 onShow=0 → 过滤后列表为空，返回 HTTP 200、业务码 0、空数组（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2265`）
+- 当前页无未删除字段（getPageFields 返回空列表） → 返回 HTTP 200、业务码 0、空数组（无业务异常分支）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2260-L2266`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getApplyFields 仅按 formId+deleted=0 查询、未带 shId 过滤，跨租户影响取决于表单 id 的唯一性。
+- 若字段 onShow 为 null，removeIf 中 e.getOnShow() == 0 自动拆箱可能抛 NPE（实体默认值未在 digest 给出）。
+- xhy_apply_field 与 xhy_form_field 的 id 对应关系未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

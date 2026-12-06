@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -83,7 +83,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 POST /admin/activity_user/updateCheckTime 修改活动报名人员的签到时间：需 Bearer 管理员会话，shId 与 userId 由 @RequestShId/@RequestUser 注入，并受签名防重放、请求体缓存与非 String 参数空白转 null 等横切规则约束。服务层先按 id+shId 校验报名归属，再查出最近一条签到记录 xhy_check_record 并改写其 createTime 为传入时间，最后选择性更新 xhy_sign_up_user 的 checkTime，方法带 @Transactional。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入服务层后执行） | shId 非空时按 id+shId 查询 signUpUserMapper.selectByPrimaryKeyWithTenant(id,shId) 校验报名归属，为空抛 447 | xhy_sign_up_user | 归属校验通过继续；否则抛 ValidateException 返回业务码 447「报名信息不存在！」 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L598-L601`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L93` |
+| 2 | 无条件（前置校验通过后执行） | updateLastCheckTime 内 getLastCheckRecord 查询最近签到记录：checkRecordMapper.selectByExampleLimitOne 按 signUserId、deleted=0、type=SIGN 并以 create_time desc 取一条 xhy_check_record | xhy_check_record | 得到最近一条签到记录或 null，供后续改写 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L89-L90`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L161-L167` |
+| 3 | 仅在 L91 if (lastCheckRecord != null) 时触发 | 将最近签到记录 createTime 置为传入 checkTime、updateTime 置为当前时间后 checkRecordMapper.updateByPrimaryKeySelective(lastCheckRecord) 写 xhy_check_record | xhy_check_record | 签到记录时间被改写；无记录时跳过该写库 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L91-L94` |
+| 4 | 无条件（前置校验通过后执行） | 构造仅含 id 与 checkTime 的 XhySignUpUser 后 updateById，signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 选择性更新 xhy_sign_up_user 并补 updateTime | xhy_sign_up_user | 主表 checkTime 被更新，返回受影响行数 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L603-L606`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38` |
+| 5 | 无条件（服务执行完成后） | 控制器返回 ResponseUtil.ok()，响应体为成功包装对象且无业务数据 | HTTP 响应 | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L186-L187`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_check_record`：checkRecordMapper.updateByPrimaryKeySelective(lastCheckRecord) 改写最近签到记录 createTime（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L94`）
+- **db_write** `xhy_sign_up_user`：signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 更新报名人员 checkTime（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38`）
+- **transaction** `ActivityUserServiceImpl#updateCheckTime @Transactional(rollbackFor=Exception.class)`：签到记录时间与报名主表 checkTime 更新同事务，异常回滚（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L597`）
+
+### 5.3 边界条件与异常分支
+
+- shId 非空且 id+shId 查不到报名人员 → 返回 HTTP 200、业务码 447（报名信息不存在！）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L600`）
+- 缺少必填请求参数 id 或 checkTime → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- checkTime 参数类型转换失败 → 返回 HTTP 200、业务码 445（参数绑定失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId/@RequestUser 上下文注入缺失 → 返回 HTTP 200、业务码 426（上下文/权限缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 报名人员无历史签到记录（lastCheckRecord 为 null） → 跳过 xhy_check_record 更新，仅更新 xhy_sign_up_user，返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L90-L95`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 无历史签到记录时直接跳过改写而不报错，业务上是否应视为失败无法静态判定
+- checkTime 的日期反序列化格式由框架与参数解析器决定，切片中未体现
+- shId 为空时跳过归属校验直接按 id 更新，跨租户风险仅由上层注入保证
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

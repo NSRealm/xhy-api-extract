@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -80,7 +80,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端按入会申请 id 关闭申请单。需管理员 Bearer 令牌与 /admin 主体类型校验，@RequestShId 注入 shId；先以 selectByPrimaryKeyWithTenant 按 id+租户读申请（不存在抛 447），再置 auditStatus=-1、applyStatus=COMPLETE，updateApply 补 updateTime 后 updateByPrimaryKeySelective 写回 xhy_member_apply；无事务与事件。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端 GET /{id}/closeApply 请求进入：校验 Bearer 令牌与 /admin 主体类型，绑定 @PathVariable id，@RequestShId 注入 shId。 | AdminMemberApplyController, XhyPrincipal | id 类型转换失败返回业务码 445，上下文缺失返回 426。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyController.java#L76-L79`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | closeApply 经 userApplyAuditService 执行 memberApplyMapper.selectByPrimaryKeyWithTenant(id,shId) 读取申请。 | xhy_member_apply, closeApply | 记录存在时返回申请实体；为空抛业务码 447「未找到申请信息！」。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L170-L173`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L326-L331` |
+| 3 | 无条件（前置校验通过后执行） | 置 auditStatus=-1、applyStatus=COMPLETE，memberApplyMapper.updateByPrimaryKeySelective(updateItem) 写 xhy_member_apply。 | xhy_member_apply, memberApplyMapper.updateByPrimaryKeySelective | 申请记录审核状态与申请状态更新为已关闭/已完成，updateTime 刷新。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L332-L334`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L720-L726` |
+| 4 | 无条件（前置校验通过后执行） | 关闭完成后返回 ResponseUtil.ok() 统一成功体。 | ResponseUtil.ok | HTTP 200、业务码 0，响应体为统一 JSON 结构。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyController.java#L80`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_member_apply`：memberApplyMapper.updateByPrimaryKeySelective(updateItem) 按主键更新 audit_status、apply_status 与 update_time（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L725`）
+
+### 5.3 边界条件与异常分支
+
+- 路径参数 id 无法转换为 Long → HTTP 200、业务码 445（TypeMismatchException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 请求缺少必填参数或参数绑定失败 → HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 登录态或租户上下文缺失（@RequestShId 解析失败） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 申请记录不存在或不属于当前租户 → HTTP 200、业务码 447「未找到申请信息！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L329-L330`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 关闭操作未校验申请当前审核/申请状态，重复调用会对同一条记录重复执行更新。
+- closeApply 调用链无 @Transactional 注解，写库失败时无事务回滚保护。
+- ApplyStatusEnum.COMPLETE 的枚举数值未在闭包中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

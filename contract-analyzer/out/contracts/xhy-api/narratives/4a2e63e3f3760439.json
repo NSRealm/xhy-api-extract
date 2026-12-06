@@ -1,0 +1,270 @@
+{
+  "summary": "管理端复制证书模板：先在当前租户内按新名称查重，再读取源证书（含底板与内容）并复制其表单（表单、页、字段），随后写入新证书模板并复制底板与底板内容，两层 @Transactional(rollbackFor=Exception.class) 包裹。接口位于 /admin 前缀，要求管理端 Bearer 令牌、管理端主体与请求签名校验；无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（管理端认证链通过后执行）",
+      "action": "AdminCertController 接收 @RequestShId 的 shId、@RequestParam certId 与 newCertName，调用 certService.copyCert 后返回 ResponseUtil.ok()",
+      "targets": [
+        "/admin/cert/copyCert",
+        "CertService.copyCert"
+      ],
+      "outcome": "进入事务方法；CertServiceImpl.copyCert 再委派 certTemplateService.copyCert",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L209-L219",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L157-L161"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（服务方法进入后首先执行）",
+      "action": "按 shId + certName + deleted=0 查询 zp_cert：certMapper.selectByExampleLimitOne(example)；若已存在同名校验抛 ValidateException",
+      "targets": [
+        "zp_cert"
+      ],
+      "outcome": "名称可用则继续；重复则 HTTP 200、业务码 447「证书名称已存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L239",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L369"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（名称查重通过后执行）",
+      "action": "certMapper.selectByPrimaryKeyWithTenant(certId, shId) 以主键+租户一次查回源证书 zp_cert，并按 needContent=true 填充底板内容",
+      "targets": [
+        "zp_cert"
+      ],
+      "outcome": "得到源证书；为 null 则 HTTP 200、业务码 447「复制失败！原证书数据异常！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L255",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L374"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L259 if (cert != null && Boolean.TRUE.equals(needContent)) 成立时触发；内容读取仅在 L336 if (withContent && pages != null && !pages.isEmpty()) 成立时触发",
+      "action": "certPageMapper.selectByExample(example) 查 zp_cert_page（certId+shId+deleted=false，sort_order 排序）；再 certPageContentMapper.selectByExample(example) 查 zp_cert_page_content 并按 pageId 归组到页对象",
+      "targets": [
+        "zp_cert_page",
+        "zp_cert_page_content"
+      ],
+      "outcome": "源证书的底板与底板内容被装配到 certDetail.pages",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L335",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L354"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（源证书读取完成后执行）",
+      "action": "copyForm→doCopyForm：formMapper.selectByPrimaryKey(formId) 读 xhy_form（为 null 抛 447），createForm 中 formMapper.insertSelective(form) 写入新 xhy_form（雪花 id）",
+      "targets": [
+        "xhy_form"
+      ],
+      "outcome": "获得新 formId 并回填到新证书；表单不存在则 HTTP 200、业务码 447「未找到表单信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L326",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L214 if (!pageList.isEmpty()) 成立时触发",
+      "action": "pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量写入 xhy_form_page，页 id 由 SequenceUtils.getLongSequence 重新生成并建立旧→新 pageId 映射",
+      "targets": [
+        "xhy_form_page"
+      ],
+      "outcome": "源表单页被复制到新表单，得到 pageMap 供字段映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 成立时触发",
+      "action": "formQueryService.getFields→fieldMapper.selectByExample 读源表单字段后，fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入 xhy_form_field（resetFields 重映射 pageId）",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "源表单字段被复制并绑定到新表单/新页",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（表单复制完成后执行）",
+      "action": "组装 copyCert（id 置 null、shId 取当前租户、formId 为新表单、certName=newCertName），certMapper.insertUseGeneratedKeys(copyCert) 写入 zp_cert",
+      "targets": [
+        "zp_cert"
+      ],
+      "outcome": "新证书模板落库并回填自增 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L385",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L364-L390"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L387 if (oldPages != null && !oldPages.isEmpty()) 成立时触发",
+      "action": "遍历源底板，BeanUtils 复制后置 id=null、certId=新证书 id，certPageMapper.insertUseGeneratedKeys(copyPage) 写 zp_cert_page 并回填新 pageId",
+      "targets": [
+        "zp_cert_page"
+      ],
+      "outcome": "源证书底板被逐页复制到新证书",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L950"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L965 if (!needCopyCertPageContents.isEmpty()) 成立时触发",
+      "action": "收集各页底板内容副本（id 置 null、certId/pageId 指向新记录）后，certPageContentMapper.insertList(needCopyCertPageContents) 批量写入 zp_cert_page_content；controller 返回 ResponseUtil.ok()",
+      "targets": [
+        "zp_cert_page_content",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，证书模板复制完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L966",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L209-L219"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_cert",
+      "detail": "certMapper.insertUseGeneratedKeys(copyCert) 插入复制后的证书模板（id 清空、shId 覆盖为当前租户、certName 为新名称）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L385"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "formMapper.insertSelective(form) 复制源表单生成新表单记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L369"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量写入复制的表单页，受 L214 if (!pageList.isEmpty()) 控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入复制的表单字段，受 L207 if (!fieldList.isEmpty()) 控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_cert_page",
+      "detail": "certPageMapper.insertUseGeneratedKeys(copyPage) 逐页插入复制底板，受 L387 if (oldPages != null && !oldPages.isEmpty()) 控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L950"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_cert_page_content",
+      "detail": "certPageContentMapper.insertList(needCopyCertPageContents) 批量插入底板内容，受 L965 if (!needCopyCertPageContents.isEmpty()) 控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L966"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CertServiceImpl.copyCert / CertTemplateServiceImpl.copyCert",
+      "detail": "@Transactional(rollbackFor=Exception.class) 两层事务：任一步骤抛异常时证书、表单、底板与内容写入整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L158",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L365"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil.get 字段选项计数缓存（Constants.FIELD_OPTION_COUNT）",
+      "detail": "复制前读取源模板字段并填充选项计数时访问 Redis 缓存，受 L47 if (e.getCounterEnable() && e.getOption() != null) 控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "当前租户下已存在同名证书模板（L368 if (exist != null)）",
+      "result": "返回 HTTP 200、业务码 447「证书名称已存在！」，不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L369"
+      ]
+    },
+    {
+      "condition": "源证书按 certId+shId 查不到（L373 if (certDetail == null)）",
+      "result": "返回 HTTP 200、业务码 447「复制失败！原证书数据异常！」，不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L374"
+      ]
+    },
+    {
+      "condition": "源证书的 formId 为空或 <= 0（doCopyForm 前置断言）",
+      "result": "返回 HTTP 200、业务码 447「未找到表单信息！」，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L366"
+      ]
+    },
+    {
+      "condition": "源表单记录不存在（form == null）",
+      "result": "返回 HTTP 200、业务码 447「未找到表单信息！」，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L368"
+      ]
+    },
+    {
+      "condition": "雪花 id 生成发生时钟回拨（L102 if (nowTime < lastStamp)）",
+      "result": "抛出 RuntimeException（Clock moved backwards. Refusing to generate id），由全局异常处理器返回统一错误响应，复制事务回滚",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 certId 或 newCertName",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "certId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失或管理端主体校验不通过（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "resetFields 源码在 digest 中被截断，字段 pageId 重映射与跳题选项处理细节无法静态确认。",
+    "selectByPrimaryKeyWithTenant 为 dao-method-heuristic 推断，其底层 SQL 与租户条件未在证据中展示。",
+    "CertServiceImpl 与 CertTemplateServiceImpl 双层 @Transactional 的传播行为与回滚边界依赖 Spring 代理配置，静态未验证。",
+    "insertUseGeneratedKeys 依赖数据库自增主键回填，若源库主键策略不同行为可能不同。"
+  ]
+}

@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -86,7 +86,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端评审结果分页查询接口（GET /admin/honesty/assessResults），需管理端 Bearer 令牌或开发环境内网免登，并通过请求签名拦截器与 @RequestShId 租户注入获取 shId。先按 recordId+shId 校验评审记录归属（不存在或跨租户返回业务码 447），再用 PageHelper 分页查询 zp_honesty_assess_result，并联表 xhy_member、xhy_user、xhy_company 回填公司名、用户名与岗位，返回 assess、total、list。本接口无写库、无事务、无跨服务 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 assessRecordMapper.selectByPrimaryKeyWithTenant(recordId,shId) 按 id+租户查询 zp_honesty_assess_record，为空则抛 ValidateException("评审记录不存在！") | zp_honesty_assess_record | 记录存在则继续；不存在或跨租户时 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L500-L507` |
+| 2 | 无条件（前置校验通过后执行） | 将评审记录放入返回 Map 的 assess 键，并 PageHelper.startPage(page,size) 开启分页 | assess, PageHelper.startPage | 返回结构初始化，assess 为评审记录实体 | `xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L94-L99` |
+| 3 | 无条件（前置校验通过后执行） | 调用 resultMapper.select(result) 读取 zp_honesty_assess_result（shId、recordId、deleted=false）得到评审结果列表 | zp_honesty_assess_result | 得到结果实体列表，空时后续直接返回 | `xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L131-L136`, `xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L99` |
+| 4 | 仅在 resultList 为 null 或空时触发 | 提前返回 map，不再查询会员与总数 | assess | HTTP 200、业务码 0，返回体仅含 assess | `xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L101-L103` |
+| 5 | 仅在 resultList 非空时触发 | 逐条转换为 ZpHonestyAssessResultVo，并将 score 除以 100 后保留 2 位小数（HALF_EVEN） | ZpHonestyAssessResultVo | 得到 voList，并抽取 userId 作为 memberIds | `xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L105-L112` |
+| 6 | 仅在 resultList 非空时触发 | 调用 memberService.getByMemberIds(memberIds)，内部执行 memberMapper.getByMemberIds 联表读取 xhy_member、xhy_user、xhy_company 并构建 memberMap | xhy_member, xhy_user, xhy_company | 得到会员 Map 与 userIds | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L236-L241`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L534-L537` |
+| 7 | 仅在 resultList 非空时触发 | 调用 MemberUserService.getByIds(userIds)，内部 userMapper.selectByExample 分批查询 xhy_user 并构建 userMap | xhy_user | 得到用户 Map，用于回填公司名与用户名 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L57-L68` |
+| 8 | 仅在 resultList 非空时触发 | 遍历 VO 回填 company、username、jobName，并写入 map 的 total（PageInfo.of(resultList).getTotal()）与 list | total, list | HTTP 200、业务码 0，返回 assess、total、list | `xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L118-L128` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 recordId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- recordId/page/size 类型转换或绑定失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（无法取到租户身份） → 返回 HTTP 200、业务码 426（NoAuthorityException 经全局异常处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- recordId 对应记录不存在，或记录 shId 与当前租户不一致 → 返回 HTTP 200、业务码 447，提示“评审记录不存在！”（`xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L502-L504`）
+- 评审结果列表为空 → 返回 HTTP 200、业务码 0，返回体仅含 assess，无 total/list（`xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L101-L103`）
+- 评审结果非空但 memberMap 未命中对应会员 → member 为 null，L120 的 member.getUserId() 可能空指针，由全局异常兜底（`xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L118-L123`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- PageHelper 分页 SQL 由插件改写，total 依赖 PageInfo.of(resultList) 统计。
+- memberMap 未命中时未对 member 判空，L120-L123 存在 NPE 风险。
+- xhy_company 来自 XhyMemberMapper.xml 联表查询，具体字段映射未在 digest 展开。
+- score 先除以 100 的百分制语义为静态推断。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

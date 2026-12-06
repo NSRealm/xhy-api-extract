@@ -1,0 +1,260 @@
+{
+  "summary": "管理端会员信息补录审核接口（POST /admin/memberSupplement/audit）。管理端 Bearer 令牌认证与 /admin 主体类型校验（SecurityConfig#L92），shId、auditUserId 分别由 @RequestShId、@RequestUser 注入。流程：校验并读取补录单 → 带 auditStatus=0 条件更新审核结果 → 审核通过后更换代表人、新建联络人用户、补录答案写入资料池并同步企业/用户/行业实体表，事务内发布 MemberModifyEvent 与 UserPersonInfoSyncEvent。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 shId、id、auditUserId 非空且 auditStatus∈{1,2}；memberSupplementMapper.selectByPrimaryKey(id) 读 xhy_member_supplement，校验存在、租户匹配、未删除、auditStatus=0",
+      "targets": [
+        "xhy_member_supplement"
+      ],
+      "outcome": "校验失败抛 ValidateException（业务码 447）；通过则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L92-L116",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L321-L338"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberSupplementMapper.updateByExampleSelective(updateItem, auditExample) 更新 xhy_member_supplement 的审核状态/审核人/审核时间/原因，示例条件为 id 且 auditStatus=0",
+      "targets": [
+        "xhy_member_supplement"
+      ],
+      "outcome": "rows==0 抛 447；auditStatus!=1 时直接返回，仅审核通过进入后续同步",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L114",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L115"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在审核通过（auditStatus==1）且 L423 if (user != null && !delegateMobile.equals(user.getMobile())) 成立时触发",
+      "action": "memberService.changeDelegate 更换代表人：memberMapper.updateByPrimaryKeySelective(member) 写 xhy_member，loginMapper.updateByExampleSelective 写 zp_login，并发布 MemberModifyEvent",
+      "targets": [
+        "xhy_member",
+        "zp_login"
+      ],
+      "outcome": "代表人手机号与登录账号同步更新；异常回滚事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L304",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在审核通过且 L452 if (exist == null) 成立时触发（联络人手机号尚未建用户）",
+      "action": "userService.createUserByAuthMobile 新建 xhy_user（userMapper.insertSelective）并回填资料池字段，随后 memberUserMapper.insertSelective(memberUser) 写 xhy_member_user 建立会员关联",
+      "targets": [
+        "xhy_user",
+        "xhy_member_user"
+      ],
+      "outcome": "新联络人用户创建并关联会员；发布 UserPersonInfoSyncEvent",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1135"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在审核通过且补录页存在带 refId 的字段答案时触发",
+      "action": "syncSupplementAnswersToPools 逐页调用 formService.saveAnswers 写 xhy_form_answer（answerMapper.batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective、updateByExampleSelective）",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "补录答案按页 flag 映射到资料池 formId+recordId 落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L646-L707",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在审核通过且 L110 if (content == null)、L274 if (companyFormDto.getCompanyId() != null) 等企业同步分支成立时触发",
+      "action": "syncBizEntitiesFromPoolsAfterSupplementApproved 同步企业：companyMapper.insertSelective/updateByPrimaryKeySelective 写 xhy_company，companyContentMapper.insertSelective/updateByPrimaryKeySelective 写 zp_company_content",
+      "targets": [
+        "xhy_company",
+        "zp_company_content"
+      ],
+      "outcome": "企业实体表与单位内容表按资料池答案更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在审核通过且 L452 if (exist == null)、L117 if (company.getIndustryIds() != null) 等用户/行业同步分支成立时触发",
+      "action": "同步用户与行业：userMapper.insertSelective/updateByPrimaryKeySelective/logicDeleteById 写 xhy_user，memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys/updateByExampleSelective 写 zp_member_industry，companyMapper.updateStaffCompanyName 更新 xhy_form_answer",
+      "targets": [
+        "xhy_user",
+        "zp_member_industry",
+        "xhy_form_answer"
+      ],
+      "outcome": "用户、行业关联与资料池答案同步；事务提交后返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_supplement",
+      "detail": "审核结果更新：memberSupplementMapper.updateByExampleSelective(updateItem, auditExample)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L114"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "代表人变更：memberMapper.updateByPrimaryKeySelective(member)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L304"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "用户新建/更新/逻辑删除：userMapper.insertSelective、userMapper.updateByPrimaryKeySelective、userMapper.logicDeleteById",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_user",
+      "detail": "补录联络人关联：memberUserMapper.insertSelective(memberUser)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1135"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "答案写入/更新：answerMapper.batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective、updateByExampleSelective",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "企业同步：companyMapper.insertSelective(company)、companyMapper.updateByPrimaryKeySelective(company)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "单位内容同步：companyContentMapper.insertSelective/updateByPrimaryKeySelective(companyContent)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L114"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "登录账号同步：loginMapper.updateByExampleSelective(login, example)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "会员行业同步：memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys、updateByExampleSelective",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "memberSupplementAudit/audit/changeDelegate/addContact/saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class)：补录审核与后续同步在同一事务内提交或回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L322",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L93"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent、UserPersonInfoSyncEvent",
+      "detail": "SpringUtil.publishEvent 发布会员变更与用户资料同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId、id、auditUserId 缺失或非法，或 auditStatus 非 1、2",
+      "result": "返回 HTTP 200、业务码 447（shId/id/auditUserId不能为空！/审核状态不合法！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L95",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L98"
+      ]
+    },
+    {
+      "condition": "补录单不存在、shId 不匹配或已删除",
+      "result": "返回 HTTP 200、业务码 447（补录申请不存在！/补录申请已删除！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L325",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L102"
+      ]
+    },
+    {
+      "condition": "申请已审核（auditStatus!=0）或并发下更新影响行数为 0",
+      "result": "返回 HTTP 200、业务码 447（当前申请已审核，请勿重复操作！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L326",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L115"
+      ]
+    },
+    {
+      "condition": "同步时未找到补录对应会员或协会表单配置",
+      "result": "返回 HTTP 200、业务码 447（未找到补录对应会员！/未找到协会表单配置！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L650",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L653"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 id 或 auditStatus",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（如 id/auditStatus 非数字）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId/@RequestUser 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "syncBizEntitiesFromPoolsAfterSupplementApproved（L514-L598）源码被截断，实体同步各分支只能按静态写库事实概括。",
+    "联络人手机号匹配与建用户依赖运行期用户数据，createUserByAuthMobile/addContact 实际触发次数不确定。",
+    "saveAnswers 内 exist.containsKey 分支取决于资料池既有答案，批量插入或更新静态不可判定。",
+    "资料池 formId/recordId 由协会表单配置与会员数据决定，运行期值无法静态确定。",
+    "Redis 选项计数键值动态拼接，是否读写取决于字段 counterEnable/option 配置。"
+  ]
+}

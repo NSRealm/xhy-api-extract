@@ -1,0 +1,315 @@
+{
+  "summary": "提交入会申请 POST /mms/userApply/commit（Bearer 鉴权、@Idempotent 幂等）：校验入会与任职信息后按分支 upsert 个人/单位主体，按 isNewCommit 新增或更新 xhy_member_apply、保存答案并启动或重新提交流程（写 xhy_process 等表，节点回调远调 xhy-declare），末尾统计写 zp_statistics_report_temporary 并返回 errno/applyId；异常 HTTP 200（426/447）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求绑定与幂等校验通过后执行）",
+      "action": "commit 接收 @Validated MemberApplyDto 与 @LoginInfo 主体，@Idempotent 幂等锁后调用 insertChamberApplyProcess(dto,principal)。",
+      "targets": [
+        "POST /mms/userApply/commit"
+      ],
+      "outcome": "进入入会申请业务逻辑",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserApplyController.java#L138-L146",
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 branchId 缺省、offerBranch/offerJob 搭配、入会所属与拟任职职务合法性，并读取 xhy_member_apply_type 等表单配置。",
+      "targets": [
+        "xhy_member_apply_type",
+        "xhy_form_field"
+      ],
+      "outcome": "校验通过并取得表单配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L414",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L300-L309"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L297 if (exist == null)、L297 else !(exist == null)、L81 if (StringUtils.isBlank(user.getPassword()))、L71 if (!adds.isEmpty())、L117 if (company.getIndustryIds() != null) 时触发",
+      "action": "updatePersonInfo：userMapper.insertSelective(user) 写 xhy_user，memberIndustryMapper 批量写 zp_member_industry。",
+      "targets": [
+        "xhy_user",
+        "zp_member_industry"
+      ],
+      "outcome": "个人主体与行业标签落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L287 if (exist == null)、L274 if (companyFormDto.getCompanyId() != null)、L110 if (content == null)、L110 else !(content == null)、L83 if (StrUtil.isBlank(company.getPassword())) 时触发（memberType==2）",
+      "action": "upsertCompanyInfo：companyMapper.insertSelective(company) 写 xhy_company，companyContentMapper.insertSelective 写 zp_company_content。",
+      "targets": [
+        "xhy_company",
+        "zp_company_content"
+      ],
+      "outcome": "单位主体与内容落库（仅单位会员申请）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L431 if (isNewCommit) 成立时触发",
+      "action": "memberApplyMapper.insertSelective(memberApply) 新增 xhy_member_apply，生成申请 ID 并置 WAIT_CHECK。",
+      "targets": [
+        "xhy_member_apply"
+      ],
+      "outcome": "新增申请记录并生成 applyId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L438"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L431 else !(isNewCommit) 成立时触发",
+      "action": "驳回重填：memberApplyMapper.updateByPrimaryKeySelective(memberApply) 更新 xhy_member_apply 的更新人与时间。",
+      "targets": [
+        "xhy_member_apply"
+      ],
+      "outcome": "已有申请记录被更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L443"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey()))、L3738 if (exist == null)、L3738 else !(exist == null) 时触发",
+      "action": "saveApplyAnswer 经 FormServiceImpl.saveAnswers 调 answerMapper.batchInsertSelectiveWithoutGeneratedKeys 等写 xhy_form_answer。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案落库或更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（申请主表与表单答案落库后执行）",
+      "action": "processTemplateService.getProcessConfig 读 xhy_global_process_config，按会员类型取流程模板 ID，为空或 0 抛 BizException。",
+      "targets": [
+        "xhy_global_process_config"
+      ],
+      "outcome": "取得流程模板 ID，否则业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1039-L1042",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L452"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L455 if (isNewCommit) 成立时触发；其中节点回调仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发",
+      "action": "processApplicationService.start 启动流程：processMapper.insertSelective 写 xhy_process、processLogMapper.insertSelective 写 xhy_process_log，节点回调经 DeclareClient.getRecordById 远调。",
+      "targets": [
+        "xhy_process",
+        "xhy_process_log",
+        "DeclareClient.getRecordById"
+      ],
+      "outcome": "流程实例与首节点日志创建并回写 processId",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L466 if (memberApply.getProcessId() == null || memberApply.getOpUser() == null) 成立时触发",
+      "action": "memberApplyMapper.selectByPrimaryKey(memberApply.getId()) 读 xhy_member_apply，补齐 processId 与 opUser。",
+      "targets": [
+        "xhy_member_apply"
+      ],
+      "outcome": "驳回重填场景取得最新申请记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L467"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L455 else !(isNewCommit) 成立时触发",
+      "action": "构造 ProcessAuditDto（补充材料，重新提交）并调 processApplicationService.audit 重新提交流程。",
+      "targets": [
+        "processApplicationService.audit"
+      ],
+      "outcome": "驳回申请重新进入审批流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L105-L128"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（流程处理完成后执行）",
+      "action": "重查 memberApply 后异步统计写 zp_statistics_report_temporary，changeApplyStatus 后 memberApplyMapper.updateByPrimaryKeySelective(memberApply) 更新 xhy_member_apply，返回 errno/applyId。",
+      "targets": [
+        "xhy_member_apply",
+        "zp_statistics_report_temporary"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0（errno=0、applyId）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L483"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_apply",
+      "detail": "insertSelective(L438)/updateByPrimaryKeySelective(L443、L483)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L438"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "insertSelective(L45)/updateByPrimaryKeySelective(L75)/updateByExampleSelective(L93)",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "insertSelective(processLog)(L40)",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "insertSelective(L80)/updateByPrimaryKeySelective(L71、L348、L599)",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "insertSelective(L79)/updateByPrimaryKeySelective(L116)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "insertSelective(L82、L111)/updateByPrimaryKeySelective(L114)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L82"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "batchInsertSelectiveWithoutGeneratedKeys(L3456)/batchUpdateSelective(L3572)/insertSelective(L3742)",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "batchInsertSelectiveWithoutGeneratedKeys(L72)/updateByExampleSelective(L288)",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_statistics_report_temporary",
+      "detail": "updateCountByShIdAndCount(L52)/insertSelective(L64)",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "流程节点回调远调 xhy-declare（仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "数据库事务",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖主流程与流程启动/审批",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L405"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher",
+      "detail": "UserPersonInfoSyncEvent 与流程节点进出/审批事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "STATISTICS_REPORT+shId",
+      "detail": "hIncr 统计入会申请数量",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L48"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "Bearer 令牌缺失或 @LoginInfo 注入失败（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "offerBranch 非空且 offerJob 为空",
+      "result": "HTTP 200、业务码 447：请选择拟任职职务！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L414"
+      ]
+    },
+    {
+      "condition": "所选入会所属不可申请",
+      "result": "HTTP 200、业务码 447：所选入会所属不可申请！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L522"
+      ]
+    },
+    {
+      "condition": "processTemplateId 为空或 0",
+      "result": "HTTP 200、业务码 447：未配置入会申请流程，请联系秘书处",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L452"
+      ]
+    },
+    {
+      "condition": "当前主体已在申请中",
+      "result": "HTTP 200、业务码 447：当前主体正在申请中！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyQueryServiceImpl.java#L56"
+      ]
+    },
+    {
+      "condition": "流程已被他人处理（重复提交）",
+      "result": "HTTP 200、业务码 447：流程已被他人处理，请刷新后重试！",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L72"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "表单答案保存与流程启动/审批的下层源码切片被截断，细节按静态事实推断。",
+    "xhy_user/xhy_company 走 insert 或 update 由运行时主体是否已存在决定。",
+    "统计临时表写入在 @Async 方法中执行，异步失败不回滚主事务。"
+  ]
+}

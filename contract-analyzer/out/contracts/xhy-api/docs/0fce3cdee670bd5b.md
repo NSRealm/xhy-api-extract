@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminMemberClassHourController#excelExport(java.lang.Integer,java.lang.String,com.shy.common.auth.entity.XhyPrincipal)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberClassHourController.java#L108-L114` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：41） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：42） |
 
 ## 2. 安全与横切策略链
 
@@ -52,7 +52,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -85,7 +85,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端同步导出学时明细（GET /admin/classHour/excelExport）：按登录协会 shId 与可选 year、username 过滤，classHourMapper.sumClassHourByUser 按用户汇总学时（联查 xhy_member_class_hour 等表），无数据抛 447；再批量装配用户身份后生成 Excel 上传对象存储并返回路径。需管理端 Bearer 令牌与请求签名校验，全程只读、无写库与 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 year、username 与 @LoginInfo principal，取 principal.getShId() 调用 memberClassHourService.excelExport(shId, year, username) | ClassHourExportVo | 进入导出服务，返回值（对象存储文件路径）由 ResponseUtil.ok 包装 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberClassHourController.java#L110-L113` |
+| 2 | 无条件（前置校验通过后执行） | keyword 去空白（StrUtil.isBlank 则置 null）后按用户汇总：classHourMapper.sumClassHourByUser(shId,searchKeyword,classHourYear)，SQL 联查 xhy_member_class_hour、xhy_user、xhy_member、xhy_company | xhy_member_class_hour, xhy_user, xhy_member | 得到一人一行的 ClassHourUserSumVo 汇总 rows | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L323-L325` |
+| 3 | 仅在 L326 if (rows.isEmpty()) 成立时触发 | 抛 new ValidateException("暂无数据！")，中止导出 | xhy_member_class_hour | 返回 HTTP 200、业务码 447，提示“暂无数据！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L326-L327` |
+| 4 | 无条件（前置校验通过后执行） | 批量装配身份：buildUserIdentityTexts 内 BatchExecutor 调 memberUserService.getByIds、expertQueryService.getExpertMapByUserIds、memberUserService.buildPersonalIdentity，分批只读 xhy_user、zp_expert_info、xhy_member_user、xhy_member、xhy_member_offer、xhy_company 等表 | xhy_user, zp_expert_info, xhy_member | 生成 userId 到身份文本映射，无身份时兜底为“用户” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L330-L331`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L360-L363` |
+| 5 | 无条件（前置校验通过后执行） | 循环组装 ClassHourExportVo 后用 ExcelUtils.writeExcel(exportList,"学时统计",null,ClassHourExportVo.class) 生成 xlsx 字节，再 cosClientUtils.uploadFile(bytes,shId,"学时统计",CosFilePathEnum.EXCEL,FileSuffixEnum.XLSX) 上传 | Excel 文件, COS 对象存储 | 返回文件访问路径，控制器以 HTTP 200、业务码 0 返回 path | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L346-L347`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153-L1155` |
+
+### 5.2 副作用汇总
+
+- **file** `COS 对象存储 shy/{shId}/excel/学时统计-{timestamp}.xlsx`：ExcelUtils.writeExcel 生成 xlsx 字节后由 cosClientUtils.uploadFile(bytes, shId, "学时统计", CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX) 上传，返回访问路径（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L346-L347`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153-L1155`）
+
+### 5.3 边界条件与异常分支
+
+- 按用户汇总结果 rows 为空 → 返回 HTTP 200、业务码 447，提示“暂无数据！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L326-L327`）
+- year 等 query 参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @LoginInfo 登录主体注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- COS 上传抛出 CosClientException → 异常被捕获记日志并返回空字符串路径，接口仍返回 HTTP 200、业务码 0，但 path 为空（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L291-L295`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- sumClassHourByUser 的 Mapper XML（#L204-244）动态 bind/if 细节未完整展开，筛选与联查条件以 XML 原件为准。
+- 身份装配链路（getByIds/getExpertMapByUserIds/buildPersonalIdentity）部分下层方法切片被截断，查询条件无法完全确认。
+- ExcelUtils 表头为空分支（#L113-L114）在本调用传入 clazz=ClassHourExportVo.class 时不可达。
+- COS 上传与 Excel 生成依赖外部配置，上传失败后的客户端影响未在服务端切片体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -115,7 +145,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/41 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/42 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

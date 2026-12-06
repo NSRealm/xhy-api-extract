@@ -57,8 +57,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -89,7 +89,43 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：小程序在线课堂列表查询接口（GET /mms/onlineClassroom/list），需 Bearer 令牌认证并叠加请求签名校验，开发环境内网直连可由 InnerAccessAuthFilter 免登注入租户；@RequestUser 注入当前登录用户 ID。流程按 shId/courseId/分类/标题构建 ZPExample 分页查询 zp_online_classroom，再按 courseId 与 userId 分支远程调用 xhy-info-service 补分类名、读 zp_article_interactive 补浏览数与观看进度，最后返回 list/total；接口不写库。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET 请求，@RequestParam 绑定 shId/page/courseId/type/size/categorySn/title/sectionId，@RequestUser 注入 userId，调用 onlineClassroomService.getList | MmsTrainingController.list, onlineClassroomService.getList | 进入业务逻辑；参数缺失或类型错误分别由全局异常处理返回 443/445 | `xhy-api/src/main/java/com/shy/mms/controller/MmsTrainingController.java#L99-L105`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 仅在 L108 if (queryCourseId != null && queryCourseId > 0) 时触发 | resolveContentCourseId 解析内容源课程：courseMapper.selectByExampleLimitOne 按 shId+id+deleted 查 zp_training_course，并校验只允许一级引用 | zp_training_course, courseMapper.selectByExampleLimitOne | 得到实际查询用课程 id；源课程不存在或失效时回退原 id | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L122`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/training/spi/CourseContentSourceSpiImpl.java#L19-L30` |
+| 3 | 仅在 L116 if (categorySn != null) 时触发 | infoClient.getLeaveList 取分类下级（为空时仅用 categorySn），再 infoClient.getByCategorySn 判定 isList 决定排序，并 andIn categorySn 过滤 | InfoClient.getLeaveList (/info/server/category/getLeaveList), InfoClient.getByCategorySn (/info/server/category/getByCategorySn) | 得到分类过滤列表与 isLeave 排序规则 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L117-L126` |
+| 4 | 无条件（前置校验通过后执行） | 构建 ZPExample（shId/courseId/deleted=0 及可选 sectionId/title/type/publishStatus），PageHelper.startPage 后 onlineClassroomMapper.selectByExample 查 zp_online_classroom | zp_online_classroom, onlineClassroomMapper.selectByExample | 返回按 sort_order、publish_time desc 排序的课堂分页列表 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L152` |
+| 5 | 若课堂列表为空（onlineClassrooms.isEmpty()） | getList 在列表为空时直接返回空 map，不再执行后续分类名与互动数据补全 | Map<String,Object> | 返回 HTTP 200、业务码 0，data 为空对象 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L70-L72` |
+| 6 | 仅在 L74 if (courseId == 0L) 时触发 | infoClient.getByCategorySns 批量查分类名，逐个回填 onlineClassrooms 的 categoryName | InfoClient.getByCategorySns (/info/server/category/getByCategorySns) | 分类名补全；分类缺失时用空 CategoryBo 兜底 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L76-L77` |
+| 7 | 仅在 L81 if (userId == 0) 时触发 | articleInteractiveService.getDataByTypeAndArticleIds 经 articleInteractiveMapper.getArticleInteractiveDataByTypeAndIds 与 getArticleInteractiveDifDataByTypeAndIds 读 zp_article_interactive，回填 views | zp_article_interactive, articleInteractiveMapper.getArticleInteractiveDataByTypeAndIds, articleInteractiveMapper.getArticleInteractiveDifDataByTypeAndIds | 游客视角浏览数补全（展示值减去虚构值） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L264`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L266` |
+| 8 | 仅在 L86 if (userId > 0) 时触发 | articleInteractiveService.getByArticleIdsAndUserId 经 articleInteractiveMapper.selectByExample 按 shId/userId/articleId/type/courseId 读 zp_article_interactive，回填 duration、hoursAdd | zp_article_interactive, articleInteractiveMapper.selectByExample | 登录用户观看进度与已观看时长补全 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L335` |
+| 9 | 无条件（前置校验通过后执行） | 把课堂列表与 PageInfo 统计的 total 装入 map，控制器 ResponseUtil.ok(map) 返回 | list, total | 返回 HTTP 200、业务码 0，data 含 list 与 total | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L97-L99`, `xhy-api/src/main/java/com/shy/mms/controller/MmsTrainingController.java#L104` |
+
+### 5.2 副作用汇总
+
+- **outbound_feign** `InfoClient.getByCategorySns (/info/server/category/getByCategorySns)`：仅在 L74 if (courseId == 0L) 时触发，向 xhy-info-service 批量查询分类名用于回填列表（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L76`）
+- **outbound_feign** `InfoClient.getLeaveList (/info/server/category/getLeaveList)`：仅在 L116 if (categorySn != null) 时触发，向 xhy-info-service 查询分类下级列表（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L117`）
+- **outbound_feign** `InfoClient.getByCategorySn (/info/server/category/getByCategorySn)`：仅在 L116 if (categorySn != null) 时触发，向 xhy-info-service 查询分类详情以判定 isList 排版（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L119`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443，提示缺少必填请求参数（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- page/size/courseId/type 等参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 仅在 L108 if (queryCourseId != null && queryCourseId > 0) 时触发：内容源课程解析命中 AssertUtils.error(course == null,"未找到课程！") → 返回 HTTP 200、业务码 447，提示未找到课程（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L45`）
+- 仅在 L108 if (queryCourseId != null && queryCourseId > 0) 时触发：源课程自身仍引用其他课程 → 返回 HTTP 200、业务码 447，提示被引用的课程不能再引用其他课程（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L61`）
+- @RequestUser 上下文注入缺失（未登录或无用户身份） → 返回 HTTP 200、业务码 426（NoAuthorityException 由全局异常处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- Feign 依赖 xhy-info-service 的 getByCategorySns/getLeaveList/getByCategorySn 返回结构未在本接口证据中展开。
+- ZPExample 条件拼接与 PageHelper 分页生成的最终 SQL 依赖运行时参数，未静态展开。
+- courseId>0 时 CourseContentResolver.resolve 内 447 断言在当前读链路的实际可达性未完全证实。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

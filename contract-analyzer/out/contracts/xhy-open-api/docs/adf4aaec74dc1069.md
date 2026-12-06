@@ -42,8 +42,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -167,7 +167,7 @@
 ### 5.3 边界条件与异常分支
 
 - 缺少必填查询参数 appKey 或 processId → 触发 MissingServletRequestParameterException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 443。（`xhy-open-api/src/main/java/com/shy/open/ai/admin/AiProcessController.java#L46`）
-- processId 类型转换或参数校验失败 → 触发 TypeMismatch/BindException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 445。（`xhy-open-api/src/main/java/com/shy/open/ai/admin/AiProcessController.java#L46`）
+- processId 类型转换或参数校验失败 → 触发 MethodArgumentTypeMismatchException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 445。（`xhy-open-api/src/main/java/com/shy/open/ai/admin/AiProcessController.java#L46`）
 - admin == null || admin.getShId() == 0 → 抛出 BizException("无效凭证！")，HTTP 状态码 200（静态事实中 businessCode 为 null）。（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L345-L347`）
 - processMapper.selectByPrimaryKey(processId) 返回 null → ProcessDetailSupport.processDetail 未对 process 做判空（注释写明由调用方保证非空），直接调用 process.getProcessType() 将引发 NullPointerException。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L181-L183`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessDetailSupport.java#L26-L31`）
 - UserPointServiceImpl#getApplyInfo 中 pointApply == null → 未对 pointApply 判空即调用 pointApply.getShId()，若主表记录不存在将引发 NullPointerException。（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L792-L794`）

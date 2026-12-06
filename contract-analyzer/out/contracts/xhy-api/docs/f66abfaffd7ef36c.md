@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminContinueEducationController#createExamination(com.shy.db.entity.ZpExamination)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminContinueEducationController.java#L183-L189` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：68） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：56） |
 
 ## 2. 安全与横切策略链
 
@@ -112,7 +112,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（31 处） |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
+| `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（29 处） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -145,7 +146,57 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端创建继续教育考试：POST /admin/continueEducation/createExamination，@Idempotent 并发防重，需管理端 Bearer 令牌与请求签名。包装层强制 examination.type=5 后进入 @Transactional 的 createExamination：先校验考试开关、次数、结果公布、试卷/题库与时间，再按开关写 xhy_exercise 练习配置、写 zp_examination 主记录与按题型抽题设置 zp_examination_setting。type!=1 时提前返回，报名配置、积分关系与二维码事件仅独立考试路径可达。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 请求进入后执行 | @Idempotent 并发防重后以 @RequestBody @Validated(Create) 绑定 ZpExamination，ContinueEducationServiceImpl 先 examination.setType(5) 再调 examinationService.createExamination，控制器返回 ResponseUtil.ok(examination.getId()) | ZpExamination, ExaminationServiceImpl#createExamination | 重复提交被幂等锁拦截；本路由固定为非独立考试 type=5，成功返回考试 id（业务码 0） | `xhy-api/src/main/java/com/shy/admin/controller/AdminContinueEducationController.java#L183-L189`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L309-L313` |
+| 2 | 无条件（进入 createExamination 后执行） | valid(examination) 依次 checkTitleExist（type!=1 直接跳过重名校验）、校验 bitSwitch 非空、正式/模拟开关下的次数/公布/试卷或题库与题目数量分值配置，以及开始结束时间先后 | ExaminationServiceImpl#valid | 任一校验失败抛 ValidateException，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1015`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L515-L571` |
+| 3 | 仅在 L107 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发，或仅在 L109 if (exerciseEnable.getOpenExercise() != null && exerciseEnable.getOpenExercise()) 成立时触发 | exerciseService.dealExercise 中：exerciseId 有效时 exerciseMapper.updateExerciseConfig(exerciseId,normalizedSource,questionnaireIds,joinPaperIds(paperIds),openOn) 更新已有练习配置；否则 openExercise=true 时 createExercise 后 exerciseMapper.insertSelective(exercise) 新增 xhy_exercise | xhy_exercise | 练习配置被更新或新增，并回填 exerciseId | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L103-L112`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L65` |
+| 4 | 无条件（valid 与练习配置处理后执行） | 回填 createTime/updateTime、id=SequenceUtils.getLongSequence()、preventLeave/signConfirm 默认 false 后 examinationMapper.insertSelective(examination) 写 zp_examination | zp_examination | 考试主记录落库 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1017-L1028` |
+| 5 | 仅在 L1079 if (((examination.getBitSwitch() >> 1) & 1) == 1) 成立时触发 | saveExaminationSettings 对非固定试卷来源先 examinationSettingMapper.deleteByExample 清空 zp_examination_setting，再由 updateExaminationSetting 调 examinationSettingMapper.batchInsertSelective 重建正式/模拟抽题设置 | zp_examination_setting | 考试抽题设置先删后插，按题型数量与分值重建 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1073-L1086`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L663` |
+| 6 | 仅在 L1033 if (examination.getType() != 1) 成立时触发 | 非独立考试直接 return，跳过报名配置、积分关系与考试二维码事件发布 | xhy_sign_up_info, xhy_point_relation, WxCodeGenEvent | 本路由 type=5 恒命中，方法在此提前结束，事务提交后返回 examination.getId()（业务码 0） | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1033-L1035`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L311-L312` |
+| 7 | 仅在 L1033 if (examination.getType() != 1) 不成立（独立考试 type=1）时触发，且仅在 L1053 if (oldId != null) 成立时触发 | addSignUpInfo 走 formService.copyForm 复制原表单，pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 写 xhy_form_page（L214 非空分支） | xhy_form_page | 复制场景下表单分页数据落库；createExamination 传 oldId=null 通常不触发 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L214-L215` |
+| 8 | 仅在 L1033 if (examination.getType() != 1) 不成立（独立考试 type=1）时触发，且仅在 L1053 else !(oldId != null) 成立时触发 | formService.initForm 以 formMapper.insertSelective(form) 写 xhy_form、fieldMapper.batchInsertSelectiveWithoutGeneratedKeys 写 xhy_form_field（L207 非空分支），随后 signUpInfoMapper.insertSelective 写 xhy_sign_up_info，signUpFeeService.addFeeList 写 xhy_sign_up_fee（L77 非空分支） | xhy_form, xhy_sign_up_info, xhy_sign_up_fee | 报名表单、报名配置与费用落库，补考费以 feeType=-1 一并写入 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L208`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1056-L1059`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86` |
+| 9 | 仅在 L1033 if (examination.getType() != 1) 不成立（独立考试 type=1）时触发，内部按 pointRuleId 空值与关系存在性进入 L596、L607、L613 分支 | userPointService.addPointRelation(signUpInfo.getPointRuleId(), examination.getId(), EXAM)：pointRuleId 为空 clearPointRelation，关系为空 insertSelective，规则变更 updateByPrimaryKeySelective，均作用于 xhy_point_relation | xhy_point_relation | 考试积分关联被清理、新增或更新 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1038`, `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L594-L618` |
+| 10 | 仅在 L1033 if (examination.getType() != 1) 不成立（独立考试 type=1）时触发 | applicationContext.publishEvent(new WxCodeGenEvent(shId, WX_CODE_EXAMINATION, examination.getId()))，由监听器在事务提交后异步生成考试报名二维码 | WxCodeGenEvent | 事件在事务内发布、提交后异步处理，接口线程不等待二维码生成 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1039-L1042` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_examination`：examinationMapper.insertSelective(examination) 新增考试主记录（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1028`）
+- **db_write** `zp_examination_setting`：examinationSettingMapper.deleteByExample 清空旧设置（L663）后 examinationSettingMapper.batchInsertSelective 批量重建（L703），受 L1079 bitSwitch 正式考试开关控制（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L663`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L703`）
+- **db_write** `xhy_exercise`：exerciseMapper.updateExerciseConfig（L107 exerciseId 有效分支）或 exerciseMapper.insertSelective(exercise)（L109 openExercise 分支）维护练习配置（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L65`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L73`）
+- **db_write** `xhy_form`：formMapper.insertSelective(form) 新增报名表单（L1053 else 非复制分支）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166`）
+- **db_write** `xhy_form_field`：fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量新增表单字段（L207 非空分支）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208`）
+- **db_write** `xhy_form_page`：pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量新增表单分页（L214 非空分支，复制表单路径）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215`）
+- **db_write** `xhy_sign_up_info`：signUpInfoMapper.insertSelective(signUpInfo) 新增考试报名配置（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1059`）
+- **db_write** `xhy_sign_up_fee`：feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量新增报名费用与补考费（L77 非空分支）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86`）
+- **db_write** `xhy_point_relation`：addPointRelation 按分支 pointRelationMapper.clearPointRelation(L597)/insertSelective(L612)/updateByPrimaryKeySelective(L615) 维护考试积分关联（`xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L594-L618`）
+- **transaction** `ExaminationServiceImpl#createExamination`：@Transactional(rollbackFor=Exception.class) 包裹考试、练习配置、抽题设置及后续报名/积分写入与事件发布（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1013`）
+- **event** `WxCodeGenEvent`：applicationContext.publishEvent(new WxCodeGenEvent(shId, WX_CODE_EXAMINATION, examinationId)) 事务提交后异步生成考试报名二维码（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1041`）
+
+### 5.3 边界条件与异常分支
+
+- bitSwitch 为空（未设置开启的考试类型） → 返回 HTTP 200、业务码 447，提示“请设置开启的考试类型！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L521`）
+- 开启正式考试但 formalLimit 为空、为 0、大于 1000 或小于 -1 → 返回 HTTP 200、业务码 447，提示“请设置正确的考试次数！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L531-L534`）
+- 开启正式考试但 deployType 为空 → 返回 HTTP 200、业务码 447，提示“请设置正确的考试结果公布！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L537`）
+- 题目来源为固定试卷但 paperId 为空或 0 → 返回 HTTP 200、业务码 447，提示“请选择正式考试试卷！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L540`）
+- 题目来源为题库随机抽题但 questionnaireId 或 formalSettings 为空 → 返回 HTTP 200、业务码 447，提示“请设置正式考试题库！”或“请设置正式考试题目数量和分值！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L542-L543`）
+- 开启模拟考试但模拟试卷、模拟题库或模拟题目设置缺失 → 返回 HTTP 200、业务码 447，提示“请选择模拟考试试卷！”“请设置模拟考试题库！”等（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L548-L552`）
+- 开始或结束时间缺失，或开始时间晚于结束时间 → 返回 HTTP 200、业务码 447，提示“请设置考试结束时间！”“请设置考试开始时间！”或“考试开始时间不得晚于结束时间！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L560-L568`）
+- deployType=-1（不公布考试结果）却公布考试答案或开启签名确认 → 返回 HTTP 200、业务码 447，提示“不公布考试结果时不能公布考试答案！”或“不公布考试结果时不能开启签名确认！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L574-L577`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 包装层固定 type=5，L1033 命中非独立考试分支即返回；静态闭包收录的报名/积分/二维码事件在本路由是否可达未静态判定。
+- validateResultPublicationSettings、updateExaminationSetting 等切片被截断，抽题设置重建的字段细节未逐行核对。
+- ExerciseServiceImpl 的 createExercise/updateExercise 细节与 xhy_exercise 字段映射未静态确认。
+- @Idempotent 的锁键、过期时间与并发重复提交时的返回码未在切片中体现。
+- WxCodeGenEvent 由事务提交后监听器异步处理，二维码生成失败时的补偿与重试逻辑未静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -170,10 +221,6 @@
 | `write` (DML) | `xhy_sign_up_fee` | L77 if (feeList != null && !feeList.isEmpty()) | `feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86` |
 | `read` (SELECT) | `xhy_static_form_field` | L1053 else !(oldId != null) | `staticFormFieldMapper.selectByExample(example)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L309` |
 | `read` (SELECT) | `xhy_exercise` | L116 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) | `exerciseMapper.selectByPrimaryKey(exerciseId)` | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L100` |
-| `read` (SELECT) | `xhy_form` | L1053 if (oldId != null) | `formMapper.selectByPrimaryKey(formId)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L326` |
-| `read` (SELECT) | `xhy_form_page` | L1053 if (oldId != null) | `pageMapper.selectByExample(example)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995` |
-| `write` (DML) | `xhy_form_page` | L214 if (!pageList.isEmpty()) | `pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215` |
-| `read` (SELECT) | `xhy_form_field` | L1053 if (oldId != null) | `fieldMapper.selectByExample(example)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94` |
 
 **业务异常 / 校验抛出**：
 
@@ -211,11 +258,11 @@
 | `cn.hutool.core.exceptions.ValidateException` | `447` | L262 if (examination == null) | `new ValidateException("未找到考试信息！")` | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L263` |
 
 - **事务/异步/数据源/缓存**：`@Transactional` (`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1013`)
-- **事件 / Redis / MQ 交互**：`publishEvent` (`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1041`); `get` (`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`); `opsForValue` (`xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142`); `unbindConnection` (`xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L144`); `getConnectionFactory` (`xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L144`)
+- **事件 / Redis / MQ 交互**：`publishEvent` (`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1041`)
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/68 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/56 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

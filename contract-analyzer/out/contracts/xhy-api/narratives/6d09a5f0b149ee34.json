@@ -1,0 +1,267 @@
+{
+  "summary": "管理端创建在线课堂接口，POST /admin/onlineClassroom/create，请求体 ZpOnlineClassroom 按 Valid.Create 分组校验，需管理员 Bearer 令牌与 /admin 管理端主体校验，开发环境内网直连可免登，请求体 shId 会被登录租户覆盖。服务层解析内容源课程（引用课程穿透）、生成雪花 id 与时间戳、按课程/栏目取最大排序号后 insertSelective 写入 zp_online_classroom；courseId 为空或 0 时再执行 moveOnlineClassroom 重排并可能经 InfoClient 查栏目，视频超压缩阈值时另写 xhy_compress_url。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 @RequestBody @Validated(Valid.Create.class) ZpOnlineClassroom，调用 onlineClassroomService.insert(onlineClassroom)；请求体 shId 已由 TenantShIdBody 切面按登录租户覆盖",
+      "targets": [
+        "AdminOnlineClassroomController#create",
+        "onlineClassroomService.insert"
+      ],
+      "outcome": "进入创建流程，租户以登录态为准",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOnlineClassroomController.java#L48-L53",
+        "xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "resolveWriteCourseId：courseId>0 时经 courseContentSourceSpi.requireContentCourseId 解析内容源，CourseContentResolver.getCourse 执行 courseMapper.selectByExampleLimitOne 查 zp_training_course",
+      "targets": [
+        "zp_training_course",
+        "CourseContentResolver#resolve"
+      ],
+      "outcome": "回填内容源 courseId；courseId 为空或 ≤0 时原样返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L158",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L116-L122"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "onlineClassroom.setId(SequenceUtils.getLongSequence()) 生成雪花 id，设置 createTime/updateTime；publishStatus 为 true 且 publishTime 为空时补当前时间",
+      "targets": [
+        "zp_online_classroom"
+      ],
+      "outcome": "实体完成新 id 与时间字段填充",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L159-L165",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L206 if (courseId == 0 && categorySn == null) 成立时触发",
+      "action": "setMaxSortOrder 内抛 new ValidateException(“请选择所属栏目或者课程！”)",
+      "targets": [
+        "OnlineClassroomServiceImpl#setMaxSortOrder"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L199-L208",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 onlineClassroom.getType() != null 成立时触发",
+      "action": "onlineClassroomMapper.getMaxSortOrder(shId, courseId, type, categorySn) 查当前最大排序号，并置 sortOrder = maxSortOrder + 1",
+      "targets": [
+        "zp_online_classroom"
+      ],
+      "outcome": "新课时得到最新排序号",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L210-L217",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/ZpOnlineClassroomMapper.xml#L31-L46"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "onlineClassroomMapper.insertSelective(onlineClassroom) 插入新在线课堂并返回受影响行数 count",
+      "targets": [
+        "zp_online_classroom"
+      ],
+      "outcome": "新课时记录写入 zp_online_classroom",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L170"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L172 if (onlineClassroom.getCourseId() == null || onlineClassroom.getCourseId() == 0) 成立时触发",
+      "action": "moveOnlineClassroom 内 requireClassroom 执行 onlineClassroomMapper.selectByPrimaryKeyWithTenant(id, shId) 查回刚插入记录",
+      "targets": [
+        "zp_online_classroom"
+      ],
+      "outcome": "得到待重排记录；查不到或已删除抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L173",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L487"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L116 if (categorySn != null) 成立时触发",
+      "action": "infoClient.getLeaveList(shId, 0, Constants.PUBLISH_TERM_ALL, categorySn, 2) 与 infoClient.getByCategorySn(shId, categorySn, 0, 2) 调用 xhy-info-service 取栏目下级与栏目信息",
+      "targets": [
+        "InfoClient.getLeaveList",
+        "InfoClient.getByCategorySn"
+      ],
+      "outcome": "得到 leaveList 与 isList，用于 categorySn 过滤与排序判断",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L116-L120"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L172 if (onlineClassroom.getCourseId() == null || onlineClassroom.getCourseId() == 0) 成立时触发",
+      "action": "getOnlineClassrooms 按 shId/课程/栏目/分页条件执行 onlineClassroomMapper.selectByExample(example) 查询课时列表",
+      "targets": [
+        "zp_online_classroom"
+      ],
+      "outcome": "返回用于重排的课时列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L152",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L418-L420"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L172 if (onlineClassroom.getCourseId() == null || onlineClassroom.getCourseId() == 0) 成立时触发",
+      "action": "arrangeSort 计算排序后 onlineClassroomMapper.batchUpdateSelective(onlineClassrooms) 批量更新 sortOrder，使新增课时排首位",
+      "targets": [
+        "zp_online_classroom"
+      ],
+      "outcome": "课时排序批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L173",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L423"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L176 if (count > 0 && onlineClassroom.getVideoSize() != null && onlineClassroom.getVideoSize() >= videoCompressSize) 成立时触发",
+      "action": "getCompressUrl 组装 XhyCompressUrl 后 insertCompressUrl 调用 compressUrlMapper.insertSelective(compressUrl) 登记待压缩视频",
+      "targets": [
+        "xhy_compress_url"
+      ],
+      "outcome": "待压缩记录写入 xhy_compress_url",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L176-L178",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L219-L220"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOnlineClassroomController.java#L51-L52"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_online_classroom",
+      "detail": "onlineClassroomMapper.insertSelective(onlineClassroom) 插入新课时；L172 分支下 onlineClassroomMapper.batchUpdateSelective(onlineClassrooms) 批量重排 sortOrder",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L170",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L423"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_compress_url",
+      "detail": "compressUrlMapper.insertSelective(compressUrl) 登记待压缩视频（tableName=zp_online_classroom、tableId=新课时 id）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L220",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L182-L192"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.getLeaveList (/info/server/category/getLeaveList)",
+      "detail": "仅在 L116 if (categorySn != null) 成立时调用 xhy-info-service 获取栏目下级列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L117"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.getByCategorySn (/info/server/category/getByCategorySn)",
+      "detail": "仅在 L116 if (categorySn != null) 成立时调用 xhy-info-service 获取栏目信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L119"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 为 null 且 courseId>0（写链路严格校验）",
+      "result": "返回 HTTP 200、业务码 447，提示“协会不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L524",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "引用课程 id 不属于当前协会或课程不存在（courseId>0）",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到课程！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L36",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "courseId 为 null 或 0 且 categorySn 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“请选择所属栏目或者课程！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L206-L208",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "L172 分支下 selectByPrimaryKeyWithTenant 查不到刚插入记录或记录已删除",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到课程信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L487-L488",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "被引用课程已引用其他内容课程（source.getContentSourceId() > 0）",
+      "result": "返回 HTTP 200、业务码 447，提示“被引用的课程不能再引用其他课程”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L61",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "雪花 id 生成时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException（Clock moved backwards. Refusing to generate id），HTTP 200、无业务码",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ]
+    },
+    {
+      "condition": "请求体缺失或不满足 Valid.Create 分组校验",
+      "result": "由 Spring 参数绑定/校验拦截，具体 HTTP 状态与业务码未在 digest 静态给出",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOnlineClassroomController.java#L48-L50"
+      ]
+    },
+    {
+      "condition": "请求未通过管理端鉴权（无管理员 Bearer 令牌或非管理端主体）",
+      "result": "由全局安全过滤器拒绝，具体状态码/业务码未在 digest 静态给出",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "CourseContentResolver.resolve(ZpTrainingCourse) 源码被预算截断，引用课程解析为内容源课程的完整策略未展开。",
+    "videoCompressSize 为运行时配置阈值，具体取值未在 digest 给出。",
+    "Valid.Create 分组校验失败与请求体 JSON 解析失败的响应码未在 digest 给出。",
+    "getOnlineClassrooms 的分页与栏目下级过滤依赖 xhy-info-service 返回，未静态展开。",
+    "xhy_compress_url 写入后的压缩任务消费流程不在本接口静态范围内。"
+  ]
+}

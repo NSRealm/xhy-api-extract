@@ -1,0 +1,198 @@
+{
+  "summary": "管理端添加历届会员接口，POST /admin/chamberSession/addSession。鉴权为 admin_required（Bearer 令牌 + /admin 管理端主体类型校验，另有请求签名、TenantShIdBody 覆盖与内网免登横切）；以登录租户覆盖 shId 后先按 shId+mobile 查重 zp_member_session，重复抛 447，再按手机号匹配 xhy_user/会员结合届设置组装历届记录写入 zp_member_session，返回 memberId。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器绑定 @RequestBody ZpMemberSession，以 @RequestShId 的 shId 覆盖 zpMemberSession.shId 后调用 chamberSessionService.addChamberSession(zpMemberSession, shId)。",
+      "targets": ["ZpMemberSession", "shId"],
+      "outcome": "进入服务层；请求体中伪造的 shId 被登录租户覆盖",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberSessionController.java#L101-L107",
+        "xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addChamberSession(memberSession, shId) 再次以登录租户覆盖 memberSession.shId，然后转入 addChamberSession(memberSession)。",
+      "targets": ["ChamberSessionServiceImpl.addChamberSession"],
+      "outcome": "进入核心落库逻辑，服务层不再接收外部 shId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L374-L379"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 ZPExample 按 shId+mobile+deleted=0 执行 memberSessionMapper.selectCountByExample(sessionExample)，统计同租户同手机号的 zp_member_session 记录数。",
+      "targets": ["zp_member_session", "memberSessionMapper.selectCountByExample"],
+      "outcome": "得到 count，用于手机号重复校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L384-L390",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L387"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L388 if (count > 0) 成立时触发",
+      "action": "抛出 ValidateException(\"该用户已添加到系统中\")，由 GlobeExceptionHandler 统一包装。",
+      "targets": ["ValidateException"],
+      "outcome": "返回 HTTP 200、业务码 447，不再执行后续查询与写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L388-L390",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（重复校验通过后执行）",
+      "action": "调用 memberUserService.getOneByMobile(shId, mobile)：手机号非空时 userMapper.selectByExampleLimitOne 读取 xhy_user，并 setMemberInfos 关联 xhy_member/xhy_member_offer 回填 memberId。",
+      "targets": ["xhy_user", "xhy_member", "xhy_member_offer"],
+      "outcome": "user 为 null 表示本租户无该手机号用户；非空则取 user.getMemberId()",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L392-L395",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L162-L169"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L397 if (memberId != null) 成立时触发",
+      "action": "调用 memberQueryService.getMemberById(memberId) 取会员，为空则按请求体复制出 XhyMember 并设置 id/memberType，作为后续 addMembers 的 member。",
+      "targets": ["XhyMember", "memberQueryService.getMemberById"],
+      "outcome": "得到 member，继续解析职责并写入历届会员",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L397-L406"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L407 if (member.getJobId() != null) 成立时触发",
+      "action": "调用 jobService.findById(member.getJobId())，内部执行 jobMapper.selectByPrimaryKey(jobId) 读取 zp_job 作为会员原职责。",
+      "targets": ["zp_job", "jobMapper.selectByPrimaryKey"],
+      "outcome": "得到 job（默认空 TKJob），供 buildMemberSession 写入 jobSort",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L273-L276"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L397 if (memberId != null) 成立时触发",
+      "action": "调用 addMembers(...)，其内 buildMemberSession 经 getSessionByTime 执行 sessionSettingMapper.selectByExampleLimitOne 读取 zp_chamber_session_setting；届数冲突抛 447，session 为空直接 return。",
+      "targets": ["zp_chamber_session_setting", "buildMemberSession"],
+      "outcome": "构造出 ZpMemberSession 或提前返回、不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L244-L263",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L274-L315"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L397 if (memberId != null) 成立时触发",
+      "action": "以 memberId+sessionNum+memberType 执行 memberSessionMapper.selectByExampleLimitOne(example) 读取 zp_member_session，判断该届历届记录是否已存在。",
+      "targets": ["zp_member_session", "memberSessionMapper.selectByExampleLimitOne"],
+      "outcome": "得到 session1（可能为 null），决定后续走更新还是插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L252-L255"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L256 if (session1 != null) 成立时触发",
+      "action": "设置 memberSession.id=session1.getId() 后执行 memberSessionMapper.updateByPrimaryKeySelective(memberSession) 更新 zp_member_session。",
+      "targets": ["zp_member_session", "memberSessionMapper.updateByPrimaryKeySelective"],
+      "outcome": "覆盖该届已存在的历届会员记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L256-L258"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L256 else !(session1 != null) 成立时触发",
+      "action": "以 SequenceUtils.getLongSequence() 生成主键后执行 memberSessionMapper.insertSelective(memberSession) 插入一条 zp_member_session 历届记录。",
+      "targets": ["zp_member_session", "memberSessionMapper.insertSelective"],
+      "outcome": "新增该届历届会员记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L259-L262"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L397 else !(memberId != null) 成立时触发",
+      "action": "生成 memberId 与 memberSession.id 的序列号，补 createTime/updateTime 后执行 memberSessionMapper.insertSelective(memberSession) 插入 zp_member_session，返回 memberId。",
+      "targets": ["zp_member_session", "SequenceUtils.getLongSequence"],
+      "outcome": "返回新生成的 memberId（Long）；HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L411-L419",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_session",
+      "detail": "写表 zp_member_session：memberSessionMapper.insertSelective（L417，仅在 L397 else !(memberId != null) 分支）、updateByPrimaryKeySelective（L258，仅在 L256 if (session1 != null) 分支）、insertSelective（L261，仅在 L256 else !(session1 != null) 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L417",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L258",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L261"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同租户同手机号已存在历届会员记录（count > 0）",
+      "result": "返回 HTTP 200、业务码 447，提示『该用户已添加到系统中』",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L388-L390",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "sessionNum 晚于入会时间所在届（session.getSessionNum() > sessionNum）",
+      "result": "返回 HTTP 200、业务码 447，提示『该用户在第N届才加入协会』",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L282-L285",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "getSessionByTime 查不到对应届设置（session == null）",
+      "result": "buildMemberSession 返回 null，addMembers 直接 return，不写 zp_member_session；接口仍返回 memberId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L292-L294",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L248-L250"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 检测到时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，由通用异常处理包装返回 HTTP 200",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（无有效登录态）",
+      "result": "返回 HTTP 200、业务码 426，由 GlobeExceptionHandler 统一包装",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "请求体伪造 shId 试图跨租户写入",
+      "result": "被 TenantShIdBody 覆盖与 addChamberSession(memberSession, shId) 以登录租户二次覆盖，仅写入登录租户数据",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L374-L379"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getOneByMobile 内部 setMemberInfos 对会员/任职的组装（含被截断的 MemberOfferJobNameSupport 等）细节未完全展开。",
+    "addMembers 中 job 缺省时使用 new TKJob() 作为 oldJob，jobSort 最终取值依据 buildMemberSession 切片推断。",
+    "digest 标注无事务，本接口多次读写 zp_member_session 不在同一事务内，失败后一致性需运行期确认。"
+  ]
+}

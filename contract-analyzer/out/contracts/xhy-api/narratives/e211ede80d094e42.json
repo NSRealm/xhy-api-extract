@@ -1,0 +1,115 @@
+{
+  "summary": "终评议事表决分组归档接口（POST /server/vote/finalComment/archive），属安全链白名单忽略路径，完全跳过认证与主体校验。按 shId/groupId 读取 xhy_vote_group 并校验分组归属后读取关联任务；仅当分组带 taskId 时把任务结束时间置为当前时间，并批量失效任务执行记录。写库为 xhy_task 更新与 xhy_task_executor 失效，整体处于两层 @Transactional 事务内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestParam shId、groupId，调用 voteService.archiveFinalCommentGroup(shId, groupId)",
+      "targets": ["VoteServer.finalCommentArchive", "VoteServiceImpl.archiveFinalCommentGroup"],
+      "outcome": "进入归档业务逻辑",
+      "evidence": ["xhy-api/src/main/java/com/shy/server/VoteServer.java#L70-L74"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "groupMapper.selectByPrimaryKey(groupId) 读取 xhy_vote_group 表获取表决分组",
+      "targets": ["xhy_vote_group", "groupMapper.selectByPrimaryKey"],
+      "outcome": "得到分组实体，可能为 null",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2031"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error 校验 group 非空、shId 一致且未被逻辑删除",
+      "targets": ["表决分组不存在"],
+      "outcome": "校验失败返回 HTTP 200、业务码 447，消息“表决分组不存在”；通过则继续",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2032-L2033"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L2034 if (group.getTaskId() != null) 时触发",
+      "action": "taskService.invalidateFinalCommentTask(shId,taskId) 内 taskMapper.selectByPrimaryKey(taskId) 读取 xhy_task",
+      "targets": ["xhy_task", "taskMapper.selectByPrimaryKey"],
+      "outcome": "得到任务实体，可能为 null",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2034-L2035", "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L911"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L2034 if (group.getTaskId() != null) 时触发",
+      "action": "AssertUtils.error 校验任务存在、shId 一致、linkType 为表决消息类型且 sourceBizType 为 finalCommentVote",
+      "targets": ["SystemMessageTypeEnum.MESSAGE_VOTE", "SOURCE_BIZ_FINAL_COMMENT_VOTE"],
+      "outcome": "校验失败返回 HTTP 200、业务码 447，消息“项目等额表决任务不存在”",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L912-L915"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L2034 if (group.getTaskId() != null) 时触发",
+      "action": "设置 task.endTime、updateTime 后 taskMapper.updateByPrimaryKeySelective(task) 更新 xhy_task 表",
+      "targets": ["xhy_task", "taskMapper.updateByPrimaryKeySelective"],
+      "outcome": "任务被置为已结束状态（归档）",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L919-L922"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L2034 if (group.getTaskId() != null) 时触发",
+      "action": "executionMapper.invalidatePendingExecutors(task.getShId(),task.getId()) 失效 xhy_task_executor 待处理执行记录",
+      "targets": ["xhy_task_executor", "executionMapper.invalidatePendingExecutors"],
+      "outcome": "该任务的待执行记录被批量更新为失效",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L923", "xhy-biz/xhy-biz-task/src/main/resources/com/shy/db/dao/XhyTaskExecutorMapper.xml#L363-L371"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok() 返回成功",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0 的 JSON 响应",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "taskMapper.updateByPrimaryKeySelective(task) 更新 xhy_task 的 end_time/update_time，仅在 L2034 if (group.getTaskId() != null) 时触发",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L922"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.invalidatePendingExecutors(task.getShId(),task.getId()) 更新 xhy_task_executor 待处理执行记录，仅在 L2034 if (group.getTaskId() != null) 时触发",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L923"]
+    },
+    {
+      "kind": "transaction",
+      "target": "VoteServiceImpl.archiveFinalCommentGroup / TaskServiceImpl.invalidateFinalCommentTask",
+      "detail": "两层 @Transactional(rollbackFor=Exception.class) 事务包裹归档读写",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2029", "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L909"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 shId 或 groupId",
+      "result": "HTTP 200、业务码 443",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"]
+    },
+    {
+      "condition": "参数类型转换失败（如 shId 非整数、groupId 非长整数）",
+      "result": "HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "分组不存在、不属于该协会或已逻辑删除",
+      "result": "HTTP 200、业务码 447，消息“表决分组不存在”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2032"]
+    },
+    {
+      "condition": "分组 taskId 非空但任务不存在、类型或来源业务类型不符",
+      "result": "HTTP 200、业务码 447，消息“项目等额表决任务不存在”",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L912"]
+    }
+  ],
+  "uncertainties": [
+    "invalidatePendingExecutors 的动态 SQL 条件（哪些执行状态视为 pending）未在切片中展开。",
+    "两层事务的传播行为依赖 Spring 默认配置（REQUIRED），未在切片中显式声明。"
+  ]
+}

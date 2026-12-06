@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -78,7 +78,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端证书申领费用查询接口：GET /mina/wx/cert/getCertApplyFee，按 mcId 读取成员证书与证书模板，再依证书等级表单选项返回对应申领费用，最终以 ResponseUtil.ok 返回 BigDecimal。鉴权为 mina Bearer/legacy（/mina/** 匿名准入）并受请求签名校验等横切规则约束。全程只读，无写库、无跨服务 Feign、无事件/缓存副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收必填查询参数 mcId，调用 certService.getMemberCertFee(mcId)，逐层转发至 MemberCertServiceImpl | WxCertController.getCertApplyFee, CertServiceImpl.getMemberCertFee | 进入费用计算逻辑 | `xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L312-L317`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L110-L113` |
+| 2 | 无条件（前置校验通过后执行） | 按 mcId 查询 zp_member_cert：memberCertMapper.selectByPrimaryKey(mcId) | zp_member_cert | 成员证书不存在或 deleted=true 时直接返回 BigDecimal.ZERO | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L998-L1000` |
+| 3 | 无条件（成员证书有效时执行） | 按 memberCert.getCertId() 查询 zp_cert：certMapper.selectByPrimaryKey(memberCert.getCertId())，取证书模板 | zp_cert | 得到 ZpCert，用于读取基础费用 cert.getCertFee() 与表单 id | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1002` |
+| 4 | 仅在 memberCert.getCertLevel() == null 时触发 | 直接返回证书基础费用 cert.getCertFee()，不再查询等级字段 | zp_cert.cert_fee | 返回基础费用 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1003-L1005` |
+| 5 | 仅在 memberCert.getCertLevel() 非空时触发 | 调用 certTemplateService.getCertLevelsByCertId(shId,certId)：getLevelPermitField 以 certMapper.selectByPrimaryKeyWithTenant(certId,shId) 校验模板，再经 fieldMapper.selectByExampleLimitOne 查 xhy_form_field 的 CERT_LEVEL 字段 | zp_cert, xhy_form_field | 得到等级选项列表；模板查不到时 AssertUtils.error 抛业务码 447（未找到证书模板！） | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L846-L851`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L100-L107` |
+| 6 | 仅在等级选项列表 levelList 为空时触发 | 回退返回证书基础费用 cert.getCertFee() | zp_cert.cert_fee | 返回基础费用 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1007-L1009` |
+| 7 | 仅在等级选项列表 levelList 非空时触发 | 按 memberCert.getCertLevel() 在选项列表中匹配 option.v，命中取 option.f 作为等级费用，否则回退 cert.getCertFee() | xhy_form_field | 命中且费用非空时返回等级费用，否则返回基础费用 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1010-L1012` |
+| 8 | 无条件（费用计算完成后执行） | 控制器以 ResponseUtil.ok(certFee) 包装返回 BigDecimal 费用 | ResponseUtil.ok | HTTP 200、业务码 0，data 为费用金额 | `xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L315-L316`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 mcId → HTTP 200、业务码 443（GlobeExceptionHandler 映射 MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- mcId 传入非数字导致类型转换失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- mcId 对应 zp_member_cert 不存在或 deleted=true → HTTP 200、业务码 0，data 为 0（BigDecimal.ZERO）（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L999-L1000`）
+- 按租户查询 zp_cert 模板为空（getLevelPermitField 中 cert == null） → HTTP 200、业务码 447，抛 AssertUtils.error 业务异常（未找到证书模板！）（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L849`）
+- 成员证书等级在 CERT_LEVEL 选项列表中未命中或等级费用为空 → HTTP 200、业务码 0，data 回退为证书基础费用 cert.getCertFee()（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1010-L1011`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- certMapper.selectByPrimaryKey(memberCert.getCertId()) 结果未判空，证书主表记录缺失时可能空指针。
+- 等级比较 memberCert.getCertLevel() == option.getV() 为 Integer 拆箱比较，静态无法确认两者类型一致。
+- CERT_LEVEL.getFieldProperty() 的常量值及等级选项 JSON 结构未在 digest 中展开。
+- FormOption.getF() 费用字段的精度与单位未在切片中说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

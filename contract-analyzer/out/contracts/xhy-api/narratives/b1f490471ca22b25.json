@@ -1,0 +1,153 @@
+{
+  "summary": "COS 文件打包完成回调（/admin/exportFile/callback，安全白名单路径，完全跳过认证与签名校验）：解析回调 JSON，仅在 EventName=TaskFinish 且 JobsDetail 非空时逐条处理，按 Operation.UserData 任务ID 读取 xhy_export_task，根据 Code 写入成功/失败状态（失败截断 errorMsg，成功用 COS HEAD 回填附件大小）并更新任务。副作用为更新 xhy_export_task 及查询 COS 对象元数据。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（入口即执行）",
+      "action": "记录 COS 回调 body；body 为空、EventName 不等于 TaskFinish 或 JobsDetail 为 null 时直接 return，不再处理并返回空响应体。",
+      "targets": ["AdminExportFileController#callback"],
+      "outcome": "满足条件时提前返回（HTTP 200 空响应）；否则继续遍历 JobsDetail",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L30-L43"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（入口即执行）",
+      "action": "循环遍历 JobsDetail 逐条调用 handleFinishItem(item)，单条处理异常被 try/catch 捕获并记录 error 日志后跳过，不影响同批复其它任务。",
+      "targets": ["JobsDetail 条目"],
+      "outcome": "全部条目处理完成，单条失败相互隔离",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L44-L53"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "取 item.Operation.UserData 作为 taskId，空白或非数字则跳过；否则调用 exportTaskService.getById → taskMapper.selectByPrimaryKey(taskId) 读取 xhy_export_task，任务不存在则记日志跳过。",
+      "targets": ["xhy_export_task"],
+      "outcome": "命中任务继续后续状态写入；否则跳过该条",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L60-L71",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L346-L350"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 Code==Success 设置 task.setTaskStatus；失败时将 Message 或 Code 组装为“文件打包失败：...”并经 truncateErrorMsg 截断至 200 字符写入 errorMsg。",
+      "targets": ["xhy_export_task 实体", "ExportTaskStatusEnum"],
+      "outcome": "任务实体状态与失败原因就绪",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L72-L86",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L103-L109"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L88 if (isSuccess) 成立时触发",
+      "action": "调用 cosClientUtils.getCosObjectContentLength(task.getResult()) 以 HEAD 查询 COS 对象 Content-Length（非 /shy/ 或查询异常返回 -1），仅当返回值 >0 时写入 attachmentSize。",
+      "targets": ["COS 对象元数据"],
+      "outcome": "回填附件大小，或保持原值（返回 -1 时）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L88-L98",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1265-L1282"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 task.setUpdateTime(new Date()) 后调用 exportTaskService.updateTask → taskMapper.updateByPrimaryKeySelective(exportTask) 更新 xhy_export_task。",
+      "targets": ["xhy_export_task"],
+      "outcome": "任务终态落库，回调返回 HTTP 200 空响应体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L99-L100",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L231-L234"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_export_task",
+      "detail": "更新导出任务终态：taskMapper.updateByPrimaryKeySelective(exportTask) 写入 taskStatus、errorMsg、attachmentSize、updateTime",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L233"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "xhy_export_task 读取数据源路由",
+      "detail": "@DataSource(DataSourceType.WRITE) 保证 COS 回调读到压缩任务提交前刚保存的结果地址",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L347"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 对象元数据（HEAD Content-Length）",
+      "detail": "getCosObjectContentLength 只查询 Content-Length，非本桶 /shy/ 资源或异常返回 -1，不写 attachmentSize",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1268-L1281"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求 body 为空（CommonUtil.isBlank(body)）",
+      "result": "直接 return，HTTP 200 空响应体，不产生任何读写",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L33-L35"
+      ]
+    },
+    {
+      "condition": "EventName 不等于 TaskFinish",
+      "result": "直接 return，HTTP 200 空响应体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L37-L39"
+      ]
+    },
+    {
+      "condition": "JobsDetail 为 null",
+      "result": "直接 return，HTTP 200 空响应体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L40-L43"
+      ]
+    },
+    {
+      "condition": "Operation.UserData 缺失或非数字任务ID",
+      "result": "记录 error 日志后跳过该条，其它条目继续处理，HTTP 200 空响应体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L61-L66"
+      ]
+    },
+    {
+      "condition": "按 taskId 查不到 xhy_export_task 记录",
+      "result": "记录 error 日志后跳过该条，不写库，HTTP 200 空响应体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L67-L71"
+      ]
+    },
+    {
+      "condition": "单条 handleFinishItem 抛异常",
+      "result": "被 try/catch 捕获并记录日志，跳过该条，同回调其它任务继续处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L48-L52"
+      ]
+    },
+    {
+      "condition": "Code 不等于 Success（打包失败）",
+      "result": "任务状态置为 FAIL，写入截断后的 errorMsg“文件打包失败：...”，HTTP 200 空响应体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExportFileController.java#L81-L86"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "回调路径在安全白名单中，完全跳过认证与签名校验，未做来源校验或重放保护（静态事实）。",
+    "COS 回调 JSON 结构（EventName/JobsDetail/Operation）依赖外部协议，本仓未定义 schema。",
+    "COS 客户端 bucket 配置、超时与重试细节未在 digest 中展开。",
+    "ExportTaskStatusEnum 的 SUCCESS/FAIL 具体枚举值未在 digest 中列出。",
+    "@RequestMapping 未限定 method，接口对任意 HTTP 方法均可达（methods=ANY）。"
+  ]
+}

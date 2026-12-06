@@ -1,0 +1,214 @@
+{
+  "summary": "会员端删除单张会员证书的 POST 接口：/mina/** 匿名准入叠加 Bearer 令牌与请求签名校验；控制器接收必填 id、xh_id 后固定以 operateByAdmin=false 调用 CertServiceImpl#deleteMemberCertById。服务层先读 zp_member_cert、zp_cert 校验存在性、租户与操作人权限（失败抛 447），再逻辑删除 zp_member_cert、读取 xhy_form/xhy_form_field/xhy_form_answer 后批量逻辑删除答案，最后发布 MemberCertDeleteEvent 并清理 Redis MC_COUNT 缓存；因 operateByAdmin 恒为 false，删除核心逻辑静态不可达。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收必填参数 id、xh_id，调用 certService.deleteMemberCertById(shId, id, false, null) 进入事务方法",
+      "targets": ["id", "xh_id", "CertServiceImpl#deleteMemberCertById"],
+      "outcome": "参数缺失/类型错误分别映射 HTTP 200、业务码 443/445；否则进入服务层",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L120-L125",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L376-L380"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberCertMapper.selectByPrimaryKey(id) 读取 zp_member_cert，memberCert 为空或 deleted 时抛 ValidateException",
+      "targets": ["zp_member_cert"],
+      "outcome": "命中 L1901 分支返回 HTTP 200、业务码 447（未找到会员证书信息！），否则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1900",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1901-L1902"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验租户与操作人：memberCert.getShId() 必须等于 shId；requestUser 非空时必须等于 memberCert.getUserId()",
+      "targets": ["zp_member_cert"],
+      "outcome": "不匹配返回 HTTP 200、业务码 447（无操作权限！/无权限操作！），匹配则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1904-L1908"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "certMapper.selectByPrimaryKey(memberCert.getCertId()) 读取 zp_cert，operateByAdmin 为 false 时抛 ValidateException",
+      "targets": ["zp_cert"],
+      "outcome": "控制器固定传 operateByAdmin=false，故恒返回 HTTP 200、业务码 447（该证书不支持删除！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1910-L1912"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "deleteMemberCertByIdCore 调用 memberCertMapper.logicDeleteById(id) 逻辑删除 zp_member_cert",
+      "targets": ["zp_member_cert"],
+      "outcome": "zp_member_cert 对应行置 deleted=1",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L818"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "deleteResultByMemberCertId 转 formService.deleteAnswer(mcId, formId)，先 formMapper.selectByPrimaryKey(formId) 读 xhy_form，form 为空直接返回",
+      "targets": ["xhy_form"],
+      "outcome": "表单不存在时跳过答案删除，存在则继续组装答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1242",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1243-L1245"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getFields 调用 fieldMapper.selectByExample(example) 读 xhy_form_field；getAnsByRecordId/getAnswerByFormIds 调用 answerMapper.selectByExample(example) 读 xhy_form_answer 主表与子表单答案",
+      "targets": ["xhy_form_field", "xhy_form_answer"],
+      "outcome": "answerList 为空则直接返回，否则进入选项计数恢复与批量删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1271"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "recoverOptionCounter 恢复选项计数后，将答案置 deleted=true 并 answerMapper.batchUpdateSelective(answerList) 批量逻辑删除 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "答案与子表单答案行 deleted=1；计数不足时返回 HTTP 200、业务码 447（数量已满！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1264",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applicationContext.publishEvent(new MemberCertDeleteEvent(memberCert.getShId(), Collections.singletonList(memberCert.getId()))) 发布证书删除事件",
+      "targets": ["MemberCertDeleteEvent"],
+      "outcome": "事件交由监听器处理，监听副作用未在事实中展开",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1915"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.batchDel(Constants.MC_COUNT + shId + \":*\") 清理会员证书计数缓存，内部 scan 后 delete 命中 key",
+      "targets": ["Redis MC_COUNT 前缀"],
+      "outcome": "匹配前缀的缓存 key 被删除，缓存删除失败不影响主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1916",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L106-L130"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.logicDeleteById(id) 逻辑删除会员证书行（deleted=1）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L818"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchUpdateSelective(answerList) 批量逻辑删除主表答案与子表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1264"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberCertDeleteEvent",
+      "detail": "applicationContext.publishEvent 发布会员证书删除事件（shId + mcId 列表）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1915"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MC_COUNT + shId 前缀",
+      "detail": "redisUtil.batchDel 清理会员证书计数缓存键",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1916"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CertServiceImpl / MemberCertServiceImpl / FormServiceImpl 事务方法",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹删除与答案逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L377",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1898",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1240"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 id 或 xh_id",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（如 id 非数字）",
+      "result": "返回 HTTP 200、业务码 445（参数类型/校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "L1901 if (memberCert == null || memberCert.getDeleted()) 成立",
+      "result": "返回 HTTP 200、业务码 447（未找到会员证书信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1902"
+      ]
+    },
+    {
+      "condition": "L1904 if (!memberCert.getShId().equals(shId)) 成立",
+      "result": "返回 HTTP 200、业务码 447（无操作权限！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1905"
+      ]
+    },
+    {
+      "condition": "L1907 if (requestUser != null && !requestUser.equals(memberCert.getUserId())) 成立",
+      "result": "返回 HTTP 200、业务码 447（无权限操作！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1908"
+      ]
+    },
+    {
+      "condition": "L1911 if (!operateByAdmin) 成立（本路由固定 operateByAdmin=false）",
+      "result": "返回 HTTP 200、业务码 447（该证书不支持删除！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1912"
+      ]
+    },
+    {
+      "condition": "恢复选项计数时 L1294 if (diff < 0) 成立且 Redis 当前计数不足以扣减",
+      "result": "返回 HTTP 200、业务码 447（选项：xx，数量已满！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "控制器固定传 operateByAdmin=false，静态上 logicDeleteById/deleteAnswer 在本路由不可达。",
+    "MemberCertDeleteEvent 监听方及其后续副作用未在 digest 中展开。",
+    "xhy_form_answer 批量更新实际影响行数取决于运行数据与答案组装结果。",
+    "Redis 选项计数缺失时按 0 计算，缓存与库计数最终一致性未在事实中说明。"
+  ]
+}

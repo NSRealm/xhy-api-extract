@@ -1,0 +1,277 @@
+{
+  "summary": "POST /mms/addCompanyEmployee 提供单位管理员添加单位员工能力：Bearer 令牌认证后经 @LoginInfo 注入 XhyPrincipal，并以 @OpLogAnnotation(EDIT_PERSON_INFO) 记录操作日志。主流程先 checkCompanyEmployeeOperateAuth 校验主体所属单位与操作权限、回填 shId/companyId/companyName，再在事务中 updatePersonInfo 做身份去重并写 xhy_user，随后保存 xhy_form_answer 表单答案并发布 UserPersonInfoSyncEvent 事件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Controller 接收 @RequestBody UserFormDto 与 @LoginInfo XhyPrincipal，checkCompanyEmployeeOperateAuth 解析所属单位并校验权限，回填 shId/companyId/companyName 后调 updatePersonInfo(...,COMPANY_ADMIN,true,true)",
+      "targets": [
+        "MmsUserController.addCompanyEmployee",
+        "MemberUserServiceImpl.checkCompanyEmployeeOperateAuth"
+      ],
+      "outcome": "校验通过进入 updatePersonInfo 事务后返回 ResponseUtil.ok()；单位缺失/越权抛 BizException",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L297-L307",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2098-L2110"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L2103 else !(!principal.isMember()) 成立时触发",
+      "action": "会员主体分支调 memberQueryService.getById → memberMapper.selectByPrimaryKey(memberId) 读取 xhy_member；记录缺失抛 NeedLoginException，存在则按 member.companyId 取所属单位",
+      "targets": [
+        "xhy_member",
+        "MemberQueryServiceImpl.getById"
+      ],
+      "outcome": "得到会员所属单位继续后续校验；会员记录不存在抛 NeedLoginException（登录态失效）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L114-L117",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2111-L2119"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional updatePersonInfo，transRegion 把地区全名转 code，并校验非系统管理员时手机号/身份证不能同时为空。",
+      "targets": [
+        "UserFormDto",
+        "RegionCache"
+      ],
+      "outcome": "手机号与身份证均为空时抛 ValidateException，HTTP 200、业务码 447（手机号/身份证不能为空）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L283-L294",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L785-L792"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L647 if (StringUtils.isNotBlank(user.getMobile())) 成立时触发",
+      "action": "getByUniqueFlag 中调 userQueryService.getOneByMobileWithoutMemberInfo(shId,mobile) 读取 xhy_user，校验手机号唯一。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "手机号属于其他用户时抛 ValidateException，HTTP 200、业务码 447（保存失败，用户手机号已存在）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L111-L118",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L649-L650"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L656 if (StringUtils.isNotBlank(user.getIdCard())) 成立时触发",
+      "action": "getOneByIdCardWithMemberInfo 读取 xhy_user 校验身份证唯一，并按 op 生成冲突提示文案。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "身份证冲突或归属他人时抛 ValidateException，HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L150",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L661-L682"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L297 if (exist == null) 成立时触发新增；仅在 L81 if (StringUtils.isBlank(user.getPassword())) 成立时触发初始密码更新",
+      "action": "SequenceUtils.getLongSequence() 生成 id 后 insertUser 调 userMapper.insertSelective(user) 写 xhy_user；密码为空时 initUserPassword 后 userMapper.updateByPrimaryKeySelective(user)",
+      "targets": [
+        "xhy_user",
+        "userMapper.insertSelective"
+      ],
+      "outcome": "新增 xhy_user 行，空密码用户回写初始密码。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L297 else !(exist == null) 成立时触发",
+      "action": "已存在用户先 AssertUtils.error 校验姓名一致，再 updateById 调 userMapper.updateByPrimaryKeySelective(user) 写 xhy_user。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "姓名与系统不一致抛 447；否则更新已有 xhy_user 行。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L304-L310",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L589 if (requestCompanyId != null && requestCompanyId > 0) 成立时触发",
+      "action": "getExistById 调 companyPoolMapper.selectByExampleLimitOne(example) 读取 xhy_company，确认绑定单位存在并回写 companyId/authStatus。",
+      "targets": [
+        "xhy_company"
+      ],
+      "outcome": "单位不存在或已删除抛 ValidateException，HTTP 200、业务码 447（单位不存在或已删除，请刷新后重试！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L589-L595",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L611"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（单位绑定分支判定完成后执行）",
+      "action": "bindUserCompany 末尾调 userMapper.updateByPrimaryKeySelective(user) 写 xhy_user，回写 companyId 与 authStatus 完成单位绑定。",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "xhy_user 的 companyId/authStatus 更新为入口单位与认证状态。",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L594-L599"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3738 if (exist == null) 成立时触发",
+      "action": "savePersonFormAnswer 保存用户表单答案：无既有答案时调 answerMapper.insertSelective(formAnswer) 写 xhy_form_answer。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "新增用户表单答案记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L3738 else !(exist == null) 成立时触发",
+      "action": "answerMapper.updateByPrimaryKeySelective(exist) 更新 xhy_form_answer 已有表单答案。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "更新已有用户表单答案记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "批量写 xhy_form_answer：answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "已存在答案的批量新增/更新落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.insertSelective 新增用户、userMapper.updateByPrimaryKeySelective 更新用户资料/初始密码/单位绑定，共 4 处写库调用",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L599",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.insertSelective/updateByPrimaryKeySelective/batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective 保存用户表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserWriteServiceImpl.updatePersonInfo / FormServiceImpl.saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹用户资料更新、单位绑定与表单答案保存",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L283",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 发布用户资料同步事件（updateUserInfo 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT 表单选项计数键",
+      "detail": "redisUtil.get/incr 读取并增减表单选项计数（动态 key=前缀+字段id+选项id）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "匿名或平台身份调用（登录上下文无租户 shId）",
+      "result": "由 GlobeExceptionHandler 转 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "会员主体对应的 xhy_member 记录不存在",
+      "result": "HTTP 200，抛 NeedLoginException（登录态失效）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L2113-L2114"
+      ]
+    },
+    {
+      "condition": "非系统管理员且 mobile 与 idCard 均为空",
+      "result": "HTTP 200、业务码 447（手机号/身份证不能为空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L293-L294"
+      ]
+    },
+    {
+      "condition": "手机号已属于其他用户",
+      "result": "HTTP 200、业务码 447（保存失败，用户手机号已存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L649-L650"
+      ]
+    },
+    {
+      "condition": "身份证已有记录且手机号冲突或不属于同一用户",
+      "result": "HTTP 200、业务码 447（提交失败！经检测系统已有信息…）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L674-L676"
+      ]
+    },
+    {
+      "condition": "已存在用户且提交姓名与系统姓名不一致",
+      "result": "HTTP 200、业务码 447（提交失败，姓名与系统已存在用户不一致！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L305-L306"
+      ]
+    },
+    {
+      "condition": "绑定的单位不存在或已删除",
+      "result": "HTTP 200、业务码 447（单位不存在或已删除，请刷新后重试！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L589-L591"
+      ]
+    },
+    {
+      "condition": "表单答案缺少 recordId/shId/formId/answers",
+      "result": "HTTP 200、业务码 447（表单参数不完整）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "savePersonFormAnswer/initUserPassword 源码切片被截断，仅按 dbOps 静态事实描述其表写入。",
+    "xhy_form_answer 动态查询 getByConditions 的 XML foreach/if 过滤条件未展开。",
+    "UserPersonInfoSyncEvent 消费方的后续同步行为不在本接口闭包内。",
+    "RegionCache 地区全名转 code 的映射数据来源未在 digest 给出。",
+    "Redis 表单选项计数键的过期与并发控制策略未在 digest 给出。"
+  ]
+}

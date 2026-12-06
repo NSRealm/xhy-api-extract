@@ -1,0 +1,146 @@
+{
+  "summary": "会员端获取报名批量导入 Excel 模板的接口，属 /mina 匿名准入并叠加 Bearer 或开发环境内网免登鉴权。流程为：校验协会/登录用户/报名事项与报名类型，读取 xhy_sign_up_info 报名配置并回填活动、积分规则与证书名称，校验批量导入与多人/单位报名开关，再按表单字段动态生成 xlsx 并上传 COS 返回地址。全程只读库，无写表与 Feign，仅产生 COS 临时文件与字段计数 Redis 读取。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器即执行）",
+      "action": "接收 GET getImportExcel 的 xh_id、subjectId、subjectType 与 @RequestUser userId，调用 signUpRegistrationService.getSignUpImportExcel(shId,userId,subjectId,subjectType)",
+      "targets": ["WxSignUpController#getImportExcel", "SignUpRegistrationServiceImpl.getSignUpImportExcel"],
+      "outcome": "参数交给报名服务处理，最终由 ResponseUtil.ok 包装返回（业务码 0）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L113-L120"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getWxImportSignUpInfo 校验 shId、userId、subjectId、subjectType 与报名类型，不满足用 AssertUtils.error 抛 ValidateException",
+      "targets": ["AssertUtils.error", "SignUpTypeEnum.getByType"],
+      "outcome": "非法入参返回 HTTP 200、业务码 447（协会参数错误/请登录后再导入/subjectId或subjectType不能为空/当前报名类型不支持批量导入）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2917-L2926"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getUserInSh 调 userService.getById(userId)，经 userMapper.selectByPrimaryKey 读 xhy_user，校验用户存在且 shId 归属一致",
+      "targets": ["xhy_user", "UserQueryServiceImpl.getById"],
+      "outcome": "用户不存在或不属于该协会时返回 447「未找到当前登录用户！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L783-L786", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpInfoService.getSignUpInfoBySubjectIdAndType 用 signUpInfoMapper.selectByExampleLimitOne(subjectId,type) 读 xhy_sign_up_info，为空抛 ValidateException（参数错误-223）",
+      "targets": ["xhy_sign_up_info", "signUpInfoMapper.selectByExampleLimitOne"],
+      "outcome": "命中唯一报名配置；查不到则返回 447（参数错误-223）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L73-L84"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L86 if (type == SignUpTypeEnum.ACTIVITY.getType()) 成立时触发",
+      "action": "activitySignUpReadSpi.getSignUpInfo 调 activityMapper.selectByPrimaryKey(activityId) 读 xhy_activity，回填 activityType 与 auditStatus",
+      "targets": ["xhy_activity", "ActivitySignUpReadSpiImpl.getSignUpInfo"],
+      "outcome": "报名配置补全活动类型与审核状态（auditStatus 默认先置 1）",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L35-L40", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L85-L89"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L90 if (type == SignUpTypeEnum.TRAINING.getType()) 成立时触发",
+      "action": "userPointService.findBySubjectId 用 pointRelationMapper.selectByExampleLimitOne 读 xhy_point_relation 回填 pointRuleId；考试分支同法按 EXAM 类型查询",
+      "targets": ["xhy_point_relation", "UserPointServiceImpl.findBySubjectId"],
+      "outcome": "报名配置补全积分规则；无关联记录时 pointRuleId 保持为空",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L578-L584", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L90-L99"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L102 if (signUpInfo.getCertId() != null) 成立时触发",
+      "action": "certService.getCertById 经 CertServiceImpl 转发 CertTemplateServiceImpl，用 certMapper.selectByPrimaryKey 读 zp_cert 回填 certName（needCertId 分支同法）",
+      "targets": ["zp_cert", "CertTemplateServiceImpl.getCertById"],
+      "outcome": "补全证书名称；证书不存在时 certName/needCertName 为 null",
+      "evidence": ["xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L249", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L102-L109"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "继续校验 signUpInfo.getShId() 与 shId 一致、canImportRegister 开启、canMultiRegister 或 canCompanyRegister 开启",
+      "targets": ["XhySignUpInfo"],
+      "outcome": "不满足返回 447：未找到报名配置信息/当前报名未开启批量导入/当前报名未开启多人报名或单位报名，无法导入",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2928-L2939"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 signUpInfo.getId() 再调 signUpInfoMapper.selectByPrimaryKey 读 xhy_sign_up_info，再由 formService.getFields 经 fieldMapper.selectByExample 读 xhy_form_field 生成动态表头",
+      "targets": ["xhy_sign_up_info", "xhy_form_field", "FormQueryServiceImpl.getFields"],
+      "outcome": "得到模板标题与字段列表，跳过 Upload/fullInput/inputMore/address 等不可导入类型",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2875-L2882", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ExcelUtils.writeExcel 生成 xlsx（必填表头标红、单选列下拉），cosClientUtils.uploadTmpFile(bytes,EXCEL,XLSX) 上传并返回地址",
+      "targets": ["ExcelUtils.writeExcel", "cosClientUtils.uploadTmpFile"],
+      "outcome": "ResponseUtil.ok 返回模板临时文件地址，HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2842-L2872", "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1158-L1169"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 临时 Excel 模板文件（CosFilePathEnum.EXCEL / FileSuffixEnum.XLSX）",
+      "detail": "cosClientUtils.uploadTmpFile 上传动态生成的导入模板并返回临时访问地址",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2871-L2872", "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1158-L1169"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 键 Constants.FIELD_OPTION_COUNT+字段ID:活动ID",
+      "detail": "表单字段计数器开启时读取选项计数（redisUtil.get），只读不改写",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "xh_id（shId）为空或小于等于 0",
+      "result": "HTTP 200、业务码 447，提示「协会参数错误！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2917"]
+    },
+    {
+      "condition": "@RequestUser 未解析出 userId 或 userId 小于等于 0",
+      "result": "HTTP 200、业务码 447，提示「请登录后再导入！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2919"]
+    },
+    {
+      "condition": "登录用户不存在或其 shId 与请求 shId 不一致",
+      "result": "HTTP 200、业务码 447，提示「未找到当前登录用户！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L785"]
+    },
+    {
+      "condition": "subjectType 无法解析为报名类型或为 SKILL_CERTIFICATION",
+      "result": "HTTP 200、业务码 447，提示「当前报名类型不支持批量导入！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2924-L2926"]
+    },
+    {
+      "condition": "subjectId 与 subjectType 查不到报名配置",
+      "result": "抛出 ValidateException（参数错误-223），返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L82-L83", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "报名配置 switchCanImportRegister 为 FALSE",
+      "result": "HTTP 200、业务码 447，提示「当前报名未开启批量导入！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2932"]
+    },
+    {
+      "condition": "canMultiRegister 与 canCompanyRegister 均未开启",
+      "result": "HTTP 200、业务码 447，提示「当前报名未开启多人报名或单位报名，无法导入！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2936"]
+    },
+    {
+      "condition": "缺少必填 query 参数（xh_id/subjectId/subjectType）或参数类型转换失败",
+      "result": "HTTP 200，业务码分别为 443（缺少参数）或 445（类型/绑定失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    }
+  ],
+  "uncertainties": [
+    "ExcelUtils.writeExcel 与 singleSelectLabels/optionDropdown 源码被截断，下拉与必填标红的具体实现细节无法完全静态确认",
+    "COS 上传所用桶名、域名与临时文件保留时长来自外部配置，digest 未给出",
+    "报名类型分派依赖 SignUpTypeEnum.getByType，其 type 到枚举的完整映射未在 digest 中展开"
+  ]
+}

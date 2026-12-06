@@ -1,0 +1,271 @@
+{
+  "summary": "管理端批量补生任职编号接口：需管理端 Bearer 登录态并通过 /admin 主体校验与请求签名等横切规则，控制器以 Redis 锁 batchGenOfferNo:{shId} 防并发重复生成。服务层先查未编编号的正常任职与编号规则，按递增/按分支机构/按职务/按标签在内存分片取号并撞号重试，最后在短事务中批量回写 xhy_member_offer 的 member_no 与 xhy_form_answer 答案，同时推进 xhy_no_rule、xhy_no_job_level_config 计数值。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.tryLock(lockKey,5 * 60 * 1000) 获取 batchGenOfferNo:<shId> 生成锁，成功进入 try 块，失败抛出 ValidateException",
+      "targets": [
+        "Redis 锁 batchGenOfferNo:{shId}"
+      ],
+      "outcome": "获取失败返回 HTTP 200、业务码 447（编号生成中，请不要重复操作！）；成功后 finally 释放锁",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L119-L133"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L123 if (redisUtil.tryLock(lockKey,5 * 60 * 1000)) 成立时触发",
+      "action": "memberOfferMapper.selectByExample(example) 查询 shId 下 deleted=false、offer_status=1 且 member_no 为空的任职，offerIds 非空时按 id 过滤",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "无待补号任职时直接返回 0，不生成编号；命中则进入后续生成流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L447"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "当 branchScopeGuard.isHeadquarters() 为 false（非总会身份）时执行",
+      "action": "对显式 offerIds 逐条调用 branchScopeGuard.assertBranch(branchId)；未指定 offerIds 时按当前分会过滤任职列表",
+      "targets": [
+        "任职 branchId",
+        "当前管理员 adminBranch"
+      ],
+      "outcome": "越权访问他机构任职抛 NoAuthorityException（HTTP 200、业务码 426）；过滤后为空返回 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L74-L86"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L123 if (redisUtil.tryLock(lockKey,5 * 60 * 1000)) 成立时触发",
+      "action": "getNoRuleList 经 certNoMapper.selectByExample(example) 读 xhy_no_rule 编号规则，无规则直接返回 0（不生成、不报错）",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "取得该协会任职编号规则列表，供后续取号使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L470"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L123 if (redisUtil.tryLock(lockKey,5 * 60 * 1000)) 成立时触发",
+      "action": "加载任职表单字段与全局表单配置：fieldMapper.selectByExample 读 xhy_form_field，formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config",
+      "targets": [
+        "xhy_form_field",
+        "xhy_global_form_config"
+      ],
+      "outcome": "字段与 memberPool 配置只取一次，供拼号与答案读写使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L36",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L243 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType())) 成立时触发",
+      "action": "递增型规则执行 noRuleMapper.incrCurrentValue(ruleId,inc) 推进 xhy_no_rule 当前值，并 selectByPrimaryKey(ruleId) 回读",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "一次申请整段区间号；回读 upper 为空抛 ValidateException（编号规则已变更，请刷新后重试！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L58"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L248 if (Objects.equals(XhyNoEnum.INCREASE_BRANCH.getType(),rule.getType())) 成立时触发；其中 config 为空时按 L84 if (config == null) 插入初始化配置",
+      "action": "按分支机构规则：noJobLevelConfigMapper.lockByBranchId 加锁读配置，config 为空时 insertSelective 初始化，再 incrBranchCurrentValue 递增并 selectByBranchId 回读",
+      "targets": [
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "分会维度取号并更新 xhy_no_job_level_config 当前值；回读为空抛 ValidateException（编号规则已变更）",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L83",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L408 if (Objects.equals(XhyNoEnum.INCREASE_JOB_LEVEL.getType(),rule.getType())) 或 L415 if (Objects.equals(XhyNoEnum.INCREASE_TAG.getType(),rule.getType())) 成立时触发",
+      "action": "按职务/标签型规则分别执行 noJobLevelConfigMapper.incrJobLevelCurrentValue 或 incrTagCurrentValue 递增 xhy_no_job_level_config 计数值",
+      "targets": [
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "职务/标签维度取号成功，分片内按内存顺序取值",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L135"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L446 if (!noBo.getAllFragments().isEmpty()) 成立时触发",
+      "action": "编号片段装配完成后 certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 回写 xhy_no_rule 片段当前值",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "片段计数值持久化，供后续批次继续取号",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L123 if (redisUtil.tryLock(lockKey,5 * 60 * 1000)) 成立时触发",
+      "action": "撞号重试完成后在每个分片的 transactionTemplate 内构造 update 列表，memberOfferMapper.batchUpdateSelective(updateList) 回写 xhy_member_offer 的 member_no、update_time",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "批量更新任职编号；短事务异常整体回滚，已申请号码不回收（允许跳号）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L173"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L123 if (redisUtil.tryLock(lockKey,5 * 60 * 1000)) 成立时触发",
+      "action": "batchSaveNoAnswers 经 answerMapper.batchInsertSelectiveWithoutGeneratedKeys / answerMapper.batchUpdateSelective 写 xhy_form_answer 字段池答案",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "编号字段答案随任职编号一并落库，与第 10 步同处一个短事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.batchUpdateSelective(updateList) 在分片短事务内批量回写 member_no、update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L173"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 新增答案行，answerMapper.batchUpdateSelective(updateList) 更新已有答案行",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "noRuleMapper.incrCurrentValue(ruleId,inc) 递增规则当前值，certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 回写编号片段",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.insertSelective(config) 初始化配置，incrBranchCurrentValue/incrJobLevelCurrentValue/incrTagCurrentValue 递增各维度计数值",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L135"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "batchGenOfferNo:{shId}",
+      "detail": "redisUtil.tryLock(lockKey,5 * 60 * 1000) 加锁，finally 中 redisUtil.del(lockKey) 释放",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L123",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L127"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "XhyNoRuleAllocator 取号事务 + genOfferNoChunk 落库短事务",
+      "detail": "allocate/allocateBranchNo/allocateJobLevelNo/allocateTagNo 使用 REQUIRES_NEW，任职编号与答案落库由 transactionTemplate 包裹",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L75",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L113",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L130"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一 shId 已有生成任务持锁（Redis 锁获取失败）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「编号生成中，请不要重复操作！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L130"
+      ]
+    },
+    {
+      "condition": "分会管理员显式传入其它机构的任职",
+      "result": "返回 HTTP 200、业务码 426，抛 NoAuthorityException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"
+      ]
+    },
+    {
+      "condition": "撞号重试达到上限仍未取得可用编号",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「连续N轮申请的任职编号均已被占用…」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L226"
+      ]
+    },
+    {
+      "condition": "递增型/按分支机构型规则回读 upper 为空（规则已变更）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「编号规则已变更，请刷新后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L246",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L255"
+      ]
+    },
+    {
+      "condition": "存在规则但无可用递增片段",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「请先设置可递增的编号规则！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "condition": "单条任职编号生成过程中抛出的业务异常",
+      "result": "返回 HTTP 200、业务码 447，经 enrichErrorMessage 包装为带任职定位信息的 ValidateException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L291"
+      ]
+    },
+    {
+      "condition": "offerIds 参数类型转换或绑定失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 兜底）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "无请求上下文或登录态缺失（@RequestShId/TokenUtils 取主体失败）",
+      "result": "上下文注入缺失返回 HTTP 200、业务码 426；token 缺失或失效抛 AuthorityExpiredException（业务码 401 登录过期）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L38",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L45"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "retryOccupiedNos、allocateChunkNoValues 等下层方法切片被截断，重试轮数 retryMax 与分片大小 BATCH_CHUNK_SIZE 取值无法确定",
+    "genNoByValues 的拼号算法与字段 variable 映射未在切片展开，最终编号具体组成不确定",
+    "getMemberPageFields 源码被截断，pageMapper 查询分支 L2870 的触发范围不确定",
+    "RedisUtil.tryLock 内部异常被吞并返回 false，锁超时/续期细节未展开",
+    "XhyGlobalFormConfig.memberPool 为空时答案读写被跳过，其业务影响未静态展开",
+    "编号分配 REQUIRES_NEW 事务与分片短事务的提交/回滚交互需运行时验证"
+  ]
+}

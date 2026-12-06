@@ -1,0 +1,172 @@
+{
+  "summary": "会员端 POST /mina/comment/create 新增评论，@LoginInfo 注入 XhyPrincipal，叠加 @Idempotent、@NeedSecCheck 与 /mina/** 匿名准入等横切。流程生成雪花 ID 补全字段，会员评论置 onShow=1、type==1 发 CommentAdviseEvent 并异步发放积分，setCommentTitle 补标题后落库 zp_comment；积分非 0 时写 xhy_point。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 create 接收 @Validated ZpComment 与 @LoginInfo XhyPrincipal，经 @Idempotent、@NeedSecCheck 横切后调用 commentService.create。",
+      "targets": ["WxCommentController#create"],
+      "outcome": "登录主体缺失时返回业务码 426；通过后进入事务方法。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxCommentController.java#L35-L38"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "SequenceUtils.getLongSequence() 生成评论 ID，设置 publishTime/updateTime/userId 与 onShow=0。",
+      "targets": ["SequenceUtils.getLongSequence"],
+      "outcome": "得到待插入评论实体；系统时钟回拨抛 RuntimeException。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L116-L120", "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L122 if (requestUser.getMemberId() > 0) 成立时触发",
+      "action": "置 onShow=1；type==1（L124）时设 adviseTime 并 applicationContext.publishEvent(new CommentAdviseEvent(...Operate.REPLY))。",
+      "targets": ["CommentAdviseEvent"],
+      "outcome": "评论事件随事务发布；非会员或非 type==1 不触发。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L122-L129"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L122 if (requestUser.getMemberId() > 0) 成立时触发",
+      "action": "userPointAutoGrantService.addUserPoint(shId,memberId,userId,subjectId,UserPointEnum.REPLY) 以 @Async 投递积分任务。",
+      "targets": ["UserPointAutoGrantServiceImpl.addUserPoint"],
+      "outcome": "积分任务提交到异步线程；userId 为空或规则缺失时任务内提前返回。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L131-L132", "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L68-L70"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "setCommentTitle 按 comment.type 从 strategyMap 取标题策略（缺省 type=1），仅在无标题时补全。",
+      "targets": ["CommentTitleStrategy"],
+      "outcome": "确定标题策略；抛异常被捕获忽略，title 置 null 继续落库。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L293-L299"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L300 if (strategy != null) 成立时触发",
+      "action": "strategy.getTitle(comment) 读取 xhy_works_commission、zp_album_photo 与 zp_album 生成评论标题。",
+      "targets": ["xhy_works_commission", "zp_album_photo", "zp_album"],
+      "outcome": "标题从对应业务表补齐；strategy 为空或查询异常时标题为空。",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/strategy/WorksCommissionCommentTitleStrategy.java#L28-L31", "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L160-L163"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "commentMapper.insertSelective(comment) 将评论写入 zp_comment。",
+      "targets": ["zp_comment"],
+      "outcome": "评论持久化，事务提交后控制器返回成功。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L136"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L122 if (requestUser.getMemberId() > 0) 成立时触发",
+      "action": "异步任务 getRuleDetail 读 xhy_point_rule_new、getScoreConfig 读 xhy_global_score_config 确定规则与分值。",
+      "targets": ["xhy_point_rule_new", "xhy_global_score_config"],
+      "outcome": "得到 pointRule 与 pointType；无规则时任务提前返回。",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L237", "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L347"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L104 if (companyMemberId != null) 成立时触发",
+      "action": "pointMapper.selectCountByExample(example) 读 xhy_point 按 uniqueKey/autoType/ruleId 判重，已存在则跳过。",
+      "targets": ["xhy_point"],
+      "outcome": "存在其他单位同规则积分记录时不重复加分。",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L111"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L97 if (memberId == 0) 成立时触发",
+      "action": "memberUserMapper.getMemberInfoByUserId 读 xhy_member_user 与 xhy_member 回溯自动积分归属会员。",
+      "targets": ["xhy_member_user", "xhy_member"],
+      "outcome": "回溯不到会员则维持 memberId=0 并提前返回不加分。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L115 if (pointType == PointTypeEnum.EXPERT_POINT.getType()) 成立时触发",
+      "action": "isValidExpert 调 expertService 读 zp_expert_info 校验专家资格，非本会有效专家不加分。",
+      "targets": ["zp_expert_info"],
+      "outcome": "非有效专家任务提前返回不加分。",
+      "evidence": ["xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L90"]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "userPointService.addPoint 进入 addPointWithScoreConfig，pointMapper.insertSelective(record) 写入 xhy_point。",
+      "targets": ["xhy_point"],
+      "outcome": "积分记录写入 xhy_point；score==0 时跳过写库。",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L104-L106"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_comment",
+      "detail": "commentMapper.insertSelective(comment) 写入评论主表 zp_comment",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L136"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "仅在 L104 if (score != 0) 成立时 pointMapper.insertSelective(record) 写入 xhy_point 积分记录",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"]
+    },
+    {
+      "kind": "event",
+      "target": "CommentAdviseEvent",
+      "detail": "仅在 L124 if (comment.getType() == 1) 成立时 applicationContext.publishEvent(new CommentAdviseEvent(...Operate.REPLY))",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L127"]
+    },
+    {
+      "kind": "transaction",
+      "target": "CommentServiceImpl#create",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹标题补全、事件发布与 zp_comment 写入",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L114"]
+    },
+    {
+      "kind": "other",
+      "target": "UserPointAutoGrantServiceImpl.addUserPoint",
+      "detail": "@Async 异步发放活跃度积分，内部 addPoint/addPointWithScoreConfig 为 @Transactional 且带 @DataSource(WRITE)",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L68-L75"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "@LoginInfo 解析不到有效登录主体（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException（Clock moved backwards），评论创建失败",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    },
+    {
+      "condition": "L161 if (record.getRuleId() != null) 下积分规则不存在或租户不匹配",
+      "result": "返回 HTTP 200、业务码 447（规则不存在）",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L164", "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L166"]
+    },
+    {
+      "condition": "L109 if (!ignoreException) 且积分写入失败（本路径 addPoint 传 ignoreException=true）",
+      "result": "返回 HTTP 200、业务码 447（添加积分失败）",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L110"]
+    },
+    {
+      "condition": "评论标题策略在 setCommentTitle 内抛异常",
+      "result": "异常被捕获忽略，title 置 null 后继续落库，接口仍返回成功",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L303-L305"]
+    },
+    {
+      "condition": "异步积分任务内 userId 为空、规则缺失或会员判重未通过",
+      "result": "任务直接 return，不写 xhy_point，评论接口仍成功",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L78-L79", "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L85-L87"]
+    }
+  ],
+  "uncertainties": [
+    "@NeedSecCheck 内容安全校验的规则与失败响应未包含在静态闭包中。",
+    "CommentTitleStrategy 实现集合受切片截断影响，仅证实作品评论与相册评论两类策略。",
+    "getPointRuleId 的非默认积分分支（xhy_point_relation）与默认积分字段映射未展开。",
+    "@Async 积分任务与评论事务的先后顺序、失败补偿未静态证实。",
+    "积分判重与会员回溯依赖的 Mapper 动态 SQL 细节未在切片中展示。"
+  ]
+}

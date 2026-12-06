@@ -1,0 +1,215 @@
+{
+  "summary": "管理小程序/管理端切换管理员身份接口（POST /minaAdmin/switchIdentity），需 Bearer 令牌且请求主体须为管理端类型（/minaAdmin），叠加全局 IP+URI 频控、请求签名防重放与 @RequestUser 注入。流程为按 userId 读取 xhy_admin 与 xhy_user，校验目标 shId 归属（超管再经 zp_chamber、xhy_tech_support_chamber 判定），读取 xhy_admin_user_role、xhy_admin_role、zp_chamber_branch 组装身份列表，匹配 branchId 后签发访问令牌并回填 shId 与 AES z-token。全流程只读库，无写库与 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 POST /minaAdmin/switchIdentity：绑定 @RequestParam Integer shId、@RequestParam Integer branchId 与 @RequestUser Long userId，调用 adminLoginService.switchIdentity(AdminChannel.MINA_CONSOLE, shId, branchId, userId, null) 并用 ResponseUtil.ok 包装。",
+      "targets": [
+        "/minaAdmin/switchIdentity",
+        "shId",
+        "branchId"
+      ],
+      "outcome": "进入切换身份服务；缺失参数/类型错误/上下文注入失败分别映射 443/445/426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaLoginController.java#L70-L74",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminService.getByUserId(userId) 以 adminMapper.selectByExampleLimitOne(example) 按 userId、deleted=false 读取 xhy_admin（sh_id asc,id asc 取一条），并读 xhy_user（userMapper.selectByPrimaryKey(userId)）回填 username/mobile；admin 为空抛 BizException(456)。",
+      "targets": [
+        "xhy_admin",
+        "xhy_user"
+      ],
+      "outcome": "得到当前管理员；无记录时返回 HTTP 200、业务码 456 无访问权限！",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L70",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L179"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 admin.getShId() != 0 成立时触发",
+      "action": "普通商会管理员路径：checkSwitchIdentityAuthority 要求 admin.getShId() 与目标 shId 相等，不相等则抛 BizException(456) 无访问权限！并直接返回。",
+      "targets": [
+        "admin.shId",
+        "shId"
+      ],
+      "outcome": "归属一致则通过；否则返回 HTTP 200、业务码 456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L305-L316",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L308"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 admin.getShId() == 0（超级管理员）成立时触发",
+      "action": "chamberService.findById(shId) 经 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber；chamber 为空或 adminService.checkAdmin 不通过抛 456。checkAdmin 判定超管与 chamber.saleId，再以 techSupportChamberMapper.selectByExample(example) 读 xhy_tech_support_chamber 支持列表。",
+      "targets": [
+        "zp_chamber",
+        "xhy_tech_support_chamber"
+      ],
+      "outcome": "校验通过继续；否则返回 HTTP 200、业务码 456",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L112",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L359-L372"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminUserRoleService.getAdminIdentities(shId, admin) 先以 adminUserRoleMapper.selectByExample(example) 读 xhy_admin_user_role；为空则构造默认总会身份，否则按 branchId 分组并经 adminRoleMapper.selectByExample(example) 读 xhy_admin_role 判定 isAdmin 等级。",
+      "targets": [
+        "xhy_admin_user_role",
+        "xhy_admin_role",
+        "identityList"
+      ],
+      "outcome": "得到可切换身份列表（总会分支排前）；xhy_admin_role 读取仅发生在身份表有记录时",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L63",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L239-L259"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L269 if (normalizedBranchId > 0) 成立时触发",
+      "action": "chamberBranchReadSpi.getById 经 chamberBranchMapper.selectByPrimaryKey(id) 读取 zp_chamber_branch，回填该身份的 branchName 与 branchType；branchId 为 0 时名称固定为总会。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "分支身份名称/类型被填充",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L276",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L261-L277"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "在 identityList 中按 branchId 匹配（branchId 为 null 时按 0）当前身份；无匹配则抛 BizException(456) 无此管理员身份！",
+      "targets": [
+        "branchId",
+        "currentIdentity"
+      ],
+      "outcome": "命中 currentIdentity；否则返回 HTTP 200、业务码 456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L189"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "MINA_CONSOLE 渠道且 canUseMinaConsole(admin) 为 false（canMinaConsole 显式 false）时抛 BizException(568) 没有权限！",
+      "targets": [
+        "canMinaConsole"
+      ],
+      "outcome": "允许时继续；否则返回 HTTP 200、业务码 568",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L192",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L328-L330"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applyAdminIdentity 调 adminService.getPrincipal(admin.getId())：adminMapper.selectByPrimaryKey(id) 读 xhy_admin 并以 userMapper.selectByPrimaryKey(userId) 读 xhy_user 组装 XhyPrincipal（password 置空）；principal 为空抛 466；loginShId 为 null 不覆盖 shId，tokenGenerator.getToken(principal) 签发令牌。",
+      "targets": [
+        "xhy_admin",
+        "xhy_user",
+        "token"
+      ],
+      "outcome": "生成访问令牌并回填 admin 的 isAdmin/adminBranch/identityList",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L235-L278",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L296"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "结果写入 token/admin/identityList/currentIdentity；MINA_CONSOLE 时写 shId 与 AESUtil.aesEncrypt(shId) 生成的 z-token，putBranchName 仅在 branchId>0 返回名称，最终以 ResponseUtil.ok 返回。",
+      "targets": [
+        "token",
+        "shId",
+        "z-token"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回切换身份结果",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L172-L204",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L280-L286"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 branchId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/branchId 传入非整数值",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（未登录、令牌失效或非管理端主体）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "userId 对应用户不存在管理员记录（admin == null）",
+      "result": "返回 HTTP 200、业务码 456，消息 无访问权限！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L179"
+      ]
+    },
+    {
+      "condition": "目标 shId 与管理员所属商会不一致，或超管 chamber/checkAdmin 校验失败",
+      "result": "返回 HTTP 200、业务码 456，消息 无访问权限！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L308",
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L314"
+      ]
+    },
+    {
+      "condition": "目标 branchId 不在该管理员身份列表中",
+      "result": "返回 HTTP 200、业务码 456，消息 无此管理员身份！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L189"
+      ]
+    },
+    {
+      "condition": "admin.canMinaConsole 显式为 false 时仍走管理小程序切换身份",
+      "result": "返回 HTTP 200、业务码 568，消息 没有权限！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L192"
+      ]
+    },
+    {
+      "condition": "管理员或用户记录异常导致 getPrincipal 返回 null",
+      "result": "返回 HTTP 200、业务码 466，消息 管理员信息异常！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/login/service/AdminLoginService.java#L256"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "TokenGenerator.genAccessToken 源码被截断，访问令牌的存储介质（Redis access:* 键）与过期策略未在静态事实中展开。",
+    "AESUtil.aesEncryptToBytes 源码未展开，z-token 的密钥与下游消费方校验逻辑未知。",
+    "techSupportChamberService.getByShId 实现被截断，仅知按 shId 查询 xhy_tech_support_chamber。",
+    "AdminIdentityVo.isAdmin 等级（1/2）依赖 xhy_admin_role.role_level 数据，具体角色配置未在 digest 中展开。"
+  ]
+}

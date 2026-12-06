@@ -1,0 +1,107 @@
+{
+  "summary": "管理端服务窗口上下线接口，POST /minaAdmin/member/service/online，需 Bearer 令牌认证并通过 /minaAdmin 管理端主体类型校验，另叠加全局 IP+URI 限流、请求签名与 @RequestShId 租户注入。按 id 先在 zp_member_service 校验窗口存在且未删除，再选择性更新 publishStatus 与 updateTime。写库仅 zp_member_service 一张表，无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "绑定 @RequestShId shId、必填 @RequestParam id 与默认 true 的 publishStatus，调用 memberServiceService.onlineService(id, shId, publishStatus)。",
+      "targets": ["/minaAdmin/member/service/online", "id", "publishStatus"],
+      "outcome": "参数绑定成功进入服务层；缺 id 返回业务码 443，id 类型错误返回 445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaMemberServiceController.java#L72-L77",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L263 if (shId != null) 成立时触发",
+      "action": "调用 memberServiceMapper.selectByPrimaryKeyWithTenant(id,shId) 按租户读取 zp_member_service 中 id 对应的服务窗口记录。",
+      "targets": ["zp_member_service"],
+      "outcome": "得到 exist 记录，可能为 null 或已被逻辑删除。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L263-L266"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L263 if (shId != null) 成立时触发",
+      "action": "执行 AssertUtils.error(exist == null || Boolean.TRUE.equals(exist.getDeleted()), 「服务窗口不存在！」) 存在性校验。",
+      "targets": ["zp_member_service"],
+      "outcome": "校验不通过时抛 ValidateException，返回 HTTP 200、业务码 447「服务窗口不存在！」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L265"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造仅含 id、publishStatus、updateTime 的实体，调用 memberServiceMapper.updateByPrimaryKeySelective(service) 更新 zp_member_service。",
+      "targets": ["zp_member_service"],
+      "outcome": "按主键选择性更新该服务窗口的上下线状态并刷新 updateTime。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L267-L271"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok() 空成功体。",
+      "targets": ["/minaAdmin/member/service/online"],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 响应。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaMemberServiceController.java#L76"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_service",
+      "detail": "memberServiceMapper.updateByPrimaryKeySelective(service) 按 id 选择性更新 publish_status 与 update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L271"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未传必填参数 id",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "id 或 publishStatus 无法转换为声明类型",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "未登录或 @RequestShId 上下文租户注入缺失",
+      "result": "返回 HTTP 200、业务码 426（上下文主体缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "shId 非空且 zp_member_service 中记录不存在或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447「服务窗口不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L265"
+      ]
+    },
+    {
+      "condition": "shId 为空（无租户上下文）",
+      "result": "跳过窗口存在性校验，直接按 id 选择性更新；可能命中非当前租户记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L263-L266"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "selectByPrimaryKeyWithTenant 的 XML 及租户/deleted 过滤条件 digest 未给出源码，无法确认查询边界。",
+    "publishStatus 传空白串等异常绑定细节未给出源码，无法确认最终取值。"
+  ]
+}

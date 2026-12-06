@@ -1,0 +1,284 @@
+{
+  "summary": "管理端统一退款接口，需管理端令牌与 shId 租户上下文，受 @Idempotent 幂等与 @AdminOperateLog(SERVICE_ORDER_REFUND) 审计约束。按 notifyId+shId 读订单、校验支付/退款状态及入会申请单后，经 PayHandlerContext 选处理器调 initiateOrderRefund：非微信走 doRefund，微信/小程序走 autoRefund 先调渠道退款再事务落库。副作用含更新 zp_pay_notify、写 xhy_pay_log 流水、改 zp_invoice_record 发票、写 xhy_form_answer 与 Redis 退款幂等键。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 payNotifyService.getByIdAndShId(notifyId, shId)，底层执行 payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId,shId) 读取订单 zp_pay_notify",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "订单不存在（含 notifyId/shId 为空）时返回业务码 -1「未找到支付信息！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L428-L431",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L493-L499"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（订单查询命中后执行）",
+      "action": "校验订单支付与退款状态：payStatus!=1、或 refundStatus 为 REFUND_SUCCESS / REFUNDING 时直接返回",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "分别返回业务码 456「订单未到账，无法处理退款！」「订单已退款，请勿重复提交！」「订单退款中，请勿重复发起！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L433-L441"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L443 if (Objects.equals(notify.getOrderType(),OrderTypeEnum.MEMBER_APPLY.getOrderType())) 成立时触发",
+      "action": "调用 userApplyService.findByPayId(notify.getId())（memberApplyMapper.selectByExample(example)）读取入会申请 xhy_member_apply 并检测已通过申请",
+      "targets": [
+        "xhy_member_apply"
+      ],
+      "outcome": "存在 auditStatus==1 的申请时返回业务码 -1「订单存在已通过的入会申请，请前往【退会列表】发起退会退费！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L443-L449",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1152-L1156"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（订单与入会申请校验通过后执行）",
+      "action": "用 payHandlerContext.getPayHandler(notify.getOrderType()) 按订单类型选取支付处理器，并校验 payHandler.supportRefund()",
+      "targets": [
+        "PayHandlerContext",
+        "AbstractPayHandler"
+      ],
+      "outcome": "不支持退款时返回业务码 -1「当前订单暂不支持退款！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L452-L456"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（控制器校验通过后执行）",
+      "action": "调用 payNotifyService.initiateOrderRefund(notify)：refundStatus 已成功/退款中直接返回；payHandler 为空或 supportRefund() 为 false 时 AssertUtils.error 抛异常",
+      "targets": [
+        "PayNotifyServiceImpl.initiateOrderRefund"
+      ],
+      "outcome": "幂等命中直接返回；断言失败返回 HTTP 200、业务码 447「未找到对应订单的支付处理器！」/「当前订单暂不支持退款！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2239-L2246"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L2250 if (!isWxOrMina) 成立时触发",
+      "action": "payHandler.doRefund(notify) 同步退款：先 refund(notify) 调渠道，再 updateRefundStatus(notify, payNotifyService, false, null) 落全额退款状态",
+      "targets": [
+        "AbstractPayHandler.doRefund",
+        "zp_pay_notify"
+      ],
+      "outcome": "渠道退款与订单退款状态在同一事务内完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2248-L2252",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L360-L364"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L2248 isWxOrMina 成立（payType 为 MINA_PAY 或 WECHAT_PAY）时触发",
+      "action": "payHandler.autoRefund(notify) 先执行 preRefund(notify, wxPayProperties) 在事务外调用渠道退款，再按 syncSuccess 进入 transactionTemplate 写库",
+      "targets": [
+        "AbstractPayHandler.autoRefund",
+        "AbstractPayHandler.preRefund"
+      ],
+      "outcome": "渠道受理结果决定后续落库分支（同步成功或置退款中）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2254-L2255",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L554-L566"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（进入 preRefund 渠道退款阶段后执行）",
+      "action": "payMchService.getById(notify.getPayAccountId())（payMchMapper.selectByPrimaryKey(id)）读取 zp_pay_mch，校验支付证书与 transactionId，按 mch.type 分派华夏/汇付/富友/移领或微信 payService.refund(req)",
+      "targets": [
+        "zp_pay_mch",
+        "微信/渠道退款"
+      ],
+      "outcome": "商户缺失、证书缺失、交易号缺失或渠道退款失败返回业务码 447；移领渠道回写 Redis 关联键",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L583-L604",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L59-L62"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 syncSuccess（渠道同步返回 REFUND_SUCCESS）成立时触发",
+      "action": "事务段执行 doRefund → updateRefundStatus：refundStatus 置成功、refundFee=totalFee、payStatus=-1；updateInvoiceStatus 更新 zp_invoice_record、createPayLog 插入 xhy_pay_log、updateById 更新 zp_pay_notify",
+      "targets": [
+        "zp_invoice_record",
+        "xhy_pay_log",
+        "zp_pay_notify"
+      ],
+      "outcome": "全额退款成功状态、发票作废状态与退款流水一并提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L375-L396",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2027-L2038"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L570 else !(syncSuccess) 成立时触发",
+      "action": "autoRefund 事务段将 refundStatus 置 REFUNDING、更新 updateTime 后 payNotifyService.updateById(payNotify)（payNotifyMapper.updateByPrimaryKeySelective(payNotify)）更新 zp_pay_notify",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "退款状态落为退款中，等待渠道回调",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L573-L578",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "发票/表单联动写 xhy_form_answer：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)/batchUpdateSelective(updateList)/updateByExampleSelective(answer,example)",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案批量插入或更新，updateUserInfo 时另发布 UserPersonInfoSyncEvent",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.updateByPrimaryKeySelective(payNotify) 经 updateById 更新订单退款状态/退款时间/payStatus",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_pay_log",
+      "detail": "payLogMapper.insertSelective(payLog) 补记全额退款流水；部分退款分支 payLogMapper.updateByPrimaryKeySelective(payLog) 置流水成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2037",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1991"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.updateByPrimaryKeySelective(invoiceRecord) 将发票状态置 -1",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L263-L270"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 写入或更新表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "AbstractPayHandler.doRefund / autoRefund 与 FormServiceImpl.saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹退款落库；autoRefund 另用 transactionTemplate 保证写库原子性",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L360",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L554",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.THIRD_REFUND_ID / Constants.REFUND_KEY",
+      "detail": "移领退款回写 THIRD_REFUND_ID→outTradeNo（TTL 常量）；退款申请前 hasKey 校验并以 3600s TTL set REFUND_KEY 防重",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L629",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2017",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2023"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 在 updateUserInfo 时发布个人信息同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 notifyId",
+      "result": "HTTP 200，业务码 443「参数不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "notifyId 参数类型转换失败",
+      "result": "HTTP 200，业务码 445「参数值不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "shId 上下文注入失败（@RequestShId 抛 NoAuthorityException）",
+      "result": "HTTP 200，业务码 426「无访问权限！」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "getByIdAndShId 返回 null（订单不存在或不属于当前租户）",
+      "result": "HTTP 200，业务码 -1「未找到支付信息！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L429-L431"
+      ]
+    },
+    {
+      "condition": "订单 payStatus != 1",
+      "result": "HTTP 200，业务码 456「订单未到账，无法处理退款！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L433-L435"
+      ]
+    },
+    {
+      "condition": "订单 refundStatus 为 REFUND_SUCCESS 或 REFUNDING",
+      "result": "HTTP 200，业务码 456「订单已退款，请勿重复提交！」或「订单退款中，请勿重复发起！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L436-L441"
+      ]
+    },
+    {
+      "condition": "入会申请单（orderType=7）存在 auditStatus==1 的申请",
+      "result": "HTTP 200，业务码 -1「订单存在已通过的入会申请，请前往【退会列表】发起退会退费！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L443-L449"
+      ]
+    },
+    {
+      "condition": "无支付处理器、不支持退款，或渠道退款异常（商户未配置、证书缺失、交易号缺失、微信报错等）",
+      "result": "HTTP 200，业务码 447（对应中文提示由异常消息给出）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2245-L2246",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L585-L604"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "渠道退款工具类（华夏/汇付/富友/移领）的方法体被截断，其响应处理细节仅按静态事实与异常证据描述。",
+    "transactionTemplate 与 @Transactional 的嵌套传播和回滚细节未在切片中展示。",
+    "xhy_form_answer 写入路径（FormServiceImpl.saveAnswers）在退款链路中的实际可达条件由静态闭包推断。",
+    "selectByPrimaryKeyWithTenant 的租户过滤 SQL 未展示，仅确认按 notifyId+shId 查询。",
+    "RefundStatusEnum 的具体状态值未在切片展示，3/5 由代码注释与业务证据推断。"
+  ]
+}

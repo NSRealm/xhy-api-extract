@@ -58,6 +58,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -81,7 +82,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端上报 COS 资源元数据接口。请求经 /mina/** 匿名准入、Bearer 令牌、请求签名与 @Idempotent(uniqSufIdx={0}) 幂等锁等横切校验，以请求体 CosInfoDto 入参；先解析 url 中的 shy/ 路径与文件后缀，后缀非空时向 zp_cos_info 插入一条资源记录，若为视频后缀则再向 zp_cos_video 插入一条视频记录，最后返回空成功响应。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestBody @Valid CosInfoDto dto，并受 @Idempotent(uniqSufIdx={0}) 幂等锁保护防重复提交 | CosInfoDto, @Idempotent 幂等锁 | 参数校验通过且未重复提交后进入业务处理 | `xhy-api/src/main/java/com/shy/wx/controller/WxCosInfoController.java#L20-L22` |
+| 2 | 无条件（前置校验通过后执行） | 调用 getCosPath(dto.getUrl()) 解析 COS 路径：url 为空或不含 shy/ 时返回 null，否则裁剪出以 shy/ 开头的路径 | cosUrl | cosUrl 为 null 时后续不再落库，直接返回成功 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CosInfoServiceImpl.java#L310-L317` |
+| 3 | 仅在 L70 if (imgSuffix != null) 成立时触发 | checkFileTypeByUrl 取后缀并用 getResourceTypeByUrl 归类，构造 ZpCosInfo（url、urlHash、createTime、updateTime、suffix 等）后调用 zpCosInfoMapper.insert(zpCosInfo) 写入 zp_cos_info | zp_cos_info | 新增一条资源元数据记录 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CosInfoServiceImpl.java#L71-L83`, `xhy-common/src/main/java/com/shy/common/util/FileUtils.java#L86-L91` |
+| 4 | 仅在 L85 if (Arrays.asList(FileUtils.VIDEO_SUFFIXES).contains(imgSuffix.toUpperCase())) 成立时触发 | 构造 ZpCosVideo（resourceType=VIDEO、url、urlHash、suffix、createTime、updateTime 等）后调用 zpCosVideoMapper.insert(video) 写入 zp_cos_video | zp_cos_video | 视频类资源额外新增一条视频记录 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CosInfoServiceImpl.java#L86-L97` |
+| 5 | 无条件（前置校验通过后执行） | 调用 ResponseUtil.ok() 返回空成功响应 | 响应体 | 返回 HTTP 200、业务码 0，data 为空 | `xhy-api/src/main/java/com/shy/wx/controller/WxCosInfoController.java#L23`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_cos_info`：zpCosInfoMapper.insert(zpCosInfo) 插入资源元数据，仅在 L70 if (imgSuffix != null) 分支执行（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CosInfoServiceImpl.java#L83`）
+- **db_write** `zp_cos_video`：zpCosVideoMapper.insert(video) 插入视频记录，仅在 L85 if (Arrays.asList(FileUtils.VIDEO_SUFFIXES).contains(imgSuffix.toUpperCase())) 分支执行（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CosInfoServiceImpl.java#L97`）
+
+### 5.3 边界条件与异常分支
+
+- dto.url 为空或不包含 shy/ → getCosPath 返回 null，不写库，仍返回 HTTP 200、业务码 0（空成功）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CosInfoServiceImpl.java#L310-L312`, `xhy-api/src/main/java/com/shy/wx/controller/WxCosInfoController.java#L23`）
+- cosUrl 无扩展名（checkFileTypeByUrl 返回 null） → 跳过 zp_cos_info 与 zp_cos_video 写入，返回 HTTP 200、业务码 0（`xhy-common/src/main/java/com/shy/common/util/FileUtils.java#L87-L89`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CosInfoServiceImpl.java#L70`）
+- 同一 uniqSufIdx 的请求在幂等锁有效期内重复提交 → 重复请求被 @Idempotent 切面拦截，不再执行后续落库逻辑（具体响应由切面实现决定）（`xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64`, `xhy-common/src/main/java/com/shy/common/annotation/Idempotent.java#L28-L48`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- CosInfoDto 各字段与 ZpCosInfo、ZpCosVideo 的映射依赖 BeanUtil.copyProperties，未在静态事实中逐字段展开。
+- 幂等锁的 key 组成与过期时间由 IdempotentAspect/IdempotentKeyUtil 内部逻辑决定，摘要仅按注解声明说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

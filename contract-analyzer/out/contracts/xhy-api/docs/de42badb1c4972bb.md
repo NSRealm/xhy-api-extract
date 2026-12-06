@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -80,7 +80,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：商会分支机构列表分页接口：查询不包含已入驻商会的在线分支机构，按 branchType、名称、标签过滤并回填分类标签名，返回 {list, count}。鉴权为 /mina/** 匿名准入加 Bearer 会话（开发环境内网直连可免登注入租户身份），并受请求签名校验。全程只读 zp_chamber_branch 与 xhy_classification，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | chamberBranchService.getListWithOutSettledChamberOnline 先 PageHelper.startPage(page,size)，再 queryChamberBranches→chamberBranchMapper.selectByExample 读 zp_chamber_branch（shId、deleted=0、branchType!=3、在线条件） | zp_chamber_branch | 得到当前页在线分支机构列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L132-L141`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L151-L170` |
+| 2 | 无条件（前置校验通过后执行） | setTagName：收集 tagId 后 classificationService.getTagNameByIds 经 classificationMapper.selectByExample 读 xhy_classification；ids 为空返回空 map，回填 tagName（无匹配置空串） | xhy_classification | 列表项带上分类标签名称 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L173-L185`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L316-L326` |
+| 3 | 无条件（前置校验通过后执行） | PageInfo.of(list).getTotal() 统计总条数并组装 map{list,count} | 响应 map | 得到含 list 与 count 的分页结果 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L137-L140` |
+| 4 | 无条件（前置校验通过后执行） | ResponseUtil.ok(map) 返回分页结果 | 响应体 map | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L177-L178`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId → HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换或绑定失败（如 page、size 非整数） → HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 无匹配的在线分支机构 → HTTP 200、业务码 0，list 为空数组且 count=0（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L135-L140`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- UPLINE_ONLINE_CONDITION 的具体 SQL 片段未在摘要源码切片中展开。
+- queryChamberBranches 中 branchType=3 被排除的业务含义未在摘要中说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

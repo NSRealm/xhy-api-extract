@@ -1,0 +1,171 @@
+{
+  "summary": "管理端 POST /admin/process/addProcessNode 创建流程节点，要求 admin_required（Bearer 令牌、管理端主体校验、签名防重放），并以 @RequestShId 注入的登录租户覆盖请求体 shId。服务层在 @Transactional 内按租户校验模板存在性、把同模板中 sortOrder≥新序号的节点批量后移，再生成节点（含驳回/通过节点归属与顺序、机构操作人职务校验）并 insertSelective 写入 xhy_process_node，返回业务码 0 与新节点 id。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "admin_required 鉴权通过后接收 @Validated(Valid.Create) ProcessNodeBo，@RequestShId 覆盖 shId 为登录租户，调用 processTemplateService.addProcessNode",
+      "targets": ["AdminProcessController#addProcessNode", "tenant.shId"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为 ProcessNodeBo（含新节点 id）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminProcessController.java#L346-L353",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L1150 if (processNodeBo.getTemplateId() != null && processNodeBo.getShId() != null) 成立时触发",
+      "action": "processTemplateMapper.selectByPrimaryKeyWithTenant(templateId,shId) 按租户读取 xhy_process_template，查不到时 AssertUtils.error 抛 447",
+      "targets": ["xhy_process_template", "processTemplateMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "模板不存在返回 HTTP 200、业务码 447（流程模板不存在！）；存在则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1146-L1153",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1152"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "findGeSortOrder 按 shId、templateId、deleted=false、sortOrder>=新序号查询 xhy_process_node，得到需后移的节点列表",
+      "targets": ["xhy_process_node", "ProcessTemplateServiceImpl.findGeSortOrder"],
+      "outcome": "返回 sortOrder 不小于新节点序号的同模板节点集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1315-L1321",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1320"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1160 if (!needMoveNodes.isEmpty()) 成立时触发",
+      "action": "needMoveNodes 各节点 sortOrder+1 后 processNodeMapper.batchUpdateSelective(needMoveNodes) 批量更新 xhy_process_node",
+      "targets": ["xhy_process_node", "processNodeMapper.batchUpdateSelective"],
+      "outcome": "同模板后续节点顺序整体后移一位，为新节点腾出位置",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1161"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "genProcessNode：BeanUtils 复制 BO，id 缺省时用 SequenceUtils.getLongSequence() 生成雪花主键，再处理 operatorId、approvers 与 START 节点默认操作人",
+      "targets": ["XhyProcessNode", "SequenceUtils.getLongSequence"],
+      "outcome": "得到待插入节点基础字段（deleted=false、onShow=true），随后进入机构操作人校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1230-L1234",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1254-L1272",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1235 if (processNodeBo.getRejectId() != null) 成立时触发",
+      "action": "按 shId 选择 processNodeMapper.selectByPrimaryKeyWithTenant/selectByPrimaryKey 读取驳回节点，校验存在且位于当前节点上方或为结束节点",
+      "targets": ["xhy_process_node", "processNodeMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "驳回节点不存在或顺序非法返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1235-L1242"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1246 if (processNodeBo.getPassId() != null) 成立时触发",
+      "action": "按租户读取通过节点 selectByPrimaryKeyWithTenant/selectByPrimaryKey，校验存在且 sortOrder 大于当前节点",
+      "targets": ["xhy_process_node", "processNodeMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "通过节点不存在或不在当前节点下方返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1246-L1253"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "validateBranchOperateUser：拒绝中间层操作人类型，机构办理/管理员节点再校验节点类型、职务必填、shId 及 listOfferJobs 职务归属",
+      "targets": ["zp_job", "MemberOfferReadSpiImpl.listOfferJobs"],
+      "outcome": "操作人配置不合法返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1275-L1313",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberOfferReadSpiImpl.java#L139"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processNodeMapper.insertSelective(processNode) 写入 xhy_process_node，processNodeBo.setId(processNode.getId()) 后返回",
+      "targets": ["xhy_process_node", "processNodeMapper.insertSelective"],
+      "outcome": "新节点落库，接口返回业务码 0 与新节点 id",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1166"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_process_node",
+      "detail": "processNodeMapper.batchUpdateSelective(needMoveNodes) 在 L1160 if (!needMoveNodes.isEmpty()) 分支下批量后移节点（sortOrder+1）；processNodeMapper.insertSelective(processNode) 插入新节点",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1161",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1166"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProcessTemplateServiceImpl.addProcessNode",
+      "detail": "@Transactional(rollbackFor = Exception.class) 事务边界：模板校验、节点顺序批量更新与新节点插入同一事务，异常回滚",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1147"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "templateId 与 shId 均非空但 selectByPrimaryKeyWithTenant 未查到模板",
+      "result": "返回 HTTP 200、业务码 447（流程模板不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1152"]
+    },
+    {
+      "condition": "rejectId 非空但按租户查询驳回节点为空",
+      "result": "返回 HTTP 200、业务码 447（驳回节点不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1240"]
+    },
+    {
+      "condition": "驳回节点非结束节点且 sortOrder >= 新节点序号",
+      "result": "返回 HTTP 200、业务码 447（驳回节点只能在当前节点上方或是结束节点！）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1241"]
+    },
+    {
+      "condition": "passId 非空但通过节点不存在或 sortOrder <= 新节点序号",
+      "result": "返回 HTTP 200、业务码 447（通过节点不存在！/通过节点只能在当前节点下方！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1250",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1251"
+      ]
+    },
+    {
+      "condition": "机构操作人类型为中间层（分支机构/任职/理事会顶级分组）或节点类型不支持机构操作人",
+      "result": "返回 HTTP 200、业务码 447（请选择具体职务或机构管理员/该节点类型不支持机构操作人）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1284",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "condition": "机构办理节点未选职务、缺少 shId 或所选职务不属于当前租户/档位",
+      "result": "返回 HTTP 200、业务码 447（请选择职务/节点缺少所属机构信息/职务不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1302",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1312"
+      ]
+    },
+    {
+      "condition": "@RequestShId 等上下文注入失败（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "雪花 ID 生成时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException（Clock moved backwards），未在已知响应映射中声明业务码，由全局异常处理兜底",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    }
+  ],
+  "uncertainties": [
+    "zp_job 为 jobMapper 对应实体的物理表名，实体字段映射（branch_type 等）未在切片中完整展示。",
+    "selectByPrimaryKeyWithTenant 的自定义 SQL/XML 未在 digest 中给出，租户过滤实现细节无法确认。",
+    "SequenceUtils 雪花算法的 appId、位宽等常量配置未展示。",
+    "GlobeExceptionHandler 对 RuntimeException 的通用响应码未在切片中展示。",
+    "请求签名/防重放拦截的具体参数与失败响应未在 responses 中声明。"
+  ]
+}

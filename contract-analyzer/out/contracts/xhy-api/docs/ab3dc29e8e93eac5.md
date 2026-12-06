@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -266,7 +266,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端按日志 id 获取单条流程日志详情的查询接口（GET /minaAdmin/process/getLogById），要求管理端 Bearer 令牌与 /minaAdmin 主体校验，租户由 @RequestShId 注入。服务层先按 processLogId 查 xhy_process_log，不存在抛业务异常；再以日志所属 processId 结合租户查询 xhy_process（shId 为空按主键、否则按租户维度），流程不存在或跨租户抛业务异常，最终返回日志实体。接口只读，无写库、无跨服务 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器注入 @RequestShId shId，绑定必填 @RequestParam processLogId，调用 processService.getLogById(processLogId, shId) | processLogId, shId | 参数缺失或类型错误由全局异常处理拦截；否则进入日志查询 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminProcessController.java#L374-L377` |
+| 2 | 无条件（前置校验通过后执行） | processLogService.getLogById 调 processLogMapper.selectByPrimaryKey(processLogId) 读取 xhy_process_log | xhy_process_log | 得到日志实体 XhyProcessLog（可能为 null） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L141-L143` |
+| 3 | 无条件（前置校验通过后执行） | 校验 processLog 非空，为空时抛 ValidateException「流程日志不存在！」 | XhyProcessLog | 日志不存在时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L175-L178` |
+| 4 | 无条件（前置校验通过后执行） | requireProcess(processLog.getProcessId(), shId) 校验租户归属：processId 为空抛 ValidateException；shId 为空时 processMapper.selectByPrimaryKey(processId)、否则 processMapper.selectByPrimaryKeyWithTenant(processId, shId) 读取 xhy_process | xhy_process | 得到日志所属流程实体；processId 缺失返回 HTTP 200、业务码 447（流程不存在！） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L179`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L396-L402` |
+| 5 | 无条件（前置校验通过后执行） | 校验 process 非空，否则抛 ValidateException「流程不存在！」；通过后把 processLog 返回给控制器 | XhyProcess | 流程不存在或跨租户时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L403-L404` |
+| 6 | 无条件（前置校验通过后执行） | 控制器将日志实体经 ResponseUtil.ok(processLog) 包装返回 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为日志详情 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminProcessController.java#L377`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L180` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 processLogId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- processLogId 类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 租户上下文注入缺失 → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- processLogId 对应的日志不存在 → 返回 HTTP 200、业务码 447（流程日志不存在！）（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L176-L177`）
+- 日志记录的 processId 为空 → 返回 HTTP 200、业务码 447（流程不存在！）（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L397-L398`）
+- 日志所属流程不存在，或不属于当前登录租户 → 返回 HTTP 200、业务码 447（流程不存在！）（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L403-L404`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的租户过滤 SQL 与 shId 为空分支的取舍由 digest 推断，底层 Mapper SQL 未展开
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -77,6 +77,7 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `443` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -102,7 +103,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改日志记录接口（POST /admin/modifyLog/updateLog）：需管理员 Bearer 令牌且主体为管理端，@RequestShId 注入租户 shId 并显式覆盖表单实体 shId。主键为空返回 443；随后按 id+shId 查询 zp_user_modify_log 校验归属，不存在或已删除抛 447；最后 updateByPrimaryKeySelective 更新并返回影响行数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 表单绑定 ZpUserModifyLog log 并用 @RequestShId 注入的 shId 覆盖 log.setShId(shId)（表单绑定不经过 RequestBodyAdvice） | log, shId | 得到归属当前租户的待更新实体 | `xhy-api/src/main/java/com/shy/admin/controller/AdminUserUpdateLogController.java#L72-L76` |
+| 2 | 仅在 L77 if (log.getId() == null) 成立时触发 | 返回 ResponseUtil.badArgument()，不再调用更新服务 | log.id | HTTP 200，业务码 443 | `xhy-api/src/main/java/com/shy/admin/controller/AdminUserUpdateLogController.java#L77-L79`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85` |
+| 3 | 无条件（前置校验通过后执行） | 按主键与租户读取日志：userModifyLogMapper.selectByPrimaryKeyWithTenant(record.getId(),record.getShId()) 查询 zp_user_modify_log | zp_user_modify_log | 得到日志记录 exist（可能为 null） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserUpdateLogServiceImpl.java#L122` |
+| 4 | 仅在 L123 if (exist == null \|\| Integer.valueOf(1).equals(exist.getDeleted())) 成立时触发 | 抛出 ValidateException("日志不存在！") 终止更新流程 | exist | HTTP 200，业务码 447，消息“日志不存在！” | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserUpdateLogServiceImpl.java#L123-L124` |
+| 5 | 无条件（前置校验通过后执行） | 执行 userModifyLogMapper.updateByPrimaryKeySelective(record) 按主键选择性更新 zp_user_modify_log | zp_user_modify_log | 返回更新影响行数 int result | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserUpdateLogServiceImpl.java#L126` |
+| 6 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok(result)，data 为更新影响行数 | HTTP 响应 | HTTP 200，业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminUserUpdateLogController.java#L81-L82`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_user_modify_log`：userModifyLogMapper.updateByPrimaryKeySelective(record) 按主键选择性更新 zp_user_modify_log 中的日志记录（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserUpdateLogServiceImpl.java#L126`）
+
+### 5.3 边界条件与异常分支
+
+- log.id 为空（log.getId() == null） → HTTP 200，业务码 443，参数错误（`xhy-api/src/main/java/com/shy/admin/controller/AdminUserUpdateLogController.java#L77-L79`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 日志不存在或已删除（exist == null 或 deleted == 1） → HTTP 200，业务码 447，提示“日志不存在！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserUpdateLogServiceImpl.java#L123-L124`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- @RequestShId 上下文注入失败（NoAuthorityException） → HTTP 200，业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 的 null 跳过语义决定实际可更新字段范围，未在切片中展开。
+- 表单绑定下请求体过滤器（RequestBodyFilter）对参数的合并行为未静态给出。
+- 未携带有效 Bearer 令牌时的拦截状态码未在 responses 静态证据中列出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

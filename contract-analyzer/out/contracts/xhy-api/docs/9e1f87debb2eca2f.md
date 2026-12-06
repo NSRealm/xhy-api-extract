@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -83,7 +83,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：获取当前报名支付倒计时的只读接口：GET /mms/signUp/getSignPayTimer 由 MmsSignUpController 提供，需 Bearer 令牌（开发环境内网直连可免登）并经 @LoginInfo 注入 XhyPrincipal，同时受请求签名校验与慢 SQL 监控横切。流程为校验登录协会/用户标识，按 requestId 读取 xhy_sign_up_request 并校验记录未删除、属于当前协会且属于当前用户，最后返回 Redis key SIGN_REQUEST+requestId 的剩余过期秒数；不写库、不调用 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器后首先执行） | requirePrincipalShId/requirePrincipalUserId 校验 @LoginInfo 注入的 XhyPrincipal，取出当前协会 shId 与登录用户 userId | XhyPrincipal | 通过则得到 shId、userId；shId 缺失抛 ValidateException（447），userId 无效抛 NeedLoginException | `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L201-L204`, `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L444-L454` |
+| 2 | 无条件（登录主体校验通过后执行） | requireOwnedRequest 经 signUpRequestService.getRequestById → requestMapper.selectByPrimaryKey(requestId) 读取 xhy_sign_up_request，校验未删除且 shId/userId 均归属当前登录主体 | xhy_sign_up_request | 校验不通过抛 ValidateException（447，“未找到当前用户的报名记录！”） | `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L495-L504`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L44-L49` |
+| 3 | 无条件（报名记录归属校验通过后执行） | redisUtil.getExpire(Constants.SIGN_REQUEST + requestId) 经 redisTemplate.getExpire(key) 查询倒计时剩余过期秒数，finally 中解绑连接 | Redis key SIGN_REQUEST+requestId | 返回剩余秒数；-1 表示永久有效，-2 表示已过期或不存在 | `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L53-L66`, `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L203` |
+| 4 | 无条件（倒计时查询完成后执行） | ResponseUtil.ok(剩余秒数) 包装为统一响应体 | RestController 响应体 | 返回 HTTP 200、业务码 0，data 为 Redis key 剩余过期时间（long） | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `SIGN_REQUEST{requestId}`：只读查询该 key 的剩余过期时间（秒），本接口不写入、不删除、不续期缓存（`xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L203`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L60-L65`）
+
+### 5.3 边界条件与异常分支
+
+- principal 为 null 或 principal.getShId() 为 null → 返回 HTTP 200、业务码 447，提示“未找到当前登录协会！”（`xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L445`）
+- principal 为 null、userId 为 null 或 userId <= 0 → 返回 HTTP 200、业务码 426（NeedLoginException 登录态缺失映射）（`xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L450-L452`）
+- 缺少必填查询参数 requestId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- requestId 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 报名申请不存在、已删除、不属于当前协会或不属于当前用户 → 返回 HTTP 200、业务码 447，提示“未找到当前用户的报名记录！”（`xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L499-L502`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- Redis key SIGN_REQUEST+requestId 的写入与倒计时起点在其它报名/支付流程中完成，本接口闭包内不可见。
+- getExpire 返回 -1/-2 时前端如何展示倒计时不由后端决定。
+- 请求签名校验的生效范围与慢 SQL 阈值依赖运行时配置。
+- 447/426 异常响应体的具体字段与文案由全局异常处理器统一生成。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

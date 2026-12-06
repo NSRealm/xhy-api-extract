@@ -1,0 +1,201 @@
+{
+  "summary": "管理端批量修改开票状态（POST /admin/pay_notify/batchInvoice），需管理端 Bearer 令牌与 @RequestShId 租户注入，并记录 @AdminOperateLog 审计。先校验 notifyIds 非空并按 id 查询 zp_pay_notify，对无发票号的订单用 SequenceUtils 生成发票记录号并回写订单，再新增或更新 zp_invoice_record；新增发票记录时进入 dealFormAnswer 保存表单答案并校验税号。整体由 @Transactional 包裹，涉及 zp_pay_notify、zp_invoice_record、xhy_form_answer 写库。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(CollUtil.isEmpty(notifyIds), \"请选择需要开票的订单\") 校验参数非空",
+      "targets": ["zp_pay_notify"],
+      "outcome": "notifyIds 为空抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1746"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payNotifyQueryService.getByIds(notifyIds) 经 payNotifyMapper.selectByExample 读 zp_pay_notify（id in notifyIds、deleted=0）",
+      "targets": ["zp_pay_notify"],
+      "outcome": "得到待处理的订单列表并继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1748",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyQueryServiceImpl.java#L49-L57"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "对 invoiceId 为空或 0 的订单 setInvoiceId(SequenceUtils.getLongSequence()) 生成发票记录号，收集为 noInvoiceList",
+      "targets": ["zp_pay_notify"],
+      "outcome": "无发票号的订单一律补齐发票记录号；时钟回拨时抛 RuntimeException",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1749-L1751",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1752 if (!noInvoiceList.isEmpty()) 成立时触发",
+      "action": "batchUpdate(noInvoiceList) 经 payNotifyMapper.batchUpdateSelective(notifies) 把生成的 invoiceId 回写 zp_pay_notify",
+      "targets": ["zp_pay_notify"],
+      "outcome": "订单的发票记录号批量更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L750-L756",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1752-L1753"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "saveAnswers 写 xhy_form_answer：已存在分页答案走 answerMapper.batchUpdateSelective/updateByExampleSelective，不存在走 batchInsertSelectiveWithoutGeneratedKeys",
+      "targets": ["xhy_form_answer"],
+      "outcome": "发票抬头/接收人表单答案按分页新增或更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L170 if (!recordList.isEmpty()) 成立时触发",
+      "action": "invoiceService.batchInsert(recordList) → addRecord → invoiceRecordMapper.insertSelective(record) 写 zp_invoice_record（id=生成的发票号、status=1）",
+      "targets": ["zp_invoice_record"],
+      "outcome": "新增发票记录并记录创建/更新时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L168-L175",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L85-L90"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L332 if (CollUtil.isNotEmpty(invoicedList)) 成立时触发",
+      "action": "invoiceService.batchUpdate(invoicedList) 经 invoiceRecordMapper.batchUpdateSelective(invoicedList) 将已有发票号的记录状态置 1",
+      "targets": ["zp_invoice_record"],
+      "outcome": "已存在发票记录的开票状态批量更新为已开票",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L330-L335",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1765-L1773"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.batchUpdateSelective(notifies) 批量回写订单的 invoiceId",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L755"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.insertSelective(record) 新增发票记录；invoiceRecordMapper.batchUpdateSelective(invoicedList) 批量更新开票状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L89",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L333"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys 新增答案、batchUpdateSelective/updateByExampleSelective 更新答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "事务边界 batchInvoice/addRecord/saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹批量改开票状态、新增发票记录与表单答案写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1744",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "Spring 事件 UserPersonInfoSyncEvent",
+      "detail": "保存表单答案且 updateUserInfo=true 时 SpringUtil.publishEvent 发布用户个人信息同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 表单字段选项计数缓存",
+      "detail": "表单答案保存过程中 redisUtil.get/incr 维护字段选项计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "notifyIds 为空",
+      "result": "返回 HTTP 200、业务码 447：ValidateException \"请选择需要开票的订单\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1746"
+      ]
+    },
+    {
+      "condition": "新增发票记录时税号查询不到企业信息",
+      "result": "返回 HTTP 200、业务码 447：ValidateException \"发票信息保存失败，无效的税号！\"，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L129"
+      ]
+    },
+    {
+      "condition": "新增发票记录时发票抬头与企业名称不一致",
+      "result": "返回 HTTP 200、业务码 447：ValidateException \"发票信息保存失败，发票抬头错误！\"，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L134"
+      ]
+    },
+    {
+      "condition": "保存表单答案时 recordId/shId/formId/answers 任一为空",
+      "result": "返回 HTTP 200、业务码 447：ValidateException（recordId、shId、formId、表单答案对应校验文案）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"
+      ]
+    },
+    {
+      "condition": "表单字段唯一性校验不通过",
+      "result": "返回 HTTP 200、业务码 447：ValidateException \"您已提交，请勿重复提交\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240"
+      ]
+    },
+    {
+      "condition": "表单选项可选数量已达上限",
+      "result": "返回 HTTP 200、业务码 447：ValidateException \"选项：xx，数量已满！\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 notifyIds",
+      "result": "返回 HTTP 200、业务码 443：MissingServletRequestParameterException 经 GlobeExceptionHandler 映射",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426：NoAuthorityException 经 GlobeExceptionHandler 映射",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "SequenceUtils 生成发票号依赖时钟回拨检测，回拨异常以外的机器位/序列位规则未展开",
+    "fillAnswerFields、dealSubFormAnswer 等表单答案填充逻辑源码被截断，字段映射细节不确定",
+    "checkUniqueField 的唯一性查询 SQL 动态条件未展开，判定口径不确定",
+    "doUpdatePageAns/doAddPageAns 内部写库顺序与幂等细节未展开",
+    "updateUserInfoByAnswers 触发的用户信息同步事件处理器行为未展开"
+  ]
+}

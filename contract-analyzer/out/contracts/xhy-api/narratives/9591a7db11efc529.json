@@ -1,0 +1,105 @@
+{
+  "summary": "删除问卷接口（管理端 POST /admin/questionnaire/{id}/questionnaireDelete）：需 admin 鉴权（Bearer 会话、/admin 主体类型、签名校验拦截与开发环境内网免登），租户 shId 由 @RequestShId 注入。控制器先调用 assertQuestionnaireTenant 校验 shId 与问卷归属，再在 @Transactional deleteLogic 中二次查询问卷、按问卷类型清理 xhy_point_relation 积分关系，最后以 id+shId 为条件把 zp_questionnaire 逻辑删除并返回受影响行数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后执行）",
+      "action": "接收路径参数 id 与 @RequestShId 注入的 shId，调用 questionnaireService.assertQuestionnaireTenant(id, shId) 校验问卷归属",
+      "targets": ["AdminQuestionnaireController#delete"],
+      "outcome": "校验通过继续；shId 为 null 或问卷不存在时抛 ValidateException",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L83-L88"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（assertQuestionnaireTenant 调用链内执行）",
+      "action": "assertQuestionnaireTenant 委托 getQuestionnaireDetail：先判 shId == null 抛异常，再执行 questionnaireMapper.selectByPrimaryKeyWithTenant(id,shId) 查询 zp_questionnaire",
+      "targets": ["zp_questionnaire"],
+      "outcome": "shId 为空抛 ValidateException(\"shId不能为空\")；查询为空抛 ValidateException(\"未找到问卷信息！\")",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L263-L266", "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L252-L258"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 @Transactional deleteLogic(id, shId)，其中再次执行 questionnaireMapper.selectByPrimaryKeyWithTenant(id, shId) 读取 zp_questionnaire 并做空值校验",
+      "targets": ["zp_questionnaire"],
+      "outcome": "为 null 时抛 ValidateException(\"未找到问卷信息！\")，业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L190-L192"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L596 if (userPointEnum != null) 成立时触发",
+      "action": "调用 userPointService.clearPointRelation((long) id, UserPointEnum.getByQuestionnaire(type))，进而执行 pointRelationMapper.clearPointRelation(subjectId,userPointEnum.getAutoType()) 清理 xhy_point_relation",
+      "targets": ["xhy_point_relation"],
+      "outcome": "该问卷对应类型的积分关系被删除，方法无返回",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L594-L599", "xhy-biz/xhy-biz-point/src/main/resources/com/shy/db/dao/XhyPointRelationMapper.xml#L17-L23"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（clearPointRelation 之后执行）",
+      "action": "新建 TkQuestionnaire 并将 deleted 置 true，构造 id+shId 双条件 ZPExample，执行 questionnaireMapper.updateByExampleSelective(questionnaire, example) 逻辑删除 zp_questionnaire",
+      "targets": ["zp_questionnaire"],
+      "outcome": "返回受影响行数 result",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L195-L200"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（删除完成后执行）",
+      "action": "deleteLogic 返回更新行数，控制器通过 ResponseUtil.ok(result) 返回",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 为删除条数",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L87-L88", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire",
+      "detail": "updateByExampleSelective 将 deleted 置 true，按 id+shId 双条件逻辑删除",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L200"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "clearPointRelation 按 subjectId+autoType 删除该问卷的积分关系，受 if (userPointEnum != null) 控制",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597"]
+    },
+    {
+      "kind": "transaction",
+      "target": "QuestionnaireServiceImpl.deleteLogic",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，写库失败整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L188"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "getQuestionnaireDetail 中 shId == null（L253）",
+      "result": "返回 HTTP 200、业务码 447，提示\"shId不能为空\"",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L253-L254"]
+    },
+    {
+      "condition": "首次 assertQuestionnaireTenant 查询不到问卷（L257）",
+      "result": "返回 HTTP 200、业务码 447，提示\"未找到问卷信息！\"",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L257-L258"]
+    },
+    {
+      "condition": "deleteLogic 二次查询为 null（并发删除或租户不匹配，L191）",
+      "result": "返回 HTTP 200、业务码 447，提示\"未找到问卷信息！\"",
+      "evidence": ["xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L190-L192", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "缺少路径参数 id 或参数类型/绑定失败",
+      "result": "返回 HTTP 200，缺参业务码 443，类型或绑定错误业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（未登录或无租户主体）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    }
+  ],
+  "uncertainties": [
+    "UserPointEnum.getByQuestionnaire 对不同问卷 type 的枚举映射未在 digest 展开，无法静态确认哪些 type 会清理积分关系。",
+    "clearPointRelation 的 XML 删除条件在 subjectId/autoType 之外是否还有过滤，未完整展示。",
+    "updateByExampleSelective 实际生成的 SQL 列与受影响行数依赖 Mapper 模板，未在切片中展开。"
+  ]
+}

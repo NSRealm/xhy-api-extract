@@ -1,0 +1,203 @@
+{
+  "summary": "管理端新增报名物料接口（POST /admin/signUp/addMaterials）。需管理端 Bearer 令牌与 /admin 主体类型校验，@RequestShId 注入当前协会 shId 并覆盖请求体租户字段，请求体按 @Validated(Valid.Create) 校验。服务端先按物料类型校验并清空另一侧绑定、按 shId+名称查重，再生成雪花 ID、按协会小程序配置生成小程序码并上传 COS，最后插入 xhy_sign_up_material；无事务、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后首先执行）",
+      "action": "接收 @Validated(Valid.Create.class) 的 XhySignUpMaterial 请求体，@RequestShId 注入登录租户后 material.setShId(shId) 覆盖 body 中的 shId",
+      "targets": [
+        "XhySignUpMaterial 请求体",
+        "shId"
+      ],
+      "outcome": "参数绑定异常由 GlobeExceptionHandler 统一包装；租户上下文注入缺失返回业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L628-L634",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（请求体绑定完成后执行）",
+      "action": "normalizeBindFields 按 type 校验并清空另一侧绑定：TYPE_CHECK_FEE 要求 feeIds 非空后清空 agendaIds，TYPE_AGENDA 要求 agendaIds 非空后清空 feeIds，其它类型两侧清空",
+      "targets": [
+        "feeIds",
+        "agendaIds"
+      ],
+      "outcome": "feeIds 为空抛 ValidateException（请选择票种！）、agendaIds 为空抛 ValidateException（请选择环节！），业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L102-L119"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（绑定字段校验通过后执行）",
+      "action": "checkName 以 shId+materialName+deleted=0+suId 构造条件，执行 materialMapper.selectByExampleLimitOne(example) 查询 xhy_sign_up_material",
+      "targets": [
+        "xhy_sign_up_material"
+      ],
+      "outcome": "查到同名物料时 AssertUtils.error 抛 ValidateException（已存在同名物料名称！），业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L89-L100"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（查重通过后执行）",
+      "action": "SequenceUtils.getLongSequence() 生成雪花主键，并设置 material 的 createTime/updateTime 为当前时间",
+      "targets": [
+        "material.id",
+        "createTime",
+        "updateTime"
+      ],
+      "outcome": "同毫秒序列耗尽时自旋等待下一毫秒；系统时钟回拨抛 RuntimeException（Clock moved backwards. Refusing to generate id）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L79-L81"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（主键生成后执行）",
+      "action": "chamberService.findById(material.getShId()) 经 chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber 的小程序 appid/secret",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "返回 TkChamber 配置供后续生成小程序码使用；返回结果未做判空",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L82"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（协会小程序配置读取后执行）",
+      "action": "调 getWxaCodeUnLimit 生成小程序码：getAccessToken 先读 Redis 缓存（未命中请求微信 stable_token 并回写 7000 秒），getQrCodeUnLimit 请求 getwxacodeunlimit 取字节流，COSClientUtils.uploadFile 上传 COS 返回 CDN 地址",
+      "targets": [
+        "小程序码",
+        "COS CDN 地址"
+      ],
+      "outcome": "accessToken 为空时返回空串；COS 上传异常被捕获后返回空串；二维码失败不影响后续插库",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L202-L216",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L81"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（qrCode 回填后执行）",
+      "action": "material.setQrCode(qrCode) 后调用 materialMapper.insertSelective(material) 插入 xhy_sign_up_material",
+      "targets": [
+        "xhy_sign_up_material"
+      ],
+      "outcome": "新增一条物料记录；控制器返回 ResponseUtil.ok()，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L85-L87",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L632-L633"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_material",
+      "detail": "materialMapper.insertSelective(material) 插入一条报名物料（雪花 ID、shId、小程序码 qrCode、创建/更新时间）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "MINA_TOKEN+appId",
+      "detail": "getAccessToken 读取小程序 accessToken 缓存；未命中时 redisUtil.set(key,token,7000) 回写，TTL 7000 秒",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 对象存储（shy/{shId} 二维码路径，UUID.jpg）",
+      "detail": "COSClientUtils.uploadFile 将小程序码字节流上传 COS 并返回 CDN 地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L214-L215"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "微信开放接口 https://api.weixin.qq.com（stable_token、getwxacodeunlimit）",
+      "detail": "两次外部 HTTP 调用：获取小程序 accessToken 与生成不限制小程序码",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57-L65",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L154-L182"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "物料 type=TYPE_CHECK_FEE 且 feeIds 为空",
+      "result": "返回 HTTP 200、业务码 447（请选择票种！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L107-L108"
+      ]
+    },
+    {
+      "condition": "物料 type=TYPE_AGENDA 且 agendaIds 为空",
+      "result": "返回 HTTP 200、业务码 447（请选择环节！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L112-L113"
+      ]
+    },
+    {
+      "condition": "同协会（shId）下同一报名活动已存在未删除的同名物料",
+      "result": "返回 HTTP 200、业务码 447（已存在同名物料名称！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpMaterialServiceImpl.java#L98-L99"
+      ]
+    },
+    {
+      "condition": "shId 上下文注入缺失（@RequestShId 抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨导致雪花 ID 生成失败",
+      "result": "抛 RuntimeException（Clock moved backwards. Refusing to generate id），摘要标注 HTTP 200",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ]
+    },
+    {
+      "condition": "协会未配置小程序 appid/secret、chamber 记录缺失或令牌获取失败",
+      "result": "getAccessToken 返回空串，getWxaCodeUnLimit 返回空串，qrCode 以空串入库但接口仍返回成功",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L48-L49",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L209-L212"
+      ]
+    },
+    {
+      "condition": "微信 stable_token 接口失败或返回无 token",
+      "result": "记录 error 日志并返回空串，进而小程序码为空",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L67-L76"
+      ]
+    },
+    {
+      "condition": "COS 上传抛 CosClientException",
+      "result": "捕获异常后返回空串，qrCode 为空仍继续插库",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L291-L295"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "TYPE_CHECK_FEE / TYPE_AGENDA 的具体常量取值未在摘要中给出。",
+    "chamberService.findById 返回 null 时未判空，是否由上层保证无法静态确认。",
+    "小程序码生成与 COS 上传失败仅降级为空 qrCode，告警/重试策略未在摘要中体现。",
+    "请求签名拦截器 SignValidInterceptor 是否覆盖本路由取决于运行时签名配置。",
+    "feeIds/agendaIds 的持久化形式取决于实体映射，摘要未给出。"
+  ]
+}

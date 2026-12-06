@@ -1,0 +1,219 @@
+{
+  "summary": "检查当前管理员提醒并返回消息摘要：先做管理端主体、后台管理员记录与租户资格校验，再用 Redisson 分布式锁串行化同一管理员的刷新；本协会高级管理员会在独立短事务内读取协会 chamber，生成产品到期与短信余额提醒并批量写入 xhy_user_message，最后查询摘要返回。接口需管理端登录与请求签名，无跨服务调用；锁冲突或刷新异常返回 447，权限不足返回 426。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Controller poll 接收 @LoginInfo XhyPrincipal principal，调用 messageService.poll(principal) 并 return ResponseUtil.ok(summaryVo)",
+      "targets": [
+        "AdminUserMessageController"
+      ],
+      "outcome": "进入提醒检查流程；正常返回业务码 0 的摘要对象",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserMessageController.java#L23-L27"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkPrincipal 校验主体为 ADMIN 且 shId/userId 合法，adminService.getByUserId 读取 xhy_admin、userMapper.selectByPrimaryKey 读取 xhy_user；平台账号再读取 zp_chamber 并调用 checkAdmin",
+      "targets": [
+        "xhy_admin",
+        "zp_chamber"
+      ],
+      "outcome": "任一校验不通过抛 NoAuthorityException（426）；checkAdmin 内 admin.shId!=0 抛 ValidateException（447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L244-L252",
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L253-L263"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.getLock(\"admin_message:\" + shId + \":\" + userId) 取 Redisson 锁并 lock.tryLock(3, TimeUnit.SECONDS)",
+      "targets": [
+        "Redisson 锁 admin_message:{shId}:{userId}"
+      ],
+      "outcome": "3 秒内未取到锁抛 ValidateException(\"消息正在刷新，请稍后重试！\")→447；finally 中 isHeldByCurrentThread 时释放锁",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L77-L83",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L652"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "在 transactionTemplate.execute 内 chamberService.findById 执行 chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "chamber 为 null 或 deleted!=0 时抛 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L84-L88",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L90 if (!Objects.equals(admin.getShId(),shId) || !Objects.equals(admin.getIsAdmin(),AdminTypeEnum.SENIOR_ADM...) 成立时触发",
+      "action": "直接调用 messageService.getAdminSummary(shId,userId)，执行 userMessageMapper.getAdminSummary 动态 SQL 读取 xhy_user_message、xhy_admin、xhy_oa_apply、xhy_process 后返回摘要",
+      "targets": [
+        "xhy_user_message",
+        "xhy_admin",
+        "xhy_oa_apply"
+      ],
+      "outcome": "不生成任何提醒，直接返回现有摘要",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L89-L93",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L100-L104"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 admin.getShId() 等于 shId 且 admin.getIsAdmin() 为高级管理员时触发",
+      "action": "计算提醒：产品到期日与今日相差 0~30 天时构造 ADMIN_PRODUCT_EXPIRE，smsNumber<=阈值时构造 ADMIN_SMS_LOW，逐条经 addReminder 生成 XhyUserMessage",
+      "targets": [
+        "XhyUserMessage"
+      ],
+      "outcome": "reminders 列表最多 2 条；未临期或短信余额充足时不生成",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L94-L112"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L100 if (remainingDays >= 0 && remainingDays <= 30) 成立时触发",
+      "action": "addReminder 中 messageService.hasAdminReminder 执行 userMessageMapper.selectCountByExample 读取 xhy_user_message，按 shId/userId/type/linkId 判断提醒是否已存在",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "已存在同周期提醒时跳过，避免重复写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L106-L113",
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L130-L132"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L434 if (!messageList.isEmpty()) 成立时触发",
+      "action": "messageService.batchInsert 执行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 批量写入 xhy_user_message",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "新增提醒消息（read_status=0、deleted=false、id 由 SequenceUtils 生成）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L432-L437",
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L113"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L90 if (!Objects.equals(admin.getShId(),shId) || !Objects.equals(admin.getIsAdmin(),AdminTypeEnum.SENIOR_ADM...) 不成立时触发（本协会高级管理员）",
+      "action": "再次调用 messageService.getAdminSummary，执行 userMessageMapper.getAdminSummary 汇总 xhy_user_message/xhy_admin/xhy_oa_apply/xhy_process 后返回 AdminMessageSummaryVo",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回最新消息摘要；事务提交后释放锁",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L114-L123",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L100-L104"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 批量插入提醒消息（仅在 L434 if (!messageList.isEmpty())）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional(propagation=Propagation.NOT_SUPPORTED) + transactionTemplate",
+      "detail": "外层挂起事务，transactionTemplate.execute 内开启独立短写事务，覆盖 chamber 读取、提醒生成与 xhy_user_message 批量写入",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L72-L73",
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L84"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "admin_message:{shId}:{userId}",
+      "detail": "redisUtil.getLock/redissonClient.getLock 获取分布式锁，tryLock(3s) 成功后 finally 中释放，防止同一管理员并发刷新重复写提醒",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L77",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L651"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@DataSource(DataSourceType.WRITE)",
+      "detail": "getAdminSummary 与 hasAdminReminder 均标注 @DataSource(WRITE)，摘要与去重查询走写库数据源",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L101",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L107"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一管理员 3 秒内已有刷新持锁（tryLock 失败）",
+      "result": "抛 ValidateException(\"消息正在刷新，请稍后重试！\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L80-L83"
+      ]
+    },
+    {
+      "condition": "tryLock 期间线程被中断",
+      "result": "抛 ValidateException(\"消息刷新已中断，请重试！\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L116-L119"
+      ]
+    },
+    {
+      "condition": "chamber 为 null 或 chamber.getDeleted()!=0",
+      "result": "抛 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L85-L88"
+      ]
+    },
+    {
+      "condition": "principal 为空、非管理端主体，或 shId/userId 不合法",
+      "result": "抛 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L245-L247"
+      ]
+    },
+    {
+      "condition": "按 userId 查不到 xhy_admin 记录，或 admin.getIsAdmin() 为空/小于 1",
+      "result": "抛 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L249-L252"
+      ]
+    },
+    {
+      "condition": "admin.getShId() 与登录 shId 不同且不为 0，或平台账号的 chamber 校验/checkAdmin 不通过",
+      "result": "抛 NoAuthorityException，返回 HTTP 200、业务码 426；checkAdmin 内 admin.shId!=0 抛 ValidateException（447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/service/AdminUserMessageService.java#L256-L263",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L361-L363"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨导致 SequenceUtils.getLongSequence 校验失败",
+      "result": "抛 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，由全局异常处理返回错误响应",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getAdminSummary 的 XML 动态 SQL 字段与汇总口径未在 digest 中展开。",
+    "SMS_LOW_THRESHOLD、BUSINESS_ZONE 等常量取值未在 digest 展示。",
+    "@Transactional(NOT_SUPPORTED) 与 transactionTemplate 的提交/回滚边界由 Spring 配置决定，digest 仅给出注解。",
+    "编辑消息时 messageService.toVo 等装配细节未在 digest 展示。",
+    "getAdminSummary 被调用两次（L92、L114），digest 只给出一个 XML 调用点，实际查询次数由分支决定。"
+  ]
+}

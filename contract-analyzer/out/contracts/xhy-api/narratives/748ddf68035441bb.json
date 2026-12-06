@@ -1,0 +1,172 @@
+{
+  "summary": "会员端编辑产品接口：POST /mina/product/update，@RequestUser 注入 myUserId、请求体按 Valid.Update 分组校验；/mina/** 匿名准入叠加 Bearer/内网直连鉴权、请求签名校验与全局 IP+URI 限流。事务内先读 xhy_product 校验存在，再 updateByPrimaryKeySelective 更新，最后 processTagItems 差量维护 zp_supply_demand_tag（新增或逻辑删除），异常整体回滚。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "接收 @RequestBody @Validated(Valid.Update.class) XhyProduct 与 @RequestUser myUserId，调用 productService.memberUpdate(product)。",
+      "targets": [
+        "WxProductController#update",
+        "XhyProduct"
+      ],
+      "outcome": "进入 ProductServiceImpl.memberUpdate 事务方法。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxProductController.java#L72-L77"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 @Transactional 方法后执行）",
+      "action": "productMapper.selectByPrimaryKey(product.getId()) 读取 xhy_product 当前记录做存在性校验。",
+      "targets": [
+        "xhy_product"
+      ],
+      "outcome": "得到 exist 记录或其值为 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L153"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L154 if (exist == null || Boolean.TRUE.equals(exist.getDeleted())) 成立时触发",
+      "action": "抛出 ValidateException「产品不存在！」，事务回滚并返回业务码 447。",
+      "targets": [
+        "错误响应 447"
+      ],
+      "outcome": "更新流程终止，前端收到业务错误。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L155"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L157 if (needResetToAuditing(exist)) 成立时触发",
+      "action": "将 product 审核态置为 AUDITING、online 置 false、publishTime 置空，使已审核已上架产品重新送审。",
+      "targets": [
+        "XhyProduct"
+      ],
+      "outcome": "待更新对象带上重新审核与下架状态。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L150-L163"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "productMapper.updateByPrimaryKeySelective(product) 按主键选择性更新 xhy_product；online 且无 publishTime 时先补 publishTime。",
+      "targets": [
+        "xhy_product"
+      ],
+      "outcome": "产品主记录落库更新。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L169"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（updateByPrimaryKeySelective 之后执行）",
+      "action": "sdTagService.processTagItems 经 demandTagMapper.getTagBySupplyId(id) 读取 xhy_classification 与 zp_supply_demand_tag 的既有标签集合。",
+      "targets": [
+        "xhy_classification",
+        "zp_supply_demand_tag"
+      ],
+      "outcome": "得到 oldIds，并按 supplyTagIds 算出新增/删除差集。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L27"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L40 if (!adds.isEmpty()) 成立时触发",
+      "action": "demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 批量新增 zp_supply_demand_tag，id 由 SequenceUtils.getLongSequence 生成。",
+      "targets": [
+        "zp_supply_demand_tag"
+      ],
+      "outcome": "新增标签关联落库。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L41"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L44 if (!deleteIds.isEmpty()) 成立时触发",
+      "action": "deleteTagByTagIds 组装 example 后 demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 将移除标签置 deleted=1。",
+      "targets": [
+        "zp_supply_demand_tag"
+      ],
+      "outcome": "被移除的标签关联逻辑删除。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L91"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件",
+      "action": "控制器返回 ResponseUtil.ok()，响应 data 为空。",
+      "targets": [
+        "HTTP 响应"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_product",
+      "detail": "productMapper.updateByPrimaryKeySelective(product) 按主键选择性更新产品记录（含重新送审时下调的审核态与上架状态）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L169"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand_tag",
+      "detail": "demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 批量新增标签关联；demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 逻辑删除被移除的标签关联。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L41",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L91"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProductServiceImpl.memberUpdate",
+      "detail": "@Transactional 覆盖产品读取、产品更新与标签差量维护，任一步抛异常整体回滚。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L151"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "exist 为 null 或记录已逻辑删除（deleted=true）",
+      "result": "返回 HTTP 200、业务码 447，提示「产品不存在！」并回滚事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L155"
+      ]
+    },
+    {
+      "condition": "@RequestUser 等上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence 检测到系统时钟回拨",
+      "result": "返回 HTTP 200、无业务码（RuntimeException），标签新增中断",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "needResetToAuditing 依赖 audit 与 online 字段，AUDITING 等枚举具体取值未在切片展开",
+    "updateByPrimaryKeySelective 为选择性更新，实际动态 SQL 只覆盖非空字段，列清单未展开",
+    "product.id 为空时 selectByPrimaryKey 的返回依赖 MyBatis 行为，可能直接落入 447 分支",
+    "product.supplyTagIds 的格式与解析由 CommonUtil.getIdList 完成，细节未在切片展开"
+  ]
+}

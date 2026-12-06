@@ -1,0 +1,248 @@
+{
+  "summary": "管理端接口，依据专家已填资料动态生成专家编号并返回编号字符串（业务码 0）；要求 admin_required（Bearer 令牌、管理端主体类型校验，开发环境内网直连按 shId 注入租户）并经请求签名校验。链路为 AdminExpertController → ExpertNoServiceImpl → ExpertFormServiceImpl.expertDetail 与 XhyNoServiceImpl.genExpertNo：读 zp_expert_info、zp_expert_apply、xhy_form_answer、xhy_no_rule、xhy_no_job_level_config 等表，可能写 xhy_form_answer 补全子表单答案，并推进 xhy_no_rule、xhy_no_job_level_config 的编号游标。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 getCurrentExpertNo(@RequestShId shId, @RequestParam Long expertInfoId) 经 ExpertNoServiceImpl.genExpertNo 转调 expertFormService.expertDetail，用 expertInfoMapper.selectByPrimaryKeyWithTenant 读 zp_expert_info；未找到时抛 447。",
+      "targets": [
+        "AdminExpertController#getCurrentExpertNo",
+        "zp_expert_info"
+      ],
+      "outcome": "专家存在则继续表单与编号处理；expertInfo 为 null 时抛出 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L60-L65",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L74-L77"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getGlobalFormConfig(shId) 经 formConfigMapper.selectByPrimaryKey 读取 xhy_global_form_config，并按 expertForm 组装 BizFormRecordIdComposite。",
+      "targets": [
+        "xhy_global_form_config"
+      ],
+      "outcome": "取得专家表单配置（表单 id 等），供后续读取表单页与答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L78-L86",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getBizFormAnswers 读取 xhy_form_page、xhy_form_field、xhy_form_answer 组装页面与字段答案（formId 为空时抛 447）。",
+      "targets": [
+        "xhy_form_page",
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "得到该专家的 FormPageBo 页面答案列表，用于提取编号字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5224-L5238"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "repairSubFormAnswersFromApplyIfNeeded 用 expertApplyMapper.selectByExampleLimitOne 查询 applyStatus=1 的 zp_expert_apply，并读取已有子表单答案判断是否需要补全。",
+      "targets": [
+        "zp_expert_apply",
+        "xhy_form_answer"
+      ],
+      "outcome": "存在申请记录且子表单无答案时进入补全分支，否则跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L517-L542"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L542 if (!hasAnswers) 时触发",
+      "action": "对每个无答案的子表单调用 formService.copyFormAnswer(shId, refFormId, applyId, expertId) 从关联申请复制答案。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "补全标记 repaired=true，随后重新读取一次表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L543"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L6722 if (!answerList.isEmpty()) 时触发",
+      "action": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 批量插入 xhy_form_answer 补全答案（copyFormAnswer 内独立 @Transactional）。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "补全的子表单答案落库，后续编号取字段可用",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6723"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getNoRuleList 用 certNoMapper.selectByExample 按 shId、deleted=0、noRuleType=EXPERT_NO 读 xhy_no_rule（按 sort_order）；无规则返回 null，genNo 无可递增片段时抛 447。",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "无编号规则时接口返回 null（业务码 0）；无可递增规则时抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L470",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L401 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType())) 时触发",
+      "action": "noRuleMapper.incrCurrentValue(ruleId,inc) 原子推进 xhy_no_rule 当前值（REQUIRES_NEW 短事务），再 selectByPrimaryKey(ruleId) 回读。",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "xhy_no_rule 的当前值自增 inc，编号使用新分配值",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L58"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L408 if (Objects.equals(XhyNoEnum.INCREASE_JOB_LEVEL.getType(),rule.getType())) / L415 if (Objects.equals(XhyNoEnum.INCREASE_TAG.getType(),rule.getType())) / L422 if (Objects.equals(XhyNoEnum.INCREASE_BRANCH.getType(),rule.getType())) 成立时触发",
+      "action": "noJobLevelConfigMapper 按递增类型更新 xhy_no_job_level_config：incrJobLevelCurrentValue、incrTagCurrentValue、incrBranchCurrentValue，分支维度配置为空时 insertSelective(config)。",
+      "targets": [
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "岗位级别/标签/分支维度的当前值被自增，或补建一条配置行",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L446 if (!noBo.getAllFragments().isEmpty()) 时触发",
+      "action": "updateNoRuleCurValue 调 certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 批量回写 xhy_no_rule 递增游标。",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "本轮消耗的递增计数批量写回编号规则",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok(currentNo)，业务码 0、data 为生成的编号字符串。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200，业务码 0，返回专家编号字符串",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L64"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 批量插入补全的子表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6723"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "noRuleMapper.incrCurrentValue(ruleId,inc) 原子自增；certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 批量回写游标",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue/incrTagCurrentValue/incrBranchCurrentValue 自增，配置为空时 insertSelective(config)",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "expertDetail/genExpertNo/copyFormAnswer/allocate*",
+      "detail": "expertDetail、genExpertNo、copyFormAnswer 为 @Transactional(rollbackFor=Exception.class)；XhyNoRuleAllocator.allocate* 为 REQUIRES_NEW 独立短事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L74",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT:{expertId}:{answerId}",
+      "detail": "FormFieldReadSupport 在 counterEnable 且 option 非空时用 redisUtil.get 读取字段选项计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "专家信息不存在（expertInfo == null）",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：未找到专家信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L77"
+      ]
+    },
+    {
+      "condition": "全局表单配置的 expertForm 为空（composite.getFormId() == null）",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：表单id不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227"
+      ]
+    },
+    {
+      "condition": "编号规则中不存在可递增片段（change 为空）",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：请先设置可递增的编号规则！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 expertInfoId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "expertInfoId 类型转换失败（非 Long）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法注入登录租户上下文",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "专家类型的资料字段存在重复属性（duplicated 非空）",
+      "result": "返回 HTTP 200、业务码 447，提示先在人员类型字段管理中处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/support/ExpertApplyTypeSupport.java#L230"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "allocator 各递增分支是否实际执行取决于 noBo.isAtomicAllocate()，genExpertNo 未显式设置该开关，需运行时确认。",
+    "buildPageFieldAnswer/getAnsByRecordId/copyFormAnswer 源码在 digest 中被截断，其精确 SQL 与返回结构无法静态确认。",
+    "编号片段由 NoRuleFactory 按 rule.type 动态选择策略实现，具体拼号格式无法静态穷举。",
+    "repairSubFormAnswersFromApplyIfNeeded 依赖历史申请数据与子表单字段配置，实际补全是否发生无法静态判定。"
+  ]
+}

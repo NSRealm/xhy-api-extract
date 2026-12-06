@@ -1,0 +1,251 @@
+{
+  "summary": "撤回专家申请（GET /mms/expertApply/revokeApply），仅申请本人或管理员可操作。接口要求 Bearer 令牌，@LoginInfo 注入租户 shId、@RequestUser 注入 userId，并受请求签名校验。流程：先读 zp_expert_apply 校验记录归属，非本人时读 xhy_admin 判定管理员权限，随后以 auditStatus=-2 调用 adminTerminate 事务：读 xhy_process 校验仍在审核中、写 xhy_process_log 结束日志、条件更新 xhy_process 终态并发布驳回事件；无权限、记录/流程不存在等返回业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 @RequestParam 解析必填 applyId，@RequestUser 注入 userId、@LoginInfo 注入 principal，调用 expertApplyService.revokeApply(principal.getShId(), applyId, userId)",
+      "targets": [
+        "MmsExpertApplyController#revokeApply"
+      ],
+      "outcome": "进入撤回申请校验",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsExpertApplyController.java#L136-L141"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 expertApplyMapper.selectByPrimaryKey(applyId) 读取 zp_expert_apply 申请记录",
+      "targets": [
+        "zp_expert_apply"
+      ],
+      "outcome": "得到专家申请记录（可能为 null 或已删除）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L900"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 checkApplyAccess(exist, shId, null) 校验申请记录存在且属于当前协会",
+      "targets": [
+        "ExpertApplyServiceImpl#checkApplyAccess"
+      ],
+      "outcome": "记录不存在/已删除抛「专家申请记录不存在！」，跨协会抛「无权操作其他协会的专家申请！」，业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L211-L217"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "申请人为空抛「申请人信息不存在！」；非本人时调用 adminService.getIsAdminByUserId(userId)（内部 adminMapper.selectByExampleLimitOne 读 xhy_admin）判断管理员",
+      "targets": [
+        "xhy_admin"
+      ],
+      "outcome": "本人或管理员继续；非本人且非管理员抛 447「无操作权限，仅申请人或管理员可操作撤回！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L907",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L76"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按是否本人选择审核备注，构造 ProcessAuditDto(processId, userId, -2, remark) 并设置 shId，调用 processApplicationService.adminTerminate(dto, userId)",
+      "targets": [
+        "ProcessApplicationService#adminTerminate"
+      ],
+      "outcome": "进入 @Transactional 的流程终止事务，任一校验失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L897-L914",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L193"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminTerminate 校验流程 id 与协会一致后 findProcessById -> processMapper.selectByPrimaryKey 读取 xhy_process，并用 ProcessStatusGuard.requireAuditing 校验仍在审核中",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "流程为空/跨协会抛 447「流程不存在！」；已结束抛 447「流程已结束，不能重复终止！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L185-L219",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L48-L53"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 findNodesByTemplateIdAndNodeType 查询 xhy_process_node 的 END 结束节点，并组装结束节点审核日志对象（SequenceUtils 生成日志 id）",
+      "targets": [
+        "xhy_process_node"
+      ],
+      "outcome": "得到结束节点（可能为 null），用于日志与终态节点更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1413-L1419",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L346-L363"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "通过 processLogSupport.addAuditLog 调用 processLogMapper.insertSelective(processLog) 写入 xhy_process_log 结束节点审核日志",
+      "targets": [
+        "xhy_process_log"
+      ],
+      "outcome": "日志落库：操作人、审核状态 -2、备注与结束节点信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L36-L41"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L73 if (expectedNodeId == null) 成立时触发",
+      "action": "调用 processInstanceSupport.transitProcess 更新 xhy_process 终态：expectedNodeId 为空时执行 processMapper.updateByPrimaryKeySelective(process)",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "流程状态置为 CANCEL、清空待办人并更新时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L73 if (expectedNodeId == null) 不成立时触发",
+      "action": "expectedNodeId 非空时改走 processMapper.updateByExampleSelective(update,example) 带节点条件更新 xhy_process",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "条件更新成功则终态生效；命中 0 行抛 447「流程已被他人处理，请刷新后重试！」并回滚事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L73-L86"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "auditStatus=-2 走非通过分支，finishManually 调用 eventPublisher.publishEvent(ctx.toRejectedEvent(...)) 发布驳回事件，最后 ResponseUtil.ok() 返回",
+      "targets": [
+        "ApplicationEventPublisher#publishEvent",
+        "ProcessContext#toRejectedEvent"
+      ],
+      "outcome": "HTTP 200、业务码 0、无 data；事务提交后监听方执行审批回调与通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L68",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写入结束节点审核日志（ProcessLogSupport.addAuditLog）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L36-L41"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "applyState 更新 xhy_process 终态：processMapper.updateByPrimaryKeySelective(process) 或 processMapper.updateByExampleSelective(update,example) 条件更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProcessApplicationService#adminTerminate",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹结束日志写入、流程状态更新与事件发布，异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L193"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher#publishEvent",
+      "detail": "auditStatus=-2 时发布 ProcessContext.toRejectedEvent 流程驳回事件，触发业务回调与通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L68"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 applyId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "applyId 传入非数字（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录上下文缺失，@LoginInfo/@RequestUser 参数解析抛出 NoAuthorityException",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "按 applyId 查不到记录或记录已删除",
+      "result": "返回 HTTP 200、业务码 447，提示「专家申请记录不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L212",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "记录属于其他协会（apply.shId 与 principal.shId 不一致）",
+      "result": "返回 HTTP 200、业务码 447，提示「无权操作其他协会的专家申请！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L211-L217",
+        "xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L11"
+      ]
+    },
+    {
+      "condition": "操作人既不是申请人也不是该商会管理员",
+      "result": "返回 HTTP 200、业务码 447，提示「无操作权限，仅申请人或管理员可操作撤回！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L907",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "流程 id 为空、流程不存在或所属协会不一致，或流程已结束",
+      "result": "返回 HTTP 200、业务码 447，提示「流程不存在！」或「流程已结束，不能重复终止！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L198",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L33"
+      ]
+    },
+    {
+      "condition": "并发撤回/推进导致条件更新命中 0 行",
+      "result": "返回 HTTP 200、业务码 447，提示「流程已被他人处理，请刷新后重试！」并回滚结束日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L84"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "adminTerminate 的 ProcessContext.toRejectedEvent 切片被截断，事件监听方的业务回调与通知内容无法静态确认。",
+    "xhy_process 条件更新的 SQL 条件与命中行数依赖并发与节点版本，transitProcess 内部实现未完整展示。",
+    "若流程模板缺少 END 节点，genProcessLog 直接调用 curNode.getId() 可能抛 NPE，异常处理路径未单列。",
+    "dealSpecialStop 仅在 auditStatus==1 时补任职审核日志，本接口固定传 -2，据切片推断不触发。",
+    "principal.getShId() 为空的注入与异常细节由 @LoginInfo 解析器决定，切片未展开。"
+  ]
+}

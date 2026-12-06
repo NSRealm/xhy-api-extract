@@ -48,8 +48,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -234,7 +234,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端按单位查询产品接口：GET /mina/product/getCompanyProducts，凭 Bearer 或内网免登准入，参数 shId、companyId 均为必填。按 shId+companyId+audit=1+online=true+deleted=0 查询 xhy_product，返回产品列表并按 @JsonView(ListView) 裁剪字段。纯读接口，无写库、无 Feign、无业务异常分支。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收必填参数 shId、companyId 并调用 productService.getByCompanyId(shId,companyId) | ProductServiceImpl.getByCompanyId | 进入产品查询流程；缺参由参数绑定抛出 443 | `xhy-api/src/main/java/com/shy/wx/controller/WxProductController.java#L92-L98` |
+| 2 | 无条件（前置校验通过后执行） | 构造 shId/companyId/audit=1/online=true/deleted=0 条件，productMapper.selectByExample(example) 查询 xhy_product | xhy_product | 返回该单位已审核、已上架且未删除的产品列表 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L103`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L98-L104` |
+| 3 | 无条件（前置校验通过后执行） | 以 @JsonView(XhyProduct.ListView.class) 裁剪响应字段，ResponseUtil.ok(list) 返回列表 | 响应体 | HTTP 200、业务码 0，data 为产品列表 | `xhy-api/src/main/java/com/shy/wx/controller/WxProductController.java#L92-L98` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 shId 或 companyId（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/companyId 参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyProduct.ListView 视图包含的具体字段由实体 @JsonView 注解决定，未在 digest 中展开。
+- 返回列表未分页、未显式排序，SQL 固定按审计/上架/删除标记过滤。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

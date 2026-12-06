@@ -1,0 +1,105 @@
+{
+  "summary": "POST /server/form/remapPageScoreCategory 用于按 categoryIdMap 把指定表单页的 scoreCategory 批量重映射为新分类。该路径命中安全链白名单、完全跳过认证，请求体由缓存过滤器解析，非 String 空白串参数按 null 处理。流程为先按 shId/formId 查询 xhy_form_page，再逐页更新命中映射的记录，副作用为更新 xhy_form_page，无事务与远程调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（白名单放行后进入控制器即执行）",
+      "action": "安全链白名单跳过认证后，FormServer.remapPageScoreCategory 接收 @RequestParam shId、@RequestParam formId 与 @RequestBody Map categoryIdMap，并调用 formService.remapPageScoreCategory",
+      "targets": [
+        "/server/form/remapPageScoreCategory"
+      ],
+      "outcome": "进入服务实现；参数缺失或类型错误由全局异常处理映射为业务码 443/445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/FormServer.java#L186-L189",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（入口后立即执行）",
+      "action": "remapPageScoreCategory 判断 formId == null 或 CollUtil.isEmpty(categoryIdMap) 时直接 return，不查询也不写库",
+      "targets": [
+        "FormServiceImpl.remapPageScoreCategory"
+      ],
+      "outcome": "提前返回，HTTP 200 空响应体",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1111-L1113"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（formId 非空且 categoryIdMap 非空后执行）",
+      "action": "调用 getPageList(shId,formId)，以 pageMapper.selectByExample(example) 按 shId、formId、deleted=0 查询 xhy_form_page 并按 sort_order 排序",
+      "targets": [
+        "xhy_form_page",
+        "pageMapper.selectByExample(example)"
+      ],
+      "outcome": "得到该表单全部未删除页面列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L996",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（页面列表获取后执行）",
+      "action": "遍历页面，用 categoryIdMap.get(page.getScoreCategory()) 求新分类；命中时构造仅含 id/scoreCategory/updateTime 的 XhyFormPage 并调用 pageMapper.updateByPrimaryKeySelective(update) 更新 xhy_form_page，未命中则 continue",
+      "targets": [
+        "xhy_form_page",
+        "pageMapper.updateByPrimaryKeySelective(update)"
+      ],
+      "outcome": "逐页把 score_category 改为映射值；未命中页面保持不变；接口无返回值（HTTP 200）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1116-L1126",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1125"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "循环内 pageMapper.updateByPrimaryKeySelective(update) 逐页更新 xhy_form_page 的 score_category 与 update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1125"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "formId 为 null 或请求体 categoryIdMap 为空",
+      "result": "不查库不写库，直接返回 HTTP 200 空响应体",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1111-L1113"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 shId 或 formId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/formId 参数类型转换失败或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "页面当前 scoreCategory 不在 categoryIdMap 的 key 中",
+      "result": "该页跳过更新（continue），其余命中页正常更新，最终 HTTP 200",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1117-L1120"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "接口未声明事务，逐页 updateByPrimaryKeySelective 中途失败时已更新页面不会回滚。",
+    "shId 仅用于查询过滤，未校验其与 formId 的归属关系；评分类别的业务含义由字段名推断。",
+    "慢 SQL 监控仅在 SQL 超过 1000ms 时记录日志，不影响接口返回。"
+  ]
+}

@@ -60,8 +60,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）或参数绑定/@Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -134,7 +134,51 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端幂等创建活动专家劳务代开记录（POST /mina/wx/signUp/createActivityExpertInvoiceAgency）：/mina/** 匿名准入叠加 Bearer/内网免登与请求签名校验，@RequestUser 注入当前用户。先 selectByIdForUpdate 行锁读 xhy_sign_up_expert 并校验专家归属/报名配置/租户；已有可用记录时幂等复用并绑定，否则校验活动代开开关与费用、金额、合同后 insertSelective 写 xhy_invoice_agency，再 updateInvoiceAgencyId 回写 xhy_sign_up_expert。方法带 @Transactional。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（HTTP 请求进入控制器即执行） | 解析必填参数 xh_id、注入 @RequestUser userId，校验 @RequestBody @Validated createDto，调用 activityExpertInvoiceService.create | WxActivityExpertInvoiceController, ActivityExpertInvoiceServiceImpl.create | 进入事务化业务方法，最终由 ResponseUtil.ok 包装返回 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityExpertInvoiceController.java#L33-L39` |
+| 2 | 仅在 L110 if (shId == null \|\| userId == null \|\| signUpExpertId == null) 成立时触发 | loadAndAssertAccess 校验 xh_id、当前用户、createDto.id 三个参数，任一为空即抛 BizException（参数错误） | ActivityExpertInvoiceServiceImpl.loadAndAssertAccess | 返回 HTTP 200，抛 BizException「参数错误」 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L109-L112` |
+| 3 | 无条件（参数非空后执行） | 调用 signUpExpertMapper.selectByIdForUpdate(signUpExpertId) 加行锁读 xhy_sign_up_expert，校验未删除且 shId 与 xh_id 一致 | xhy_sign_up_expert, signUpExpertMapper.selectByIdForUpdate | 记录不存在或已删除抛「未找到活动专家记录」，shId 不一致抛「无权限访问该活动专家记录」 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L113-L121`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpExpertMapper.xml#L54-78` |
+| 4 | 无条件（活动专家记录加锁校验通过后执行） | 调用 expertService.getExpertById 经 expertInfoMapper.selectByPrimaryKey(id) 读 zp_expert_info，校验其 userId 等于当前用户 | zp_expert_info, expertInfoMapper.selectByPrimaryKey | 专家信息不存在或归属不符抛 BizException「无权限访问该活动专家记录」 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L122-L125`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L109-L112` |
+| 5 | 无条件（专家归属校验通过后执行） | 调用 signUpInfoService.getSignUpInfoById 经 signUpInfoMapper.selectByPrimaryKey(id) 读 xhy_sign_up_info，校验其 shId 与 xh_id 一致 | xhy_sign_up_info, signUpInfoMapper.selectByPrimaryKey | 报名配置不存在或 shId 不一致抛 BizException「未找到活动报名配置」 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L126-L129`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L62` |
+| 6 | 无条件（报名配置校验通过后执行） | 校验 signUpExpert.signStatus 为 TRUE，并调用 userService.getById 经 userMapper.selectByPrimaryKey(userId) 读 xhy_user 校验 shId | xhy_sign_up_expert, xhy_user, userMapper.selectByPrimaryKey | 未提交表单抛「请先提交专家表单」，用户不存在或 shId 不一致抛「未找到专家用户信息」 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L130-L136`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47` |
+| 7 | 仅在 L141 if (signUpExpert.getInvoiceAgencyId() != null) 时触发 | 调用 invoiceAgencyMapper.selectByPrimaryKey(signUpExpert.getInvoiceAgencyId()) 读 xhy_invoice_agency 取已绑定代开记录 | xhy_invoice_agency, invoiceAgencyMapper.selectByPrimaryKey | 查不到记录抛 BizException「劳务代开记录关联异常，请联系秘书处」，否则作为 existing 参与幂等分支 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L140-L146` |
+| 8 | 仅在 signUpExpert.invoiceAgencyId 为空（L141 if 不成立）时触发 | 调用 invoiceAgencyMapper.selectBySignUpExpertId(signUpExpert.getId()) 按报名专家 ID 查询 xhy_invoice_agency 已存在代开记录 | xhy_invoice_agency, invoiceAgencyMapper.selectBySignUpExpertId | 返回可能为 null 的 existing 记录，供幂等分支判断 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L148`, `xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyInvoiceAgencyMapper.xml#L31-36` |
+| 9 | 仅在 L64 if (existing != null) 时触发 | 幂等复用：assertExistingAgencyUsable 校验记录可用，再调 bindAgency 经 signUpExpertMapper.updateInvoiceAgencyId(update) 回写 xhy_sign_up_expert 并 buildContext 返回 | xhy_sign_up_expert, signUpExpertMapper.updateInvoiceAgencyId | 绑定影响行数不为 1 抛「劳务代开记录关联状态已变更，请重新进入」，成功返回已有记录上下文 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L64-L67`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L163-L175` |
+| 10 | 仅在 existing == null（L64 if (existing != null) 不成立）时触发 | assertInvoiceRequired 校验活动代开开关，再校验费用事项非空、劳务费大于 0、开启合同时已签署；随后 getAgencyInfoByUserId 读用户代开基础信息 | ActivityExpertInvoiceServiceImpl.assertInvoiceRequired, InvoiceAgencyServiceImpl.getAgencyInfoByUserId | 校验失败抛对应 BizException；成功得到 bank/bankNo 等基础信息，其中读取 xhy_user、xhy_global_form_config、xhy_form_answer、xhy_form_field 及 Redis 计数 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L70-L86`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L860-L878` |
+| 11 | 无条件（活动代开开关与费用/金额/合同校验通过后执行） | 用 SequenceUtils.getLongSequence() 生成 ID，构造 XhyInvoiceAgency 后调用 invoiceAgencyMapper.insertSelective(agency) 写入 xhy_invoice_agency | xhy_invoice_agency, invoiceAgencyMapper.insertSelective | 新增一条活动专家来源（sourceType=活动专家）的劳务代开记录，invoiceStatus=0 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L86-L104`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125` |
+| 12 | 仅在 existing == null（新建记录）且该报名专家尚未绑定 invoiceAgencyId 时触发 | 调用 bindAgency 经 signUpExpertMapper.updateInvoiceAgencyId(update) 把新记录 ID 回写 xhy_sign_up_expert，再 buildContext 返回 | xhy_sign_up_expert, signUpExpertMapper.updateInvoiceAgencyId | 更新影响行数不为 1 抛「劳务代开记录关联状态已变更，请重新进入」，成功返回 HTTP 200、业务码 0 上下文 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L105-L106`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L163-L175` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_invoice_agency`：invoiceAgencyMapper.insertSelective(agency) 新建活动专家劳务代开记录（sourceType=活动专家、sourceId、signUpExpertId、feeName、金额、银行信息）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L86-L104`）
+- **db_write** `xhy_sign_up_expert`：signUpExpertMapper.updateInvoiceAgencyId(update) 回写 invoiceAgencyId 与 updateTime，把代开记录绑定到报名专家（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L163-L175`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpExpertMapper.xml#L94-101`）
+- **transaction** `ActivityExpertInvoiceServiceImpl.create`：@Transactional(rollbackFor=Exception.class)：insertSelective 与 updateInvoiceAgencyId 在同一事务内，异常整体回滚（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L59-L60`）
+- **redis** `Constants.FIELD_OPTION_COUNT 表单选项计数缓存`：读取用户代开基础信息时，表单字段在 counterEnable 且 option 非空时经 redisUtil.get(Constants.FIELD_OPTION_COUNT+...) 读 Redis 计数缓存（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L49`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142-L144`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 xh_id，或请求体 createDto 缺失 → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- createDto 请求体绑定 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException → GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 上下文注入缺失（如 NoAuthorityException） → 返回 HTTP 200、业务码 426（GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- signUpExpert.laborFeeItem 为空（劳务费用事项缺失） → 返回 HTTP 200、业务码 447，抛 BizException「劳务费用事项不能为空，请联系秘书处完善」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L71-L73`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- laborAmount 为空或小于等于 0 → 返回 HTTP 200、业务码 447，抛 BizException「发放劳务费必须大于0，请联系秘书处完善」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L75-L77`）
+- 活动开启专家合同（expertContractEnabled=TRUE）但 signedContractUrl 为空 → 返回 HTTP 200、业务码 447，抛 BizException「请先完成劳务合同签署」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L79-L82`）
+- 已有代开记录被逻辑删除，或 shId/userId/signUpExpertId 关联不一致 → 返回 HTTP 200，抛 BizException「劳务代开记录已删除，请联系秘书处处理」或「劳务代开记录关联异常，请联系秘书处」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L151-L159`）
+- updateInvoiceAgencyId 更新影响行数不为 1（绑定状态并发变更） → 返回 HTTP 200，抛 BizException「劳务代开记录关联状态已变更，请重新进入」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertInvoiceServiceImpl.java#L171-L172`）
+- @Valid/@Validated 请求体或表单参数绑定校验失败（BindException/MethodArgumentNotValidException） → 返回 HTTP 200、业务码 443（GlobeExceptionHandler#L62-L66 调用 ResponseUtil.badArgument()）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- FormFieldReadSupport 的 Redis 计数读取与 ReflectUtils.setProps 表单答案映射细节切片被截断，字段到银行信息的映射规则未完全核实。
+- SequenceUtils.getLongSequence 抛出的 RuntimeException（时钟回拨）在全局异常处理中的响应映射未在 responses 中给出。
+- BizException 在各分支的全局业务码仅部分明确（responses 仅 1 处 447），其余分支业务码无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

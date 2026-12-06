@@ -207,6 +207,132 @@ class VerifyNarrativesHardeningTest(unittest.TestCase):
             errs2, _ = verify_one(contract, n_splice)
         self.assertTrue(any("UserClient.findById" in e for e in errs2), errs2)
 
+    def test_bind_exception_mapped_to_445_is_rejected(self):
+        # 1) Pure BindException -> 445 rejected
+        n = make_valid_narrative(edgeCasesAndErrors=[
+            {
+                "condition": "@Validated 表单绑定失败（BindException）",
+                "result": "返回 HTTP 200、业务码 445",
+                "evidence": [
+                    "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+                ],
+            }
+        ])
+        with patch("verify_narratives.file_line_count", return_value=200):
+            errs, _ = verify_one(make_contract(), n)
+        self.assertTrue(any("异常业务码错误" in e and "445" in e for e in errs), errs)
+
+        # 2) Combined 443 + 445 where BindException is still tied to 445 rejected
+        n_mix = make_valid_narrative(edgeCasesAndErrors=[
+            {
+                "condition": "缺少必填参数（443）或参数类型转换失败（445）",
+                "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）或 445（TypeMismatch/BindException）",
+                "evidence": [
+                    "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+                    "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+                ],
+            }
+        ])
+        with patch("verify_narratives.file_line_count", return_value=200):
+            errs_mix, _ = verify_one(make_contract(), n_mix)
+        self.assertTrue(any("异常业务码错误" in e and "445" in e for e in errs_mix), errs_mix)
+
+        # 3) Correctly tying BindException to 443 while 445 is TypeMismatch is ACCEPTED
+        n_ok = make_valid_narrative(edgeCasesAndErrors=[
+            {
+                "condition": "缺少必填参数或参数类型转换失败",
+                "result": "返回 HTTP 200、业务码 443「参数不对」（缺失/BindException）或 445「参数值不对」（类型不匹配）",
+                "evidence": [
+                    "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+                    "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+                ],
+            }
+        ])
+        with patch("verify_narratives.file_line_count", return_value=200):
+            errs_ok, _ = verify_one(make_contract(), n_ok)
+        self.assertEqual(errs_ok, [])
+
+        # 4) Chinese request-body/form/@Validated validation or binding failure mapped to 445 rejected
+        for cond, res in (
+            ("memberId 类型转换失败或请求体校验失败", "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）"),
+            ("请求体 InvoiceSaveDto 未通过 @Validated(Valid.Create) 校验或参数类型不匹配", "返回 HTTP 200、业务码 445"),
+            ("请求参数类型转换失败或 @Validated 绑定失败", "返回 HTTP 200、业务码 445（参数类型转换或校验失败）"),
+        ):
+            with self.subTest(cond=cond):
+                n_zh = make_valid_narrative(edgeCasesAndErrors=[
+                    {
+                        "condition": cond,
+                        "result": res,
+                        "evidence": [
+                            "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+                        ],
+                    }
+                ])
+                with patch("verify_narratives.file_line_count", return_value=200):
+                    errs_zh, _ = verify_one(make_contract(), n_zh)
+                self.assertTrue(any("异常业务码错误" in e and "445" in e for e in errs_zh), errs_zh)
+
+    def test_missing_param_citing_bind_exception_lines_62_66_is_rejected(self):
+        n = make_valid_narrative(edgeCasesAndErrors=[
+            {
+                "condition": "缺少必填查询参数（MissingServletRequestParameterException）",
+                "result": "返回 HTTP 200、业务码 443",
+                "evidence": [
+                    "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+                    "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85",
+                ],
+            }
+        ])
+        with patch("verify_narratives.file_line_count", return_value=200):
+            errs, _ = verify_one(make_contract(), n)
+        self.assertTrue(any("异常源码证据错位" in e and "#L73-L76" in e for e in errs), errs)
+
+    def test_semantic_regression_guards_on_key_routes(self):
+        cdir = BASE / "out" / "contracts" / "xhy-api"
+        # 1) @Validated form route 8f1e2a84dc91284e -> 443 (not 445)
+        n_form = json.loads((cdir / "narratives" / "8f1e2a84dc91284e.json").read_text(encoding="utf-8"))
+        self.assertTrue(any("443" in e["result"] and "BindException" in (e["condition"] + e["result"]) for e in n_form["edgeCasesAndErrors"]))
+        self.assertFalse(any("445" in e["result"] for e in n_form["edgeCasesAndErrors"]))
+
+        # 2) Alipay callback 9078d4afe1c95ba6 -> catch(Exception) returns plain-text 'fail', no 447, and HTTP contract declares text/plain
+        c_ali = json.loads((cdir / "routes" / "9078d4afe1c95ba6.json").read_text(encoding="utf-8"))
+        n_ali = json.loads((cdir / "narratives" / "9078d4afe1c95ba6.json").read_text(encoding="utf-8"))
+        self.assertFalse(any(r.get("trigger") == "exception" and r.get("businessCode") == 447 for r in c_ali["responses"]))
+        self.assertEqual(c_ali["responses"][0]["mediaType"], "text/plain")
+        self.assertEqual(c_ali["responses"][0]["bodyKind"], "text")
+        self.assertEqual(c_ali["responses"][0]["bodySchema"], {"type": "string", "enum": ["success", "fail"]})
+        self.assertFalse(any("447" in e["result"] for e in n_ali["edgeCasesAndErrors"]))
+        self.assertTrue(all("fail" in e["result"] for e in n_ali["edgeCasesAndErrors"]))
+        latest_http = json.loads((BASE / "out" / "http-contracts" / "latest.json").read_text(encoding="utf-8"))
+        snap_dir = BASE / "out" / "http-contracts" / "snapshots" / latest_http["snapshot"] / "xhy-api"
+        http_idx = json.loads((snap_dir / "index.json").read_text(encoding="utf-8"))
+        ali_entry = next(r for r in http_idx["routes"] if r["pathTemplate"] == "/admin/pay/ali/pay-notify")
+        ali_http = json.loads((snap_dir / ali_entry["file"]).read_text(encoding="utf-8"))
+        ali_ret = next(r for r in ali_http["responses"] if r["trigger"] == "return")
+        self.assertEqual(ali_ret["bodyKind"], "text")
+        self.assertEqual(ali_ret["mediaType"], "text/plain")
+        self.assertEqual(ali_ret["bodySchema"], {"type": "string", "enum": ["success", "fail"]})
+
+        # 3) REQUIRES_NEW cursor allocator 68b3d60d891b3b8b -> propagation recorded & narrative notes non-rollback
+        c_rn = json.loads((cdir / "routes" / "68b3d60d891b3b8b.json").read_text(encoding="utf-8"))
+        n_rn = json.loads((cdir / "narratives" / "68b3d60d891b3b8b.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(t.get("propagation") == "REQUIRES_NEW" for t in c_rn["behaviorClosure"]["transactions"]))
+        self.assertIn("REQUIRES_NEW", json.dumps(n_rn, ensure_ascii=False))
+
+        # 4) Fixed null categorySn training routes -> unreachable InfoClient pruned from both closure and sideEffects
+        for rid in ("67fd62475fb271b3", "24339e0f74293a56"):
+            c_tr = json.loads((cdir / "routes" / f"{rid}.json").read_text(encoding="utf-8"))
+            n_tr = json.loads((cdir / "narratives" / f"{rid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(c_tr["behaviorClosure"]["outboundFeign"], [])
+            self.assertFalse(any(se["kind"] == "outbound_feign" for se in n_tr["sideEffects"]))
+
+        # 5) ON DUPLICATE KEY UPDATE invoice retry routes -> fail_type absent from tablesWritten and sideEffects
+        for rid in ("12ca2ecdabd0a032", "46c36d22cc6ea543", "4b6d3d342e52802e", "e79f201a1ed80242"):
+            c_inv = json.loads((cdir / "routes" / f"{rid}.json").read_text(encoding="utf-8"))
+            n_inv = json.loads((cdir / "narratives" / f"{rid}.json").read_text(encoding="utf-8"))
+            self.assertNotIn("fail_type", c_inv["behaviorClosure"]["tablesWritten"])
+            self.assertFalse(any(se["target"] == "fail_type" for se in n_inv["sideEffects"]))
+
     def test_canary_bundles_never_cite_other_service_registration_files(self):
         import prepare_llm_slices as bundler
         cdir = BASE / "out" / "llm-bundles" / "canary-l2-30"

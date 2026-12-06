@@ -1,0 +1,185 @@
+{
+  "summary": "POST /server/classification/genRecordNo 是公开白名单接口（SecurityConfig 跳过认证与主体校验），按申报编号规则为项目申报生成编号。控制器以 JudgDeclareNoDto.throwIfNoRule 决定无规则时是否报错，调用 @Transactional 的 XhyNoServiceImpl.genDeclareRecordNo：先查表 xhy_no_rule 的规则，组装 XhyNoGenerateBo(atomicAllocate/updateIncr=true)，在 REQUIRES_NEW 短事务中按片段类型对递增片段做数据库原子分配，再经 NoRuleFactory 策略拼号并回写 xhy_no_rule 游标。主要副作用：写 xhy_no_rule、xhy_no_job_level_config，外层与内层多层事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（白名单路径，跳过认证与主体校验）",
+      "action": "POST genRecordNo 绑定 @RequestBody JudgDeclareNoDto，取 throwIfNoRule=TRUE.equals(dto.getThrowIfNoRule())，调用 genDeclareRecordNo(dto,true,throwIfNoRule)",
+      "targets": ["declareNoDto", "throwIfNoRule"],
+      "outcome": "进入取号服务，throwException 由 throwIfNoRule 决定",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/ClassificationServer.java#L30-L35",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定通过后执行）",
+      "action": "getNoRuleList(shId, NoTypeEnum.PROJECT_DECLARE_NO, subjectId) 构造 ZPExample（shId、deleted=0、noRuleType，subjectId 非空追加），调用 certNoMapper.selectByExample 查询表 xhy_no_rule 并按 sort_order 升序",
+      "targets": ["xhy_no_rule"],
+      "outcome": "得到排序后的编号规则片段列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L470",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L451-L471"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L313 if (CommonUtil.collectionIsNull(sortedNoRuleList)) 成立时触发",
+      "action": "AssertUtils.throwMsg(throwException, \"未设置项目编号生成规则！无法生成！\")：throwException=true 抛 BizException，否则返回 null",
+      "targets": ["throwException"],
+      "outcome": "throwIfNoRule=true 中断报错；false 时 HTTP 200 返回 null 且不生成编号",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L313-L316",
+        "xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L45-L50"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（规则列表非空时执行）",
+      "action": "组装 XhyNoGenerateBo（shId/tagId/allFragments/throwException/updateIncr，atomicAllocate=true）并进入 genNo：过滤 XhyNoEnum.incrTypes 片段，为空抛 ValidateException(\"请先设置可递增的编号规则！\")",
+      "targets": ["XhyNoGenerateBo", "genNo"],
+      "outcome": "无递增片段时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L332-L360",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L401 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType())) 成立时触发",
+      "action": "noRuleAllocator.allocate(rule.getId(),inc) 在 REQUIRES_NEW 短事务内先 noRuleMapper.incrCurrentValue(ruleId,inc) 自增表 xhy_no_rule.current_value，再 selectByPrimaryKey 读回绝对值",
+      "targets": ["xhy_no_rule"],
+      "outcome": "分配值写入 allocatedValues；ruleId 为空或规则不存在返回 null 并跳过该片段",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L39-L60"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L408 if (Objects.equals(XhyNoEnum.INCREASE_JOB_LEVEL.getType(),rule.getType())) 或 L415 if (Objects.equals(XhyNoEnum.INCREASE_TAG.getType(),rule.getType())) 成立时触发",
+      "action": "noRuleAllocator.allocateJobLevelNo / allocateTagNo 分别调用 noJobLevelConfigMapper.incrJobLevelCurrentValue 与 incrTagCurrentValue 自增表 xhy_no_job_level_config 计数器后读回",
+      "targets": ["xhy_no_job_level_config"],
+      "outcome": "影响 0 行（超 max_value/维度行缺失）返回 null 跳过该片段，不白耗号",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L135"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L422 if (Objects.equals(XhyNoEnum.INCREASE_BRANCH.getType(),rule.getType())) 成立时触发；其中 L84 if (config == null) 成立时才插入新配置行",
+      "action": "noRuleAllocator.allocateBranchNo：先 lockByBranchId 锁读表 xhy_no_job_level_config，config==null 时 insertSelective(config) 插入，再 incrBranchCurrentValue 自增并 selectByBranchId 读回",
+      "targets": ["xhy_no_job_level_config"],
+      "outcome": "得到分支机构维度分配值；读不回时返回 null 跳过该片段",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（原子分配完成后执行）",
+      "action": "按规则顺序调用 noRuleFactory.getByType(...).genPartNo(noBo,e) 拼号并 joining；标签片段走 ConstantTagRule，其 findByTagId 查表 xhy_no_job_level_config",
+      "targets": ["NoRuleFactory", "xhy_no_job_level_config"],
+      "outcome": "返回完整编号字符串；片段校验失败抛 BizException",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L349-L350",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoConfigServiceImpl.java#L36-L42"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L355 if (noBo.isUpdateIncr()) 成立时触发；其中 L446 if (!noBo.getAllFragments().isEmpty()) 成立时执行批量回写",
+      "action": "updateNoRuleCurValue 逐片段调用策略 updateCurrentValue 后，certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 批量更新表 xhy_no_rule",
+      "targets": ["xhy_no_rule"],
+      "outcome": "游标落库后返回编号；异常按 @Transactional(rollbackFor=Exception.class) 回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L433-L449"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "noRuleMapper.incrCurrentValue(ruleId,inc) 自增 xhy_no_rule.current_value；certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 批量回写 xhy_no_rule 片段游标",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue / incrTagCurrentValue / incrBranchCurrentValue 自增计数器，insertSelective(config) 懒建分支机构维度行，均写入 xhy_no_job_level_config",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "XhyNoServiceImpl.genDeclareRecordNo / XhyNoRuleAllocator",
+      "detail": "外层 @Transactional(rollbackFor=Exception.class) 包裹整个取号；四类原子分配各自 @Transactional(propagation=REQUIRES_NEW) 独立短事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L307",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未查到编号规则且 throwIfNoRule=true（L313 分支）",
+      "result": "HTTP 200，抛 BizException，由 GlobeExceptionHandler 返回业务失败提示“未设置项目编号生成规则！无法生成！”（digest 标注业务异常码 447）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L47",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L313-L316"
+      ]
+    },
+    {
+      "condition": "未查到编号规则且 throwIfNoRule=false 或未传",
+      "result": "HTTP 200 返回 null，不生成编号（正式提交不因未配规则卡住）",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L313-L316",
+        "xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L45-L50"
+      ]
+    },
+    {
+      "condition": "规则列表存在但没有可递增片段（L339 change 为空）",
+      "result": "HTTP 200，业务码 447，抛出 ValidateException“请先设置可递增的编号规则！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L339-L340"
+      ]
+    },
+    {
+      "condition": "标签类片段的 noBo.tagId 为空",
+      "result": "HTTP 200，抛 BizException“未设置编号标签”",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/noRuleStrategy/impl/ConstantTagRule.java#L31-L33"
+      ]
+    },
+    {
+      "condition": "标签维度配置缺失或其 defaultValue 为空",
+      "result": "HTTP 200，抛 BizException“请检查当前编号生成规则中的<片段名>，没有设置对应职级的规则或默认值为空！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/noRuleStrategy/impl/ConstantTagRule.java#L36-L39"
+      ]
+    },
+    {
+      "condition": "原子分配未取到值（ruleId/维度 id 为空或超 max_value 影响 0 行）",
+      "result": "HTTP 200，该片段跳过且不消耗号，由后续拼号策略按其口径报错",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118-L121"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "BizException 在 GlobeExceptionHandler 中的具体业务码 digest 未单独给出，仅标注业务异常分支为 447。",
+    "NoRuleFactory 按运行期 bean map 分派编号策略，其它片段类型的 genPartNo 实现未展开。",
+    "allocateBranchNo 完整源码被预算截断，行锁与懒建细节依据静态事实推断。",
+    "XhyCertNoMapper.xml / XhyNoJobLevelConfigMapper.xml 仅给出片段行号，最终 SQL 未完全展开。"
+  ]
+}

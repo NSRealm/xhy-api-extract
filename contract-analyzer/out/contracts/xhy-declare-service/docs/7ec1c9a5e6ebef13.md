@@ -42,8 +42,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -72,7 +72,7 @@
 ### 5.3 边界条件与异常分支
 
 - 请求缺少必填参数 shId、processId、nodeId 或 expertUserId → 触发 MissingServletRequestParameterException，由 GlobeExceptionHandler 处理并返回 HTTP 200 及业务码 443（`xhy-declare-service/src/main/java/com/declare/controller/ServerController.java#L221-L224`）
-- 参数类型转换或绑定校验失败 → 触发 TypeMismatch 或 BindException，由 GlobeExceptionHandler 处理并返回 HTTP 200 及业务码 445（`xhy-declare-service/src/main/java/com/declare/controller/ServerController.java#L221-L224`）
+- 参数类型转换或绑定校验失败 → 触发 MethodArgumentTypeMismatchException，由 GlobeExceptionHandler 处理并返回 HTTP 200 及业务码 445（`xhy-declare-service/src/main/java/com/declare/controller/ServerController.java#L221-L224`）
 - shId、processId、nodeId 或 expertUserId 任一为 null（含传入空白串被非 String @RequestParam 解析器转为 null） → 不执行数据库查询，直接返回 false（`xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L106-L108`）
 - 未查到对应的未删除评审轮次（round == null） → 直接返回 false（`xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L109-L112`）
 - 未查到专家提交记录（submission == null）或提交状态不等于 ExpertReviewSubmitStatus.SUBMITTED → 返回 false（`xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewSubmissionServiceImpl.java#L113-L115`）

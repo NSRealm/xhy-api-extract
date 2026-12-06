@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -79,7 +79,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 POST 接口，用于修改指定支付订单的备注。需要管理端登录（Bearer 令牌 + /admin 主体类型校验），租户 ID 由 @RequestShId 注入，id 与 note 为必填参数。执行时先按租户查询 zp_pay_notify 校验订单存在，再选择性更新该表写入备注与更新时间；无跨服务调用、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器方法后首先执行） | 绑定必填参数 id/note 并解析 @RequestShId 注入的租户 shId，同时经过管理端 Bearer 认证与 /admin 主体类型校验 | /admin/pay_notify/updateNote, id, note | 参数与租户上下文就绪后继续；缺参返回 443、类型错误返回 445、上下文缺失返回 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L612-L614` |
+| 2 | 无条件（前置校验通过后执行） | validatePayNotify 调用 getByIdAndShId，经 payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId,shId) 按租户读取 zp_pay_notify | zp_pay_notify | 返回订单记录；notifyId 或 shId 为 null 时直接返回 null | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L493-L499` |
+| 3 | 仅在 L503 if (getByIdAndShId(notifyId,shId) == null) 成立时触发 | 抛出 BizException(456, "未找到支付订单！")，终止后续备注更新 | zp_pay_notify | 返回 HTTP 200、业务码 456 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L503-L504` |
+| 4 | 无条件（前置校验通过后执行） | updateById 先设置 updateTime，再执行 payNotifyMapper.updateByPrimaryKeySelective(payNotify) 选择性更新 zp_pay_notify 的备注 | zp_pay_notify | 备注与更新时间落库成功 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L459` |
+| 5 | 无条件（备注更新完成后执行） | 通过 ResponseUtil.ok() 返回统一成功响应 | /admin/pay_notify/updateNote | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L621` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_pay_notify`：payNotifyMapper.updateByPrimaryKeySelective(payNotify) 选择性更新订单备注与 updateTime（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L459`）
+
+### 5.3 边界条件与异常分支
+
+- 未传 id 或 note（@RequestParam 为必填） → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（如 id 传非数字） → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 上下文注入缺失（@RequestShId 无法取得租户） → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 订单不存在或不属于当前租户（getByIdAndShId 返回 null） → 返回 HTTP 200、业务码 456（BizException：未找到支付订单！）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L503-L504`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的 XML 片段未在 digest 展开，租户过滤与软删除过滤细节无法静态确认。
+- updateByPrimaryKeySelective 为选择性更新，note 为空白串时的最终落库形态未静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

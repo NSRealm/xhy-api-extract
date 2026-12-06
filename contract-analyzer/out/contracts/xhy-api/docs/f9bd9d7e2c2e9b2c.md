@@ -55,8 +55,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -87,7 +87,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端展会报名人员列表（GET /admin/exhibition/exhibitionUsers），需管理员 Bearer 令牌（/admin 主体校验）；shId 由 @RequestShId 注入，exhibitionId 必填，page/size 默认 1/10、keyword 可选。先校验展会租户归属，再查询报名配置 xhy_sign_up_info，PageHelper 分页执行 exhibitionSignUpMapper.getExhibitionUsers 联表读取 xhy_sign_up_user/xhy_user，返回 {list,total}；纯读接口。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器后执行） | 控制器注入 @RequestShId 租户 shId，接收 exhibitionId/page/keyword/size，调用 assertExhibitionTenant(exhibitionId, shId) 后执行 exhibitionService.getExhibitionUsers | exhibitionId, shId | 进入报名人员列表查询流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExhibitionController.java#L191-L197` |
+| 2 | 无条件（进入控制器后首先执行） | assertExhibitionTenant 调用 exhibitionMapper.selectByPrimaryKeyWithTenant(id, shId) 校验 zp_exhibition 租户归属，为空抛 ValidateException("展会不存在！") | zp_exhibition | 展会不存在或跨租户时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L326`, `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L327-L329` |
+| 3 | 无条件（租户校验通过后执行） | signUpInfoService.getSignUpInfoBySubjectIdAndType 经 signUpInfoMapper.selectByExampleLimitOne 查询 xhy_sign_up_info 并取出 suId | xhy_sign_up_info | 报名配置不存在时抛 447（参数错误-223） | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L422`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81-L83` |
+| 4 | 无条件（取得 suId 后执行） | PageHelper.startPage(page,size) 后调用 exhibitionSignUpMapper.getExhibitionUsers(suId,keyword,exhibitionId) 动态 SQL 联表读取 xhy_sign_up_user、xhy_user | xhy_sign_up_user, xhy_user | 按 keyword 动态过滤得到报名用户分页列表 | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionSignUserServiceImpl.java#L28`, `xhy-biz/xhy-biz-exhibition/src/main/resources/com/shy/db/dao/ExhibitionSignUpMapper.xml#L6-L33` |
+| 5 | 无条件（查询完成后执行） | map 放入 list 与 total（PageInfo.of(users).getTotal()），经 ResponseUtil.ok(map) 返回 | PageInfo | 返回 HTTP 200、业务码 0，data 含 list 与 total | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L426-L429`, `xhy-api/src/main/java/com/shy/admin/controller/AdminExhibitionController.java#L196-L197` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 exhibitionId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- exhibitionId/page/size 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 登录租户上下文缺失（@RequestShId 解析抛 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 展会不存在或不属于当前租户 → 返回 HTTP 200、业务码 447，提示“展会不存在！”（`xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L327-L328`）
+- 展会存在但报名配置（xhy_sign_up_info）缺失 → 返回 HTTP 200、业务码 447，提示“参数错误-223”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L82-L84`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getExhibitionUsers 为 if 动态 SQL，keyword 为空时的联表过滤条件仅能由 xmlEvidence 行范围推断。
+- PageHelper 分页与 total 统计的 SQL 改写细节未在 digest 中给出。
+- ExhibitionUserVo 列表字段与脱敏规则未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

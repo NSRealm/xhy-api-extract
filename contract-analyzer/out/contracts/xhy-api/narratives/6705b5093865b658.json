@@ -1,0 +1,144 @@
+{
+  "summary": "管理端活动报名列表查询：POST /admin/activity_user/list，接收 @Validated 请求体 SignUpSearchDto 并转为 SignUpSearchBo 分页检索报名人员。需管理端 Bearer 令牌（Redis 会话）、管理端主体校验与请求签名校验，请求体经缓存过滤器并由 TenantShIdBody 以登录租户覆盖 shId，响应经 @DesensitizationData 脱敏。链路先按 adminId/agendaId/channelSource 预过滤并读取报名配置，再执行主列表 SQL 与签到、议程、费用、标签、表单答案批量回填，全程只读，仅表单字段选项计数读 Redis。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 getListV2 接收 @Validated @RequestBody SignUpSearchDto，BeanUtils.copyProperties 复制为 SignUpSearchBo 后调用 activityUserService.getList(searchBo)",
+      "targets": ["SignUpSearchDto", "SignUpSearchBo"],
+      "outcome": "请求体绑定与校验通过后进入服务层；最终由 ResponseUtil.ok 返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L71-L79", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ActivityUserServiceImpl.getList(searchBo) 以 needPage=true、isCheckCoverMobile=true 调私有 getList；列表为空直接返回 null，否则组装 list 与 total",
+      "targets": ["list", "total"],
+      "outcome": "为空时 ResponseUtil.ok(null)（业务码 0）；非空返回含 list/total 的 Map",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L207-L217"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L231 if (searchBo.getAdminId() != null) 成立时触发",
+      "action": "memberUserService.getUserIdsByAdminId(shId,adminId) 执行 memberUserMapper.getUserIdsByAdminId 与 memberMapper.selectByExample，合并联系人 userId 与会员 userId 去重",
+      "targets": ["xhy_member_user", "xhy_member"],
+      "outcome": "结果非空则把 userIds 写入查询条件；关联用户为空时整体返回 null",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L231-L237", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1156-L1163"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L239 if (searchBo.getAgendaId() != null) 成立时触发",
+      "action": "activityAgendaService.getActUserByAgendaId 按 shId+activityId+agendaId+deleted=0 执行 activityAgendaUserMapper.selectByExample(example)，取 actUserId 列表",
+      "targets": ["zp_activity_agenda_user"],
+      "outcome": "列表为空直接返回 null；否则作为 actUserIds 查询条件",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L239-L245", "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L292-L298"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpInfoService.getSignUpInfoBySubjectIdAndShId(shId,activityId) 执行 signUpInfoMapper.selectByExampleLimitOne，校验报名配置存在并回填 suId、formId",
+      "targets": ["xhy_sign_up_info"],
+      "outcome": "查不到时 AssertUtils.error 抛 ValidateException“未找到报名配置！”，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L246-L248", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L446-L455"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L250 if (searchBo.getChannelSource() != null) 成立时触发",
+      "action": "signUpUserService.getActUserByChannelSource 执行 signUpUserMapper.getActUserByChannelSource 查渠道来源人员，并与已有 actUserIds 取交集",
+      "targets": ["xhy_sign_up_user", "xhy_sign_up_request", "xhy_sign_up_code"],
+      "outcome": "渠道人员为空或交集为空时返回 null；否则写回 actUserIds",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L250-L265", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L625-L628"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L784 if (CollUtil.isNotEmpty(searchBo.getSearchCondition())) 成立时触发",
+      "action": "formService.searchRecord 按动态条件检索表单答案得到 recordIds，与 actUserIds 取交集；异常时返回空集合，不再查主列表",
+      "targets": ["xhy_form_answer", "xhy_form_field"],
+      "outcome": "recordIds 为空则主查询返回空列表，接口 data 为 null；同时可能抛 447“暂无数据！”",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L779-L804", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2525-L2532"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "searchBo.checkSortField 后按 page/size 执行 PageHelper.startPage，再 signUpUserService.getActivityUserList(searchBo) 执行主列表动态 SQL（报名人/用户/会员/标签关联）",
+      "targets": ["xhy_sign_up_user", "xhy_user", "xhy_sign_user_tag"],
+      "outcome": "返回当前页 XhySignUpUser 列表；为空时外层直接返回 null",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L782-L804", "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L646-659"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "批量回填：disposeJobName 补任职/会员等级，getHasCheckRecordSignUserIds 查签到记录，setAgendaInfo、setFeeInfo、setTagInfo，按管理员 id 查 XhyUser 补姓名，setChannelSource、setListColumnFormAnswers 补渠道与表单列",
+      "targets": ["xhy_check_record", "xhy_sign_user_fee", "xhy_form_answer"],
+      "outcome": "每行补齐 hasCheckRecord、agendaIds、费用、标签、渠道来源、表单列及签到/会员/审核管理员姓名",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L272-L302"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L324 else !(isCheckCoverMobile == null || !isCheckCoverMobile) 成立时触发",
+      "action": "checkListCover 读取 xhy_global_config 判断会员手机号是否需掩码，对列表手机号做隐藏处理",
+      "targets": ["xhy_global_config"],
+      "outcome": "按租户配置决定是否掩码手机号；控制器 @DesensitizationData 再由脱敏拦截器统一处理响应字段",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L304-L305", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 键 Constants.FIELD_OPTION_COUNT + formFieldId + \":\" + optionId",
+      "detail": "表单字段选项计数缓存读取：回填表单答案时 redisUtil.get(...)，仅当 counterEnable 且 option 非空时触发",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"]
+    },
+    {
+      "kind": "other",
+      "target": "DesensitizationContextInterceptor 响应脱敏",
+      "detail": "@DesensitizationData 配合脱敏拦截器与 Jackson 字段脱敏注解，对返回列表的敏感字段做掩码",
+      "evidence": ["xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L45", "xhy-common/src/main/java/com/shy/common/interceptor/DesensitizationContextInterceptor.java#L20-L58"]
+    },
+    {
+      "kind": "other",
+      "target": "MyBatis 慢 SQL 监控",
+      "detail": "SlowSqlInterceptor 对超过 1000ms 的 SQL 与执行参数记录慢日志（基础设施副作用）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/mybatis/config/MybatisConfig.java#L29-L36", "xhy-common/src/main/java/com/shy/common/mybatis/aspect/SlowSqlInterceptor.java#L31-L118"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "subjectId+shId 无有效 xhy_sign_up_info 报名配置",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到报名配置！”",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L453"]
+    },
+    {
+      "condition": "表单条件查询命中空答案且 throwException 为真",
+      "result": "返回 HTTP 200、业务码 447，提示“暂无数据！”",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2529"]
+    },
+    {
+      "condition": "adminId 关联的联系人与会员均为空",
+      "result": "返回 HTTP 200、业务码 0，data 为 null",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L233-L235"]
+    },
+    {
+      "condition": "agendaId 对应议程下无参会人员",
+      "result": "返回 HTTP 200、业务码 0，data 为 null",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L241-L243"]
+    },
+    {
+      "condition": "channelSource 人员与议程人员交集为空",
+      "result": "返回 HTTP 200、业务码 0，data 为 null",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L260-L262"]
+    },
+    {
+      "condition": "最终主列表查询结果为空",
+      "result": "返回 HTTP 200、业务码 0，data 为 null（不返回空列表包装）",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L268-L270"]
+    }
+  ],
+  "uncertainties": [
+    "disposeJobName 源码被预算截断，任职与会员等级补齐细节未静态确认。",
+    "setChannelSource 与 setListColumnFormAnswers 源码截断，内部查询与回填规则按方法名推断。",
+    "checkListCover 源码截断，手机号掩码仅按 L324 分支与全局配置读取推断。",
+    "getActivityUserList 的 XML 动态 SQL 关联与 keyword 快照列匹配细节未逐字段核对。",
+    "PageHelper 分页参数为空时的默认行为未静态判定。"
+  ]
+}

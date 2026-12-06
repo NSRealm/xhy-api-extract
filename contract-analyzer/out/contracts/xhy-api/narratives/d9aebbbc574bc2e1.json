@@ -1,0 +1,96 @@
+{
+  "summary": "管理端拒绝退款接口，需管理端 Bearer 令牌与 shId 租户上下文，并记录 @AdminOperateLog(SERVICE_ORDER_REFUSE_REFUND) 审计。按 notifyId+shId 读取 zp_pay_notify，不存在时返回业务码 456；随后按 orderType 选取 PayHandler 调用 refundRefuse(notify)，成功返回 ok。静态闭包未发现写库、Feign 或事务副作用，实际拒绝逻辑位于处理器实现中。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 payNotifyService.getByIdAndShId(notifyId, shId)，底层执行 payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId,shId) 读取订单 zp_pay_notify",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "订单不存在（含 notifyId/shId 为空）时返回 HTTP 200、业务码 456「未找到支付订单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L715-L718",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L493-L499"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（订单查询命中后执行）",
+      "action": "用 payHandlerContext.getPayHandler(notify.getOrderType()) 按 orderType（报名相关类型经 signMap 归一）从处理器映射中选取 AbstractPayHandler",
+      "targets": [
+        "PayHandlerContext"
+      ],
+      "outcome": "得到专用支付处理器（无对应类型时可能返回 null）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L719",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-L49"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（已获取支付处理器后执行）",
+      "action": "调用 payHandler.refundRefuse(notify) 执行拒绝退款（抽象方法，具体实现由订单类型对应的处理器子类提供）",
+      "targets": [
+        "AbstractPayHandler.refundRefuse"
+      ],
+      "outcome": "由处理器实现决定拒绝退款后的订单/渠道状态变更，异常按全局异常处理映射",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L720",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L414"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（拒绝退款调用成功后执行）",
+      "action": "返回 ResponseUtil.ok() 成功响应信封",
+      "targets": [
+        "ResponseUtil"
+      ],
+      "outcome": "HTTP 200、业务码 0「成功」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L722",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 notifyId",
+      "result": "HTTP 200，业务码 443「参数不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "notifyId 参数类型转换失败",
+      "result": "HTTP 200，业务码 445「参数值不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "shId 上下文注入失败（@RequestShId 抛 NoAuthorityException）",
+      "result": "HTTP 200，业务码 426「无访问权限！」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "订单不存在或不属于当前租户（getByIdAndShId 返回 null）",
+      "result": "HTTP 200，业务码 456「未找到支付订单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L715-L718"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "refundRefuse 的实现子类位于闭包之外，实际退款单状态变更、渠道交互与数据库副作用无法静态确认。",
+    "payHandler 为 null 时调用 refundRefuse 的空指针后果依赖全局异常处理器，evidence 未覆盖该映射。",
+    "@AdminOperateLog 审计日志的落库表与失败策略未在切片展示。"
+  ]
+}

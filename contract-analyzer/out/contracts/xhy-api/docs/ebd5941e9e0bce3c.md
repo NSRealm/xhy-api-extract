@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（5 处） |
 
@@ -88,7 +88,48 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端导入活动赛事对阵表接口：POST /admin/activity/importMatchTable，multipart 上传 Excel。需管理端 Bearer 令牌认证与 /admin 主体类型校验，shId 由 @RequestShId 注入。服务先校验活动报名信息与本组报名用户，解析 Excel 后软删除旧对阵、按轮次 upsert 并批量写入 xhy_activity_round_table、xhy_activity_round_table_user，返回成功/失败明细；无事务与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 方法入口即执行（不依赖业务分支） | 控制器以 @RequestParam 接收 activityId/groupId/roundNum、@RequestPart MultipartFile file 与 @RequestShId shId，调用 importMatchTable | MultipartFile file, activityId, shId | 参数绑定通过后进入导入流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityAgendaController.java#L150-L158` |
+| 2 | 无条件（前置校验通过后执行） | 调 getSignUpInfoBySubjectIdAndType(activityId,活动类型)，经 signUpInfoMapper.selectByExampleLimitOne(example) 读 xhy_sign_up_info；为空抛 ValidateException（参数错误-223） | xhy_sign_up_info, signUpInfo | 得到活动报名信息；为空返回业务码 447 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L77-L83` |
+| 3 | 无条件（前置校验通过后执行） | 用 shId+suId+registrationStatus=1 调 getActivityUserList，经 signUpUserMapper.getActivityUserList(searchBo) 关联读报名用户；为空抛 ValidateException（该活动报名人数为空！） | xhy_sign_up_user, signUpUserList | 得到活动报名用户；为空返回业务码 447 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L405-L410`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L201-L203` |
+| 4 | 无条件（前置校验通过后执行） | 按 groupId 过滤报名用户，为空抛 ValidateException（该活动该组报名人数为空！）；构造 mobile 到 userId 映射 | groupId, mobileMapUserId | 得到本组参赛用户；为空返回业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L205-L214` |
+| 5 | 无条件（前置校验通过后执行） | 调 readMatchTableData 解析 Excel 对阵表并累积 failList，解析异常仅 log.error 不抛出；无有效数据时直接返回空 successList 与 failList | excel, failList | 解析失败或无有效行时返回 200 与错误明细 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L220-L231` |
+| 6 | 仅当轮次不存在（getRoundInfo 返回 null）时执行写库，否则复用已有轮次 | 调 getOrCreateRaceRoundInfo 按 shId+activityId+groupId+roundNum 查 xhy_activity_round_info，缺失时生成序列 id 后 roundInfoMapper.insertSelective(newRoundInfo) | xhy_activity_round_info, SequenceUtils.getLongSequence | 得到既有或新建的轮次记录 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L419-L434` |
+| 7 | 无条件（前置校验通过后执行） | 调 setRoundTableAndMatchUserList 组装桌次与对阵用户集合并生成 successList/failList，期间经 removeRoundTableList/removeRoundTableUsers 以 updateByExampleSelective 软删除旧数据 | insertRoundTableList, insertRoundTableUserList, successList | 得到待插入集合与失败明细（该部分源码切片被截断） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L241-L242`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L367-L400` |
+| 8 | 仅在 L245 if (!insertRoundTableList.isEmpty()) 成立时触发 | 调 roundTableMapper.batchInsertSelectiveWithoutGeneratedKeys(insertRoundTableList) 批量插入 xhy_activity_round_table 桌次记录 | xhy_activity_round_table, insertRoundTableList | 桌次批量落库；集合为空时跳过 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L245-L246` |
+| 9 | 仅在 L249 if (!insertRoundTableUserList.isEmpty()) 成立时触发 | 调 roundTableUserMapper.batchInsertSelectiveWithoutGeneratedKeys(insertRoundTableUserList) 批量插入 xhy_activity_round_table_user 对阵用户 | xhy_activity_round_table_user, insertRoundTableUserList | 对阵用户批量落库；集合为空时跳过 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L249-L250` |
+| 10 | 无条件（前置校验通过后执行） | failList 按行号升序排序，map 写入 successList/failList 后由控制器 ResponseUtil.ok 返回 | successList, failList | HTTP 200、业务码 0，返回导入成功与失败明细 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L253-L259` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_activity_round_info`：轮次不存在时 roundInfoMapper.insertSelective(newRoundInfo) 新建轮次（L434）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L434`）
+- **db_write** `xhy_activity_round_table`：roundTableMapper.batchInsertSelectiveWithoutGeneratedKeys(insertRoundTableList)（L246）新增桌次，roundTableMapper.updateByExampleSelective(deletedRecord,example)（L382）软删除旧桌次（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L245-L246`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L382`）
+- **db_write** `xhy_activity_round_table_user`：roundTableUserMapper.batchInsertSelectiveWithoutGeneratedKeys(insertRoundTableUserList)（L250）新增对阵用户，roundTableUserMapper.updateByExampleSelective(deletedRecord,example)（L399）软删除旧对阵用户（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L249-L250`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L399`）
+
+### 5.3 边界条件与异常分支
+
+- 活动报名信息异常（signUpInfo 为空，L193；或报名信息查询为空时 L82 抛参数错误-223） → HTTP 200、业务码 447（ValidateException：活动信息异常！/参数错误-223）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L193-L194`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L82-L83`）
+- 活动报名用户为空（L202） → HTTP 200、业务码 447（ValidateException：该活动报名人数为空！）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L202-L203`）
+- 该分组报名用户为空（L208） → HTTP 200、业务码 447（ValidateException：该活动该组报名人数为空！）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L208-L209`）
+- Excel 缺少必要列（L525 校验 headers） → HTTP 200、业务码 447（ValidateException：缺少必要列：{}！）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/XhyActivityRaceRoundServiceImpl.java#L525-L526`）
+- 缺少必填请求参数 activityId/groupId/roundNum 或缺少 file 分片 → HTTP 200、业务码 443（MissingServletRequestParameter/MissingServletRequestPart 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 请求参数类型转换失败（如 roundNum 非数字） → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- readMatchTableData、setRoundTableAndMatchUserList 源码切片被截断，Excel 列格式与逐行校验细节未能静态确认。
+- removeRoundTableList/removeRoundTableUsers 的调用位置在截断切片外，与 setRoundTableAndMatchUserList 的先后顺序为推断。
+- getMatchedUserIds 等截断方法参与去重逻辑，具体去重规则未确认。
+- 接口未配置事务，轮次创建与两批插入非原子，中途异常可能残留部分数据。
+- SequenceUtils.getLongSequence 在时钟回拨时抛 RuntimeException，其异常映射未在 responses 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

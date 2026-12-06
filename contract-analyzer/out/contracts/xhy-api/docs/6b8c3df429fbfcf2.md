@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -91,7 +91,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：导入历届会员：POST /admin/chamberSession/import 为管理端接口，受 Bearer/管理端主体校验、请求签名与 @RequestShId 租户注入约束。以 filePath 为 key 从 Redis 读取预检数据并反序列化为 ZpMemberSession 列表，批量写入 zp_member_session，随后删除该 Redis 缓存并返回导入条数；本接口无数据库读取。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收必填参数 filePath、sessionNum 与 @RequestShId 注入的 shId，调用 chamberSessionService.importSessionFile(filePath, shId, sessionNum) | filePath, shId | 进入 service 层导入流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberSessionController.java#L189-L193` |
+| 2 | 无条件（前置校验通过后执行） | 按 filePath 从 Redis 读取预检数据：redisUtil.get(filePath) | Redis, filePath | 返回缓存中的预检 JSON 字符串或 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L535` |
+| 3 | 仅在 L537 infos == null 成立时触发 | 缓存为空时 AssertUtils.error(infos == null, "导入预检数据已失效，请重新点击上传！") 抛出 ValidateException | ValidateException | 返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L537` |
+| 4 | 仅在 L542 JSON.parseArray 抛出 JSONException 时触发 | JSON.parseArray(infos.toString(), ZpMemberSession.class) 反序列化预检数据；解析失败抛 ValidateException("导入预检数据已损坏，请重新上传文件后再导入！") | ZpMemberSession | 解析成功得到待导入列表，失败返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L541-L544` |
+| 5 | 无条件（前置校验通过后执行） | 调用 memberSessionMapper.batchInsertSelective(memberSessions) 批量写入 zp_member_session | zp_member_session, memberSessionMapper.batchInsertSelective | 预检数据落库 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L547` |
+| 6 | 无条件（前置校验通过后执行） | 调用 redisUtil.del(filePath) 删除 Redis 中的预检缓存，避免重复导入 | Redis, filePath | 缓存 key 被删除 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L549` |
+| 7 | 无条件（前置校验通过后执行） | 返回 String.valueOf(memberSessions.size())，控制器组装 {importCount} 并 ResponseUtil.ok(map) | importCount, ResponseUtil.ok | 返回 HTTP 200、业务码 0，data.importCount 为导入条数 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L551`, `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberSessionController.java#L190-L193` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_session`：memberSessionMapper.batchInsertSelective(memberSessions) 批量插入预检数据（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L547`）
+- **redis** `Redis key=filePath（预检缓存）`：redisUtil.get(filePath) 读取预检数据，导入成功后 redisUtil.del(filePath) 删除该 key（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L535`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L549`）
+
+### 5.3 边界条件与异常分支
+
+- filePath 对应的预检缓存不存在或已过期（infos == null） → 返回 HTTP 200、业务码 447，提示“导入预检数据已失效，请重新点击上传！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L537`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 缓存内容无法反序列化（L542 捕获 JSONException） → 返回 HTTP 200、业务码 447，提示“导入预检数据已损坏，请重新上传文件后再导入！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L544`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 缺少必填 query/form 参数 filePath 或 sessionNum（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- sessionNum 参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 上下文注入缺失（@RequestShId 解析抛出 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 预检缓存由 importPreview 的 redisUtil.set(key, ..., 600) 写入，本接口 digest 未包含其 TTL 与写入方细节
+- batchInsertSelective 的具体列与批量大小由 Mapper 动态 SQL 决定，未在 digest 中展开
+- RedisUtil.del 内部有单 key/多 key 分支，本接口仅传入单个 filePath
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

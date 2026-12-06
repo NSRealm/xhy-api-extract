@@ -1,0 +1,113 @@
+{
+  "summary": "会员端更新个人头像接口（POST /mina/wx/my/updateAvatar）。会员端 /mina/** 匿名准入、Bearer 令牌可选，开发环境内网直连时按 shId 注入租户身份；userId 由 @RequestUser 注入，avatarUrl 需通过 @NeedSecCheck/@SecCheck(IMG) 内容安全校验，并受请求签名与请求体缓存横切。事务内先保存用户表单答案（无记录插入 xhy_form_answer，有记录更新），再更新 xhy_user 的 own_avatar；无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 updateAvatar 注入 @RequestUser userId，接收 avatarUrl 与 xh_id 参数，经 @NeedSecCheck/@SecCheck(IMG) 校验后调用 userService.updateAvatar(shId,userId,avatarUrl)",
+      "targets": ["WxMyInfoController.updateAvatar", "UserServiceImpl.updateAvatar"],
+      "outcome": "进入服务层；缺少 avatarUrl/xh_id 返回 443，参数类型错误返回 445，用户上下文缺失返回 426",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L339-L345"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "UserWriteServiceImpl.updateAvatar 组装 XhyUser（id、ownAvatar、updateTime），调用 @Transactional updateWithFields",
+      "targets": ["UserWriteServiceImpl.updateAvatar", "UserWriteServiceImpl.updateWithFields"],
+      "outcome": "事务开启，先保存表单答案再更新用户记录",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L179-L187"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "saveUserFormAnswer 读取全局表单配置 formConfigMapper.selectByPrimaryKey(shId)，并按 recordId 查询已有答案 answerMapper.selectByExampleLimitOne(example)",
+      "targets": ["xhy_global_form_config", "xhy_form_answer"],
+      "outcome": "得到 formConfig 与 exist 答案对象（可能为 null）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L51"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L3738 if (exist == null) 成立时触发",
+      "action": "exist 为空时用 SequenceUtils.getLongSequence() 取号并 answerMapper.insertSelective(formAnswer) 插入 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "新增一条用户表单答案记录",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L3738 else !(exist == null) 成立时触发",
+      "action": "exist 非空时 getFields 读取 xhy_form_field 并 resetAnswerMapKey 重置答案键，再 answerMapper.updateByPrimaryKeySelective(exist) 更新 xhy_form_answer",
+      "targets": ["xhy_form_field", "xhy_form_answer"],
+      "outcome": "更新已有表单答案记录",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "updateById 归一化 gender、刷新 updateTime 后 userMapper.updateByPrimaryKeySelective(user) 更新 xhy_user 头像字段",
+      "targets": ["xhy_user"],
+      "outcome": "用户头像 own_avatar 落库",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok() 空数据",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20", "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L344"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "按已有答案存在与否写入：exist==null 时 answerMapper.insertSelective(formAnswer)（L3742），否则读取字段重置答案键后 answerMapper.updateByPrimaryKeySelective(exist)（L3749）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3749"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.updateByPrimaryKeySelective(user) 更新 own_avatar 与 update_time（UserWriteServiceImpl#L71）",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserWriteServiceImpl.updateAvatar / UserWriteServiceImpl.updateWithFields",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包住表单答案保存与用户头像更新，异常时整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L180", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L173"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + 字段/选项 id",
+      "detail": "表单字段回填选项计数时，在 counterEnable 且 option 非空分支内 redisUtil.get 读取 Redis 计数（ev#1-ev#4）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求缺少必填参数 avatarUrl 或 xh_id",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "xh_id 等参数类型无法转换或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@RequestUser 无法解析当前登录用户（上下文注入缺失）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "生成表单答案 ID 时系统时钟回拨（nowTime < lastStamp）",
+      "result": "返回 HTTP 200，抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    }
+  ],
+  "uncertainties": [
+    "图片内容安全校验（@NeedSecCheck/@SecCheck(IMG)）失败的错误码与响应结构未在 digest 中给出，无法静态确认。",
+    "FormServiceImpl.resetAnswerMapKey 与 FormQueryServiceImpl.getAnsByRecordIdLimitOne 源码被截断，已有答案字段键重置细节未完全展开。"
+  ]
+}

@@ -1,0 +1,209 @@
+{
+  "summary": "管理端编辑会员业务字段答案（POST /admin/user/updateBizFieldAnswer）：Bearer 令牌 + @Idempotent 幂等锁 + @RequestShId 注入租户。服务先按 fieldId 解析根字段并做手机号/单位名称等更新前校验，再由 FormService 更新 xhy_form_answer，并按字段类型联动写 xhy_member、xhy_member_offer、xhy_user、xhy_company、zp_company_content、zp_member_industry、zp_member_committee 等表；同时发布 MemberModifyEvent 并按分支增减 Redis 选项计数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@Idempotent 加幂等锁；@RequestShId 注入 shId、@RequestBody @Validated 绑定 SingleFieldAnswer，调用 memberService.updateBizFieldAnswer(fieldAnswer,false,shId)。",
+      "targets": ["/admin/user/updateBizFieldAnswer"],
+      "outcome": "进入会员表单服务链；成功返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L322-L328"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getRootField(fieldId,shId) 经 fieldMapper.selectByPrimaryKey 读 xhy_form_field，refId>0 时回退读引用字段；为空抛 447「字段不存在」。",
+      "targets": ["xhy_form_field"],
+      "outcome": "得到根字段 formField，否则抛 ValidateException（业务码 447）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormServiceImpl.java#L147-L148"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L105 if (formField.getFieldProperty().equals(MOBILE.getFieldProperty())) 成立时触发",
+      "action": "onBeforeUpdateSingleField 校验手机号格式：PhoneUtil.isPhone 不通过时 AssertUtils.error 抛 447「手机号码格式错误…」。",
+      "targets": ["MOBILE 字段"],
+      "outcome": "合法继续，否则业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormFieldSideEffectHandlerImpl.java#L107"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L113 else !(subjectEnum == SubjectEnum.PERSON_FIELD_FORM) 成立时触发",
+      "action": "校验单位名称：companyName 为空抛 447「单位名称不能为空！」；已存在且非当前 recordId 抛 447「单位名称已存在！」。",
+      "targets": ["单位名称字段"],
+      "outcome": "合法继续，否则业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormFieldSideEffectHandlerImpl.java#L116", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormFieldSideEffectHandlerImpl.java#L119"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L4079 if (fieldAnswer.getAnswerId() != null) 成立时触发",
+      "action": "answerMapper.selectByPrimaryKeyWithTenant(answerId,shId) 读 xhy_form_answer；answer 为空抛 447「未找到表单答案！」。",
+      "targets": ["xhy_form_answer"],
+      "outcome": "答案存在则进入更新，否则业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4081"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "answerMapper.updateByPrimaryKeySelective 更新 xhy_form_answer，随后 SpringUtil.publishEvent 发布 MemberModifyEvent。",
+      "targets": ["xhy_form_answer", "MemberModifyEvent"],
+      "outcome": "答案落库并发布会员修改事件",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L4743 if (!StaticFieldPool.bizFields().contains(field.getFieldProperty())) 成立时触发",
+      "action": "answerMapper.updateSingleColumnById(field.getShId(),staticField,recordId,answer) 按动态 SET 更新答案表，目标表未解析记为 <unknown>。",
+      "targets": ["<unknown>"],
+      "outcome": "单列更新答案表成功（目标表/列静态未解析）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4744"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在各业务字段匹配分支成立时触发（L71 if (!adds.isEmpty())、L72 if (formField.getFieldProperty().equals(INDUSTRY_IDS.getFieldProperty()))、L87 if (formField.getFieldProperty().equals(MEMBER_NO.getFieldProperty()))）",
+      "action": "联动写 xhy_member、xhy_member_offer、zp_member_industry：memberMapper/memberOfferMapper 更新、memberIndustryMapper 批量插入或更新。",
+      "targets": ["xhy_member", "xhy_member_offer", "zp_member_industry"],
+      "outcome": "会员等级/编号、任职编号与行业标签联动更新",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRowWriteSupport.java#L61", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L113 if (subjectEnum == SubjectEnum.PERSON_FIELD_FORM) 与 L113 else !(subjectEnum == SubjectEnum.PERSON_FIELD_FORM) 对应分支成立时触发",
+      "action": "联动写 xhy_user、xhy_company、zp_company_content：userMapper/companyMapper.updateByPrimaryKeySelective，companyContentMapper.insertSelective 或更新。",
+      "targets": ["xhy_user", "xhy_company", "zp_company_content"],
+      "outcome": "手机号、单位名称与单位内容同步更新",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L109 if (!toRemove.isEmpty())、L118 if (!toAdd.isEmpty())、L80 else !(committeeMember == null || Boolean.TRUE.equals(committeeMember.getDeleted())) 对应分支成立时触发",
+      "action": "联动写 zp_member_committee 与 zp_member_committee_log：memberCommitteeMapper 更新/批插、memberCommitteeLogMapper 批插变更日志。",
+      "targets": ["zp_member_committee", "zp_member_committee_log"],
+      "outcome": "委员关系及变更日志落库",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L116", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "<unknown>",
+      "detail": "answerMapper.updateSingleColumnById 动态 SET 目标表未解析；分支 L4743 if (!StaticFieldPool.bizFields().contains(field.getFieldProperty()))",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4744"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.updateByPrimaryKeySelective 更新答案正文（L4134、L4785）；单位池联动 L181/L183 亦回写本表",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.updateByPrimaryKeySelective 更新会员行；分支 L68 if (!CollUtil.isEqualList(jobIds,oldJobIds))、L87 if (formField.getFieldProperty().equals(MEMBER_NO.getFieldProperty()))",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L52"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.updateByPrimaryKeySelective / updateMemberNo；分支 L63 if (member == null || member.getDeleted())、L90 if (member == null || Boolean.TRUE.equals(member.getDeleted()))",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferWriteServiceImpl.java#L58"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.updateByPrimaryKeySelective 更新账号；分支 L113 if (subjectEnum == SubjectEnum.PERSON_FIELD_FORM)；公司池联动 CompanyPoolFormSupport#L181 亦更新本表",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.updateByPrimaryKeySelective；分支 L75 if (formField.getFieldProperty().equals(WORK_PLACE.getFieldProperty()))、L113 else !(subjectEnum == SubjectEnum.PERSON_FIELD_FORM)",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L62"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "L110 if (content == null) 时 companyContentMapper.insertSelective，else !(content == null) 时 updateByPrimaryKeySelective",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys（L71 if (!adds.isEmpty())）与 updateByExampleSelective（L72 if (formField.getFieldProperty().equals(INDUSTRY_IDS.getFieldProperty()))）",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_committee",
+      "detail": "memberCommitteeMapper.updateByExampleSelective（L109 if (!toRemove.isEmpty())）与 batchInsertSelectiveWithoutGeneratedKeys（L118 if (!toAdd.isEmpty())）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L116"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_committee_log",
+      "detail": "memberCommitteeLogMapper.batchInsertSelectiveWithoutGeneratedKeys 批插变更日志；分支 L80 else !(committeeMember == null || Boolean.TRUE.equals(committeeMember.getDeleted()))",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332"]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#upsertSingleFieldAnswer 等 @Transactional",
+      "detail": "答案更新与字段联动写库在 @Transactional(rollbackFor=Exception.class) 事务内提交或回滚",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4074"]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build()) 发布会员修改事件",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 键 Constants.FIELD_OPTION_COUNT + fieldId + ':' + answerId",
+      "detail": "选项计数 redisUtil.get 校验余量、redisUtil.incr(key,diff) 增减；分支 L1294 if (diff < 0)、L1304 if (diff != 0)",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "getRootField 未找到字段（formField == null）",
+      "result": "返回 HTTP 200、业务码 447，抛 ValidateException「字段不存在」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormServiceImpl.java#L148"]
+    },
+    {
+      "condition": "仅在 L105 if (formField.getFieldProperty().equals(MOBILE.getFieldProperty())) 成立且手机号格式非法时",
+      "result": "返回 HTTP 200、业务码 447「手机号码格式错误，仅支持大陆及港澳台！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormFieldSideEffectHandlerImpl.java#L107"]
+    },
+    {
+      "condition": "仅在 L113 else !(subjectEnum == SubjectEnum.PERSON_FIELD_FORM) 成立且单位名称空白时",
+      "result": "返回 HTTP 200、业务码 447「单位名称不能为空！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormFieldSideEffectHandlerImpl.java#L116"]
+    },
+    {
+      "condition": "仅在 L118 if (exist != null && !exist.getId().equals(fieldAnswer.getRecordId())) 成立时",
+      "result": "返回 HTTP 200、业务码 447「单位名称已存在！」",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormFieldSideEffectHandlerImpl.java#L119"]
+    },
+    {
+      "condition": "答案不存在（answer == null）或分页答案数不为 1",
+      "result": "返回 HTTP 200、业务码 447（未找到表单答案！/修改失败！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4083", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4105"]
+    },
+    {
+      "condition": "仅在 L167 if (user != null) 成立（手机号已被其他用户占用）",
+      "result": "返回 HTTP 200、业务码 447「提交失败，手机号码已被占用！」",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L168"]
+    },
+    {
+      "condition": "@RequestShId 等上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    }
+  ],
+  "uncertainties": [
+    "answerMapper.updateSingleColumnById 的动态 SET 目标表/列静态未解析（SQL_WRITE_TARGET_UNRESOLVED），写库目标记为 <unknown>。",
+    "源码切片仅保留 24/133 个核心方法，统计公式、级别匹配等下层分支未展开。",
+    "Redis 选项计数键的完整前缀与增减语义依赖运行时配置，未在本闭包内展示。",
+    "MemberModifyEvent 的监听方处理不在本闭包内，最终联动范围可能更大。",
+    "各业务字段分支的匹配条件依赖 StaticFieldPool 常量池，未逐项枚举。"
+  ]
+}

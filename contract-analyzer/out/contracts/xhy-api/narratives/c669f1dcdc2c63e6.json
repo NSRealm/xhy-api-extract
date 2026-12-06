@@ -1,0 +1,172 @@
+{
+  "summary": "会员端查看流程进度接口：经 /mina/** 匿名准入、Bearer/开发内网免登与请求签名等横切后，WxProcessController#getProcessNodes 以登录主体 shId/userId 调用 getMemberProcessNodes。先按租户取流程并做申请人/已办审批人/抄送人/待办操作人四选一可见性断言，再读取模板节点与流程日志计算各节点审计状态；接口无写库、事务与 Feign，方法标注 @DataSource(WRITE) 仅路由到写库数据源。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "WxProcessController#getProcessNodes 接收必填 @RequestParam processId 与 @LoginInfo principal，用 principal.getShId()/getUserId() 调用 processService.getMemberProcessNodes",
+      "targets": ["WxProcessController#getProcessNodes"],
+      "outcome": "进入流程进度查询",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxProcessController.java#L123-L127",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getMemberProcessNodes 标注 @DataSource(DataSourceType.WRITE) 走写库数据源，门面直接委派 processTodoService.getMemberProcessNodes",
+      "targets": ["@DataSource(DataSourceType.WRITE)"],
+      "outcome": "在写库数据源下执行查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L318-L322",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L509-L514"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireMemberProcess 先判 processId 为空抛『流程不存在！』，再以 processMapper.selectByPrimaryKeyWithTenant(processId,shId) 查 xhy_process，为空抛 MSG_NO_PERMISSION",
+      "targets": ["xhy_process"],
+      "outcome": "得到租户内流程实体，否则 HTTP 200 业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L548-L561"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertMemberCanView 先放行申请人本人，再 processLogService.findByProcessId(shId,processId,userId) 查 xhy_process_log 判断已办审批人，命中即放行",
+      "targets": ["xhy_process_log"],
+      "outcome": "命中可见性则放行，否则继续后续判定",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L526-L546",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L75"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processMapper.existsProcessCc(shId,processId,userId) 查 xhy_process_cc 判抄送人；未命中时 existsMemberTodo 汇总用户/用户组/单位/部门/任职后以 processMapper.existsMemberTodo 判当前待办操作人，全部未命中抛 MSG_NO_PERMISSION",
+      "targets": ["xhy_process_cc", "xhy_process"],
+      "outcome": "任一身份命中放行，否则 HTTP 200 业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L539",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L563-L573"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processInstanceService.getProcessNodes 先 findProcessById(processId) 以 processMapper.selectByPrimaryKey 查 xhy_process，再 findNodesByTemplateId 查 xhy_process_node（onShow=true，sort_order 排序）",
+      "targets": ["xhy_process", "xhy_process_node"],
+      "outcome": "得到流程实体与模板节点列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L48-L53",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1374"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processLogMapper.getDistinctNodes(processId) 查 xhy_process_log 取各节点最近操作日志，组装 nodeId→ProcessLog 映射",
+      "targets": ["xhy_process_log"],
+      "outcome": "得到节点日志映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L210",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessLogMapper.xml#L43-L50"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "取当前节点 curNode，为空抛『未找到当前流程节点，请联系秘书处！』；否则按结束/审批状态与节点 sort_order 计算 auditStatus（1 通过/2 当前/0 未到，拒绝置 -1）并从日志补 auditTime",
+      "targets": ["ProcessNodeAuditBo"],
+      "outcome": "得到带审计状态的节点列表；curNode 为空返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L197-L246"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Controller 用 ResponseUtil.ok 包装 List<ProcessNodeAuditBo> 返回",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 为节点审批状态数组",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "other",
+      "target": "@DataSource(DataSourceType.WRITE)",
+      "detail": "getMemberProcessNodes 门面与实现方法均标注写库数据源路由，仅数据源选择，非数据库写操作或事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L319",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L510"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 processId",
+      "result": "HTTP 200、业务码 443，缺少必填请求参数",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "processId 非整数，参数类型转换失败",
+      "result": "HTTP 200、业务码 445，参数类型转换或绑定失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "processId 为空",
+      "result": "HTTP 200、业务码 447，提示『流程不存在！』",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L554"
+      ]
+    },
+    {
+      "condition": "流程不存在或不属于当前登录租户",
+      "result": "HTTP 200、业务码 447，抛 MSG_NO_PERMISSION",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L557-L558"
+      ]
+    },
+    {
+      "condition": "当前用户既非申请人、已办审批人、抄送人，也非当前待办操作人",
+      "result": "HTTP 200、业务码 447，抛 MSG_NO_PERMISSION",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L545"
+      ]
+    },
+    {
+      "condition": "流程当前节点 id 在模板节点中不存在",
+      "result": "HTTP 200、业务码 447，提示『未找到当前流程节点，请联系秘书处！』",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L215"
+      ]
+    },
+    {
+      "condition": "已登录用户上下文（@LoginInfo）注入缺失",
+      "result": "HTTP 200、业务码 426，上下文注入异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getProcessNodes 内部再次以 selectByPrimaryKey 读取流程，与前置租户校验方法不同，二次读取未加租户条件的必要性依赖前序断言。",
+    "拒绝流程的节点状态计算取日志中首条 operateStatus<0 记录，日志缺失时无兜底，切片未体现异常处理。",
+    "@DataSource(WRITE) 仅为数据源路由，非数据库事务；是否存在外层事务由调用链决定。",
+    "existsMemberTodo 中任职元组与用户组/部门的 SQL 匹配规则依赖 XhyProcessMapper.xml，未在切片中展开。"
+  ]
+}

@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -180,7 +180,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取从业评价记录详情接口：GET /admin/practitionerEvaluation/getEvaluationRecordDetail 由 AdminPractitionerEvaluationController#getEvaluationRecordDetail 处理，经管理端 Bearer 令牌、主体类型、签名校验与 @RequestShId 租户注入。核心流程：按 shId 是否为空选择 evaluationRecordMapper.selectByPrimaryKey 或 selectByPrimaryKeyWithTenant 读取 xhy_practitioner_evaluation_record，记录为空或 deleted=true 抛 447；纯只读，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 GET /admin/practitionerEvaluation/getEvaluationRecordDetail，绑定必填 @RequestParam Long recordId 与 @RequestShId Integer shId，调用 practitionerEvaluationService.getEvaluationRecordDetail(recordId,shId)。 | AdminPractitionerEvaluationController#getEvaluationRecordDetail | 进入业务层；缺参/类型错误分别映射 443/445。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPractitionerEvaluationController.java#L35-L40` |
+| 2 | 无条件（前置校验通过后执行） | 按 shId 分支查询 xhy_practitioner_evaluation_record：shId==null 时 evaluationRecordMapper.selectByPrimaryKey(recordId)，否则 evaluationRecordMapper.selectByPrimaryKeyWithTenant(recordId,shId)。 | evaluationRecordMapper.selectByPrimaryKey, evaluationRecordMapper.selectByPrimaryKeyWithTenant | 得到评价记录实体或 null。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEvaluationServiceImpl.java#L175-L177` |
+| 3 | 仅在 L178 if (evaluationRecord == null \|\| Objects.equals(evaluationRecord.getDeleted(),true)) 成立时触发 | 抛出 ValidateException("数据错误！")。 | ValidateException | HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEvaluationServiceImpl.java#L178-L179` |
+| 4 | 记录存在且 deleted 不为 true（步骤 3 校验通过）时执行 | 返回记录详情，控制器 ResponseUtil.ok(recordDetail) 包装统一响应。 | ResponseUtil.ok | HTTP 200、业务码 0、data 为评价记录。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEvaluationServiceImpl.java#L180-L181`, `xhy-api/src/main/java/com/shy/admin/controller/AdminPractitionerEvaluationController.java#L38-L39` |
+
+### 5.3 边界条件与异常分支
+
+- 未传 recordId（MissingServletRequestParameterException） → HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- recordId 类型转换/绑定失败（MethodArgumentTypeMismatchException） → HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入失败（NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 记录不存在或 deleted=true → HTTP 200、业务码 447“数据错误！”（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEvaluationServiceImpl.java#L179`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- recordId 为空白串时由 CustomerBeanPostProcessor 转为 null，最终映射 443 还是 445 未在证据中明确。
+- selectByPrimaryKeyWithTenant 的 SQL 是否按 shId 校验租户归属无 XML 证据，无法静态确认。
+- XhyPractitionerEvaluationRecord 的字段与关联信息未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

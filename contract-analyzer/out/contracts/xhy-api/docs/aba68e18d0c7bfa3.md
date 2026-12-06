@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -83,7 +83,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：官网相册照片列表接口（GET /pcWeb/album/photos），公开白名单路径，跳过认证与主体校验，仅受全局 IP+URI 频控、请求签名校验与慢 SQL 日志约束，并由 @DomainMapping 注入官网租户 shId。albumId 必填：先按主键读 zp_album，再分页查询该相册已上线照片（zp_album_photo，deleted=0、online=true，按 sort_order 排序），并读相册发布时间公告，返回 count/total/list/album/publishTime。只读接口，无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | albumMapper.selectByPrimaryKey(albumId) 按主键读取相册实体 | zp_album | 得到 album（本接口不校验其是否存在或上下架） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L377` |
+| 2 | 无条件（前置校验通过后执行） | PageHelper.startPage(page,limit) 开启分页，page/size 未传时取默认值 1/10 | 分页参数 page/size | 设置分页上下文 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L375-L395` |
+| 3 | 无条件（前置校验通过后执行） | photoMapper.selectByExample(example) 查询 zp_album_photo：shId+albumId+deleted=0+online=true，order by sort_order | zp_album_photo | 返回该相册已上线照片分页列表 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumPhotoServiceImpl.java#L46` |
+| 4 | 无条件（前置校验通过后执行） | albumMapper.selectPublishTime(shId) 查询该租户相册发布时间公告 | zp_album | 得到 publishTime 对象 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L385`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/TkAlbumMapper.xml#L34-41` |
+| 5 | 无条件（前置校验通过后执行） | 组装 count/total/list/album/publishTime；照片列表为 null 时整体返回 null | 响应体 count/total/list/album/publishTime | HTTP 200、业务码 0 返回相册照片分页数据 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L375-L395` |
+
+### 5.3 边界条件与异常分支
+
+- 请求命中 /pcWeb/album/photos（SecurityConfig 白名单路径） → 跳过认证与主体校验，仅受全局 IP+URI 频控、请求签名校验与慢 SQL 日志约束（`xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200`, `xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48`）
+- 缺少必填参数 albumId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- albumId/page/size 传非整数值 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 域名映射上下文注入缺失（@DomainMapping 解析不到租户） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 照片查询结果 list 为 null → service 返回 null，controller 以 ResponseUtil.ok(null) 返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L375-L395`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectPublishTime 的 XML 查询逻辑（TkAlbumMapper.xml#L34-41）未展开具体过滤条件。
+- 本接口未校验相册存在性或发布状态，album 为 null 时仍会返回。
+- count 与 total 均取 PageInfo.of(list).getTotal()，两者语义完全相同。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

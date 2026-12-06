@@ -48,8 +48,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -73,7 +73,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端标记生日祝福已处理接口，POST /minaAdmin/home/process_user_birthday；/minaAdmin 需管理员 Bearer 令牌认证（SecurityConfig L86-L95/L92），开发环境内网直连可按 shId 免登。控制器接收必填 shId、userId 与可选 note，服务层先按 userId+本年 createTime 查询 zp_user_birthday，本年无记录则 insertSelective 新建（processed=1），已有记录则 updateByPrimaryKeySelective 更新备注；无事务、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestParam Integer shId、@RequestParam Long userId 与 String note，调用 userBirthDayService.processBirthday(shId, userId, note) | userBirthDayService.processBirthday | 进入生日处理服务，shId/userId 为必填，note 可空 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaHomeController.java#L120-L124`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 按 userId 与本年内 createTime 区间查询 zp_user_birthday：userBirthdayMapper.selectByExampleLimitOne(example) | zp_user_birthday, userBirthdayMapper.selectByExampleLimitOne | 得到本年生日处理记录 birthday 或 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L412-L415` |
+| 3 | 仅在 L396 if (birthday == null) 时触发 | 新建 ZpUserBirthday 并写入 shId/userId/note/processed=1/createTime/updateTime，执行 userBirthdayMapper.insertSelective(birthday) 插入 zp_user_birthday | zp_user_birthday, userBirthdayMapper.insertSelective | 新增一条本年生日处理记录，备注为 note、processed 标记为 1 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L396-L404` |
+| 4 | 仅在 L396 else !(birthday == null) 时触发 | 覆盖 birthday.note 与 updateTime 后执行 userBirthdayMapper.updateByPrimaryKeySelective(birthday) 更新 zp_user_birthday | zp_user_birthday, userBirthdayMapper.updateByPrimaryKeySelective | 本年已有记录仅更新备注和更新时间，不重复插入 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L405-L408` |
+| 5 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok() 标准成功响应 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 的 JSON 响应 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaHomeController.java#L123`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_user_birthday`：birthday==null 时 userBirthdayMapper.insertSelective(birthday) 插入 zp_user_birthday；已有记录时 userBirthdayMapper.updateByPrimaryKeySelective(birthday) 更新备注与更新时间（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L404`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L408`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 shId 或 userId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 或 userId 类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getProcessByUserId 仅取本年 createTime 区间内的一条记录，跨年重复标记将新建记录，limitOne 的排序策略未给出。
+- note 为 String 形参（无 @RequestParam），通过 query/form 绑定，digest 未给出长度或编码约束。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

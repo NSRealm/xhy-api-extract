@@ -1,0 +1,128 @@
+{
+  "summary": "官网 PC 端分会场会员人数统计接口 GET /pcWeb/chamber/memberCount，由 PcChamberController#memberCount 通过 @DomainMapping 注入域名映射分会场 shId 后调用 memberService.getMemberCountByCache。该路径在安全链白名单内（public_ignore_path，跳过认证与主体校验），但仍经过全局 IP+URI 频控、请求签名拦截、域名映射注入与 MyBatis 慢 SQL 监控。核心流程先查 Redis 缓存 key=Constants.MEMBER_COUNT+shId，命中直接返回；未命中则执行 memberMapper.getMemberCount(shId) 只读 xhy_member，回填 Redis（TTL 300 秒）后返回 ResponseUtil.ok。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 memberCount 接收 @DomainMapping Integer mappingShId，调用 memberService.getMemberCountByCache(mappingShId)，经 MemberServiceImpl 透传至 MemberStatServiceImpl.getMemberCountByCache(shId)。",
+      "targets": [
+        "PcChamberController#memberCount",
+        "MemberStatServiceImpl.getMemberCountByCache"
+      ],
+      "outcome": "获得分会场 shId 并进入缓存读取分支。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcChamberController.java#L125-L129",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 Constants.MEMBER_COUNT + shId 拼接缓存键，并调用 redisUtil.hasKey(key) 判断缓存是否存在（Redis 异常时 hasKey 捕获并返回 false）。",
+      "targets": [
+        "Redis key=Constants.MEMBER_COUNT+shId",
+        "redisUtil.hasKey"
+      ],
+      "outcome": "得到缓存命中标志，决定读缓存还是查库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStatServiceImpl.java#L120-L121",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L68-L82"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L121 if (redisUtil.hasKey(key)) 成立时触发",
+      "action": "缓存命中时执行 redisUtil.get(key) 读取缓存值并直接返回，不再访问数据库。",
+      "targets": [
+        "redisUtil.get"
+      ],
+      "outcome": "返回缓存中的会员人数数据。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStatServiceImpl.java#L121-L123",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在缓存未命中（L121 hasKey 判断为 false）时执行",
+      "action": "执行 memberMapper.getMemberCount(shId) 只读查询 xhy_member 表统计会员人数。",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "得到会员数统计结果列表。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStatServiceImpl.java#L124",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1148-L1155"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在缓存未命中（L121 hasKey 判断为 false）时执行",
+      "action": "调用 redisUtil.set(key, memberCount, 5 * 60) 将查询结果写回 Redis，有效期 300 秒（set 内部按 L186 if (time > 0) 走带过期时间的写入）。",
+      "targets": [
+        "Redis key=Constants.MEMBER_COUNT+shId"
+      ],
+      "outcome": "缓存回填成功，后续 5 分钟内相同 shId 的请求直接命中缓存。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStatServiceImpl.java#L125",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L184-L198"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器通过 ResponseUtil.ok(count) 包装并返回统计结果，HTTP 200、业务码 0。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回标准成功响应，data 为会员数统计结果（缓存命中时为缓存值）。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcChamberController.java#L127-L128",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis key=Constants.MEMBER_COUNT+shId",
+      "detail": "缓存未命中时通过 redisUtil.set(key, memberCount, 5 * 60) 写入会员数统计结果，TTL 300 秒；命中时仅 redisUtil.get 读取。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStatServiceImpl.java#L121-L125",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "域名映射上下文缺失（@DomainMapping 解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426，由 GlobeExceptionHandler 统一包装。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "Redis 连接异常导致 redisUtil.hasKey 抛错",
+      "result": "hasKey 捕获异常返回 false（降级为查库），不向调用方返回错误；set 失败仅记录日志并返回 false。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L74-L81",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L192-L195"
+      ]
+    },
+    {
+      "condition": "请求命中全局 IP+URI 频控或签名校验不通过",
+      "result": "在进入控制器前被全局过滤器/拦截器拦截，不执行本接口业务逻辑（具体响应码由限流与签名规则决定）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48",
+        "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L46"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "Constants.MEMBER_COUNT 的具体字符串值未在 digest 展开，缓存键前缀无法确定。",
+    "缓存命中时 RedisUtil.get 返回 Object，实际反序列化类型取决于 Redis 序列化配置。",
+    "XhyMemberMapper.xml#L1148-L1155 的 getMemberCount SQL 明细未展开，仅知查询 xhy_member 表。",
+    "全局频控与签名拦截失败时的具体 HTTP 状态与业务码未在 digest 给出。"
+  ]
+}

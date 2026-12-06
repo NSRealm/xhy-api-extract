@@ -1,0 +1,185 @@
+{
+  "summary": "会员端只读接口 GET /mina/training/tencentMeetings，按协会 shId、课程 courseId、页码 page/size 分页返回培训课程的腾讯会议列表，并依据当前用户报名状态决定是否隐去会议号，归属 WxTrainingCourseController。请求经 /mina/** 匿名准入、Bearer 令牌或开发环境内网免登、请求签名防重放与全局 IP+URI 频控；userId 由 @RequestUser(false) 注入，可为 null。数据流为解析内容源课程后分页读 zp_tencent_meeting，再读 xhy_sign_up_info、xhy_sign_up_user 校验报名有效性，无效则清空 meetingNo，无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "请求通过 /mina/** 匿名准入、签名与频控过滤器后进入控制器",
+      "action": "接收 GET /mina/training/tencentMeetings，绑定必填 query 参数 shId、courseId、page、size 与可选 sectionId，并由 @RequestUser(false) 注入 userId",
+      "targets": [
+        "/mina/training/tencentMeetings",
+        "shId",
+        "courseId"
+      ],
+      "outcome": "参数绑定成功；缺失必填参数返回 443，类型错误返回 445，未登录时 userId 为 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxTrainingCourseController.java#L92-L97",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "参数绑定通过后",
+      "action": "调用 trainingService.getTencentMeetings(shId, courseId, sectionId, page, size, userId)，先委托 tencentMeetingService.getList(shId, courseId, 1, true, sectionId, page, size) 取分页会议",
+      "targets": [
+        "TrainingServiceImpl#getTencentMeetings",
+        "TencentMeetingServiceImpl#getList"
+      ],
+      "outcome": "进入会议分页查询流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1588-L1591",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/TencentMeetingServiceImpl.java#L35-L39"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "type=1 且 shId、subjectId 均有效时",
+      "action": "调用 courseContentSourceSpi.resolveContentCourseId(shId, courseId)，内部用 courseMapper.selectByExampleLimitOne 读 zp_training_course（shId+id+未删除）解析内容源课程 id",
+      "targets": [
+        "zp_training_course",
+        "courseContentSourceSpi.resolveContentCourseId"
+      ],
+      "outcome": "课程不存在时按原 id 容错返回，存在则继续按内容源课程解析",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/TencentMeetingServiceImpl.java#L123-L132",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/training/spi/CourseContentSourceSpiImpl.java#L19-L30",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L113-L123"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "内容课程 id 解析完成后",
+      "action": "调用 PageHelper.startPage(page, size) 后执行 tencentMeetingMapper.selectByExample(example)，按 shId+subjectId=内容课程+type=1+deleted=0+publishStatus=1 读 zp_tencent_meeting（sectionId 非空追加，create_time desc）",
+      "targets": [
+        "zp_tencent_meeting",
+        "tencentMeetingMapper.selectByExample"
+      ],
+      "outcome": "得到分页会议列表并封装为 PageRespVo（总数为 0 时列表为空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/TencentMeetingServiceImpl.java#L40-L54"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1595 if (userId > 0) 时触发",
+      "action": "调用 signUpInfoService.getSignUpInfoBySubjectIdAndShId(shId, courseId)，内部用 signUpInfoMapper.selectByExampleLimitOne 按 subjectId+shId+deleted=0 读 xhy_sign_up_info",
+      "targets": [
+        "xhy_sign_up_info",
+        "signUpInfoMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "无报名配置时抛 447「未找到报名配置！」；有则得到报名配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L446-L455",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1595-L1596"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1597 if (signUpInfo != null) 时触发",
+      "action": "调用 signUpUserService.getEffectiveUser(shId, signUpInfo.getId(), userId)，内部用 signUpUserMapper.selectByExampleLimitOne 读 xhy_sign_up_user（registrationStatus 非 -2/0、requestId>0，registration_time desc）",
+      "targets": [
+        "xhy_sign_up_user",
+        "signUpUserMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "得到当前用户在该报名下的有效报名记录，可能为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserServiceImpl.java#L134-L137",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L113-L121"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "userId 非 null 且报名校验完成后",
+      "action": "判断报名有效性：signUpUser 为 null 或 registrationStatus != 1 时，把返回列表每条记录的 meetingNo 置空",
+      "targets": [
+        "meetingNo",
+        "PageRespVo.list"
+      ],
+      "outcome": "报名未成功时会议号被隐去，列表与分页信息仍正常返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1601-L1603"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "处理完成后",
+      "action": "通过 ResponseUtil.ok(PageRespVo) 包装分页会议列表返回",
+      "targets": [
+        "ResponseUtil.ok",
+        "PageRespVo"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 响应",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxTrainingCourseController.java#L95-L96",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 shId、courseId、page 或 size",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（如 page 非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "userId>0 但当前课程没有报名配置（xhy_sign_up_info 无记录）",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到报名配置！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L453",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "被引用的内容源课程自身又引用了其他课程",
+      "result": "返回 HTTP 200、业务码 447，提示「被引用的课程不能再引用其他课程」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L61"
+      ]
+    },
+    {
+      "condition": "resolve 入参课程对象为 null",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到课程！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L45"
+      ]
+    },
+    {
+      "condition": "userId 为 null（匿名未登录，@RequestUser(false)）",
+      "result": "跳过报名状态校验，返回的会议记录保留原始 meetingNo 值",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1593-L1604"
+      ]
+    },
+    {
+      "condition": "报名记录 registrationStatus != 1 或查无有效报名用户",
+      "result": "所有记录 meetingNo 置空，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1601-L1603"
+      ]
+    },
+    {
+      "condition": "课程不存在（已删或脏 id）或 shId 与课程不匹配",
+      "result": "按原 courseId 继续查询，会议分页结果为空而非报错",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/training/spi/CourseContentSourceSpiImpl.java#L24-L28"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@RequestUser(false) 未登录时 userId 的注入细节（RequestUserResolver 解析逻辑）未在 digest 展开。",
+    "PageRespVo.page 返回的分页字段与 PageHelper 计数行为由框架实现，未展开。",
+    "zp_tencent_meeting.type 的完整枚举未给出，代码注释仅说明 type=1 为培训课程会议、type=2 为活动。",
+    "会议号隐去只改内存对象，是否影响其它读取路径未确认。"
+  ]
+}

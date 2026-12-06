@@ -51,8 +51,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -77,7 +77,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端展会发布产品接口（POST /mina/exhibition/addProducts），入参 shId、exhibitionId、companyId、productIds。先校验产品非空并只保留已审核通过且上线的产品，再与展会-产品关联比对，按差集批量插入与删除关联；请求受 /mina/** 匿名准入、Bearer/内网直连、签名防重放、全局 IP+URI 频控与 @Idempotent 幂等约束。主要副作用是写 zp_exhibition_product 表，成功返回业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 addProducts 接收请求，受 /mina/** 匿名准入与 Bearer/内网直连鉴权、签名防重放、全局 IP+URI 频控及 @Idempotent 幂等锁约束，转调 exhibitionService.addProducts | WxExhibitionController.addProducts | 进入参数与业务校验，鉴权/幂等不通过时由过滤器拦截 | `xhy-api/src/main/java/com/shy/wx/controller/WxExhibitionController.java#L82-L86`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 无条件（前置校验通过后执行） | 校验 productIds 非空，为空时抛 ValidateException("请选择需要发布的产品") | productIds | 为空时抛出业务码 447 的校验异常 | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L509-L511` |
+| 3 | 无条件（前置校验通过后执行） | 调用 productService.findByProductIds(shId, productIds)，内部 productMapper.selectByExample(example) 按 shId、id in、online=true、deleted=0、audit=1 读 xhy_product | xhy_product | 返回可发布产品列表，并以其实体 id 覆盖入参 productIds | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L272-L278`, `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L513` |
+| 4 | 无条件（前置校验通过后执行） | 校验产品列表非空，为空时抛 ValidateException("当前选中产品都不能发布，请检查审核状态和上线状态") | products | 为空时抛出业务码 447 的校验异常 | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L515-L517` |
+| 5 | 无条件（前置校验通过后执行） | 调用 exhibitionProductMapper.getSelectedProductIds(shId, companyId, exhibitionId) 读 zp_exhibition_product 取已选产品，再与 productIds 取交集，算出新增与删除集合 | zp_exhibition_product | 得到待新增 productIds 与待删除 dbExhibitionProductIds | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L522-L530`, `xhy-biz/xhy-biz-exhibition/src/main/resources/com/shy/db/dao/ZpExhibitionProductMapper.xml#L16-L24` |
+| 6 | 仅在 L543 if (!exhibitionProducts.isEmpty()) 成立时触发 | 组装 ZpExhibitionProduct 后调用 exhibitionProductMapper.batchInsertSelective(exhibitionProducts) 批量写入 zp_exhibition_product | zp_exhibition_product | 新增的展会-产品关联落库 | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L543-L545` |
+| 7 | 仅在 L548 if (!dbExhibitionProductIds.isEmpty()) 成立时触发 | 调用 deleteExhibitionProducts，内部执行 exhibitionProductMapper.deleteByExample(example) 按 shId、exhibitionId、productId in 删除 zp_exhibition_product 关联 | zp_exhibition_product | 取消勾选的展会-产品关联被删除 | `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L548-L556` |
+| 8 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok() 统一成功响应 | response | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/wx/controller/WxExhibitionController.java#L86`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_exhibition_product`：batchInsertSelective(exhibitionProducts) 批量插入新增关联，deleteByExample(example) 删除取消关联，均写 zp_exhibition_product 表（`xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L543-L545`, `xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L548-L556`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少 shId、exhibitionId、productIds 或 companyId 等必填请求参数 → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换或绑定失败（如 productIds 传非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- productIds 为空列表 → 返回 HTTP 200、业务码 447，提示“请选择需要发布的产品”（`xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L509-L510`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 选中产品均不满足已审核通过且上线，或不属于当前 shId → 返回 HTTP 200、业务码 447，提示“当前选中产品都不能发布，请检查审核状态和上线状态”（`xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/service/impl/ExhibitionServiceImpl.java#L515-L516`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- addProducts 无事务注解，批量插入与后续删除不在同一事务，异常时可能部分生效。
+- @Idempotent 幂等键的具体构成依赖 IdempotentKeyUtil 运行时解析，静态摘要未展开。
+- getSelectedProductIds 的动态 SQL 条件仅在 XML 片段中，是否过滤 deleted 等字段无法完全确认。
+- 请求签名校验的开关与版本策略由 RequestSignProperties 配置决定，未在摘要中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

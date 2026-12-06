@@ -1,0 +1,219 @@
+{
+  "summary": "会员端小程序预下单接口（POST /mina/wx/pay/preOrder_post，@Idempotent）：在 /mina/** 匿名准入、Bearer 令牌与请求签名/请求体缓存等横切规则下，控制器直接校验登录态并按 orderType 选择支付处理器。先读 zp_login、zp_pay_mch、zp_pay_invoice_setting 并校验支付与发票配置，再在 TransactionTemplate 内写 xhy_form_answer、zp_invoice_record、zp_pay_notify，事务提交后调用微信/第三方支付网关生成支付参数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（@Idempotent 幂等锁与 @Validated 参数校验通过后执行）",
+      "action": "读取请求体 shId/openId 并设置 minaVersion，loginService.getByOpenId 读 zp_login；payHandlerContext.getPayHandler 按 orderType 选择支付处理器",
+      "targets": ["zp_login", "PayHandlerContext"],
+      "outcome": "login 为空抛 AuthorityExpiredException；处理器为空返回 ResponseUtil.badArgument()",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L146-L170",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L97"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payMchService.getByShId 执行 payMchMapper.selectByExampleLimitOne 读 zp_pay_mch，getPayInvoiceSetting 读 zp_pay_invoice_setting；ticketMust 时校验发票、payMch 为空抛 447",
+      "targets": ["zp_pay_mch", "zp_pay_invoice_setting"],
+      "outcome": "得到支付商户与开票配置；校验失败返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L35-L40",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L44-L51"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L116 if (payInvoiceSetting != null && payInvoiceSetting.getPayAccountId() > 0) 成立时触发",
+      "action": "payMchService.getById(payInvoiceSetting.getPayAccountId()) 执行 payMchMapper.selectByPrimaryKey(id) 读 zp_pay_mch 覆写 payMch",
+      "targets": ["zp_pay_mch"],
+      "outcome": "支付商户改用开票设置指定的专用收款账户",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L61"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "transactionTemplate 内 doSelf(order,login) 生成业务支付单；notify.payStatus==1 抛 ValidateException(\"订单已支付，请刷新页面查看！\")",
+      "targets": ["AbstractPayHandler.doSelf"],
+      "outcome": "得到 TkPayNotify；已支付时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L105-L208"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "formService.saveAnswers 经 answerMapper.batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective、updateByExampleSelective 写 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "发票抬头/收票人表单答案按已存在与否批量插入或更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（setInvoiceInfo 已构造发票记录后执行）",
+      "action": "invoiceService.addRecord 执行 invoiceRecordMapper.insertSelective(record) 写 zp_invoice_record（开票项目、金额、状态 0）",
+      "targets": ["zp_invoice_record"],
+      "outcome": "发票记录落库并返回发票记录 id 回填支付单",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L89"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（事务内、保存支付单前执行）",
+      "action": "payNotifyService.genOutTradeNo() 生成 outTradeNo，并循环调用 checkTradeNo 执行 payNotifyMapper.selectByExampleLimitOne 读 zp_pay_notify 查重",
+      "targets": ["zp_pay_notify"],
+      "outcome": "得到唯一内部交易号；重试超过 5 次抛 ValidateException(\"生成订单号失败！\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L521-L538"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L183 if (payNotify.getId() == null) 成立时触发插入；L183 else !(payNotify.getId() == null) 成立时触发更新",
+      "action": "payNotifyService.saveOrUpdate 执行 payNotifyMapper.insertSelective(payNotify) 或 payNotifyMapper.updateByPrimaryKeySelective(payNotify) 保存 zp_pay_notify",
+      "targets": ["zp_pay_notify"],
+      "outcome": "支付单写入并随 transactionTemplate 提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（写库事务提交后执行）",
+      "action": "按 payMch.type 分派：5→HfPayUtil.prePay、6→YiLingPayUtil.getPayResult、7→FuiouPayUtil.prePay、494→getHuaXiaPayResult，否则 getWxPayPreResult",
+      "targets": ["微信/第三方支付网关"],
+      "outcome": "返回 ResponseUtil.ok(payInfo) 等小程序支付参数",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L105-L208"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.insertSelective(payNotify)/updateByPrimaryKeySelective(payNotify) 新增或更新支付单",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.insertSelective(record) 新增发票记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L89"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective 批量写表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate",
+      "detail": "业务/发票/支付单写库段由 TransactionTemplate 包裹，提交后才调用支付网关",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L105-L208"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "updateUserInfo 为真时 SpringUtil.publishEvent 发布用户人员信息同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT",
+      "detail": "表单选项计数缓存经 redisUtil.get/incr 读写",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数（如 minaVersion 为空）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "getByOpenId 未查到对应 zp_login 记录",
+      "result": "返回 HTTP 200 异常响应（AuthorityExpiredException，登录态失效）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L161"
+      ]
+    },
+    {
+      "condition": "开票设置要求发票必填（ticketMust）但未提交发票信息",
+      "result": "返回 HTTP 200、业务码 447，提示发票信息必填！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L120"
+      ]
+    },
+    {
+      "condition": "未查到可用支付商户（没有开通支付功能）",
+      "result": "返回 HTTP 200、业务码 447，提示没有开通支付功能",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L123"
+      ]
+    },
+    {
+      "condition": "doSelf 返回的支付单 payStatus==1（订单已支付）",
+      "result": "返回 HTTP 200、业务码 447，提示订单已支付，请刷新页面查看！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L139"
+      ]
+    },
+    {
+      "condition": "genOutTradeNo 连续重试后交易号仍冲突（count>5）",
+      "result": "返回 HTTP 200、业务码 447，提示生成订单号失败！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L533"
+      ]
+    },
+    {
+      "condition": "开票配置有多个开票项目且用户选择不在其中",
+      "result": "返回 HTTP 200、业务码 447，提示开票项目名称不正确",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/util/InvoiceNameUtils.java#L93"
+      ]
+    },
+    {
+      "condition": "华夏银行支付下单失败或响应为空",
+      "result": "返回 HTTP 200、业务码 447，提示发起支付失败！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/util/HuaXiaPayUtil.java#L85",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/util/HuaXiaPayUtil.java#L91"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "doSelf/valid 为抽象方法，各支付处理器的具体落库表与校验逻辑未在切片中展开。",
+    "微信/第三方支付网关（getWxPayPreResult、HfPayUtil.prePay 等）参数与响应细节被截断。",
+    "preOrder_post 上 @Idempotent 的幂等键构造与并发行为细节未在切片中展开。",
+    "answerMapper.getByConditions 等动态 SQL 条件在调用处动态组装，未完全展开。"
+  ]
+}

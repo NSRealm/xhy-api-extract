@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminOaApplyController#submit(com.shy.db.vo.ProcessFormSubmitVo,com.shy.common.auth.entity.XhyPrincipal)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminOaApplyController.java#L55-L64` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：120） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：122） |
 
 ## 2. 安全与横切策略链
 
@@ -119,6 +119,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（18 处） |
 
@@ -144,7 +145,55 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 OA 表单提交接口（POST /admin/oa/apply/submit），要求管理端登录主体、签名校验与 @Idempotent 幂等锁，租户与发起分会取自登录身份。控制器按登录分会覆盖 applyBranchId 后调用 OaApplyServiceImpl.submit：先按 shId 读取并校验 xhy_oa_template，再保存动态表单答案（写 xhy_form_answer）、插入申请记录 xhy_oa_apply，随后启动流程写 xhy_process 与 xhy_process_log，最后回填 processId；整体处于事务中。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @Validated ProcessFormSubmitVo 与 @LoginInfo XhyPrincipal，@Idempotent 触发并发防重锁；按 resolveApplyBranchId 用登录身份 adminBranch 覆盖 applyBranchId（忽略前端传值）后调用 oaApplyService.submit。 | AdminOaApplyController#submit, ProcessFormSubmitVo | 返回 ResponseUtil.ok()，业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminOaApplyController.java#L55-L64` |
+| 2 | 无条件（前置校验通过后执行） | 按 shId 是否为空分别调用 templateMapper.selectByPrimaryKey 或 selectByPrimaryKeyWithTenant 读取 xhy_oa_template 流程模板，再用 AssertUtils.notNull(processForm, 表单) 校验模板存在。 | xhy_oa_template, templateMapper.selectByPrimaryKeyWithTenant | 模板为空时抛 ValidateException（HTTP 200、业务码 447，提示“表单”） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L208-L212` |
+| 3 | 无条件（前置校验通过后执行） | SequenceUtils.getLongSequence 生成 applyId 并组装 xhyOaApply；formService.getFieldPropertyAnswer 读 xhy_form_field 取固定字段答案，ReflectUtils.setProps 反射赋值，失败抛 ValidateException（参数保存错误）。 | xhy_form_field, ReflectUtils.setProps | 组装出带 applyId/applyTemplateId/shId/applyUser 的申请实体 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L215-L228`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1487` |
+| 4 | 无条件（前置校验通过后执行） | formService.saveAnswers 校验 recordId/shId/formId/answers 非空（失败抛 447）；checkUniqueField 做字段唯一性校验，重复提交时断言失败抛 447。 | FormServiceImpl.saveAnswers, xhy_form_field | 通过校验继续保存；校验失败返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3240` |
+| 5 | 无条件（前置校验通过后执行） | getAnsByRecordId 调 answerMapper.selectByExample 读取 xhy_form_answer 已有答案，fillAnswerFields 读 xhy_form_field 字段定义并处理子表单答案，为按页写回做准备。 | xhy_form_answer, xhy_form_field | 得到按页分组的现存答案与字段元数据 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3243-L3245` |
+| 6 | 仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发 | 按页写回动态答案：exist 命中页 doUpdatePageAns 调 answerMapper.updateByExampleSelective/batchUpdateSelective 更新，未命中页 doAddPageAns 调 answerMapper.batchInsertSelectiveWithoutGeneratedKeys 插入 xhy_form_answer。 | xhy_form_answer, answerMapper.updateByExampleSelective, answerMapper.batchInsertSelectiveWithoutGeneratedKeys | 动态表单答案持久化到 xhy_form_answer | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572` |
+| 7 | 无条件（前置校验通过后执行） | applyMapper.insertSelective(processFormApply) 写入 xhy_oa_apply 申请记录，branch_id 取登录分会（空则置 0），保证流程首节点能读到发起分会。 | xhy_oa_apply, applyMapper.insertSelective(processFormApply) | 生成 OA 申请记录 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L240-L242` |
+| 8 | 无条件（前置校验通过后执行） | applicationService.start 在事务内启动流程：ProcessInstanceSupport.addProcess 调 processMapper.insertSelective 写 xhy_process，ProcessLogSupport 调 processLogMapper.insertSelective 写启动日志到 xhy_process_log。 | xhy_process, xhy_process_log | 返回新建流程实例 XhyProcess | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L386-L398`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40` |
+| 9 | 仅在 L64 if (result.isWait()) 成立时触发 | ProcessPipelineEngine.execute 推进流程节点，transitProcess 中结果等待时调 processMapper.updateByExampleSelective(update, example) 更新 xhy_process。 | xhy_process, processMapper.updateByExampleSelective | 流程实例状态/当前节点按等待节点更新 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93` |
+| 10 | 仅在 L73 if (expectedNodeId == null) 成立时触发 | transitProcess 中 expectedNodeId 为空时调 processMapper.updateByPrimaryKeySelective(process) 按主键更新 xhy_process 的当前节点与状态。 | xhy_process, processMapper.updateByPrimaryKeySelective | 流程实例当前节点落库 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75` |
+| 11 | 无条件（前置校验通过后执行） | 流程启动返回后回填 processId，applyMapper.updateByPrimaryKeySelective(processFormApply) 更新 xhy_oa_apply 的流程关联。 | xhy_oa_apply, applyMapper.updateByPrimaryKeySelective(processFormApply) | 申请记录与流程实例关联完成 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L254` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_oa_apply`：applyMapper.insertSelective(processFormApply) 插入申请记录；流程启动后 applyMapper.updateByPrimaryKeySelective(processFormApply) 回填 processId（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L242`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L254`）
+- **db_write** `xhy_form_answer`：answerMapper.batchInsertSelectiveWithoutGeneratedKeys / updateByExampleSelective / batchUpdateSelective 按页写入或更新动态表单答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564`）
+- **db_write** `xhy_process`：processMapper.insertSelective(process) 启动时插入流程实例；transitProcess 中 processMapper.updateByPrimaryKeySelective / updateByExampleSelective 更新流程状态（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93`）
+- **db_write** `xhy_process_log`：processLogMapper.insertSelective(processLog) 写流程启动与流转日志（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40`）
+- **transaction** `OaApplyServiceImpl#submit`：@Transactional(rollbackFor=Exception.class) 包裹提交；FormServiceImpl.saveAnswers、ProcessApplicationService.start、ProcessPipelineEngine.execute 均在同一事务链路内回滚（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L205`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L386`）
+- **event** `UserPersonInfoSyncEvent`：SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 在 updateUserInfo 分支触发用户资料同步事件（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221`）
+- **redis** `FIELD_OPTION_COUNT 选项计数缓存`：表单字段读取时 redisUtil.get 读选项已选计数，FormServiceImpl 中 redisUtil.incr 更新选项计数（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+
+### 5.3 边界条件与异常分支
+
+- 提交主体/租户上下文缺失或 @LoginInfo 解析失败 → 返回 HTTP 200、业务码 426（上下文注入缺失，GlobalExceptionHandler 处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 按 id 查不到流程模板（processForm 为空） → 返回 HTTP 200、业务码 447，提示表单不存在（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L212`）
+- 反射填充申请固定字段异常 → 返回 HTTP 200、业务码 447，提示“参数保存错误”（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L228`）
+- 表单答案 recordId/shId/formId/answers 为空 → 返回 HTTP 200、业务码 447（对应断言提示）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235`）
+- 字段唯一性校验不通过（L3238 分支命中且 pass=false） → 返回 HTTP 200、业务码 447，提示“您已提交，请勿重复提交”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3238-L3240`）
+- 流程未找到开始节点、下一节点或节点类型未注册 → 返回 HTTP 200、业务码 447，提示检查流程配置（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L621`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L70`）
+- 流程已被他人处理（transitProcess 返回 false）或节点环路过深 → 返回 HTTP 200、业务码 447，提示刷新后重试或检查环形引用（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L72`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L97`）
+- 选项计数器已满（count+diff<0 分支） → 返回 HTTP 200、业务码 447，提示“数量已满”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- xhy_form_answer#getByConditions 动态 SQL（XML#L42-48）与字段唯一性校验的完整 SQL 未展开。
+- saveAnswers 中 doUpdatePageAns/doAddPageAns/updateUserInfoByAnswers 切片被截断，内部细节按调用点推断。
+- @Idempotent 幂等键的组成与过期时间由 IdempotentKeyUtil 动态生成，digest 未明确。
+- 流程引擎各 NodeHandler 分发逻辑被截断，节点级副作用未逐条核实。
+- UserPersonInfoSyncEvent 的下游监听器与同步行为未在 digest 展示。
+- Redis 选项计数缓存的键格式、TTL 与一致性策略未完整展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -212,7 +261,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/120 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/122 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端获取证书 PDF（GET /mina/wx/cert/certPdf），控制器 @Idempotent(uniqSufIdx={1}) 并发防重，服务侧 @DataSource(WRITE) 强制写库数据源；必填 shId、memberCertId。先读 zp_member_cert 校验租户，再用 COS HEAD 判断已生成 PDF 则直接返回；否则取 Redis 锁 cert_pdf_gen:<memberCertId>、下载证书图片合成 PDF、上传 COS 并回写 zp_member_cert.certPdf。存在写库、COS 文件与 Redis 副作用，无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定必填查询参数 shId、memberCertId，请求先经 /mina/** 匿名准入、Bearer 令牌与签名校验，并执行 @Idempotent(uniqSufIdx={1}) 幂等切面 | shId, memberCertId | 缺少必填参数返回业务码 443，类型错误返回业务码 445 | `xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L361-L365`, `xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64` |
+| 2 | 无条件（前置校验通过后执行） | 读取证书：memberCertService.getMemberCertByMcId(memberCertId) → memberCertMapper.selectByPrimaryKey(mcId) | zp_member_cert | 得到 ZpMemberCert（或 null） | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L149-L152` |
+| 3 | 无条件（前置校验通过后执行） | 校验 memberCert 与请求 shId：memberCert 为空或 !memberCert.getShId().equals(shId) 时抛出 ValidateException | zp_member_cert.shId | 校验失败返回 HTTP 200、业务码 447，“参数错误！” | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L420-L423` |
+| 4 | 无条件（前置校验通过后执行） | 校验 memberCert.getCertImg() 非空白，否则抛出 ValidateException(“尚未生成电子版证书图片！”) | zp_member_cert.certImg | 校验失败返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L424-L426` |
+| 5 | 无条件（前置校验通过后执行） | 调用 cosClientUtils.getCosObjectContentLength(memberCert.getCertPdf()) 发起 COS HEAD 校验已存在 PDF，cosFileSize > 0 时直接返回 memberCert.getCertPdf() | COS 证书 PDF 对象 | 已有 PDF 时短路返回已存地址，不再生成 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L427-L430`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1268-L1282` |
+| 6 | 仅在 L428 if (cosFileSize > 0) 不成立时触发 | 构造 key="cert_pdf_gen:"+memberCertId，调用 redisUtil.getLock(key) 获取 Redisson 分布式锁并 lock.lock() | cert_pdf_gen:{memberCertId} | 获得生成锁，防止同一证书并发重复生成 PDF | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L431-L434`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L652` |
+| 7 | 仅在 L428 if (cosFileSize > 0) 不成立时触发 | 按逗号拆分 certImg，逐张 getFileBytesFromUrl 下载图片字节，调用 PdfUtils.imageBytesToPdf(bytes) 合成 PDF；pdf.length == 0 时抛出 ValidateException | PdfUtils.imageBytesToPdf | 得到 PDF 字节；生成为空时返回 HTTP 200、业务码 447，“证书生成失败！” | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L435-L441`, `xhy-common/src/main/java/com/shy/common/util/PdfUtils.java#L43-L110` |
+| 8 | 仅在 L428 if (cosFileSize > 0) 不成立时触发 | 调用 cosClientUtils.uploadFile(pdf, shId, CosFilePathEnum.CERT, FileSuffixEnum.PDF) 上传 PDF，回填 certPdf/updateTime 后执行 memberCertMapper.updateByPrimaryKeySelective(memberCert) 更新 zp_member_cert，finally 中 lock.unlock() | zp_member_cert | 写库成功后返回新 PDF 地址；HTTP 200、业务码 0 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L442-L450`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_cert`：memberCertMapper.updateByPrimaryKeySelective(memberCert) 回写 certPdf 与 updateTime（仅在本地产出 PDF 后执行）（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L443-L445`）
+- **redis** `cert_pdf_gen:{memberCertId}`：redisUtil.getLock 获取 Redisson 分布式锁，生成期间加锁、finally 中 lock.unlock() 释放（`xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L652`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L431-L434`）
+- **file** `COS 证书 PDF（shy/{shId}/.../{uuid}.pdf）`：cosClientUtils.uploadFile 将合成 PDF 上传 COS；证书图片经 getFileBytesFromUrl 从 COS 下载（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L435-L442`）
+- **transaction** `@DataSource(DataSourceType.WRITE)`：CertServiceImpl.getCertPdf 标注 @DataSource 强制使用写库数据源（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L674-L678`）
+
+### 5.3 边界条件与异常分支
+
+- memberCert 为空或不属于请求 shId → 返回 HTTP 200、业务码 447，“参数错误！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L421-L422`）
+- memberCert.getCertImg() 为空白（未生成电子版证书图片） → 返回 HTTP 200、业务码 447，“尚未生成电子版证书图片！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L424-L425`）
+- 仅在 L439 if (pdf.length == 0) 成立时触发：图片合成 PDF 结果为空 → 返回 HTTP 200、业务码 447，“证书生成失败！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L439-L440`）
+- COS 上传发生 CosClientException → uploadFile 捕获异常并返回空串，接口仍以 HTTP 200 返回空 certPdf，且已回写 zp_member_cert（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L286-L295`）
+- 缺少必填参数 shId/memberCertId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- 参数类型转换失败（如 memberCertId 非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getFileBytesFromUrl 下层实现未在切片中展示，下载失败时被 filter 掉 null，可能得到空图片列表。
+- @Idempotent 切面对重复请求的具体拒绝/等待策略未在 digest 展开，幂等键由 IdempotentKeyUtil 生成。
+- COS 上传异常时 uploadFile 返回空串但仍会回写 zp_member_cert，导致 certPdf 被置空。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

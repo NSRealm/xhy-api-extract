@@ -47,8 +47,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -72,7 +72,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端小程序『会员风采』页签查询接口（标注 @ApiDeprecated 3.2.2）。/mina/** 匿名准入，受 Bearer/开发内网免登与请求签名横切约束；绑定必填 shId 后先查 xhy_mina_style_config，memberTitle==1 时直接返回空 data，否则按 roleCode 1/2/3 汇总三类职务并各查一次 zp_member_guide 判断页签是否展示，最终返回页签编号列表。纯只读：无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求绑定与横切校验通过后执行） | 绑定必填查询参数 shId，并调用 chamberConfigService.getMinaStyleConfig(shId)，内部执行 minaStyleConfigMapper.selectByPrimaryKey(shId) 读取 xhy_mina_style_config 租户样式配置。 | xhy_mina_style_config, chamberConfigService.getMinaStyleConfig, shId | 得到 XhyMinaStyleConfig chamberSetting（含 memberTitle 字段）。 | `xhy-api/src/main/java/com/shy/wx/controller/WxMemberGuideController.java#L42-L45`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L61-L64` |
+| 2 | 仅在 chamberSetting.getMemberTitle() == 1 成立时触发 | 直接 return ResponseUtil.ok() 返回空 data，跳过后续职务与风采查询。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为空。 | `xhy-api/src/main/java/com/shy/wx/controller/WxMemberGuideController.java#L46-L48` |
+| 3 | 仅在 chamberSetting.getMemberTitle() != 1 成立时触发 | 调用 memberGuideService.getMemberTabs(shId)（MemberGuideServiceImpl#getMemberTabs）构建页签，方法内按 roleCode=1/2/3 依次生成三类职务 id 列表。 | memberGuideService.getMemberTabs | 进入页签判定流程，方法返回 List<Integer> 页签编号。 | `xhy-api/src/main/java/com/shy/wx/controller/WxMemberGuideController.java#L49-L50`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L296-L302` |
+| 4 | 无条件（getMemberTabs 内部依次执行三类职务查询） | 依次调用 jobService.getJobIdsByLessRoleCode(1,shId,0) 与两次 getJobIdsByRoleCode(shId,2,0)/(shId,3,0)，内部通过 jobMapper.selectByExample(example) 读取 zp_job（shId、deleted=0、forbidden=0 及 roleCode/type 条件）。 | zp_job, jobMapper.selectByExample | 得到 roleCode<=1、==2、==3 三类职务 id 列表，可能为空。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L917-L929`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L654-L666` |
+| 5 | 仅在对应 jobIds 非空时触发（jobIds 为空时按空列表跳过查询） | 对三类 jobIds 分别调用 memberGuideMapper.getListByJobIds(shId,jobIds)，按 XML foreach 动态条件关联读取 zp_member_guide 与 xhy_member，命中即向 result 追加页签编号。 | zp_member_guide, xhy_member, memberGuideMapper.getListByJobIds | 得到 1/2/3 子集组成的页签列表，由控制器 ResponseUtil.ok(memberTabs) 返回，业务码 0。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L302-L321`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/TkMemberGuideMapper.xml#L130-144` |
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少必填查询参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 无法转换为 Integer（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- xhy_mina_style_config 中 memberTitle == 1（关闭会员风采页签） → 返回 HTTP 200、业务码 0，data 为空，不再查询职务与风采记录。（`xhy-api/src/main/java/com/shy/wx/controller/WxMemberGuideController.java#L46-L48`）
+- 三类职务查询均无匹配职务，或对应 jobIds 下均无 zp_member_guide 记录 → 返回 HTTP 200、业务码 0，data 为空数组。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L302-L321`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- xhy_mina_style_config 按 shId 查不到时 chamberSetting 为 null，L46 直接调用 getMemberTitle() 可能触发 NPE，digest 未给出空值兜底与异常映射。
+- TkMemberGuideMapper.xml#L130-144 仅知含 foreach 动态条件，具体 join 与租户过滤字段未在 digest 中展开。
+- PageHelper.startPage(1,1,false) 仅用于三次存在性判定，分页插件在连续调用间的具体行为未展开。
+- /mina/** 匿名准入、开发环境内网免登与请求签名豁免的生效条件依赖运行环境配置。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

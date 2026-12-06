@@ -134,7 +134,23 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端保存表单答案接口 WxFormController#saveAnswers，POST /mina/wx/form/saveAnswers，接收 JSON 请求体 XhyFormAnswer，处于 /mina/** 匿名准入、Bearer 令牌（Redis 会话）、请求体缓存与请求签名校验等横切规则之下。方法体仅执行 return ResponseUtil.levelUp()，接口标注 @ApiDeprecated(version = "3.0.8")，无数据库写入、无 Feign 调用、无事务与缓存副作用，统一以 HTTP 200 JSON 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器方法前执行） | RequestBodyFilter 缓存请求体，CachedJsonRequestWrapper 读取 JSON 并反序列化为 XhyFormAnswer 入参 answers。 | answers, XhyFormAnswer | 构造出 answers 入参对象并进入控制器方法。 | `xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L20-L21`, `xhy-common/src/main/java/com/shy/common/util/CachedJsonRequestWrapper.java#L28-L173` |
+| 2 | 无条件（请求体解析完成后执行） | 执行 saveAnswers，直接 return ResponseUtil.levelUp()，未调用任何 Mapper 保存答案，也未发起 Feign 调用。 | WxFormController#saveAnswers, ResponseUtil.levelUp() | 返回统一的 levelUp 响应对象，数据库无任何写入。 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormController.java#L93-L98` |
+| 3 | 无条件（控制器方法返回后执行） | 将返回对象序列化为 JSON，以 HTTP 200、application/json 返回调用方，无其它副作用。 | HTTP 200 JSON 响应 | 调用方收到 HTTP 200 的 JSON 响应体。 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormController.java#L97` |
+
+### 5.4 静态不可判定 / 待核实项
+
+- 请求体缺失或 JSON 解析失败时的错误映射未在 responses 中给出，实际 HTTP 状态与业务码未知。
+- 方法名为 saveAnswers 但 digest 的 dbOps/tablesWritten 均为空，无法确认是否存在被截断的下层持久化逻辑。
+- ResponseUtil.levelUp() 的具体响应体字段与业务码未包含在 digest 中，无法确认其内容。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

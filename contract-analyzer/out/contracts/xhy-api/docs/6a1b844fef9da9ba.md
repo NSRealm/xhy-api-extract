@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -262,7 +262,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：获取表单默认页面中被删除的 tab 配置。管理端需 Bearer 令牌、管理主体校验与请求签名防重放，@RequestShId 注入租户 shId；服务层按 shId + formId + flag != -1 + deleted=true 构造 ZPExample，按 sort_order 排序后 pageMapper.selectByExample 只读 xhy_form_page 并返回列表；无写库、无 Feign、无其它副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（管理端鉴权、管理主体与签名校验通过后执行） | 接收 GET 请求：@RequestShId 注入 shId，绑定必填 formId，调用 formService.getDefaultPagesDeleted(shId, formId) | /admin/form/getDefaultPagesDeleted | 进入服务层查询被删除的模板页 | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L380-L385`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置鉴权通过后执行） | 构造 ZPExample：shId、formId 相等，flag != -1，deleted=true，并设置 order by sort_order | xhy_form_page | 得到已删除模板页查询条件与排序 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3681-L3685` |
+| 3 | 无条件（查询条件构造完成后执行） | pageMapper.selectByExample(example) 查询 xhy_form_page，页面列表经 ResponseUtil.ok 返回 | xhy_form_page | 返回 HTTP 200、业务码 0 的已删除页面列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3686`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 formId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- formId 非数字或类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入失败（未登录或会话缺失） → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 该表单没有已删除页面或页面 flag=-1 → 返回 HTTP 200、业务码 0，data 为空数组（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3682-L3686`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- flag=-1 的页面在本接口被过滤，其业务含义未在切片中说明
+- 跨协会数据隔离仅依赖 shId 条件，shId 注入来源细节未展示
+- 返回列表未做分页，数据量较大时的行为未在切片中说明
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

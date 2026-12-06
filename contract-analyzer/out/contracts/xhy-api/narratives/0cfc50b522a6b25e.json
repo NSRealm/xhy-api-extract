@@ -1,0 +1,112 @@
+{
+  "summary": "管理端过期会员列表接口，GET /admin/home/expireMembers，需管理端令牌（/admin 主体校验）、请求签名与 @RequestShId 租户注入。流程为先由请求头 Redis 会话解析 XhyPrincipal 并确定分会/区域数据权限与机构配置，再分页查询过期会员、补充管理员/跟进/职务信息，并统计已逾期与即将到期数量；只读多张表，无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 tokenUtils.getPrincipal(request) 经 Redis 令牌存储解析 XhyPrincipal，无 Authorization 或会话不存在时抛 AuthorityExpiredException",
+      "targets": ["Redis 会话"],
+      "outcome": "取得当前管理员主体（userId/isAdmin/adminBranch）；凭证缺失抛登录过期异常",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62", "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L132-L138"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getBranchIdNeed2Null(shId,principal.getAdminBranch()) 得 branchId，再调用 adminService.getAdminRegion 经 adminMapper.selectByExampleLimitOne 读 xhy_admin 解析 regionCode",
+      "targets": ["xhy_admin"],
+      "outcome": "得到 branchId 与区域过滤码 regionCode",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L962-L964", "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L66-L70"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 globalConfigMapper.selectByPrimaryKey(shId)（getGlobalConfig）读取 xhy_global_config；justLookFollow 且 isAdmin==1 时把 adminId 强制为当前用户",
+      "targets": ["xhy_global_config"],
+      "outcome": "确定 adminId 过滤与机构配置开关",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L965-L968", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PageHelper.startPage(page,size) 后调用 memberMapper.getExpiredMembers(...) 分页联表读取 xhy_member/xhy_company/xhy_user/zp_job",
+      "targets": ["xhy_member", "xhy_company", "xhy_user"],
+      "outcome": "得到当前页 MemberExpireInfo 列表（keyword 自动包裹 %、expired 解析 expireTime）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L970-L972", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L69-L71"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（members 非空时执行）",
+      "action": "enrichExpireList 依次 setAdminName（MemberUserService.getByIds 读 xhy_user）与 setFollowTime（getByMemberIds 读 zp_member_follow_up）",
+      "targets": ["xhy_user", "zp_member_follow_up"],
+      "outcome": "列表项补全 adminName（缺失为未分配）与 followTime",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L74-L78", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L114-L140"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（members 非空时执行）",
+      "action": "disposeJobName 读取会员、任职与 zp_job/zp_chamber_branch 等数据填充职务名（内部链路被截断）",
+      "targets": ["zp_job", "zp_chamber_branch", "xhy_member_offer"],
+      "outcome": "列表项补充职务名",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1444-L1447", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L973"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 memberMapper.getExpiredCount(shId,true,branchId,adminId,null,overdueStartTime,jobId) 统计已逾期会员数",
+      "targets": ["xhy_member", "zp_job"],
+      "outcome": "map.expireCount 为已逾期角标数量",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L86-L92", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L978-L979"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 memberMapper.getExpiredCount(shId,false,branchId,adminId,expireSoonEndTime,null,jobId) 统计即将到期数（上界为空时默认下月）",
+      "targets": ["xhy_member", "zp_job"],
+      "outcome": "map.expireSoonCount 为即将到期角标数量",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExpireQueryServiceImpl.java#L89-L92", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L981-L982"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 map（list/total/expireCount/expireSoonCount）并由控制器 ResponseUtil.ok(map) 返回",
+      "targets": ["HTTP 响应"],
+      "outcome": "HTTP 200、业务码 0，data 含分页列表与两个角标数",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L975-L984", "xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L198-L200"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带 Authorization 或 token 为空白（L134 if (mustExist && StringUtils.isBlank(token))）",
+      "result": "抛 AuthorityExpiredException，返回 HTTP 200 登录过期异常响应（digest 未给出业务码）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L135"]
+    },
+    {
+      "condition": "Redis 中不存在该 token 对应的 Authentication（L58 if (authentication == null)）",
+      "result": "抛 AuthorityExpiredException，返回 HTTP 200 登录过期异常响应",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L58-L59"]
+    },
+    {
+      "condition": "参数绑定/类型转换失败（Date、Long、Boolean、Integer 等）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@RequestShId 无法取得登录租户上下文（未登录或会话失效）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "机构配置 justLookFollow 为真且当前用户 isAdmin==1（L966）",
+      "result": "adminId 被强制为当前用户，列表仅返回本人跟进的会员，业务码仍为 0",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L966-L968"]
+    }
+  ],
+  "uncertainties": [
+    "getExpiredMembers/getExpiredCount 为 XML 动态 SQL（if/choose），实际过滤组合由入参决定。",
+    "getAdminRegion 依赖 adminRegion 与分会服务区域 SPI，动态区域码来源未完全展开。",
+    "disposeJobName 与 getByMemberIds 深层切片被截断，职务/跟进展示细节未确认。",
+    "AuthorityExpiredException 的最终业务码未在 digest 中给出，源码注释称其为登录过期。",
+    "tablesRead 中 zp_expert_info/xhy_member_offer/xhy_member_user 的调用点位于被截断方法内。"
+  ]
+}

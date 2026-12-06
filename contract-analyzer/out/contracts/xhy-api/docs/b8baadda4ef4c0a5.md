@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -81,7 +81,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端「根据会员姓名调整排序号」接口（POST /admin/user/sortByName），需管理端 Bearer 令牌认证并注入 shId。流程为：读取职务校验是否允许排序，查询该职务下会员及其用户名映射，按中文用户名排序后为每人计算 sortOrder，最后批量更新会员表 xhy_member；属于写库接口，无 Feign 调用、无显式事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | memberJobQueryService.findById(jobId) 经 jobService.findById 执行 jobMapper.selectByPrimaryKey(jobId) 读取 zp_job 职务记录。 | zp_job | 得到职务对象，用于后续角色与 sortOrder 判断 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L150-L152`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L273-L276` |
+| 2 | 仅在 L153 if (job.getRoleCode().equals(ROLE_CODE_MEMBER)) 时触发 | 职务角色为会员默认角色时报错：抛 ValidateException("该职务不支持排序！")，不再继续。 | 职务角色校验 | HTTP 200、业务码 447（该职务不支持排序！） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L153-L155` |
+| 3 | 无条件（职务校验通过后执行） | memberQueryService.getByJobIds(shId,singletonList(jobId)) 执行 memberMapper.selectByExample(example) 查询 xhy_member（shId、jobId in、deleted=0，按 sort_order 排序）。 | xhy_member | 得到该职务下会员列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L224-L234` |
+| 4 | 仅在 L158 if (members.isEmpty()) 时触发 | 该职务下无会员时直接 return，不计算排序、不写库。 | 空会员集合 | HTTP 200、业务码 0，无写库副作用 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L157-L160` |
+| 5 | 无条件（members 非空后执行） | getForwardCountByJobId 再次 findById 取职务 sortOrder，用 jobMapper.selectByExample 查 zp_job、memberMapper.selectCountByExample 统计 xhy_member，得到起始排序号 forwardCount。 | zp_job, xhy_member | 得到本职务排序起始偏移 forwardCount | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L296-L312`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L820-L829` |
+| 6 | 无条件（前置校验通过后执行） | memberUserMapper.getDelegateUserByMemberIds(memberIds,null,1,null,null,null) 查询 xhy_member、xhy_user，构造 memberId→username 映射。 | xhy_member, xhy_user | 得到会员 ID 到用户名的映射 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L163-L165`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L376-387` |
+| 7 | 无条件（排序结果计算完成后执行） | 按 Collator 中文比较 username 排序，逐个 setSortOrder(forwardCount+i+1) 后调用 memberMapper.batchUpdateSelective(sortUsers) 批量写 xhy_member。 | xhy_member | 批量更新 xhy_member.sort_order 生效 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L167-L173` |
+| 8 | 无条件（写库完成后执行） | controller 调用 ResponseUtil.ok() 返回成功包裹，无业务数据。 | HTTP 响应 | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L596-L597` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_member`：memberMapper.batchUpdateSelective(sortUsers) 按中文用户名排序结果批量回写 xhy_member.sort_order（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L170-L173`）
+
+### 5.3 边界条件与异常分支
+
+- 职务角色为 ROLE_CODE_MEMBER → HTTP 200、业务码 447（ValidateException：该职务不支持排序！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L153-L155`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 缺少必填请求参数 jobId → HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- jobId/branchId 为空白串或类型转换失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 该职务下不存在会员（members 为空） → HTTP 200、业务码 0，直接返回且不写库（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L158-L160`）
+- 某会员在用户名映射中无值（username 为 null） → compareByUsername 返回 -1，该会员排到最前，仍写入 sortOrder（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L285-L292`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- jobId 对应职务不存在时 findById 返回 null，后续 job.getRoleCode() 可能触发 NPE，全局兜底分支未在 digest 中给出。
+- ROLE_CODE_MEMBER 常量取值，以及职务 sortOrder/type/branchType 影响 forwardCount 的完整规则未在切片中展开。
+- batchUpdateSelective 的 XML SQL 实现与单次批量上限未在 digest 中给出，是否为逐条 update 未静态确认。
+- 排序依赖 username 中文 Collator，username 为空或重复时的稳定性由 Java 排序实现决定，未静态核实。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -44,8 +44,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -282,7 +282,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：获取子表单答案（GET /mms/form/subFormAnswers），该路径在 SecurityConfig 安全链白名单中完全跳过认证与主体校验，仅受请求签名拦截器与非 String 空白串转 null 解析器影响。查询参数 shId、formIds 必填、recordId 可选；formIds 为空直接返回空列表，recordId 非空时按 shId+recordId+formIds 查询 xhy_form_answer，再按 formIds 查询 xhy_form_field 字段定义，按字段结构把答案组装为 FormPageBo 列表返回；全程只读，无写库、无事务、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 以 @RequestParam 绑定 shId、formIds（必填）与 recordId（可选），非 String 空白串经参数解析器转 null | shId, formIds, recordId | 参数绑定完成后进入服务方法 getSubFormAnswers(shId, formIds, recordId, true) | `xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L88-L93`, `xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L44-L54` |
+| 2 | 仅在 L6666 if (formIds.isEmpty()) 成立时触发 | 直接返回 Collections.emptyList()，不再查询答案与字段定义 | formIds | HTTP 200、业务码 0，返回空数组 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6666-L6668` |
+| 3 | 仅在 L6670 if (recordId == null) 成立时触发 | 把 answers 置为 Collections.emptyList()，不查询 xhy_form_answer | xhy_form_answer | 后续仅按字段定义返回空答案页 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6670-L6671` |
+| 4 | 仅在 L6670 else !(recordId == null) 时触发 | getAnswerByFormIds 执行 answerMapper.selectByExample(example) 查询 xhy_form_answer（shId+recordId+formId in+deleted=0，按 idx asc,id asc 排序） | xhy_form_answer | 得到该记录下指定子表单的答案行 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6704`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6699-L6703` |
+| 5 | 无条件（前置校验通过后执行） | getFieldsByFormIds 执行 fieldMapper.selectByExample(example) 查询 xhy_form_field（deleted=0、formId in、onlyShow 为 true 时 onShow=1、shId 非空时过滤，按 page_id,sort_order 排序） | xhy_form_field | 得到参与展示的子表单字段定义 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2936`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6675` |
+| 6 | 无条件（前置校验通过后执行） | answers.trans2Answers 按字段定义转换答案结构，并把答案与字段分别按 formId 分组 | answers, fieldMap | 得到按 formId 归档的答案列表与字段列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6676-L6678` |
+| 7 | 无条件（前置校验通过后执行） | 逐个 formId 组装 FormPageBo：无答案时 FormAnswerUtils.transField2Page 由字段定义生成页面，有答案时填充 pageFieldAnswers，null 页面被过滤 | FormPageBo | 得到按请求 formIds 顺序排列的页面与答案列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6680-L6692`, `xhy-common/src/main/java/com/shy/common/util/FormAnswerUtils.java#L116-L122` |
+| 8 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok(pages)，响应体为子表单页面与答案列表 | pages | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L91-L92`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId 或 formIds → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 查询参数类型转换失败（如 formIds 非数字、recordId 非 Long） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- formIds 为空列表 → HTTP 200、业务码 0，直接返回空数组且不查库（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6666-L6668`）
+- recordId 未传或为空 → HTTP 200、业务码 0，不查 xhy_form_answer，仅按字段定义生成空页面（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6670-L6671`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- onlyShow 固定传 true，故字段查询强制 onShow=1，非展示字段不会返回
+- answers.trans2Answers 与 FormAnswerUtils.buildIdx 的转换细节未在切片中展开
+- 子表单答案按 idx asc,id asc 排序，历史数据序号为空或重复的行顺序未静态确认
+- 该方法在控制器被声明为查询参数 recordId 可不传，未传时答案恒为空列表
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

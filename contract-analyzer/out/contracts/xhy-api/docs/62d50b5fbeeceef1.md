@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -87,7 +87,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端中奖人员导出接口，GET /admin/prize_user/exportResult，需管理端登录（Bearer 令牌、主体类型校验与请求签名）并通过 @RequestShId 注入租户 shId。流程为按 activityId、prizeLevel、shId 联查 zp_activity_prize_user 等五张表中奖名单，无数据抛 447，否则用 EasyExcel 生成「中奖记录」XLSX 并上传 COS，返回文件地址。无写库与跨服务 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（鉴权、签名校验与参数解析通过后执行） | 控制器接收必填 activityId、可选 prizeLevel 与 @RequestShId 注入的 shId，调用 activityPrizeUserService.exportResult(activityId,prizeLevel,shId) | AdminActivityPrizeUserController.exportResult | 进入导出流程；缺少 activityId 返回 443，类型转换失败返回 445 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityPrizeUserController.java#L156-L160`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L89-L92` |
+| 2 | 无条件（前置校验通过后执行） | 调用 activityPrizeUserMapper.findPrizeUseList 联查 zp_activity_prize_user、zp_activity_prize、xhy_user、xhy_sign_up_user、xhy_member 得到 PrizeItemVo 列表 | zp_activity_prize_user, zp_activity_prize, xhy_sign_up_user | 返回中奖名单列表，空列表进入 447 分支 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L167`, `xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/TkActivityPrizeUserMapper.xml#L63-L91` |
+| 3 | 无条件（前置校验通过后执行） | 校验 prizeUseList，若 isEmpty() 为真则 throw new ValidateException("暂无数据可导出！") | prizeUseList | 返回 HTTP 200、业务码 447，提示「暂无数据可导出！」 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L113-L114` |
+| 4 | 无条件（前置校验通过后执行） | 调用 ExcelUtils.writeExcel(prizeUseList,"中奖记录",null,PrizeItemVo.class) 生成 XLSX 字节，内部先 truncateExcelRows 截断超长单元格再写 sheet | ExcelUtils.writeExcel, Excel 字节数组 | 得到 Excel 字节；needHead 且 headers 与 clazz 均为空时抛 447，写出异常被 catch 后返回空字节数组 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L116`, `xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L116` |
+| 5 | 无条件（前置校验通过后执行） | 调用 cosClientUtils.uploadFile 生成 shy/{shId}{path}{uuid}.xlsx 对象名并 cc.putObject 上传 COS | COS 对象存储, shy/{shId}/excel/*.xlsx | 上传成功返回 CDN 文件地址；捕获 CosClientException 时仅记日志并返回空串 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L117`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L288-L295` |
+| 6 | 无条件（前置校验通过后执行） | 控制器用 ResponseUtil.ok(excel) 包装导出文件地址返回 | HTTP 响应体 | 返回 HTTP 200、业务码 0，data 为 xlsx 访问地址（上传失败时为空串） | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityPrizeUserController.java#L160`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **file** `COS 对象存储 cosClientUtils.uploadFile / shy/{shId}/excel/*.xlsx`：生成 XLSX 字节后以 shy/{shId}{filePath}{uuid}.xlsx 为对象名调用 cc.putObject 上传，返回 genKey 拼出的 CDN 地址；上传异常时回退返回空串，不落库（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L283-L295`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120`）
+
+### 5.3 边界条件与异常分支
+
+- prizeUseList.isEmpty() 为真（该活动/奖项层级无中奖记录） → 返回 HTTP 200、业务码 447，消息「暂无数据可导出！」（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L113-L114`）
+- ExcelUtils.writeExcel 调用时 needHead 为 true 且 headers、clazz 均为空 → 返回 HTTP 200、业务码 447，消息「excel表头数据不能为空！」（本接口传入 PrizeItemVo.class，通常不触发）（`xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114`）
+- 缺少必填请求参数 activityId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- activityId 等参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 上下文注入失败（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- Excel 写出过程抛异常（被 ExcelUtils 内部 catch） → 返回空字节数组并继续上传，最终 data 指向 0 字节文件，仍返回 HTTP 200、业务码 0（`xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L144-L147`）
+- COS putObject 抛 CosClientException → 仅记录 error 日志并返回空串地址，接口仍返回 HTTP 200、业务码 0（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L291-L295`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- findPrizeUseList 的 XML 仅可见 if 动态标签，具体过滤字段与表关联方式未完整展示
+- PrizeItemVo 的导出列定义与字段注解未在可见切片中给出
+- CosFilePathEnum.EXCEL 对应的具体目录值未在切片中展示
+- 非开发环境下 @RequestShId 的会话租户取值链路未在切片中展示
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

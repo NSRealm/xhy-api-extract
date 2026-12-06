@@ -1,0 +1,294 @@
+{
+  "summary": "会员端「提交投票」接口：POST /mina/wx/questionnaire/commitVote，受 /mina/** 匿名准入与 Bearer 令牌（mina_bearer_or_legacy）及 @Idempotent 幂等锁约束，optionIds、questionnaireId、openId 均必填。服务层依次校验投票项、openId、Redis 黑名单、投票存在性与登录态、时间窗、会员门槛与次数/重复投票，随后短事务插入投票明细并累加问卷与选项票数，提交后异步发放积分并维护「我的参与」记录；写库涉及 zp_questionnaire_vote、zp_questionnaire、zp_questionnaire_options、xhy_point、xhy_user_attend，无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（控制器入口先取客户端 IP 再调用投票服务）",
+      "action": "commitVote 控制方法用 IpUtil.getClientIp 取 X-Real-IP（缺失取 remoteAddr）记日志后，调用 questionnaireService.commitVote(optionIds,questionnaireId,openId,clientIp)",
+      "targets": [
+        "WxQuestionnaireController.commitVote",
+        "IpUtil.getClientIp"
+      ],
+      "outcome": "进入投票服务；成功后 ResponseUtil.ok() 返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxQuestionnaireController.java#L185-L203",
+        "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L18-L34"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 optionIds 为空抛 ValidateException；openId 空白或 trim 后长度不等于 Constants.WX_OPEN_ID_LENGTH 抛 ValidateException；再 redisUtil.get 查 openId 黑名单键是否为 \"0\"",
+      "targets": [
+        "optionIds",
+        "openId",
+        "RedisUtil.get"
+      ],
+      "outcome": "任一校验失败返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1327-L1341"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "questionnaireMapper.selectByPrimaryKey 读 zp_questionnaire（为 null 抛 447「投票信息不存在！」），loginService.getByOpenId 经 loginMapper.selectByExampleLimitOne 读 zp_login",
+      "targets": [
+        "zp_questionnaire",
+        "zp_login"
+      ],
+      "outcome": "投票不存在返回 HTTP 200、业务码 447；查到登录态后继续校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1342",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L96"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1347 if (login == null) 成立时触发",
+      "action": "redisUtil.set(Constants.REDIS_KEY_PREFIX_QUEST_OPENID + openId,\"0\",600L) 写入恶意刷票黑名单后抛 ValidateException「请先登录！」",
+      "targets": [
+        "RedisUtil.set",
+        "Constants.REDIS_KEY_PREFIX_QUEST_OPENID"
+      ],
+      "outcome": "写 Redis 黑名单后返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1349"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 questionnaire.startTime/endTime 与当前时间校验投票时间窗（未开始/已结束抛 447），并在 partakeRole==1 时校验 memberId 非空非 0（仅限会员抛 447）",
+      "targets": [
+        "TkQuestionnaire.startTime",
+        "TkQuestionnaire.endTime",
+        "TkQuestionnaire.partakeRole"
+      ],
+      "outcome": "未开始、已结束或仅限会员分别返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1353-L1364"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1460 if (questionnaire.getPartakeType() == null || questionnaire.getPartakeType() == 0) 成立时触发",
+      "action": "checkVoteNum 调 getVoteRecords，经 voteMapper.selectByExample 读 zp_questionnaire_vote 查询当天投票记录，todayVotes.size() >= partakeNum 时抛 ValidateException「您今日投票次数已用完！」",
+      "targets": [
+        "zp_questionnaire_vote",
+        "checkVoteNum"
+      ],
+      "outcome": "当天次数超限返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1524",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1460-L1466"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkVoteSingleObj 再校验会员身份；allowVoteOne 非真时读取已投记录并解析 optionIds，与本次 optionIds 取交集，非空抛 ValidateException「不能重复投给同一个人!」",
+      "targets": [
+        "optionIds",
+        "checkVoteSingleObj"
+      ],
+      "outcome": "重复投给同一选项返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1403-L1448"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "transactionTemplate.executeWithoutResult 短事务：insertVoteRecords 经 voteMapper.insertSelective 写 zp_questionnaire_vote，随后 questionnaireMapper.increaseVoteCount 更新 zp_questionnaire、optionsMapper.updateSelectCountByIds 更新 zp_questionnaire_options",
+      "targets": [
+        "zp_questionnaire_vote",
+        "zp_questionnaire",
+        "zp_questionnaire_options"
+      ],
+      "outcome": "投票明细与问卷/选项票数同事务提交（先 zp_questionnaire 再 zp_questionnaire_options 加锁）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1378",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1504"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "提交后 try/catch 调 addPointQuestionnaire → @Async addUserPoint，积分非 0 时 pointMapper.insertSelective(record) 写 xhy_point；失败仅记日志不回滚投票",
+      "targets": [
+        "xhy_point",
+        "UserPointAutoGrantServiceImpl.addUserPoint"
+      ],
+      "outcome": "投票积分异步落库；异常不影响已提交投票",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1232-L1240"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L163 if (existing != null) 成立时触发",
+      "action": "login.getUserId() 非空时 try/catch 调 addAttendAfterCommit → upsertParticipationAttend，已有参与记录时 userAttendMapper.updateByPrimaryKeySelective(existing) 更新 xhy_user_attend",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "更新「我的参与」记录；异常仅记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L168",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L999-L1023"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L1393 if (login.getUserId() != null) 成立时触发",
+      "action": "无已有参与记录时 userAttendMapper.insertSelective(attend) 新增 xhy_user_attend「我的参与」记录",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "新增参与记录；失败仅记日志不回滚投票",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L183",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L151-L184"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_vote",
+      "detail": "insertVoteRecords 经 voteMapper.insertSelective(newQuestionVote) 插入投票明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1504"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire",
+      "detail": "questionnaireMapper.increaseVoteCount(questionnaireId) 累加问卷票数（短事务内 XML UPDATE）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1378"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_options",
+      "detail": "optionsMapper.updateSelectCountByIds(optionIds) 按 foreach 累加选项票数（短事务内）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1379"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 插入投票积分记录（仅在 L104 if (score != 0) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.updateByPrimaryKeySelective(existing)（仅在 L163 if (existing != null)）或 insertSelective(attend)（仅在 L1393 if (login.getUserId() != null)）维护参与记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L168",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L183"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "QuestionnaireServiceImpl.commitVote 短事务",
+      "detail": "transactionTemplate.executeWithoutResult 包裹投票明细插入与两条票数 UPDATE",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1376-L1380"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.REDIS_KEY_PREFIX_QUEST_OPENID 恶意 openId 黑名单键",
+      "detail": "redisUtil.get 命中 \"0\" 时拒绝；login 为空时 redisUtil.set(key,\"0\",600L) 缓存 10 分钟",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1338",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1349"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "UserPointAutoGrantServiceImpl.addUserPoint @Async",
+      "detail": "@Async + @DataSource(WRITE) 异步发放投票积分，异常仅记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L68"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数（optionIds/questionnaireId/openId）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一处理）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "optionIds 为空列表",
+      "result": "返回 HTTP 200、业务码 447「请至少选择一个投票项！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1328"
+      ]
+    },
+    {
+      "condition": "openId 空白或 trim 后长度不等于 WX_OPEN_ID_LENGTH，或 Redis 黑名单命中 \"0\"",
+      "result": "返回 HTTP 200、业务码 447「请先登录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1333",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1340"
+      ]
+    },
+    {
+      "condition": "questionnaireId 对应投票记录不存在",
+      "result": "返回 HTTP 200、业务码 447「投票信息不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1344"
+      ]
+    },
+    {
+      "condition": "openId 查不到登录记录（疑似恶意刷票）",
+      "result": "写 Redis 黑名单缓存 600 秒后返回 HTTP 200、业务码 447「请先登录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1347-L1350"
+      ]
+    },
+    {
+      "condition": "当前时间早于投票开始时间，或晚于结束时间（结束时间为空视为已结束）",
+      "result": "返回 HTTP 200、业务码 447「投票尚未开始！」/「投票已结束！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1354",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1357"
+      ]
+    },
+    {
+      "condition": "partakeRole==1（仅限会员）但登录人 memberId 为空或小于等于 0",
+      "result": "返回 HTTP 200、业务码 447「该投票仅限会员参与！」/「当前投票只允许会员参与！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1363",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1415"
+      ]
+    },
+    {
+      "condition": "当日/累计投票次数达 partakeNum，或本次 optionIds 与历史已投选项重复",
+      "result": "返回 HTTP 200、业务码 447（「您今日投票次数已用完！」/「投票已达最大次数！」/「不能重复投给同一个人!」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1465",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1472",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1446"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "insertVoteRecords、getVoteRecords、addPointQuestionnaire、addAttendAfterCommit/doUpsertParticipationAttend 源码切片被截断，内部组装与查询条件未完全展开。",
+    "「我的参与」upsert 中 mergeIfExisting 与 isCoverEnabled 的判定细节未在切片中展示。",
+    "积分规则匹配与 xhy_point/规则表读取的具体条件未在 digest 中展开。",
+    "请求签名、限流与开发环境内网免登的放行明细未在 digest 中展开。"
+  ]
+}

@@ -1,0 +1,300 @@
+{
+  "summary": "管理端秘书处代缴费（确认到账）：需管理端 Bearer 令牌（/admin 主体校验），shId/userId 由上下文注入，@AdminOperateLog(PAY_BY_ADMIN) 审计；参数 requestId 必填、payTicket、needCheck。先经 SignUpTenantGuard 按租户校验报名请求，然后在 @Transactional 内加行锁读 zp_pay_notify、按协会配置校验支付凭证，补建或更新订单，修复 xhy_sign_up_request 的取消态/名额/审核态，批量置报名人成功并同步 xhy_user_attend，needCheck 时写 xhy_check_record，最后删除倒计时缓存并按需发事件、入队证书奖励。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@RequestShId/@RequestUser 注入身份，@AdminOperateLog(PAY_BY_ADMIN) 记录审计；signUpTenantGuard.requireRequest 调 requestMapper.selectByPrimaryKeyWithTenant(requestId,shId) 校验报名请求归属",
+      "targets": [
+        "AdminSignUpController.payByAdmin",
+        "xhy_sign_up_request"
+      ],
+      "outcome": "校验通过进入代缴费流程；不存在或跨租户返回业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L678-L685",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L412"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional(rollbackFor=Exception.class) 的 payByAdmin：requestMapper.selectByPrimaryKey(requestId) 读请求并校验非空；signUpUserMapper.selectByExample(example) 取报名人并过滤 deleted=1，空列表抛 447",
+      "targets": [
+        "xhy_sign_up_request",
+        "xhy_sign_up_user"
+      ],
+      "outcome": "得到报名请求与非删除报名人；请求为空或报名人为空时抛业务异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L762",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L768"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L781 if (request.getPyId() != null && request.getPyId() > 0) 成立时触发",
+      "action": "payNotifyService.getByIdForUpdate → payNotifyMapper.selectByIdForUpdate(notifyId) 加行锁读取 zp_pay_notify；为空时记录订单缺失 repairs",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "拿到锁定的支付单或标记订单缺失等待补建",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L518",
+        "xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/TkPayNotifyMapper.xml#L359-364"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberConfigService.getGlobalConfig(request.getShId()) → globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，按 adminPayTicketMust 计算 payTicketMissing 并 AssertUtils.error 校验“请先上传支付凭证”",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "凭证校验通过继续；缺失时抛 447 请先上传支付凭证",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L794"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L795 if (payNotify == null) 成立时触发",
+      "action": "无订单分支：genOrder(null, request, true) 补建已支付订单（内部调用 payNotifyMapper.selectByExampleLimitOne(example) 查询），随后 request.setPyId(newOrder.getId()) 并记录 repairs",
+      "targets": [
+        "zp_pay_notify",
+        "xhy_sign_up_request"
+      ],
+      "outcome": "报名请求绑定补建订单 id，保证报名成功有支付依据",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L795-L799",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1733"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L183 if (payNotify.getId() == null) 成立时触发",
+      "action": "补建订单时 signUpPaySpi.saveOrder 落库：payNotifyMapper.insertSelective(payNotify) 新增 zp_pay_notify 订单行",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "新增支付单记录并回传 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L795 else !(payNotify == null) 成立时触发",
+      "action": "订单非空分支：退款流程中抛 447；未到账时置 payStatus=1/payTime/支付方式、复活 deleted、覆盖 payTicket，payNotifyService.updateById → payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "订单置为已到账（重复点击幂等）；退款中订单被拒绝确认",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L802-L830",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L459"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "报名申请侧修复 cancel_status/buy_num/audit_status 后 updateRequest → requestMapper.updateByPrimaryKeySelective(request) 更新 xhy_sign_up_request；再 redisUtil.del(Constants.SIGN_REQUEST+requestId) 删倒计时",
+      "targets": [
+        "xhy_sign_up_request",
+        "Redis Constants.SIGN_REQUEST"
+      ],
+      "outcome": "申请取消态/名额/审核态与到账状态对齐，并清除倒计时缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L969",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L857"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L882 if (!updateUsers.isEmpty()) 成立时触发",
+      "action": "循环把报名人置 registrationStatus=SUCCESS、设置 expireTime（needCheck 时置 checkStatus/checkTime），调用 signUpUserMapper.batchUpdateSelective(needUpdates) 批量更新 xhy_sign_up_user，并发布培训学员变更事件",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "待支付/待审核报名人被批量置为报名成功并补齐有效期",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1133"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L882 if (!updateUsers.isEmpty()) 成立时触发",
+      "action": "syncRegistrationAttends 同步到课记录：userAttendMapper.selectByExample(example) 查 xhy_user_attend 后 userAttendMapper.batchInsertSelectiveWithoutGeneratedKeys(attends) 批量写入",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "报名人同步生成到课/学员记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L381",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L126"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L887 if (needCheck) 成立时触发",
+      "action": "needCheck 为真时 checkRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(checkRecordList) 批量写入 xhy_check_record 签到记录",
+      "targets": [
+        "xhy_check_record"
+      ],
+      "outcome": "生成签到记录，报名人同时具备已签到状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L158"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L893 if (!turnedSuccess.isEmpty()) 成立时触发",
+      "action": "对本次由非成功转成功的报名人：signUpInfoMapper.selectByPrimaryKey(id) 读 xhy_sign_up_info，缺扫码码时 publishEvent(ActivityUserScanCodeEvent)，并 addToCertAward 经 redisUtil.sSet 入队证书奖励",
+      "targets": [
+        "xhy_sign_up_info",
+        "ActivityUserScanCodeEvent"
+      ],
+      "outcome": "补发活动扫码事件与证书奖励入队，报名成功后置流程闭环",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L61",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L897"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "订单非空分支经 payNotifyService.updateById → payNotifyMapper.updateByPrimaryKeySelective(payNotify) 置已到账；无单时 payNotifyMapper.insertSelective(payNotify) 补建已支付订单",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L459",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request",
+      "detail": "requestMapper.updateByPrimaryKeySelective(request) 修复取消态/名额/审核态并回写 pyId、auditTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L969"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.batchUpdateSelective(needUpdates) 批量置报名成功、补齐 expireTime 与签到状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_check_record",
+      "detail": "needCheck 为真时 checkRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(checkRecordList) 批量写签到记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L158"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchInsertSelectiveWithoutGeneratedKeys(attends) 同步到课记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L381"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpRequestServiceImpl.payByAdmin",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹全流程；getByIdForUpdate 另声明 @DataSource(WRITE) 保证 FOR UPDATE 落写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L758",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L516"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ActivityUserScanCodeEvent / TrainingStudentChangedEvent",
+      "detail": "缺扫码码时 applicationContext.publishEvent(new ActivityUserScanCodeEvent(...))；报名成功转态时发布 TrainingStudentChangedEvent.registrationSucceeded",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L897",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1133"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.SIGN_REQUEST 报名倒计时键 + Constants.SIGN_CERT_AWARD 证书奖励集合",
+      "detail": "redisUtil.del 删除报名倒计时缓存；证书奖励通过 redisUtil.sSet 入队待发放",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L857",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 requestId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "requestId/needCheck 参数类型无法转换",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId/@RequestUser 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "requestId 对应报名请求不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示“报名请求不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L42"
+      ]
+    },
+    {
+      "condition": "报名人列表为空（不存在或全部软删除）",
+      "result": "返回 HTTP 200、业务码 447，提示“报名人员不能为空”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L768"
+      ]
+    },
+    {
+      "condition": "协会配置 adminPayTicketMust=true 且 payTicket 为空、订单未到账",
+      "result": "返回 HTTP 200、业务码 447，提示“请先上传支付凭证”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L794"
+      ]
+    },
+    {
+      "condition": "订单未到账且处于退款中/待退款/已退款状态",
+      "result": "返回 HTTP 200、业务码 447，提示“订单已进入退款流程，不能确认到账！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L806"
+      ]
+    },
+    {
+      "condition": "生成订单号连续重试超过 5 次",
+      "result": "返回 HTTP 200、业务码 447，提示“生成订单号失败！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L533"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "payByAdmin 方法体 L883 之后源码被截断，报名人循环收尾与后续处理细节无法静态确认",
+    "genOrder/SignUpActOrderSupport.buildActOrder 与 SignUpPaySpi.saveOrder 源码被截断，订单字段组装与落库方式未完全确认",
+    "selectByExampleLimitOne 与 syncRegistrationAttends 内部逻辑未展开，到课记录同步条件需运行时确认"
+  ]
+}

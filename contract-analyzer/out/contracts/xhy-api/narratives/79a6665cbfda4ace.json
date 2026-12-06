@@ -1,0 +1,284 @@
+{
+  "summary": "编辑活动报名人信息，POST /minaAdmin/activity/user/update，属管理端接口（需 Bearer 令牌、/minaAdmin 管理端主体校验、请求签名与全局 IP+URI 频控）。控制器以 modelAttribute 绑定 XhySignUpUser recode，id 为空返回 443；否则调 ActivityUserServiceImpl.update（@Transactional）：读 xhy_sign_up_user/xhy_sign_up_info 校验 → 手机号非空时查重 → 遍历表单字段先读 xhy_form_field 再 upsert 写 xhy_form_answer → companyChanged 回填资料快照 → 同步标签 xhy_sign_user_tag → 主键更新 xhy_sign_up_user → companyChanged 时批量更新 xhy_user_attend。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L137 if (recode.getId() == null) 成立时触发",
+      "action": "controller 校验 modelAttribute 绑定的 recode.id，为空调用 ResponseUtil.badArgument() 直接返回",
+      "targets": [
+        "XhySignUpUser.id"
+      ],
+      "outcome": "返回 HTTP 200、业务码 443（参数错误），不进入服务层",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityUserController.java#L136-L139",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（id 非空后进入 @Transactional update）",
+      "action": "getById 读 xhy_sign_up_user（selectByPrimaryKey）与 xhy_sign_up_info（selectByPrimaryKey）；旧记录为空或 deleted=1 抛 447",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "得到 old 报名人；不存在时抛 447「未找到报名信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L842-L847",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L84"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（取到 old 报名人后执行）",
+      "action": "signUpInfoService.getSignUpInfoById(old.suId) 读 xhy_sign_up_info；为空或 type 非活动报名抛 447",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "确认是活动报名；不满足抛 447「未找到活动报名信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L848-L851",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L61"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（回填 shId/suId/userId/memberId；mobile 非空时进入手机号校验）",
+      "action": "回填归属字段；mobile 非空调 validUserMobile 查 xhy_sign_up_user/xhy_user 判重，重复或待审核抛 447，其余状态软删旧报名单",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_user"
+      ],
+      "outcome": "手机号冲突抛 447；可覆盖的旧重复报名单被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L852-L858",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2575-L2590"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L867 if (value != null) 成立时触发",
+      "action": "遍历 formService.getFields 读 xhy_form_field，对 username/mobile/companyName/companyJob 非空字段调 upsertSingleFieldAnswer 定位 xhy_form_answer",
+      "targets": [
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "逐字段准备答案更新；按 answerId+租户查不到答案抛 447「未找到表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L865-L874",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4081-L4085"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L867 if (value != null) 成立时触发",
+      "action": "upsertSingleFieldAnswer 处理选项计数/得分/统计/跳题后 answerMapper.updateByPrimaryKeySelective(answer) 更新 xhy_form_answer，并发布 MemberModifyEvent",
+      "targets": [
+        "xhy_form_answer",
+        "MemberModifyEvent"
+      ],
+      "outcome": "答案与得分落库并发布会员修改事件；得分计算异常抛 447「保存失败，计算得分异常！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4132-L4136",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4121-L4124"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L877 if (companyChanged) 成立时触发",
+      "action": "单位名称变化时调 fillRegistrationProfileSnapshot 回填报名资料快照（读 xhy_member/xhy_sign_up_info 等）并重置 companyName",
+      "targets": [
+        "xhy_member",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "报名资料快照按新单位刷新，供后续写入报名人",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L875-L881",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L232"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L270 if (tagIds == null || tagIds.isEmpty()) 成立时触发",
+      "action": "tagIds 为空时 deleteUserTagBySignUserId → userTagMapper.updateByExampleSelective 逻辑删除 xhy_sign_user_tag",
+      "targets": [
+        "xhy_sign_user_tag"
+      ],
+      "outcome": "报名人标签全部逻辑删除，回填 tagId 为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L269-L271",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L351"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L270 else !(tagIds == null || tagIds.isEmpty()) 成立时触发",
+      "action": "读 xhy_sign_user_tag 现有标签，batchInsertSelectiveWithoutGeneratedKeys 新增、updateByExampleSelective 逻辑删除多余标签，并回填最小 tagId",
+      "targets": [
+        "xhy_sign_user_tag",
+        "zp_activity_tag"
+      ],
+      "outcome": "标签增删与主标签冗余同步；新增受 L287 if (!addList.isEmpty())、删除受 L293 if (!deleteIds.isEmpty()) 控制",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L272-L305",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L288"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（标签同步完成后执行）",
+      "action": "调 signUpUserService.updateById → signUpUserMapper.updateByPrimaryKeySelective 更新 xhy_sign_up_user（资料、姓名字母、tagId）",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "报名人资料按主键落库，控制器随后返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L884-L888",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L36-L38"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L889 if (companyChanged) 成立时触发",
+      "action": "userAttendWriteService.updateRegistrationCompany 经 UserAttendRegistrationWriteSupport 调 userAttendMapper.batchUpdateSelective 更新 xhy_user_attend 单位",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "参会记录单位与报名人保持一致；批次为空时不写库（L91）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L889-L891",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L92"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.updateByPrimaryKeySelective(answer) 在逐字段答案 upsert（FormServiceImpl#L4134）与统计字段处理（FormServiceImpl#L4785）中写入，均仅在 L867 if (value != null) 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_user_tag",
+      "detail": "userTagMapper.batchInsertSelectiveWithoutGeneratedKeys(addList)（仅在 L287 if (!addList.isEmpty())）、updateByExampleSelective（仅在 L293 if (!deleteIds.isEmpty())、L270 if (tagIds == null || tagIds.isEmpty())）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L288",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L299",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L351"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 主键更新报名资料（无分支）；validUserMobile 软删重复手机号报名单亦经该支撑类",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(updates) 同步单位，仅在 L91 if (!updates.isEmpty()) 时触发（外层 L889 if (companyChanged)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L92"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ActivityUserServiceImpl.update / FormServiceImpl.upsertSingleFieldAnswer",
+      "detail": "两处均标注 @Transactional(rollbackFor=Exception.class)，报名人更新与表单答案 upsert 分别处于独立事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L842",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4074"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build()) 发布会员资料修改事件，仅在 L867 if (value != null) 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + fieldId + ':' + recordId",
+      "detail": "dealOptionCounter 以 redisUtil.get/incr 维护选项计数，分别在 L1294 if (diff < 0) 与 L1304 if (diff != 0) 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "L137 recode.id 为空",
+      "result": "HTTP 200、业务码 443（ResponseUtil.badArgument）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityUserController.java#L137-L138",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "L845 old 为空或 deleted=1",
+      "result": "HTTP 200、业务码 447「未找到报名信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L845-L846"
+      ]
+    },
+    {
+      "condition": "L849 报名信息为空或 type 非 SignUpTypeEnum.ACTIVITY",
+      "result": "HTTP 200、业务码 447「未找到活动报名信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L849-L850"
+      ]
+    },
+    {
+      "condition": "L2576 新手机号已有报名单且 registrationStatus>=1",
+      "result": "HTTP 200、业务码 447「该手机号已报名此活动！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2576-L2578"
+      ]
+    },
+    {
+      "condition": "L2580 新手机号已有报名单且 registrationStatus==-1（待审核）",
+      "result": "HTTP 200、业务码 447「该手机号已报名活动，处于待审核状态，请前往-活动审核/对公转账页面处理！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2580-L2581"
+      ]
+    },
+    {
+      "condition": "L2584 新手机号已有报名单且 registrationStatus==WAIT_PAY_AUDIT（对公待复核）",
+      "result": "HTTP 200、业务码 447「该手机号已报名活动，对公转账待审核，请前往-对公转账页面处理！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2584-L2585"
+      ]
+    },
+    {
+      "condition": "L4082 按 answerId+字段租户未查到表单答案",
+      "result": "HTTP 200、业务码 447「未找到表单答案！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4081-L4083"
+      ]
+    },
+    {
+      "condition": "L4121-L4124 答案得分计算抛出异常",
+      "result": "HTTP 200、业务码 447「保存失败，计算得分异常！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4121-L4124"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "fillRegistrationProfileSnapshot 源码被截断，内部补写哪些字段/表无法静态确认。",
+    "dealOptionCounter/dealAnswerScore/updateStatAns/dealJump 实现被截断，答案结构与统计写入细节不确定。",
+    "SpringUtil.publishEvent 事件是否同步执行、是否在事务提交后触达会员侧无法静态确认。",
+    "validUserMobile 中 getActUserByMobile 的查询条件（软删/租户/同表单）未完整展示。",
+    "共 14 处业务码 447 异常未逐条穷举；StatFormulaUtil 解析异常等内部工具分支未展开。",
+    "表单答案更新依赖 XhyFormAnswer.answer JSON 结构，字段 key 映射规则未静态展开。"
+  ]
+}

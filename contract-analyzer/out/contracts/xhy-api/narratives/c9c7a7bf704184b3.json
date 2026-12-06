@@ -1,0 +1,291 @@
+{
+  "summary": "MMS 端结束考试（交卷）接口，POST /mms/examination/finishExamination，需 Bearer 令牌、@Idempotent 并发幂等锁与请求签名等横切约束。先校验用户、考试结果归属与考试类型（1/4），在 @Transactional 主流程中自动判卷并回写答题与考试结果，再按正式考试分支更新报名通过状态、发证入队、刷新签到时间并异步发放积分。核心副作用为 5 张表写入、事务边界、Redis 发证集合与 @Async 积分发放。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验登录用户与考试结果：userMapper.selectByPrimaryKey(userId) 读 xhy_user、examinationResultMapper.selectByPrimaryKey(resultId) 读 zp_examination_result、examinationMapper.selectByPrimaryKey 读 zp_examination；缺失/无权/类型非 1、4 抛 447。",
+      "targets": [
+        "xhy_user",
+        "zp_examination_result",
+        "zp_examination"
+      ],
+      "outcome": "用户、考试结果与考试均存在且归属校验通过",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2553-L2568",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入交卷事务主流程 finishMmsExamination 后调用 finishExamination：再次 examinationResultMapper.selectByPrimaryKey(resultId) 复查记录，并 questionnaireAnswerMapper.selectByExampleLimitOne(example) 读 xhy_questionnaire_answer，缺失抛 447；已交卷则直接返回。",
+      "targets": [
+        "zp_examination_result",
+        "xhy_questionnaire_answer"
+      ],
+      "outcome": "拿到未交卷记录与答题数据，或已交卷记录原样返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2226-L2267",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2970"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "autoCorrect 自动判卷：examinationSettingMapper.selectByExample(example) 读 zp_examination_setting、examPaperMapper.selectByPrimaryKey(paperId) 读 zp_exam_paper，并结合题目/选项数据计算得分与是否含主观题。",
+      "targets": [
+        "zp_examination_setting",
+        "zp_exam_paper",
+        "zp_exam_paper_question"
+      ],
+      "outcome": "得到自动判卷得分、是否需人工批改与通过分",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3602-L3687",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L93"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "questionnaireAnswerMapper.updateByPrimaryKeySelective(examAnswers) 写 xhy_questionnaire_answer，回写判卷后的答题记录。",
+      "targets": [
+        "xhy_questionnaire_answer"
+      ],
+      "outcome": "答题记录更新完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2241"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按考试 timeLimit 计算用时并 examinationResultMapper.updateByPrimaryKeySelective(examinationResult) 写 zp_examination_result（commited、score、pass、needCorrect、timeUsed）；通过分取自 examPaperMapper.selectByPrimaryKey(paperId)。",
+      "targets": [
+        "zp_examination_result"
+      ],
+      "outcome": "考试结果记录标记为已交卷并写入得分与通过状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2254",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L93"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L2258 if (examinationResult.getExaminationType() == 1) 成立时触发",
+      "action": "更新报名状态前读取报名记录：signUpUserService.getById(signUserId) 经 signUpUserMapper.selectByPrimaryKey(id) 读 xhy_sign_up_user，记录为空抛 447。",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "得到待更新 passed 的报名记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L84",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L996"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L2258 if (examinationResult.getExaminationType() == 1) 成立时触发",
+      "action": "signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 写 xhy_sign_up_user 的 passed（通过=1，有作答未通过=0，未作答=-1）。",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "报名记录的考试通过状态被更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2259"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1000 if (status == 1) 成立时触发",
+      "action": "考试通过后发证入队：signUpInfoMapper.selectByPrimaryKey(id) 读 xhy_sign_up_info，满足发证条件时 redisUtil.sSet(Constants.SIGN_CERT_AWARD,signUpUserId) 写 Redis 集合并异步发证。",
+      "targets": [
+        "xhy_sign_up_info",
+        "Redis SIGN_CERT_AWARD"
+      ],
+      "outcome": "证书发放任务入队 Redis 集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L61",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "updateAttendTime：userAttendMapper.selectByExample(example) 读 xhy_user_attend，非空且过滤有效用户后 userAttendMapper.batchUpdateSelective(attends) 写 xhy_user_attend；异常被 catch 记日志不影响主流程。",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "签到记录的 attendTime 被批量刷新，异常不影响交卷结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L126"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "addExaminationPoint 后 userPointAutoGrantService.addUserPoint（@Async）异步发积分：按规则计算后 pointMapper.insertSelective(record) 写 xhy_point，期间读取 xhy_point_relation、xhy_global_score_config、xhy_member、xhy_member_user、xhy_point_rule_new、zp_expert_info。",
+      "targets": [
+        "xhy_point"
+      ],
+      "outcome": "异步插入考试积分记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L74"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildFinishSignResponse 组装 {resultId, needSignConfirm, needCorrect, score, pass}（needSignConfirm 依赖签名开关与是否可查看结果），ResponseUtil.ok 返回 HTTP 200、业务码 0。",
+      "targets": [
+        "HTTP 响应"
+      ],
+      "outcome": "返回当场签名所需字段的响应 JSON",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2280-L2295",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsTrainingController.java#L173-L178"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_questionnaire_answer",
+      "detail": "questionnaireAnswerMapper.updateByPrimaryKeySelective(examAnswers) 回写判卷后的答题记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2241"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_examination_result",
+      "detail": "examinationResultMapper.updateByPrimaryKeySelective(examinationResult) 更新已交卷标记、得分、是否通过、需批改与用时",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2254"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(attends) 批量刷新考试签到时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 更新报名记录 passed 字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 新增考试积分记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "finishMmsExamination / finishExamination 事务边界",
+      "detail": "finishMmsExamination 标注 @DataSource(WRITE) 与 @Transactional(rollbackFor=Exception.class)，其调用的 finishExamination 亦为 @Transactional(rollbackFor=Exception.class)",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2381",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2227"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 集合 Constants.SIGN_CERT_AWARD",
+      "detail": "考试通过且满足发证条件时 redisUtil.sSet(Constants.SIGN_CERT_AWARD,signUpUserId) 入队发证",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "异步积分发放 userPointAutoGrantService.addUserPoint（@Async）",
+      "detail": "addUserPoint 标注 @Async 与 @DataSource(WRITE)，积分写入在异步线程执行，不参与主交卷事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L74"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 resultId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "resultId 参数类型转换失败或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "用户不存在、考试参与记录缺失/已删除，或记录不属于当前用户与商会",
+      "result": "返回 HTTP 200、业务码 447（未找到个人信息/未找到考试参与记录/无权操作该考试记录！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2555",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2558"
+      ]
+    },
+    {
+      "condition": "考试记录对应的考试不存在或考试不属于当前商会、类型非 1/4",
+      "result": "返回 HTTP 200、业务码 447（未找到考试信息！/当前考试不支持 MMS 操作！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L263",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2561"
+      ]
+    },
+    {
+      "condition": "记录已交卷（commited=true）时重复调用结束考试",
+      "result": "返回 HTTP 200、业务码 0，直接返回原考试结果，不再判卷与写库（不重复发起证书/积分流程）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2232"
+      ]
+    },
+    {
+      "condition": "交卷时答题记录不存在",
+      "result": "返回 HTTP 200、业务码 447（提交失败，考试题目不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2236"
+      ]
+    },
+    {
+      "condition": "正式考试报名记录不存在或表报名信息与考试结果不匹配",
+      "result": "返回 HTTP 200、业务码 447（未找到报名记录！/考试报名信息不匹配！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L996",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2339"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "autoCorrect 判卷与积分规则匹配的下层源码被截断，得分明细与规则命中的具体判定无法完全确认。",
+    "@Idempotent 并发幂等锁冲突时的具体响应码与提示文案未在 digest 中给出。",
+    "异步 addUserPoint 的失败处理（ignoreException 分支与添加积分失败异常）无法完全确认。",
+    "Redis SIGN_CERT_AWARD 集合的消费方发证逻辑未在 digest 中展开。",
+    "finishMmsExamination 主事务内触发 @Async 积分发放，事务与异步执行的一致性细节未在 digest 中说明。"
+  ]
+}

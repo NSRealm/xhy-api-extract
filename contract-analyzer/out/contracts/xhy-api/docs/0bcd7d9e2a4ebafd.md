@@ -43,8 +43,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -328,7 +328,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：公开 GET 接口（安全链白名单，完全跳过认证与主体校验），按 shId、subjectId、subjectType 查询列表的字段搜索条件。先由 searchConditionMapper.getConditionsWithFieldName 连表读 xhy_field_search_condition 与 xhy_form_field 映射为 BO，再按 subjectType 经策略 Context 分发到具体 handler；证书分类分支读 zp_cert 与 xhy_form_field 求字段交集并回填字段名与类型。无写库、无跨服务 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 getConditions 绑定必填查询参数 shId、subjectId、subjectType，调用 fieldSearchService.getConditions(shId, subjectId, subjectType) | FormServer#getConditions, getConditions | 进入搜索条件查询流程 | `xhy-api/src/main/java/com/shy/server/FormServer.java#L258-L261` |
+| 2 | 无条件（前置校验通过后执行） | searchConditionMapper.getConditionsWithFieldName(shId,subjectId,subjectType) 连表查询 xhy_field_search_condition 与 xhy_form_field（XML 中带动态 if 条件），再映射为 FieldSearchConditionBo 列表 | xhy_field_search_condition, xhy_form_field, getConditionsWithFieldName | 得到带字段名的基础搜索条件列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L39-L48`, `xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFieldSearchConditionMapper.xml#L22-L38` |
+| 3 | 无条件（前置校验通过后执行） | SearchFieldGetHandlerContext.getConditions 按 subjectType 取 SubjectEnum 并从 handlerMap 取处理器；subjectEnum 未注册时抛 BizException("不支持该列表类型") | SearchFieldGetHandlerContext, handlerMap, SubjectEnum | 命中处理器继续处理，未命中抛业务异常 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/context/SearchFieldGetHandlerContext.java#L60-L67` |
+| 4 | 仅在 subjectType 命中 PractitionerSearchFieldGetHandler 注册的枚举时触发 | PractitionerSearchFieldGetHandler.getConditions 不做字段改写，原样返回条件列表 | PractitionerSearchFieldGetHandler, getConditions | 返回基础搜索条件列表 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/handler/searchField/PractitionerSearchFieldGetHandler.java#L30-L33` |
+| 5 | 仅在 subjectType 命中证书分类 handler 时触发 | certMapper.selectByExample(certExample) 读 zp_cert（shId、classificationId、deleted=0）取分类下证书模板；为空时抛 ValidateException | zp_cert, certMapper.selectByExample(certExample) | 得到分类下证书；为空返回 HTTP 200、业务码 447（该分类下没有证书） | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L922-L932` |
+| 6 | 仅在 subjectType 命中证书分类 handler 时触发 | CertServiceImpl.getIntersectionFieldMap 经 formService.getFieldsByFormIds 执行 fieldMapper.selectByExample(example) 读 xhy_form_field（formId 集合、deleted=0、onShow=1，按 page_id,sort_order） | xhy_form_field, getFieldsByFormIds, getIntersectionFieldMap | 得到各证书模板的表单字段 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2921-L2937`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L168-L171` |
+| 7 | 仅在 subjectType 命中证书分类 handler 时触发 | 按 formId 分组求字段属性交集，用 StaticFieldPool 映射字段属性并回填 fieldName、paramType，过滤无交集字段后返回条件列表 | CertTemplateServiceImpl#getIntersectionFieldMap, CertClassificationSearchFieldGetHandler | 返回补齐证书字段名与类型的搜索条件列表（HTTP 200 JSON） | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L421-L436`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/handler/searchField/CertClassificationSearchFieldGetHandler.java#L35-L48` |
+
+### 5.3 边界条件与异常分支
+
+- subjectType 未在 handlerMap 注册（不支持的列表类型） → 抛 BizException("不支持该列表类型")，由 GlobeExceptionHandler 返回 HTTP 200、业务码 447（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/context/SearchFieldGetHandlerContext.java#L62-L63`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 证书分类 handler 分支下该分类没有证书 → AssertUtils.error 抛 ValidateException("该分类下没有证书,请先前往模板编辑中设置！")，返回 HTTP 200、业务码 447（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L929`）
+- 缺少必填查询参数 shId、subjectId 或 subjectType → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 统一包装）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（shId/subjectType 非整数或 subjectId 非数字） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 统一包装）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- handlerMap 的具体注册枚举与 key 映射由各模块实现类注入，切片未展开
+- 字段交集结果依赖证书模板配置（certs.formId），不同协会配置不同
+- subjectId 在非证书类 handler 中的语义（人员/分类 ID）未在切片中展开
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

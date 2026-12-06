@@ -1,0 +1,146 @@
+{
+  "summary": "会员端单位员工列表接口（GET /mina/wx/user/staffList/{companyId}），属 /mina/** 匿名准入+Bearer 令牌认证并受请求签名、@RequestUser 注入等横切规则约束。先读 zp_login 取登录记录，再校验 companyId 归属（非本单位成员须为该公司 adminId，否则 426），随后分页联表查询 xhy_member/xhy_member_apply/xhy_member_user/xhy_user/zp_pay_notify 得员工列表，并按 processIds 补查 xhy_process/xhy_process_node/xhy_process_log 回填流程操作人；返回 list/total。无写库与 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "解析路径参数 companyId、必填参数 shId、可选 keyword 与默认 page=1/size=10，并注入 @RequestUser userId；缺参或类型错误由全局异常处理器返回 443/445",
+      "targets": ["companyId", "shId", "@RequestUser userId"],
+      "outcome": "参数与当前登录用户就绪",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L415-L433",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loginService.getByUserId(userId) 经 loginMapper.selectByExampleLimitOne(example) 读 zp_login（userId 等值、deleted=0）",
+      "targets": ["zp_login", "loginMapper.selectByExampleLimitOne(example)"],
+      "outcome": "login 为 null 抛 NoAuthorityException（426）；否则取出 login.memberId 继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L42",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L421"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberService.getMemberById(login.getMemberId()) 与 companyService.findById(companyId,false) 做归属校验：member 为空或公司不符时要求 company.adminId==userId，否则抛 NoAuthorityException",
+      "targets": ["memberService.getMemberById", "companyService.findById"],
+      "outcome": "本单位员工或单位管理员通过鉴权，其余返回 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L423-L429",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L28-L31"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PageHelper.startPage(page,size) 后 memberMapper.getStaffListWithApplyInfo(shId,companyId,keyword) 联表读 xhy_member、xhy_member_user、xhy_user、xhy_member_apply、zp_pay_notify",
+      "targets": ["xhy_member", "memberMapper.getStaffListWithApplyInfo(shId,companyId,keyword)", "PageHelper.startPage"],
+      "outcome": "得到当前页 StaffVo 列表（含申请/用户关联信息）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L433",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1646-L1684"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L115 if (CollUtil.isNotEmpty(processIds)) 成立时触发",
+      "action": "processInstanceSupport.findByIds 经 processMapper.selectByExample(example) 读 xhy_process；processTemplateService.findNodesByTemplateIdsAndNodeType 经 processNodeMapper.selectByExample(example) 读 xhy_process_node",
+      "targets": ["xhy_process", "xhy_process_node", "processMapper.selectByExample(example)"],
+      "outcome": "得到流程实例与模板节点并构建 curNodeMap",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L103",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1429"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L115 if (CollUtil.isNotEmpty(processIds)) 成立时触发",
+      "action": "processLogMapper.findNodeLogs(shId,processIds) 读 xhy_process_log（联表 xhy_process、xhy_process_node，foreach 条件），并按 processId 分组日志",
+      "targets": ["xhy_process_log", "processLogMapper.findNodeLogs(shId,processIds)"],
+      "outcome": "得到各流程节点操作日志，用于回填审核结果/可撤回/已处理人",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L120",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessLogMapper.xml#L51-L65"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L115 if (CollUtil.isNotEmpty(processIds)) 成立时触发",
+      "action": "operateUserResolverRegistry.resolveBatch 批量解析操作人候选与展示名，按 processId 回填 userBo 的 userIds、name、groupUsers、logOperateUserIds 等",
+      "targets": ["OperateUserResolverRegistry.resolveBatch", "ProcessUserBo"],
+      "outcome": "每个 StaffVo 的 processUserBo 带当前操作人候选/已处理人信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L104-L193"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "staffVoList 逐项 setJobName=UserTypeEnum.getDescByUserType(userType)，封装 map 的 list 与 PageInfo.total 后 ResponseUtil.ok 返回",
+      "targets": ["StaffVo", "ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0 与 {list,total}",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L110-L128",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带必填参数 shId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "companyId、shId、page 或 size 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "未登录或登录记录不存在（L420 if (login == null)）",
+      "result": "抛出 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L421",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "L426 if (company == null || !Objects.equals(company.getAdminId(),userId))",
+      "result": "抛出 NoAuthorityException，返回 HTTP 200、业务码 426（非本单位成员且非单位管理员）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L427"
+      ]
+    },
+    {
+      "condition": "员工列表均无 processId（processIds 为空集合）",
+      "result": "跳过 xhy_process/xhy_process_node/xhy_process_log 查询，processUserBo 不填充，仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L110-L128"
+      ]
+    },
+    {
+      "condition": "查询结果为空",
+      "result": "返回 HTTP 200、业务码 0，list 为空数组、total 为 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L124-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getStaffListWithApplyInfo 的 XML 动态 if 条件仅在 L1646-1684 片段可见，完整拼接细节需结合全部 XML。",
+    "getMemberById/findById 底层查询被截断，鉴权依赖的会员与单位数据来源（是否缓存）未完全展开。",
+    "OperateUserResolverRegistry.resolveBatch 源码截断，操作人解析可能另有 xhy_user/用户组查询未列入静态事实。",
+    "zp_pay_notify 参与联表的具体字段用途需结合 XML 片段确认。"
+  ]
+}

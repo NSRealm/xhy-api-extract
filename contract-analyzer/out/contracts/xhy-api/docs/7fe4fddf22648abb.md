@@ -78,7 +78,49 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：公开白名单接口 POST /server/voteRoster/adjust，安全链白名单跳过认证与主体校验，请求体为 VoteRosterAdjustReq。事务方法 updateVoteRoster 先校验参数与增删名单，再按 voteType 分流：差额分支维护 xhy_election_user 与任务执行人，等额分支维护任务执行人并在 voteLimit>0 时回写 xhy_vote_group。事务提交后仅通知本次新增投票人（站内+微信、不发短信），期间写 xhy_user_message；业务校验失败统一返回 447。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入接口后执行） | AssertUtils.error 校验 req/shId/voteId 非空，并对去重后的 addUserIds、removeUserIds 校验不能同时为空、不能存在交集。 | VoteRosterAdjustReq, addUserIds, removeUserIds | 任一校验失败抛 ValidateException，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L225-L232` |
+| 2 | 仅在 L233 if (VOTE_TYPE_DIFFERENCE.equalsIgnoreCase(req.getVoteType())) 成立时触发 | 调用 electionService.getProjectElectionResult 读取选举主体/选项/答案/提交记录，并校验选举存在、投票未截止、选举任务存在及移出/新增人员合法性。 | xhy_election, xhy_election_commit_record, xhy_election_user | 任一校验失败返回业务码 447；全部通过后进入名单增删 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L296-L317`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L834-L841` |
+| 3 | 仅在 L233 if (VOTE_TYPE_DIFFERENCE.equalsIgnoreCase(req.getVoteType())) 成立时触发 | 循环对 removeUserIds 调用 electionService.deleteElectionUser，执行 electionUserMapper.logicDeleteById(id) 逻辑删除 xhy_election_user 记录。 | xhy_election_user, electionUserMapper.logicDeleteById | 投票人记录被逻辑删除；记录不存在时返回 447「选举用户不存在！」 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L267-L271` |
+| 4 | 仅在 L233 if (VOTE_TYPE_DIFFERENCE.equalsIgnoreCase(req.getVoteType())) 成立时触发 | 对每个移出人员调用 taskService.updateUserTaskExecutorStatus(task.getId(),userId,-1)，执行 executionMapper.updateByExampleSelective(update,example) 更新 xhy_task_executor。 | xhy_task_executor, executionMapper.updateByExampleSelective | 任务执行人被置为 -1（移出）；任务或用户为空时返回 447 | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L146-L160` |
+| 5 | 仅在 L233 if (VOTE_TYPE_DIFFERENCE.equalsIgnoreCase(req.getVoteType())) 成立时触发 | 循环对 addUserIds 组装 XhyElectionUser 并调用 electionService.saveElectionUser，执行 electionUserMapper.insertSelective(electionUser) 写入 xhy_election_user。 | xhy_election_user, electionUserMapper.insertSelective | 新增投票人记录；已在名单或已投票时返回 447 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L195-L201` |
+| 6 | 仅在 L233 if (VOTE_TYPE_DIFFERENCE.equalsIgnoreCase(req.getVoteType())) 成立时触发 | 对每个新增人员调用 taskService.addUserTaskExecutor(task.getId(),userId)，执行 executionMapper.insertSelective(executor) 写入 xhy_task_executor。 | xhy_task_executor, executionMapper.insertSelective | 新增任务执行人；仅用户任务支持追加投票人 | `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L123-L143` |
+| 7 | 仅在 L233 else !(VOTE_TYPE_DIFFERENCE.equalsIgnoreCase(req.getVoteType())) 成立时触发 | 读取表决分组 getFinalCommentGroupForRead 与 taskService.taskDetail，校验分组/任务存在且可调整，随后读取投票事项与已投票用户、任务执行人。 | xhy_vote_group, xhy_task, zp_vote | 分组或任务不存在、投票已截止/已结束时返回 447；通过后进入名单维护 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L244-L266`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L339-L344` |
+| 8 | 仅在 L233 else !(VOTE_TYPE_DIFFERENCE.equalsIgnoreCase(req.getVoteType())) 成立时触发 | 移出人员调用 updateUserTaskExecutorStatus（updateByExampleSelective 更新 xhy_task_executor），新增人员调用 addUserTaskExecutor（insertSelective 写入 xhy_task_executor）。 | xhy_task_executor | 任务执行人名单按增删同步；操作失败返回 447 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L275-L280`, `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L159` |
+| 9 | 仅在 L282 if (voteLimit != null && voteLimit > 0) 成立时触发 | 按 voteLimit + 新增数 - 移出数 计算新上限，调用 groupMapper.updateByPrimaryKeySelective(update) 更新 xhy_vote_group 的 voteLimit。 | xhy_vote_group, groupMapper.updateByPrimaryKeySelective | 投票人数上限同步更新；newLimit<1 时返回 447 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L281-L288` |
+| 10 | 任一分支名单维护完成后触发（事务提交后执行） | 调用 voteNoticeSupport.notifyAfterCommit 仅通知本次新增人员（站内+微信、不发短信），通知过程中写 xhy_user_message（batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective）。 | xhy_user_message, voteNoticeSupport.notifyAfterCommit | 事务提交后异步投递通知；消息接收人清单为空时不写消息表 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L335-L336`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L282-L286` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_election_user`：差额分支移出时 electionUserMapper.logicDeleteById(id) 逻辑删除，新增时 electionUserMapper.insertSelective(electionUser) 插入（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L270`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L201`）
+- **db_write** `xhy_task_executor`：移出时 executionMapper.updateByExampleSelective(update,example) 更新，新增时 executionMapper.insertSelective(executor) 插入（`xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L159`, `xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L143`）
+- **db_write** `xhy_user_message`：事务提交后通知写消息表：batchInsertSelectiveWithoutGeneratedKeys 批量插入 / batchUpdateSelective 批量更新（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283`）
+- **db_write** `xhy_vote_group`：等额分支 voteLimit>0 时 groupMapper.updateByPrimaryKeySelective(update) 更新投票人数上限（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L288`）
+- **transaction** `VoteRosterServiceImpl.updateVoteRoster`：@Transactional(rollbackFor=Exception.class) 覆盖名单增删、任务执行人更新与 voteLimit 回写；通知在事务提交后执行（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L224`）
+
+### 5.3 边界条件与异常分支
+
+- req 为 null 或 shId/voteId 为空 → 返回 HTTP 200、业务码 447（参数不完整）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L226`）
+- addUserIds 与 removeUserIds 去重后同时为空 → 返回 HTTP 200、业务码 447（请选择要调整的投票人）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L229`）
+- 同一 userId 同时出现在移出和补充名单 → 返回 HTTP 200、业务码 447（同一人不能同时移出和补充）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L232`）
+- 差额分支下选举不存在 → 返回 HTTP 200、业务码 447（选举不存在）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L297`）
+- 差额分支下投票已截止 → 返回 HTTP 200、业务码 447（投票已截止）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L298`）
+- 差额分支移出对象已投票 → 返回 HTTP 200、业务码 447（该投票人已投票，不能移出）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L305`）
+- 等额分支表决分组不存在或已删除 → 返回 HTTP 200、业务码 447（表决分组不存在）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L245`）
+- 等额分支 voteLimit>0 且调整后上限小于 1 → 返回 HTTP 200、业务码 447（至少保留 1 名投票人）（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteRosterServiceImpl.java#L284`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 通知渠道与消息模板由 VoteNoticeSupport 内部实现决定，digest 切片已截断
+- 差额分支 xhy_user_message 的写入时机与批量大小依赖消息服务实现，未完全展开
+- 金额差额分支 getProjectElectionResult 涉及的答案/选项 SQL 细节未在 digest 中展示
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

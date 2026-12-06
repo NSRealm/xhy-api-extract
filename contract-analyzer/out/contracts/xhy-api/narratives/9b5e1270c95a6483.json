@@ -1,0 +1,218 @@
+{
+  "summary": "POST /admin/activityVote/sync 把活动已报名参会代表同步为表决任务执行人：先校验任务存在、未软删且未结束，再取已报名代表去重后与现有执行人做差集。写库集中在 xhy_task_executor（批量插入执行人）、xhy_vote_group（回写应投人数）与 xhy_user_message（默认向新增代表发通知）；接口需管理端 Bearer 令牌与 /admin 主体校验，shId 由 @RequestShId 注入。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端 Bearer 令牌与 /admin 主体校验通过后接收 POST，解析必填 taskId 与可选 notify，@RequestShId 注入租户 shId；shId 或 taskId 为空抛 447。",
+      "targets": ["/admin/activityVote/sync"],
+      "outcome": "进入 ActivityVoteServiceImpl.syncAttendees 处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityVoteController.java#L48-L52",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L156-L158"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "activityTaskMapper.selectActivityIdByTask(shId,taskId) 查 xhy_activity_task 取活动 ID；activityId 为空抛 447「表决任务不存在」。",
+      "targets": ["xhy_activity_task"],
+      "outcome": "得到 activityId",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L158-L159"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "taskService.taskDetail 经 taskMapper.selectByPrimaryKey 读 xhy_task；任务为空、已软删或租户不符抛 447，截止时间已过抛 447「表决任务已结束，无法同步」。",
+      "targets": ["xhy_task"],
+      "outcome": "得到未结束的 XhyTask",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L160-L165",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L729-L732"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "resolveAttendeeUserIds 调 signUpDelegateService.listRegisteredAttendees，读 xhy_sign_up_user/xhy_sign_up_info 等并按 dedupeKey 与 userId 去重；结果为空抛 447。",
+      "targets": ["xhy_sign_up_user", "xhy_sign_up_info"],
+      "outcome": "得到去重后的 attendeeUserIds，空则抛「当前活动暂无已报名的参会代表，无法同步」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L167-L168",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpDelegateServiceImpl.java#L147-L164"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "taskService.getTaskExecutorList 调 executionMapper.getExecutorList(shId,taskId,null,null) 读 xhy_task_executor，与报名代表求差集得到 addedUserIds（只通知新增者）。",
+      "targets": ["xhy_task_executor"],
+      "outcome": "得到新增名单 addedUserIds 与现有执行人集合 existsUserIds",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L170-L177",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L116-L120"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在新增名单 addedUserIds 非空时触发（事务模板内执行）",
+      "action": "batchAddUserTaskExecutors 再查 xhy_task 校验用户任务类型、selectByExample 读 xhy_task_executor 去重后，executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList) 写 xhy_task_executor。",
+      "targets": ["xhy_task_executor", "xhy_task"],
+      "outcome": "返回新增执行人条数 addedCount",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L1013-L1050",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L183"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在新增名单 addedUserIds 非空时触发（事务模板内执行）",
+      "action": "updateActivityVoteLimit：groupMapper.selectByPrimaryKey 读 xhy_vote_group 并校验租户，再 groupMapper.updateByPrimaryKeySelective(patch) 回写 vote_limit 与 update_time，值=现存有效执行人+新增数。",
+      "targets": ["xhy_vote_group"],
+      "outcome": "xhy_vote_group 的应投人数被更新，事务提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2264-L2274",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L184-L186"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L434 if (!messageList.isEmpty()) 成立时触发",
+      "action": "默认通知新增代表：sendNotice 调 taskService.noticeVoteAttendees 组装任务消息，userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 写 xhy_user_message；异常只记日志。",
+      "targets": ["xhy_user_message"],
+      "outcome": "消息批量插入成功则通知成功，否则返回 false 但同步结果不回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L340-L356",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L282 if (messages.get(0).getId() != null) 成立时触发",
+      "action": "订阅模板批量推送路径对已有 id 的消息做更新：userMessageMapper.batchUpdateSelective(messages) 写 xhy_user_message。",
+      "targets": ["xhy_user_message"],
+      "outcome": "已有消息行被批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L282 else !(messages.get(0).getId() != null) 成立时触发",
+      "action": "无 id 时改走插入：userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages) 写 xhy_user_message，随后组装 ActivityVoteLaunchResultVo 返回。",
+      "targets": ["xhy_user_message"],
+      "outcome": "消息批量插入成功；controller 返回 ResponseUtil.ok(result)，业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L188-L196"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList) 批量插入用户执行人（taskId/subjectId/subjectType=USER/executeStatus=0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L1050"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_vote_group",
+      "detail": "groupMapper.updateByPrimaryKeySelective(patch) 回写 vote_limit 与 update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2274"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList)（仅在 L434 if (!messageList.isEmpty()) 时）、batchUpdateSelective(messages)（仅在 L282 if (messages.get(0).getId() != null) 时）、batchInsertSelectiveWithoutGeneratedKeys(messages)（仅在 L282 else !(messages.get(0).getId() != null) 时）依次写通知消息",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate",
+      "detail": "transactionTemplate.executeWithoutResult 包裹执行人批量插入与应投人数回写，异常回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L179-L186"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 taskId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "taskId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "shId 或 taskId 为空",
+      "result": "返回 HTTP 200、业务码 447「表决任务不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L157",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "activityTaskMapper.selectActivityIdByTask 查不到对应活动",
+      "result": "返回 HTTP 200、业务码 447「表决任务不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L159"
+      ]
+    },
+    {
+      "condition": "任务不存在、已软删或租户不一致",
+      "result": "返回 HTTP 200、业务码 447「表决任务不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L161-L162"
+      ]
+    },
+    {
+      "condition": "任务已结束（endTime 不晚于当前时间）",
+      "result": "返回 HTTP 200、业务码 447「表决任务已结束，无法同步」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L164-L165"
+      ]
+    },
+    {
+      "condition": "活动暂无已报名参会代表（attendeeUserIds 为空）",
+      "result": "返回 HTTP 200、业务码 447「当前活动暂无已报名的参会代表，无法同步」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L168"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "通知链路 noticeVoteAttendees/noticeBatch 源码切片被截断，消息模板与发送时机仅按静态分支事实推断。",
+    "xhy_activity_task 与报名/会籍相关的批量查询 XML 未展开，身份过滤细节无法完全确认。",
+    "事务内新增为 0 时直接返回，通知与应投人数回写均不发生；noticeSkipped 的前端展示语义未证实。",
+    "resolveAttendeeUserIds 使用的 dedupeKey 生成规则未在切片中展开。"
+  ]
+}

@@ -1,0 +1,193 @@
+{
+  "summary": "管理端导出每日答题个人排行（GET /admin/dailyAnswer/exportUserRank）。需 Bearer 令牌认证、管理端主体校验与请求签名校验，shId 由 @RequestShId 注入；先按考试查个人排行（含用户信息），再补最后答题时间与地区全名，最后读取考试标题生成 Excel 上传 COS 返回地址。仅读取 zp_examination_result、xhy_user、zp_examination、xhy_exercise，无写库与 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（通过认证与参数绑定后执行）",
+      "action": "GET 请求绑定 @RequestParam 必填 examinationId、@RequestShId 注入 shId；经 Bearer 认证、管理端主体校验与请求签名校验后调用 dailyAnswerService.exportUserRank(examinationId, shId)",
+      "targets": [
+        "/admin/dailyAnswer/exportUserRank"
+      ],
+      "outcome": "进入导出服务；缺少 examinationId 返回 443，参数类型错误返回 445，shId 注入失败返回 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDailyAnswerController.java#L117-L122",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 exportUserRank 后执行）",
+      "action": "调用 examinationService.getUserRank(shId, examinationId) → examinationResultMapper.getUserRank(shId, examinationId)，按 XML 查询 zp_examination_result 并关联 xhy_user 得到排名、昵称、用户名、地区、公司职位、手机号、总分",
+      "targets": [
+        "zp_examination_result",
+        "xhy_user"
+      ],
+      "outcome": "得到个人排行 DailyAnswerUserRankVo 列表；为空时进入空数据异常分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3330-L3333",
+        "xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L175-203"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L216 if (CollUtil.isEmpty(userRank)) 成立时触发",
+      "action": "个人排行结果为空时抛出 new ValidateException(\"暂无数据可导出！\")",
+      "targets": [
+        "DailyAnswerServiceImpl.exportUserRank"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，不生成导出文件",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L215-L218"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（个人排行非空后执行）",
+      "action": "收集 userIds 后调用 examinationService.getUserLastAnswerTime(userIds, examinationId) → examinationResultMapper.getUserLastAnswerTime(examinationId, userIds)，XML 使用 foreach 按 userIds 查询 zp_examination_result 的最后答题时间",
+      "targets": [
+        "zp_examination_result"
+      ],
+      "outcome": "得到 userId 到最后的答题时间列表；查询为空时对应记录时间保持 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3545-L3548",
+        "xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L248-267"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（最后答题时间查询完成后执行）",
+      "action": "用 HashMap 将 userId→lastAnswerTime 回填到排行记录，并对每条记录调用 RegionCache.getFullRegionName(userRegion) 回填地区全名",
+      "targets": [
+        "DailyAnswerUserRankVo"
+      ],
+      "outcome": "排行记录补齐最后答题时间与地区名称，未知地区返回空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L219-L226",
+        "xhy-common/src/main/java/com/shy/common/util/RegionCache.java#L41-L59"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（导出数据就绪后执行）",
+      "action": "调用 getExaminationById(examinationId) → examinationMapper.selectByPrimaryKey 读取 zp_examination 取考试标题；考试不存在抛 ValidateException(\"未找到考试信息！\")",
+      "targets": [
+        "zp_examination"
+      ],
+      "outcome": "得到导出文件标题（为空时用“每日答题”）；考试不存在返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L243-L244",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L259-L264"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L116 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发",
+      "action": "getExaminationById 内部调用 exerciseService.setExerciseInfo(examination) → getExercise 执行 exerciseMapper.selectByPrimaryKey(exerciseId) 读取 xhy_exercise，回填 openExercise、questionnaireIds、sourceType、paperIds",
+      "targets": [
+        "xhy_exercise"
+      ],
+      "outcome": "考试对象补齐练习配置（openOn、题库、来源、试卷 id）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L114-L123",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L98-L101"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（导出数据与标题就绪后执行）",
+      "action": "将排行映射为 DailyAnswerUserRankExportVo（lastAnswerTime 按 yyyy-MM-dd HH:mm:ss 格式化，空值置空串），调用 ExcelUtils.writeExcel(exportList, \"个人排行\", null, DailyAnswerUserRankExportVo.class) 生成 xlsx 字节",
+      "targets": [
+        "Excel 工作表 个人排行"
+      ],
+      "outcome": "得到 Excel 字节数组；表头配置为空时抛 ValidateException(\"excel表头数据不能为空！\") 映射 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L228-L245",
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L96-L98"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（Excel 字节生成后执行）",
+      "action": "调用 cosClientUtils.uploadFile(bytes, shId, title + \"-个人排行\", CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX)：拼出 shy/{shId}{path}{title}-个人排行-{timestamp}.xlsx 后 putObject 上传 COS，返回 CDN 地址",
+      "targets": [
+        "COS 对象 shy/{shId}/.../title-个人排行-{timestamp}.xlsx"
+      ],
+      "outcome": "Controller 通过 ResponseUtil.ok(path) 返回 HTTP 200、业务码 0 与文件地址；COS 异常时返回空字符串地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L245-L246",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "腾讯云 COS 对象 shy/{shId}{CosFilePathEnum.EXCEL 路径}{title}-个人排行-{timestamp}.xlsx",
+      "detail": "Excel 字节经 COSClientUtils.uploadFile 生成对象名后 putObject 上传 COS，返回 CDN 地址；CosClientException 仅记录 error 日志并返回空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 examinationId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "查询参数类型转换或绑定失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestShId 无法解析当前租户）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "个人排行查询结果为空",
+      "result": "返回 HTTP 200、业务码 447，提示“暂无数据可导出！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/DailyAnswerServiceImpl.java#L216-L217"
+      ]
+    },
+    {
+      "condition": "examinationId 对应考试不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到考试信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L262-L263"
+      ]
+    },
+    {
+      "condition": "needHead 为 true 且 headers 与 clazz 均为空（本接口传 VO 类，不触发）",
+      "result": "返回 HTTP 200、业务码 447，提示“excel表头数据不能为空！”",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114"
+      ]
+    },
+    {
+      "condition": "COS 上传抛出 CosClientException",
+      "result": "仅记录 error 日志并返回空字符串，接口仍返回 HTTP 200、业务码 0，data 为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L286-L295"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ZpExaminationResultMapper.getUserRank 的 XML 动态条件与排名计算规则未完全展开，具体排名/并列逻辑仅能确认关联两张表。",
+    "getUserLastAnswerTime 的 XML foreach 实现（L248-267）在 userIds 为空时的行为无法从切片确认。",
+    "RegionCache 依赖启动时加载的地区字典缓存，数据来源与刷新策略未在切片中体现。",
+    "COS bucket、cdnAddress 等配置与上传重试策略来自外部配置与 COS SDK，静态分析不可见。"
+  ]
+}

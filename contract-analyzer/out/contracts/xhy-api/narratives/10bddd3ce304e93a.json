@@ -1,0 +1,247 @@
+{
+  "summary": "小程序会员端纯用户自助注销接口（POST /mina/wx/user/cancelAccount，@Idempotent 幂等防重）。基于 Redis Bearer 令牌与 @RequestUser 注入当前登录用户，仅允许注销本人；服务层校验用户存在、未注销且 shId 匹配，并拒绝仍有会员/任职/单位员工/专家身份者（业务码 447）。通过后在 @Transactional 内软删 xhy_user、发布 UserDeletedEvent、删除 zp_login 登录记录，并把 Redis 令牌 principal 清零。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "入口 @Idempotent 并发防重；校验 userId 与 @RequestUser myUserId 一致，不一致抛 ValidateException(\"只能注销当前登录账号！\")",
+      "targets": [
+        "WxUserController.cancelAccount"
+      ],
+      "outcome": "不一致时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L283-L294"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "WxMyInfoService.cancelAccount 校验 userId 非空，userService.getById(userId) 经 userMapper.selectByPrimaryKey(userId) 读取 xhy_user",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "userId 为空、用户不存在或已注销时抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L891-L920",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 shId 与用户所属商会一致；memberUserService.setMemberInfos(user) 填充会员/任职（getMemberInfoByUserId、memberOfferMapper.selectByExample(example)）",
+      "targets": [
+        "xhy_member",
+        "xhy_member_user",
+        "xhy_member_offer"
+      ],
+      "outcome": "商会不匹配抛 447；否则得到用户的会员与任职身份列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L61-L91",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L37"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "身份拒绝校验：memberInfos 非空或 offers 非空时抛 ValidateException(CANCEL_ACCOUNT_FORBIDDEN_MSG)，禁止注销",
+      "targets": [
+        "ValidateException"
+      ],
+      "outcome": "仍有会员或任职身份时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L903",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L906"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L908 if (user.getCompanyId() != null && user.getCompanyId() != 0L) 时触发",
+      "action": "按 companyId 查单位会员：memberService.getByCompanyId → memberMapper.selectByExampleLimitOne(example) 读取 xhy_member，命中则拒绝",
+      "targets": [
+        "xhy_member",
+        "memberService.getByCompanyId"
+      ],
+      "outcome": "命中单位员工身份抛 447（CANCEL_ACCOUNT_FORBIDDEN_MSG）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L154",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L911"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验专家身份：expertService.getByUserId(userId) → expertInfoMapper.selectByExampleLimitOne(example) 读取 zp_expert_info，存在则拒绝",
+      "targets": [
+        "zp_expert_info",
+        "expertService.getByUserId"
+      ],
+      "outcome": "存在有效专家身份时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L76",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L915"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "软删用户：userService.logicDeleteById(userId) 内先 userMapper.selectByPrimaryKey(userId) 复核，再 userMapper.logicDeleteById(userId) 写 xhy_user",
+      "targets": [
+        "xhy_user",
+        "UserWriteServiceImpl.logicDeleteById"
+      ],
+      "outcome": "用户记录被逻辑删除，方法受 @Transactional(rollbackFor=Exception.class) 保护",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L93-L107"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "事务内发布事件：eventPublisher.publishEvent(new UserDeletedEvent(user.getShId(),userId))，同事务通知培训域软删学员",
+      "targets": [
+        "UserDeletedEvent",
+        "ApplicationEventPublisher"
+      ],
+      "outcome": "监听方与用户删除一起提交或回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L106"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "清理登录态：loginService.logout(userId) → loginMapper.deleteByExample(example) 物理删除 zp_login 中该 userId 且 deleted=0 的记录",
+      "targets": [
+        "zp_login",
+        "@DataSource(DataSourceType.WRITE)"
+      ],
+      "outcome": "登录行被删除，@DataSource(WRITE) 强制走写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L107-L122"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "tokenUtils.updatePrincipal(0L,0L,0L) 从 Redis 读认证并回写令牌 principal，随后 ResponseUtil.ok() 返回",
+      "targets": [
+        "RedisTokenStore",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "令牌 userId/memberId/companyId 置 0；HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L81-L106",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userService.logicDeleteById → userMapper.logicDeleteById(userId) 逻辑删除用户记录（父方法 UserWriteServiceImpl.logicDeleteById 带 @Transactional）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L101"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginService.logout → loginMapper.deleteByExample(example) 按 user_id + deleted=0 删除登录记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L121"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserDeletedEvent",
+      "detail": "eventPublisher.publishEvent(new UserDeletedEvent(user.getShId(),userId))，事务内同步通知培训域软删学员",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "WxMyInfoService.cancelAccount / UserWriteServiceImpl.logicDeleteById",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹用户软删与登录态清理，异常整体回滚",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L894"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisTokenStore 令牌",
+      "detail": "tokenUtils.updatePrincipal(0L,0L,0L) 回写令牌 principal，把 userId/memberId/companyId 置 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L81-L106"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 shId 或 userId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "userId 与当前登录用户 myUserId 不一致",
+      "result": "返回 HTTP 200、业务码 447（只能注销当前登录账号！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L289"
+      ]
+    },
+    {
+      "condition": "userId 为 null（用户未登录）",
+      "result": "返回 HTTP 200、业务码 447（用户未登录！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L896"
+      ]
+    },
+    {
+      "condition": "用户不存在或已注销（deleted=true）",
+      "result": "返回 HTTP 200、业务码 447（用户不存在或已注销！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L898"
+      ]
+    },
+    {
+      "condition": "shId 与用户所属商会不一致",
+      "result": "返回 HTTP 200、业务码 447（商会信息不匹配！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L899"
+      ]
+    },
+    {
+      "condition": "用户仍有关联会员身份（memberInfos 非空）或任职（offers 非空）",
+      "result": "返回 HTTP 200、业务码 447（CANCEL_ACCOUNT_FORBIDDEN_MSG）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L903",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L906"
+      ]
+    },
+    {
+      "condition": "companyId 非空非 0 且按 companyId 命中单位会员",
+      "result": "返回 HTTP 200、业务码 447（CANCEL_ACCOUNT_FORBIDDEN_MSG）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L911"
+      ]
+    },
+    {
+      "condition": "存在有效专家身份（expertService.getByUserId 非空）",
+      "result": "返回 HTTP 200、业务码 447（CANCEL_ACCOUNT_FORBIDDEN_MSG）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L915"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "CANCEL_ACCOUNT_FORBIDDEN_MSG 的具体文案未在 digest 中展开。",
+    "getNotExpiredMemberId、getMemberInfoByUserId 等被截断方法的具体过滤口径无法静态确认。",
+    "@Idempotent 幂等 key 的组成规则由 IdempotentKeyUtil 动态生成，digest 未展开。",
+    "UserDeletedEvent 监听方（培训域软删学员）的实际实现未在 digest 中展开。",
+    "updatePrincipal 在 Redis 中的 token 过期时间取值 tokenExpireTime 未在 digest 中给出。"
+  ]
+}

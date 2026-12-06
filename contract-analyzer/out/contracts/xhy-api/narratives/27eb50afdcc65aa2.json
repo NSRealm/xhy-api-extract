@@ -1,0 +1,327 @@
+{
+  "summary": "管理端专家入会审核：POST /admin/expertApply/{id}/audit 对指定申请执行通过、拒绝或忽略。需管理端 Bearer 会话与 /admin 主体类型校验，shId 由 @RequestShId 注入。方法先按租户查 zp_expert_apply 并校验状态，再按 applyStatus 分支：拒绝/忽略仅回写申请（拒绝另异步推送通知），通过则生成专家编号、保存专家档案与标签归属、复制子表单答案、回写申请并生成专家证书；整体处于 @Transactional(rollbackFor=Exception.class) 内，无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "expertApplyMapper.selectByPrimaryKeyWithTenant(id,shId) 按登录租户查 zp_expert_apply，并校验申请存在、未软删、applyStatus 为 0 或 3",
+      "targets": [
+        "zp_expert_apply"
+      ],
+      "outcome": "校验通过进入状态分支；失败返回 HTTP 200、业务码 447（申请不存在/申请记录已删除/当前申请已审核）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L819",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L821"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L828 if (applyStatus == 2) 成立时触发",
+      "action": "expertApplyMapper.updateByPrimaryKeySelective(expertApply) 将拒绝状态与 rejectRemark 写入 zp_expert_apply，随后 return 结束审核",
+      "targets": [
+        "zp_expert_apply"
+      ],
+      "outcome": "申请被标记为拒绝，接口返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L829"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L831 if (!StrUtil.equals(rejectRemark, AUDIT_REMARK_APPLY_USER_FINISH)) 成立时触发",
+      "action": "subscribeTemplateService.push(shId,applyUser,null,EXPERT_APPLY_FAIL,...) 异步发送拒绝通知，内部 userMessageMapper.insertSelective(message) 写 xhy_user_message",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "通知异步处理；其失败不影响已落库的拒绝结果，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L840 if (applyStatus == 3) 成立时触发",
+      "action": "expertApplyMapper.updateByPrimaryKeySelective(expertApply) 仅把忽略状态写入 zp_expert_apply 后 return，不再生成专家数据",
+      "targets": [
+        "zp_expert_apply"
+      ],
+      "outcome": "申请状态置为忽略，接口返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L841"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L859 if (expertNoField != null && StringUtils.isBlank(expertNoField.getAnswer())) 成立时触发",
+      "action": "xhyNoService.genExpertNo(shId,fields) 按编号规则 genNo，经 XhyNoRuleAllocator 递增或插入 xhy_no_rule、xhy_no_job_level_config 计数",
+      "targets": [
+        "xhy_no_rule",
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "生成专家编号并回填编号字段；无编号规则时可能返回空编号",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L286",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L237 if (expertFormInfo.getExpertId() == null) 成立时 insert，否则按 L237 else !(expertFormInfo.getExpertId() == null) 更新",
+      "action": "expertService.saveExpertInfo：expertInfoMapper.insertSelective(expertInfo) 新增或 updateByPrimaryKeySelective 更新 zp_expert_info 专家档案",
+      "targets": [
+        "zp_expert_info"
+      ],
+      "outcome": "保存专家档案并返回 expertId 供后续复制答案与生成证书使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L244"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L55 if (!adds.isEmpty()) 或 L59 if (!deleteIds.isEmpty()) 成立时触发",
+      "action": "expertTagMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 新增标签，expertTagMapper.updateByExampleSelective 软删 zp_expert_tag 中待删除标签",
+      "targets": [
+        "zp_expert_tag"
+      ],
+      "outcome": "专家标签集合按本次申请信息同步完成",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L56",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L170"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L281 if (actorTypeId != null && !ExpertApplyTypeService.DEFAULT_ACTOR_TYPE_ID.equals(actorTypeId)) 成立时触发",
+      "action": "ActorTypeRefServiceImpl.upsert：先 selectByUniqueKey 查 xhy_actor_type_ref，命中软删行则 updateById 恢复（L138），否则 insertSelective 新增主体↔专家类型归属",
+      "targets": [
+        "xhy_actor_type_ref"
+      ],
+      "outcome": "专家与本次申请选择的专家类型建立归属关系；默认类型不建归属",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L145",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L139"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L297 if (exist == null) 成立时 insert，否则按 L297 else !(exist == null) 更新",
+      "action": "UserWriteServiceImpl 保存专家个人用户：userMapper.insertSelective(user) 新建或 updateByPrimaryKeySelective(user) 更新 xhy_user",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "专家个人用户档案随审核通过落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L6722 if (!answerList.isEmpty()) 成立时触发",
+      "action": "copySubFormAnswersToExpert 对每个子表单调用 formService.copyFormAnswer，answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 写 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "申请记录下的子表单答案复制到专家 recordId",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6723"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（审核通过分支内执行，前置校验已通过）",
+      "action": "expertApplyMapper.updateByPrimaryKeySelective(expertApply) 把 expertId、updateTime 回写到 zp_expert_apply",
+      "targets": [
+        "zp_expert_apply"
+      ],
+      "outcome": "申请与新建专家建立关联，后续继续生成证书",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L874"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（审核通过分支末端执行）",
+      "action": "expertService.genExpertCert：memberCertMapper.insertSelective(memberCert) 写 zp_member_cert 生成证书，autoGenRecordMapper.insertSelective(record) 写 xhy_cert_auto_gen_record",
+      "targets": [
+        "zp_member_cert",
+        "xhy_cert_auto_gen_record"
+      ],
+      "outcome": "专家证书与自动生成流水落库，接口返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1324",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAutoGenServiceImpl.java#L59"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_expert_apply",
+      "detail": "expertApplyMapper.updateByPrimaryKeySelective 回写审核状态、rejectRemark、expertId、updateTime（拒绝 L829、忽略 L841、通过后 L874）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L829",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L874"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_expert_info",
+      "detail": "expertInfoMapper.insertSelective/updateByPrimaryKeySelective 保存专家档案，证书生成时再次更新专家状态（ExpertCertServiceImpl#L81）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L244",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCertServiceImpl.java#L81"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys 批量复制申请子表单答案到专家记录，另有 insertSelective/updateByPrimaryKeySelective 等答案写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6723"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 写入专家申请失败订阅消息（@Async 通知）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "certNoMapper.batchUpdateSelective 更新编号片段配置，noRuleMapper.incrCurrentValue 递增规则当前值",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper 按 jobLevel/tag/branch 规则 incr 计数或 insertSelective 补齐配置行",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_expert_tag",
+      "detail": "expertTagMapper.batchInsertSelectiveWithoutGeneratedKeys 新增标签、updateByExampleSelective 软删标签",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L56",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertTagServiceImpl.java#L170"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_actor_type_ref",
+      "detail": "actorTypeRefMapper.updateById 恢复软删归属、insertSelective 新增主体↔专家类型归属",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L139",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L145"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.insertSelective 生成专家会员证书记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1324"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.insertSelective/updateByPrimaryKeySelective 新建或更新专家个人用户档案",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_cert_auto_gen_record",
+      "detail": "autoGenRecordMapper.insertSelective 记录证书自动生成流水",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAutoGenServiceImpl.java#L59"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExpertApplyServiceImpl.audit",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖审核及专家、答案、证书生成等全部读写",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L816"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 applyStatus",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "applyStatus 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "登录上下文注入缺失（@RequestShId 抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "按登录租户查不到申请",
+      "result": "返回 HTTP 200、业务码 447，提示“申请不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L821"
+      ]
+    },
+    {
+      "condition": "申请记录已软删",
+      "result": "返回 HTTP 200、业务码 447，提示“申请记录已删除”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L822"
+      ]
+    },
+    {
+      "condition": "申请当前状态不在 {0,3}",
+      "result": "返回 HTTP 200、业务码 447，提示“当前申请已审核”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L823"
+      ]
+    },
+    {
+      "condition": "专家编号规则未配置可递增片段",
+      "result": "返回 HTTP 200、业务码 447，提示“请先设置可递增的编号规则！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "condition": "发证时协会数据缺失",
+      "result": "返回 HTTP 200、业务码 447，提示“协会数据错误！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1319"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ExpertApplyTypeSupport.replacePersonPage 源码被截断，类型专属字段替换与答案补齐细节未静态确认。",
+    "saveExpertInfo、copyFormAnswer、genExpertCert 下层方法源码被截断，副作用按静态 dbOps 归并概括。",
+    "subscribeTemplateService.push 标为 @Async，通知失败与重试策略未静态确认。",
+    "genNo 内部按规则类型选择递增片段（含 incrCurrentValue 等），各分支细节未完整展开。"
+  ]
+}

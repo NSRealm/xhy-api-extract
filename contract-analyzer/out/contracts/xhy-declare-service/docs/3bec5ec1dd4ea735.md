@@ -12,7 +12,7 @@
 | 处理方法 | `com.declare.controller.WxProjectDeclarationController#declarationList(java.lang.Integer,java.lang.String,java.lang.Integer,java.lang.Integer,java.lang.Boolean,javax.servlet.http.HttpServletRequest)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-declare-service/src/main/java/com/declare/controller/WxProjectDeclarationController.java#L42-L48` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：23） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：25） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 ## 2. 安全与横切策略链
@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -355,6 +355,10 @@
 | `com.shy.common.exception.AuthorityExpiredException` | `-` | L44 if (authentication == null) | `new AuthorityExpiredException()` | `xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L45` |
 
 
+**静态分析诊断与截断提示**：
+
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/25 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+
 **调用链源码切片索引**：
 
 - `[L0 controller]` `com.declare.controller.WxProjectDeclarationController#declarationList(java.lang.Integer,java.lang.String,java.lang.Integer,java.lang.Integer,java.lang.Boolean,javax.servlet.http.HttpServletRequest)` → `xhy-declare-service/src/main/java/com/declare/controller/WxProjectDeclarationController.java#L42-L48`
@@ -368,6 +372,7 @@
 - `[L2 service]` `com.declare.service.impl.ProjectDeclarationServiceImpl#getMmsUserIds(java.lang.Integer,java.lang.Long)` → `xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3079-L3089`（条件：`L202 if (!isConsole)`）
 - `[L2 service]` `com.declare.dao.impl.XhyProjectDeclarationDaoImpl#getAllDecIds(java.lang.Integer,java.lang.Boolean,java.lang.Boolean,java.lang.Integer,java.util.List)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclarationDaoImpl.java#L197-L201`（条件：`L208 if (isConsole)`）
 - `[L2 service]` `com.declare.dao.impl.XhyProjectDeclareRecordDaoImpl#getCommitCount(java.lang.Integer,java.util.List,java.lang.Long)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L46-L49`（条件：`L208 if (isConsole)`）
+- `[L2 service]` `com.declare.dao.impl.XhyProjectDeclarationDaoImpl#getAllDecIds(java.lang.Integer,java.lang.Boolean,java.lang.Boolean,java.lang.Integer,java.util.List)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclarationDaoImpl.java#L197-L201`（条件：`L208 if (isConsole)`）
 - `[L2 service]` `com.declare.dao.impl.XhyProjectDeclarationDaoImpl#getAllDecIds(java.lang.Integer,java.lang.String,java.lang.Boolean,java.lang.Boolean)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclarationDaoImpl.java#L203-L206`
 - `[L2 service]` `com.declare.dao.impl.XhyProjectDeclareRecordDaoImpl#getSubmittedCount(java.lang.Integer,java.util.List,java.util.List)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L51-L54`
 - `[L2 service]` `com.declare.dao.impl.XhyProjectDeclareRecordDaoImpl#getAllRecordCount(java.lang.Integer,java.util.List,java.util.List)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L61-L64`
@@ -379,4 +384,4 @@
 - `[L4 component]` `com.shy.common.util.TokenUtils#resolveBearerToken(javax.servlet.http.HttpServletRequest)` → `xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L108-L122`
 - `[L4 other]` `com.shy.common.util.RequestContextUtil#getRequest()` → `xhy-common/src/main/java/com/shy/common/util/RequestContextUtil.java#L21-L27`
 - `[L4 service]` `com.declare.dao.impl.XhyProjectDeclareRecordDaoImpl#buildMmsUserCommitWrapper(java.lang.Integer,java.util.List,com.declare.entity.dto.MmsDeclareRecordSearchDto)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L237-L261`（条件：`L202 if (!isConsole)`）
-- `[L5 service]` `com.declare.dao.impl.XhyProjectDeclareRecordDaoImpl#buildTitleSearchWrapper(java.lang.String,java.lang.Long,com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L378-L386`（条件：`L202 if (!isConsole)`）
+- `[L4 service]` `com.declare.dao.impl.XhyProjectDeclarationDaoImpl#getQueryWrapper(java.lang.Integer,java.lang.Boolean,java.lang.Boolean,java.lang.Integer,java.util.List)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclarationDaoImpl.java#L237-L266`

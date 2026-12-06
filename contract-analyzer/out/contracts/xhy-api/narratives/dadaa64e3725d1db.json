@@ -1,0 +1,255 @@
+{
+  "summary": "管理端批量抽奖接口，GET /admin/prize_user/getPrizeUserByCheckListV2，需管理端登录（Bearer 令牌、主体类型校验与请求签名）并由 @RequestShId 注入 shId。以 ACTIVITY_PRIZE_LOCK+prizeId 的 Redis 锁串行化同一奖项抽取，先统计已中奖数并校验奖项，再按议程、签到与红名单筛选候选人，循环 batchLottery 次随机抽取，逐条写入 zp_activity_prize_user 并软删 zp_activity_prize_reduser，事务内完成后释放锁返回中奖列表。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（鉴权、签名校验与参数解析通过后执行）",
+      "action": "控制器把 @RequestShId 注入的 shId 写入 prizeUser，调用 redisUtil.tryLock(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId(), 60000) 抢锁，失败返回 456",
+      "targets": [
+        "Redis 锁 ACTIVITY_PRIZE_LOCK+prizeId"
+      ],
+      "outcome": "抢锁成功 locked=true 进入抽奖；失败返回 HTTP 200、业务码 456「系统处理中！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityPrizeUserController.java#L78-L88",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L89-L92"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L83 if (redisUtil.tryLock(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId(),60000)) 成立时触发",
+      "action": "调用 activityPrizeUserMapper.selectCount(record) 统计已中奖数，再调用 activityPrizeMapper.selectByPrimaryKeyWithTenant(prizeId,shId) 查奖项；奖项失败/已删除/activityId 不符或剩余名额为 0 时返回空数组，否则计算 batchLottery",
+      "targets": [
+        "zp_activity_prize_user",
+        "zp_activity_prize"
+      ],
+      "outcome": "得到 prizedCount、奖项实体与 batchLottery；无效奖项或名额耗尽直接返回空列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L179-L196",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L240"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L83 if (redisUtil.tryLock(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId(),60000)) 成立时触发",
+      "action": "filtrateUserByAgendaId 调用 signUpInfoService.getSignUpInfoBySubjectIdAndShId(shId,activityId)，内部 signUpInfoMapper.selectByExampleLimitOne(example) 查询 xhy_sign_up_info",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "得到报名配置；为空时 AssertUtils.error 抛 HTTP 200、业务码 447「未找到报名配置！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L220",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L453"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L221 if (!StringUtils.isBlank(agendaNum)) 成立时触发",
+      "action": "按逗号拆分 agendaNum 循环调用 activityUserMapper.getListByAgendaId(shId,signUpInfo.getId(),Long.parseLong(s)) 查询 xhy_sign_up_user 与 zp_activity_agenda_user，收集议程绑定用户 id",
+      "targets": [
+        "xhy_sign_up_user",
+        "zp_activity_agenda_user"
+      ],
+      "outcome": "得到 boundUserIds；agendaNum 为空时返回空列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L221-L229",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L660-L669"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L83 if (redisUtil.tryLock(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId(),60000)) 成立时触发",
+      "action": "调用 findUserIdByActivityIdAndPrizeId 内 activityPrizeUserMapper.selectByExample(example) 读取活动已中奖 actUserId 集合，并调用 signUpUserService.getCheckUserList 查询报名已签到人员",
+      "targets": [
+        "zp_activity_prize_user",
+        "xhy_sign_up_info",
+        "xhy_sign_up_user"
+      ],
+      "outcome": "得到已中奖 userIds 与签到 userId 列表；未找到活动信息时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L201-L205",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L836"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L83 if (redisUtil.tryLock(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId(),60000)) 成立时触发（循环 batchLottery 次逐次执行）",
+      "action": "每轮 getPrizeUserForEach 调用 signUpUserService.selectCheckUserIdList 取候选报名人（xhy_sign_up_user），并调用 activityPrizeReduserService.selectListByPrizeId 查红名单（zp_activity_prize_reduser）",
+      "targets": [
+        "xhy_sign_up_user",
+        "zp_activity_prize_reduser"
+      ],
+      "outcome": "红名单非空时候选列表取红名单；候选为空时本轮返回 null 跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L247-L258",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeReduserServiceImpl.java#L69"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L256 else !(!redList.isEmpty()) 成立时触发",
+      "action": "红名单为空时调用 selectUserIdListByActivityId 查其它奖项红名单并 list.removeAll，再 removeAll(findUserIdByActivityIdAndPrizeId(shId,activityId,...)) 剔除已中奖用户，候选为空返回 null",
+      "targets": [
+        "zp_activity_prize_reduser",
+        "zp_activity_prize_user"
+      ],
+      "outcome": "候选列表去除其它奖项红名单与已中奖用户；清空后本轮不产出中奖记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeReduserServiceImpl.java#L78",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L261-L269"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L83 if (redisUtil.tryLock(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId(),60000)) 成立时触发；其中用户查询仅在 L287 if (null != activityUser) 成立时触发",
+      "action": "Random 随机取 actUserId 组装 TkActivityPrizeUser，调用 signUpUserService.getById(actUserId) 取报名人姓名与 userId，再 userMapper.selectByPrimaryKey(userId) 取 xhy_user 头像",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_user"
+      ],
+      "outcome": "得到含 actUserId、username、userImage 的中奖记录对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L271-L294",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L83 if (redisUtil.tryLock(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId(),60000)) 成立时触发（每抽中一人执行一次）",
+      "action": "调用 activityPrizeUserMapper.insertSelective(prizeUser) 将中奖记录写入 zp_activity_prize_user",
+      "targets": [
+        "zp_activity_prize_user"
+      ],
+      "outcome": "新增一条 deleted=0、cancel=0 的中奖记录并加入返回列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L296"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L83 if (redisUtil.tryLock(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId(),60000)) 成立时触发（插入中奖记录之后执行）",
+      "action": "调用 activityPrizeReduserService.deleteByUserIdActivityId(actUserId,shId,activityId)，内部 updateByExampleSelective(record,example) 软删 zp_activity_prize_reduser 红名单",
+      "targets": [
+        "zp_activity_prize_reduser"
+      ],
+      "outcome": "该中奖者的红名单记录被删除，避免后续重复中奖",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeReduserServiceImpl.java#L89",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L298"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（循环结束后执行）",
+      "action": "循环结束后返回中奖列表，控制器 finally 中 locked 为真时 redisUtil.del(Constants.ACTIVITY_PRIZE_LOCK + prizeUser.getPrizeId()) 释放锁",
+      "targets": [
+        "Redis 锁 ACTIVITY_PRIZE_LOCK+prizeId",
+        "HTTP 响应体"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为本次抽中的中奖记录列表；锁在本请求内释放",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityPrizeUserController.java#L89-L94",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L93-L97"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_activity_prize_user",
+      "detail": "循环内对每个抽中用户执行 activityPrizeUserMapper.insertSelective(prizeUser) 新增中奖记录，事务 rollbackFor=Exception.class",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L296"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_prize_reduser",
+      "detail": "每个中奖用户执行 activityPrizeReduserService.deleteByUserIdActivityId，内部 activityPrizeReduserMapper.updateByExampleSelective(record,example) 软删红名单",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeReduserServiceImpl.java#L89"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "ACTIVITY_PRIZE_LOCK + prizeId",
+      "detail": "redisUtil.tryLock(key,60000) 以 setIfAbsent 抢占 60 秒分布式锁，finally 中 locked 为真时 redisUtil.del(key) 释放",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityPrizeUserController.java#L83",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityPrizeUserController.java#L91"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ActivityPrizeUserServiceImpl.getPrizeUserListBatch",
+      "detail": "@Transactional(rollbackFor=Exception.class) 与 @DataSource(DataSourceType.WRITE) 包裹批量抽奖，异常时回滚全部中奖写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L171-L172"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一 prizeId 已有请求持有 ACTIVITY_PRIZE_LOCK 锁",
+      "result": "返回 HTTP 200、业务码 456，消息「系统处理中！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityPrizeUserController.java#L86-L88"
+      ]
+    },
+    {
+      "condition": "奖项不存在、deleted=1 或 activityId 与奖项不匹配",
+      "result": "返回 HTTP 200、业务码 0，data 为空数组",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L182-L185"
+      ]
+    },
+    {
+      "condition": "剩余名额 remainCount 为 0",
+      "result": "返回 HTTP 200、业务码 0，data 为空数组",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L187-L190"
+      ]
+    },
+    {
+      "condition": "按 activityId 查不到报名配置（signUpInfo == null）",
+      "result": "返回 HTTP 200、业务码 447，消息「未找到报名配置！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L453"
+      ]
+    },
+    {
+      "condition": "活动信息不存在（signUpInfo == null 于 getCheckUserList）",
+      "result": "返回 HTTP 200、业务码 447，消息「未找到活动信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L836"
+      ]
+    },
+    {
+      "condition": "按 actUserId 查不到报名人员（signUpUser == null 于 getById）",
+      "result": "返回 HTTP 200、业务码 447，消息「未找到报名人员信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1617"
+      ]
+    },
+    {
+      "condition": "某轮候选列表 list.isEmpty() 为真",
+      "result": "getPrizeUserForEach 返回 null，该轮跳过，最终列表数量可能小于 batchLottery",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L267-L269"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 reserveNum",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "selectCount(record) 为通用 Mapper 方法，实体字段之外的具体 SQL 未展示",
+    "getCheckUserList 的 XML（L102-L124）动态 if 过滤字段未完整展示",
+    "红名单删除方法体被截断，仅可见内部 updateByExampleSelective 调用",
+    "@Validated TkActivityPrizeUser 的字段校验注解未在切片中展示",
+    "signUpUserService.selectCheckUserIdList 的 reserveNum 转 isMember 后 SQL 过滤细节未展示"
+  ]
+}

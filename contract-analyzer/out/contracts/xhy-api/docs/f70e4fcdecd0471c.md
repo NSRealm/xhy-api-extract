@@ -46,8 +46,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -71,7 +71,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：按单位名称或用户名模糊搜索会员（GET /mms/user/searchMember，MmsUserController.searchMember）。shId、keyword 为必填 query，受 Bearer 令牌与请求签名校验，响应标注 @DesensitizationData 走脱敏拦截器。keyword 空白时直接返回业务码 456；否则固定分页取前 20 条，经 XhyMemberMapper.getMembersByCompanyNameOrUsername 关联查询 xhy_member/xhy_user/xhy_company/zp_job；无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | MmsUserController.searchMember 接收 @RequestParam shId、keyword，方法标注 @DesensitizationData，对返回数据启用脱敏处理。 | /mms/user/searchMember, @DesensitizationData | 进入搜索逻辑，响应将经脱敏拦截器处理 | `xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L309-L311` |
+| 2 | 仅在 L312 if (StringUtils.isBlank(keyword)) 成立时触发 | keyword 为空白时执行 return ResponseUtil.fail(456, "请输入需要查询的会员信息！")，不查询数据库。 | ResponseUtil.fail(456, ...), StringUtils.isBlank(keyword) | 返回 HTTP 200、业务码 456，提示“请输入需要查询的会员信息！” | `xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L312-L314` |
+| 3 | 无条件（前置校验通过后执行） | memberService.getMembersByCompanyNameOrUsername(shId, keyword)：先 PageHelper.startPage(1, 20) 固定取前 20 条，再转发 memberQueryService 查询。 | PageHelper.startPage(1, 20), getMembersByCompanyNameOrUsername | 查询被限制为第 1 页、每页 20 条 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L475-L479` |
+| 4 | 无条件（前置校验通过后执行） | memberMapper.getMembersByCompanyNameOrUsername(shId, keyword) 执行 XhyMemberMapper.xml 中的关联查询，按单位名称/用户名匹配并读取 xhy_member、xhy_user、xhy_company、zp_job 数据。 | xhy_member, xhy_user, xhy_company | 得到符合条件的 MemberExpireInfo 列表（最多 20 条） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L334-L337`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1180-1196` |
+| 5 | 无条件（前置校验通过后执行） | controller 将结果经 ResponseUtil.ok(list) 返回，响应体由 @DesensitizationData 脱敏后输出。 | ResponseUtil.ok(list), MemberExpireInfo | 返回 HTTP 200、业务码 0，data 为会员搜索结果列表 | `xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L315-L316`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- keyword 为空白字符串（含纯空格，StringUtils.isBlank 为 true） → 返回 HTTP 200、业务码 456，提示“请输入需要查询的会员信息！”（`xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L312-L314`）
+- 缺少必填 query 参数 shId 或 keyword → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 参数类型转换失败（如传入非数字） → 返回 HTTP 200、业务码 445（TypeMismatch 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 查询无匹配结果（keyword 非空白但无命中） → 返回 HTTP 200、业务码 0，data 为空列表（`xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L315-L316`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyMemberMapper.getMembersByCompanyNameOrUsername 的 XML 动态 if 条件细节未完全展开，匹配字段以 mapper XML 为准。
+- @DesensitizationData 实际脱敏字段范围由脱敏拦截器与注解实现决定。
+- 结果列表的排序规则由 XML 决定，静态摘要未给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

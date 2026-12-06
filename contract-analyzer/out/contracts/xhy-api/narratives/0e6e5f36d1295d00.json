@@ -1,0 +1,211 @@
+{
+  "summary": "删除专委会活动主题（仅总会）：先校验主题存在、未删除且属本租户，存在任何申请记录（含草稿）时拒绝并提示只能下线；通过后在同一事务内软删主题（deleted=true），并软删该主题的阶段配置（阶段、任务及其专属表单）。写库涉及 xhy_committee_activity_topic、xhy_stage_task、xhy_stage，无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器注入 @LoginInfo 主体后调用 topicService.delete(shId, topicId)，进入带 @Transactional(rollbackFor=Exception.class) 的 delete 方法",
+      "targets": [
+        "AdminCommitteeActivityTopicController",
+        "CommitteeActivityTopicServiceImpl"
+      ],
+      "outcome": "进入事务方法体，后续任一步异常整体回滚",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityTopicController.java#L73-L74",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L210-L212"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getTopic 内 AssertUtils.notNull(topicId)、assertSameShId 后执行 topicMapper.selectByPrimaryKey(topicId)，校验主题存在且未删除，随后 assertHq 限定仅总会",
+      "targets": [
+        "xhy_committee_activity_topic"
+      ],
+      "outcome": "topicId 为空或主题不存在/已删除抛 447；主题跨租户或非总会身份抛 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L254-L258",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L214"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "countApply 调用 committeeActivityMapper.countByTopicIds(shId,topicIds,branchId,false) 统计该主题申请数（含未提交草稿）",
+      "targets": [
+        "xhy_committee_activity",
+        "xhy_stage_instance_task_snapshot",
+        "xhy_stage_task_submit"
+      ],
+      "outcome": "applyCount>0 时返回 HTTP 200、业务码 447「该主题已有申请记录，只能下线」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L218-L219",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L357"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 update（id、deleted=true、updateTime=now）并执行 topicMapper.updateByPrimaryKeySelective(update) 软删主题",
+      "targets": [
+        "xhy_committee_activity_topic"
+      ],
+      "outcome": "主题行被逻辑删除，后续同事务继续软删其阶段配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L221-L226"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "同事务调用 stageTemplateService.deleteTemplate，经 stageMapper.selectByExample、stageTaskMapper.selectByExample 读取本主题阶段与任务配置",
+      "targets": [
+        "xhy_stage",
+        "xhy_stage_task"
+      ],
+      "outcome": "阶段配置为空时 deleteTemplate 直接返回，不产生阶段/任务写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L228",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageTemplateServiceImpl.java#L228-L233"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L243 if (!tasks.isEmpty()) 成立时触发",
+      "action": "tasks 逐条置 deleted=true、updateTime 后执行 stageTaskMapper.batchUpdateSelective(tasks)，并对任务 formId 逐个执行 formService.deleteForm 软删专属表单",
+      "targets": [
+        "xhy_stage_task",
+        "xhy_form（任务专属表单）"
+      ],
+      "outcome": "任务定义批量逻辑删除，任务专属表单同步逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageTemplateServiceImpl.java#L238-L247"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "stages 逐条置 deleted=true、updateTime 后执行 stageMapper.batchUpdateSelective(stages) 批量软删阶段配置",
+      "targets": [
+        "xhy_stage"
+      ],
+      "outcome": "本主题阶段配置被逻辑删除，事务提交后配置侧不可见",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageTemplateServiceImpl.java#L249-L253"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器执行 ResponseUtil.ok() 返回空结果，事务提交",
+      "targets": [
+        "响应体"
+      ],
+      "outcome": "HTTP 200、业务码 0；任一步抛异常则整体回滚",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCommitteeActivityTopicController.java#L75",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L210"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_committee_activity_topic",
+      "detail": "topicMapper.updateByPrimaryKeySelective(update) 将主题 deleted 置 true 并更新 updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L222-L226"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_stage_task",
+      "detail": "stageTaskMapper.batchUpdateSelective(tasks) 批量软删任务定义（仅在 tasks 非空时执行）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageTemplateServiceImpl.java#L243-L244"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_stage",
+      "detail": "stageMapper.batchUpdateSelective(stages) 批量软删本主题阶段配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageTemplateServiceImpl.java#L249-L253"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CommitteeActivityTopicServiceImpl.delete + StageTemplateServiceImpl.deleteTemplate",
+      "detail": "@Transactional(rollbackFor=Exception.class)：主题软删与阶段配置软删在同一事务内完成，异常回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L210",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageTemplateServiceImpl.java#L221"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带必填参数 topicId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "topicId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "主题不存在或已被逻辑删除",
+      "result": "返回 HTTP 200、业务码 447（主题不存在或已被删除）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L257"
+      ]
+    },
+    {
+      "condition": "登录身份非总会（分支机构调用）",
+      "result": "返回 HTTP 200、业务码 426（assertHq 抛 NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L87-L92"
+      ]
+    },
+    {
+      "condition": "该主题已有申请记录（含未提交草稿）",
+      "result": "返回 HTTP 200、业务码 447「该主题已有申请记录，只能下线」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L219"
+      ]
+    },
+    {
+      "condition": "登录租户 shId 与数据所属租户不一致",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L100-L102"
+      ]
+    },
+    {
+      "condition": "该主题从未配置阶段（stages 为空）",
+      "result": "deleteTemplate 直接返回，不写 xhy_stage/xhy_stage_task，接口仍返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageTemplateServiceImpl.java#L228-L231"
+      ]
+    },
+    {
+      "condition": "阶段配置软删时 bizType 不在已知枚举内",
+      "result": "返回 HTTP 200、业务码 447「业务类型不合法」",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageTemplateServiceImpl.java#L333"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "formService.deleteForm 对 xhy_form 的软删细节未在 digest 展开，未单独列为写库表。",
+    "stageTaskMapper/stageMapper.batchUpdateSelective 的批量 SQL 与受影响行数未给出。",
+    "countByTopicIds 的 foreach/if 动态条件在空入参场景的行为未展开。",
+    "事务边界按 @Transactional(rollbackFor=Exception.class) 标注推断，运行期数据源与传播行为未验证。"
+  ]
+}

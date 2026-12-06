@@ -912,9 +912,20 @@ def build_responses(m, eff_produces, types_catalog):
         })
         return responses, writes_raw
 
-    # 2) String 返回值（Spring @RestController 默认走 StringHttpMessageConverter 输出 text/plain，除非 produces 显式为 json）
+    # 2) String 返回值（含声明为 Object 但所有 return 分支实际均为 java.lang.String，如支付宝/微信纯文本回调）
+    # Spring @RestController 按运行期返回值类型走 StringHttpMessageConverter 输出 text/plain，除非 produces 显式为 json
     produces_json = any("json" in p.lower() for p in eff_produces)
-    if er == "java.lang.String" and not produces_json:
+    all_string_returns = (
+        er == "java.lang.Object"
+        and bool(returns)
+        and all(
+            not r.get("wrapper")
+            and not r.get("ternaryBranches")
+            and (r.get("resolvedType") or {}).get("erasure") == "java.lang.String"
+            for r in returns
+        )
+    )
+    if (er == "java.lang.String" or all_string_returns) and not produces_json:
         lits = []
         for r in returns:
             for lv in r.get("literalValues") or []:

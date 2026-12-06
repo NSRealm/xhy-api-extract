@@ -1,0 +1,225 @@
+{
+  "summary": "管理端新增活动设置模板，需 admin Bearer 登录与请求签名校验，且仅总会（非分支管理员）可配置。控制器将 @RequestShId 注入的 shId 写入 dto 后调用 service.add，先校验所属/活动类别/名称唯一，再按 sourceActivityId 是否为空选择复制来源活动设置快照与表单或初始化空表单，随后在事务内写模板并在有来源时复制活动工具栏。主要副作用为写 xhy_activity_setting_template、xhy_form、xhy_form_field、xhy_form_page、xhy_home_icon，任一步失败整体回滚。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验权限/所属/活动类别（assertHqCanConfig、resolveBelongType、assertActivityType），随后用 templateMapper.selectByExampleLimitOne(example) 查重模板名称。",
+      "targets": ["活动设置模板配置权限", "xhy_activity_setting_template"],
+      "outcome": "校验通过得到 belong 与唯一名称；非总会、所属或类别不合法、名称重复均抛 ValidateException（447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivitySettingTemplateController.java#L59-L67",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L635"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L123 if (sourceId != null) 成立时触发",
+      "action": "读取来源活动并校验存在性与类别：activityMapper.selectByExampleLimitOne(buildSourceActivityExample(shId,sourceActivityId))。",
+      "targets": ["xhy_activity"],
+      "outcome": "source 为 null 抛“来源活动不存在或无权查看”，类别不一致抛“来源活动类别与模板不一致”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L287"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L123 if (sourceId != null) 成立时触发",
+      "action": "读取来源活动的报名记录：signUpInfoMapper.selectByExampleLimitOne(example)（按 subjectId 与 SignUpType.ACTIVITY 查询）。",
+      "targets": ["xhy_sign_up_info"],
+      "outcome": "得到 signUp 或 null，决定后续是否补全来源快照",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L293 if (signUp != null) 成立时触发",
+      "action": "补全设置快照：settingMapper.selectByExampleLimitOne(example) 读支付设置，并据报名/活动信息填充快照字段。",
+      "targets": ["zp_pay_invoice_setting", "xhy_activity_info"],
+      "outcome": "settings 纳入报名、活动与 paySet 快照字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L50"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L300 if (signUp.getFormId() != null) 成立时触发",
+      "action": "读取来源表单与分页：formMapper.selectByPrimaryKey(formId)、pageMapper.selectByExample(example)，随后调用 formService.copyForm 复制表单母本。",
+      "targets": ["xhy_form", "xhy_form_page"],
+      "outcome": "返回复制后的 formId 并作为模板表单；表单信息缺失抛“未找到表单信息！”（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L326",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L123 else !(sourceId != null) 成立时触发",
+      "action": "写入表单母本：formMapper.insertSelective(form) 新增 xhy_form 记录（复制或初始化表单路径）。",
+      "targets": ["xhy_form"],
+      "outcome": "新表单主记录落库，formId 回填模板行",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 成立时触发",
+      "action": "批量写入表单字段：fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 落库 xhy_form_field。",
+      "targets": ["xhy_form_field"],
+      "outcome": "来源/初始化表单字段批量插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L214 if (!pageList.isEmpty()) 成立时触发",
+      "action": "批量写入表单分页：pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 落库 xhy_form_page。",
+      "targets": ["xhy_form_page"],
+      "outcome": "来源/初始化表单分页批量插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装模板行（shId/name/belongType/activityType/formId/settings/sourceActivityId/审计字段/deleted=false）后执行 templateMapper.insertSelective(row) 写入 xhy_activity_setting_template。",
+      "targets": ["xhy_activity_setting_template"],
+      "outcome": "模板主记录落库，row.getId() 供后续工具栏复制使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L145"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L148 if (sourceId != null) 成立时触发",
+      "action": "复制工具栏：homeIconMapper.selectByExample(example) 读源活动工具栏，过滤容器类项后 homeIconMapper.batchInsertSelective(targetList) 写 xhy_home_icon。",
+      "targets": ["xhy_home_icon"],
+      "outcome": "来源活动工具栏项复制为模板工具栏；源为空或整批为空时直接返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L65",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L276"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_activity_setting_template",
+      "detail": "新增模板主记录 templateMapper.insertSelective(row)",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L145"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "新增/复制表单母本 formMapper.insertSelective(form)（branch L123 else !(sourceId != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "批量插入表单字段 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList)（branch L207 if (!fieldList.isEmpty())）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "批量插入表单分页 pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList)（branch L214 if (!pageList.isEmpty())）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_home_icon",
+      "detail": "复制活动工具栏 homeIconMapper.batchInsertSelective(targetList)（branch L148 if (sourceId != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L276"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ActivitySettingTemplateServiceImpl.add / HomeIconServiceImpl.addToolbarCopy",
+      "detail": "两处 @Transactional(rollbackFor=Exception.class)，模板新增与工具栏复制失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L113",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L221"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "当前用户为分支管理员（adminBranch 非空且非 0）",
+      "result": "返回 HTTP 200、业务码 447，提示“仅总会可配置活动模板”，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L605"
+      ]
+    },
+    {
+      "condition": "belongType 显式传入但既不是总会也不是分支机构所属值",
+      "result": "返回 HTTP 200、业务码 447，提示“所属不合法”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L615"
+      ]
+    },
+    {
+      "condition": "activityType 为 null 或不在 1~6 范围",
+      "result": "返回 HTTP 200、业务码 447，提示“活动类别不合法”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L630"
+      ]
+    },
+    {
+      "condition": "同所属同类别下已存在同名未删除模板",
+      "result": "返回 HTTP 200、业务码 447，提示“同所属同类别下模板名称已存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L635"
+      ]
+    },
+    {
+      "condition": "sourceActivityId 非空但来源活动不存在、已删除或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示“来源活动不存在或无权查看”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L288"
+      ]
+    },
+    {
+      "condition": "sourceActivityId 非空且来源活动类别与请求 activityType 不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“来源活动类别与模板不一致”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L289"
+      ]
+    },
+    {
+      "condition": "来源活动报名表单信息缺失（formId 为空或表单记录不存在）",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到表单信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L366"
+      ]
+    },
+    {
+      "condition": "@RequestShId / @LoginInfo 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "copyFromActivity 内 fillSettingsFromSignUp/fillSettingsFromActivity 等切片被截断，快照字段精确覆盖范围无法静态确认。",
+    "FormServiceImpl.initForm/copyForm 内部实现被截断，表单、字段、分页写入的精确顺序与内容无法完全确认。",
+    "xhy_point_relation、zp_cert 等表的读取位于被截断的下层方法，具体触发分支未在切片中展示。",
+    "工具栏复制会跳过容器类项，xhy_home_icon 实际写入行数依赖来源活动已配置的工具栏数据。",
+    "事务仅覆盖模板服务与工具栏复制两处 @Transactional，跨库或异步补偿逻辑未见静态证据。"
+  ]
+}

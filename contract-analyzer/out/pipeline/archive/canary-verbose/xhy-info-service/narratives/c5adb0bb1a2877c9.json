@@ -1,0 +1,210 @@
+{
+  "summary": "小程序管理端新闻/风采文章下线接口（POST /minaAdmin/${application.prefix}/news_events/downline，解析后为 /minaAdmin/infoApp/news_events/downline）：请求经 Bearer 令牌认证、/minaAdmin 管理端主体校验、开发环境内网免登与请求签名防重放校验，并由 @RequestShId 注入当前租户 shId；id 为空直接返回业务码 443，否则在 @Transactional(rollbackFor = Exception.class) 事务内校验文章归属后，级联将 xhy_home_slide、xhy_home_headline 与 xhy_article 更新为下线状态，并清理 PC 文章与微信首页新闻的 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求到达后执行）",
+      "action": "收到 POST /minaAdmin/infoApp/news_events/downline：先经 Bearer 令牌认证（Redis 会话）、/minaAdmin 管理端主体类型校验、开发环境内网直连免登过滤器、请求签名与防重放校验、全局 IP+URI 频控与请求体缓存等横切规则，再由 @RequestShId 解析器注入当前租户 shId 并绑定参数 Integer id；当 id == null 时直接返回 ResponseUtil.badArgument()",
+      "targets": [
+        "MinaNewsEventsController#downline",
+        "RequestShId"
+      ],
+      "outcome": "id 为 null 时返回 HTTP 200、业务码 443（badArgument）；否则继续调用 articleService.online(shId, id, 0)",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L81-L88",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92",
+        "xhy-common/src/main/java/com/shy/common/auth/filter/InnerAccessAuthFilter.java#L28-L96",
+        "xhy-info-service/src/main/java/com/info/config/web/WebMvcConfig.java#L50",
+        "xhy-common/src/main/java/com/shy/common/config/RequestShIdResolver.java#L17-L39",
+        "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "id != null",
+      "action": "调用带 @Transactional(rollbackFor = Exception.class) 的 articleService.online(shId, id, 0)：先调用 articleDao.findById(id) 经 XhyBaseDaoImpl#findById 执行 baseMapper.selectById(id) 查询 xhy_article，并断言 article 非空且 article.getShId() 与当前租户 shId 一致",
+      "targets": [
+        "xhy_article",
+        "ArticleServiceImpl#online"
+      ],
+      "outcome": "article 为 null 或 !Objects.equals(article.getShId(), shId) 时抛出 ValidateException(\"文章不存在或无操作权限\")（HTTP 200、业务码 447），事务回滚",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L749-L755",
+        "xhy-info-service/src/main/java/com/info/entity/common/XhyBaseDaoImpl.java#L29-L33"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "文章归属校验通过",
+      "action": "调用 homeSlideDao.updatePublishStatusByArticleId(id, 0)：以 articleId = id 构造 LambdaQueryWrapper，执行 this.update(homeSlide, wrapper) 将 xhy_home_slide 中该文章的 publishStatus 更新为 0（下线）",
+      "targets": [
+        "xhy_home_slide"
+      ],
+      "outcome": "关联轮播图下线（publishStatus = 0）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L756",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyHomeSlideDaoImpl.java#L33-L42"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "文章归属校验通过",
+      "action": "调用 homeHeadlineDao.updatePublishStatusByLinkId(shId, id, 2, 0)：以 linkId = id、type = 2、shId 构造 LambdaQueryWrapper，执行 this.update(record, wrapper) 将 xhy_home_headline 中对应记录的 upline 更新为 0",
+      "targets": [
+        "xhy_home_headline"
+      ],
+      "outcome": "关联首页头条下线（upline = 0）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L757",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyHomeHeadlineDaoImpl.java#L37-L45"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "文章归属校验通过",
+      "action": "调用 articleDao.updatePublishStatus(shId, id, 0)：内部再次查询 xhy_article，若 article 为空或 shId 不匹配则直接 return；否则设置 publishStatus = 0（publishTime 仅在原值为空且 publishStatus == 1 时赋值，本次为 0 不触发），执行 updateById(article) 更新 xhy_article",
+      "targets": [
+        "xhy_article"
+      ],
+      "outcome": "文章状态更新为下线；二次校验不通过时不执行 updateById",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L759",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L40-L52"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "数据库状态更新完成",
+      "action": "调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + shId)：通过 RedisTemplate.execute + SCAN（match 前缀*、count 1000）收集 key，keys 非空时执行 redisTemplate.delete(keys)；随后调用 redisUtil.del(Constants.WX_HOME_NEWS + shId)，单 key 时执行 redisTemplate.delete(key[0])，并统一解绑 Redis 连接",
+      "targets": [
+        "Redis(Constants.PC_ARTICLE_IDS + shId)",
+        "Redis(Constants.WX_HOME_NEWS + shId)"
+      ],
+      "outcome": "对应租户的 PC 文章列表缓存与微信首页新闻缓存被删除",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L761-L762",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L106-L130",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（事务内各步骤未抛出异常时）",
+      "action": "online 方法返回 1，控制器执行 return ResponseUtil.ok(\"下线成功\", num)",
+      "targets": [
+        "ResponseUtil#ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 响应（事务已提交）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L764",
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L88",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_home_slide",
+      "detail": "articleDao 归属校验通过后，homeSlideDao.updatePublishStatusByArticleId(id, 0) 以 articleId=id 为条件执行 this.update(homeSlide,wrapper)，把 xhy_home_slide 中该文章的 publishStatus 更新为 0（下线）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L756",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyHomeSlideDaoImpl.java#L33-L42"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_home_headline",
+      "detail": "homeHeadlineDao.updatePublishStatusByLinkId(shId, id, 2, 0) 以 linkId=id、type=2、shId 为条件执行 this.update(record,wrapper)，把 xhy_home_headline 对应记录的 upline 更新为 0",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L757",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyHomeHeadlineDaoImpl.java#L37-L45"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_article",
+      "detail": "articleDao.updatePublishStatus(shId, id, 0) 内部再次校验归属后执行 updateById(article)，把 xhy_article 中该文章的 publishStatus 更新为 0（下线）；二次校验 article 为空或 shId 不匹配时直接 return 不写库",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L759",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L40-L52"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis(Constants.PC_ARTICLE_IDS + shId, Constants.WX_HOME_NEWS + shId)",
+      "detail": "数据库更新完成后调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + shId) 按前缀 SCAN 后批量删除 PC 文章缓存，并调用 redisUtil.del(Constants.WX_HOME_NEWS + shId) 删除单 key 的微信首页新闻缓存；batchDel 仅当 keys 非空时执行 redisTemplate.delete(keys)",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L761-L762",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L106-L130",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ArticleServiceImpl#online",
+      "detail": "@Transactional(rollbackFor = Exception.class) 事务边界覆盖文章归属校验、三张表的状态更新与缓存删除（缓存删除不参与事务），任一数据库异常会回滚 xhy_home_slide、xhy_home_headline、xhy_article 的更新",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L750"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求参数 id == null",
+      "result": "控制器直接返回 ResponseUtil.badArgument()，HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L83-L85",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "上下文缺少 @RequestShId 租户身份注入（如 NoAuthorityException）",
+      "result": "由 GlobeExceptionHandler 处理，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L82",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（id 非整数、格式非法）",
+      "result": "触发 TypeMismatch/BindException，由 GlobeExceptionHandler 处理并返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L82",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "查询到的文章为空（article == null）或 article.getShId() 与当前租户 shId 不一致",
+      "result": "AssertUtils.error 抛出 ValidateException(\"文章不存在或无操作权限\")，HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L754-L755",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "XhyArticleDaoImpl#updatePublishStatus 内部二次查询发现 article 为空或 shId 不匹配",
+      "result": "直接 return，不执行 updateById，xhy_article 状态保持原值（此时轮播图与头条可能已更新）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L44-L46"
+      ]
+    },
+    {
+      "condition": "redisUtil.batchDel 的 SCAN 未匹配到任何 key（keys.isEmpty()）",
+      "result": "跳过 redisTemplate.delete，仅执行 Redis 连接解绑，不产生删除操作",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L124-L128"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "Constants.PC_ARTICLE_IDS 与 Constants.WX_HOME_NEWS 的具体前缀常量值未在当前源码切片中展开，实际 Redis key 形态无法静态确认。",
+    "请求签名校验与防重放（SignValidInterceptor）、内网直连免登（InnerAccessAuthFilter）与 @RequestShId 注入（RequestShIdResolver）的实现均被切片截断，具体校验头字段、时间窗口、开发环境判定与租户来源无法逐行确认。",
+    "XhyBaseDaoImpl#entityTransPlus.trans 的实体转换细节以及 XhyHomeSlide/XhyHomeHeadline/XhyArticle 实体是否配置逻辑删除、自动填充字段未在切片中展开。",
+    "Redis 缓存删除在数据库事务提交前执行，若事务随后回滚可能出现缓存已删而库未变的不一致；该顺序由代码行序推定，事务同步机制未在切片中体现。",
+    "tenant.info-set-sharding 规则只针对 xhy_info_set 分表，本接口使用的 xhy_article/xhy_home_slide/xhy_home_headline 不在该规则证据范围内，其实际分库分表情况无法静态判定。"
+  ]
+}

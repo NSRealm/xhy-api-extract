@@ -41,8 +41,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -310,7 +310,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /server/process/getNodeByNodeId 按节点 ID 查询单个流程节点详情，返回 ProcessNodeBo（由 XhyProcessNode 属性拷贝而来）。路径位于安全链白名单内完全跳过认证；数据流为 processNodeMapper.selectByPrimaryKey 只读 xhy_process_node 后属性拷贝，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 请求命中安全链白名单跳过认证，接收 query 参数 nodeId 并调用 processTemplateService.getNodeById(nodeId) | /server/process/getNodeByNodeId, processTemplateService.getNodeById | 参数绑定成功后进入节点查询 | `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200`, `xhy-api/src/main/java/com/shy/server/ProcessServer.java#L299-L306` |
+| 2 | 无条件（前置校验通过后执行） | 执行 processNodeMapper.selectByPrimaryKey(nodeId) 按主键读取 xhy_process_node | xhy_process_node, processNodeMapper.selectByPrimaryKey | 返回节点实体，主键不存在时为 null | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L832-L835` |
+| 3 | 无条件（前置校验通过后执行） | 执行 BeanUtil.copyProperties(node, nodeBo) 将节点实体属性拷贝到 ProcessNodeBo 并返回 | ProcessNodeBo, BeanUtil.copyProperties | HTTP 200 返回节点详情 JSON | `xhy-api/src/main/java/com/shy/server/ProcessServer.java#L303-L305` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 nodeId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一封装）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- nodeId 无法完成类型转换（如传入非数字） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一封装）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- nodeId 不存在时 selectByPrimaryKey 返回 null，BeanUtil.copyProperties 对 null 源对象的处理结果未在切片中体现。
+- 返回的 ProcessNodeBo 字段集合由 XhyProcessNode 拷贝而来，具体字段裁剪未在摘要中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

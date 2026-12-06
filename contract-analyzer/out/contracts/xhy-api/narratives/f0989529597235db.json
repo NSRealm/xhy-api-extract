@@ -1,0 +1,126 @@
+{
+  "summary": "修改流程状态：POST /server/process/modifyProcessStatus，白名单路径（跳过认证与主体校验），processId、processStatus 为必填 query/form 参数，控制器固定返回 1。调用链 ProcessServiceImpl → ProcessInstanceServiceImpl：先 processMapper.selectByPrimaryKey 读取 xhy_process 并回填 id/processStatus；取消状态（status==CANCEL）时读取 xhy_process_node 定位起始与首节点、公司审核首节点再读取 xhy_process_group/xhy_process_group_user；最后 processMapper.updateByPrimaryKeySelective 写回 xhy_process，流程组不存在时抛 447「当前组不存在」。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收必填参数 processId、processStatus，调用 processService.modifyProcessStatus(processId, processStatus)，完成后返回 Integer 1；该路径在安全链白名单内，跳过认证",
+      "targets": [
+        "ProcessServer#modifyProcessStatus"
+      ],
+      "outcome": "进入业务服务层并最终返回 HTTP 200、Integer 1",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/ProcessServer.java#L208-L212",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（控制器委派后执行）",
+      "action": "ProcessServiceImpl.modifyProcessStatus 原样委托 processInstanceService.modifyProcessStatus(processId, status)",
+      "targets": [
+        "ProcessServiceImpl#modifyProcessStatus"
+      ],
+      "outcome": "进入 ProcessInstanceServiceImpl 处理流程状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L91-L94"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（进入实例服务后执行）",
+      "action": "读取 xhy_process：processMapper.selectByPrimaryKey(processId) 查询流程实体，随后 setId(processId) 与 setProcessStatus(status) 回填待更新字段",
+      "targets": [
+        "xhy_process",
+        "processMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到 XhyProcess 实体并设置新的流程状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L89-L107"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L95 if (status == ProcessStatusEnum.CANCEL.getType()) 成立时触发",
+      "action": "取消分支：getStartNode/getFirstNode 经 findNodesByTemplateId 调用 processNodeMapper.selectByExample(example) 读取 xhy_process_node（shId、deleted=false、templateId、onShow、sort_order 排序），回填 nodeId、operateUserType，并按首节点是否公司审核节点设置 operateUser",
+      "targets": [
+        "xhy_process_node",
+        "processNodeMapper.selectByExample"
+      ],
+      "outcome": "流程节点被重置到起始节点；首节点公司审核时 operateUser 取首节点 operateUserId，否则取申请用户",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L95-L104",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1374"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L771 if (nextNode != null && Objects.equals(nextNode.getType(),ProcessNodeTypeEnum.COMPANY_AUDIT.getCode()) &...) 成立时触发",
+      "action": "首节点为公司审核节点时 groupDetail：groupMapper.selectByPrimaryKey(id)（或 selectByPrimaryKeyWithTenant(id,shId)）读取 xhy_process_group，再经 findByGroupId 的 groupUserMapper.selectByExample(example) 读取 xhy_process_group_user；group 为 null 时抛 447",
+      "targets": [
+        "xhy_process_group",
+        "xhy_process_group_user",
+        "groupMapper.selectByPrimaryKey"
+      ],
+      "outcome": "组装公司审核节点的组详情；流程组不存在时返回 HTTP 200、业务码 447「当前组不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L345-L355",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L316-L322"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置查询与取消分支处理完成后执行）",
+      "action": "写库更新 xhy_process：processMapper.updateByPrimaryKeySelective(process) 按主键选择性更新流程状态及取消分支回填的 nodeId、operateUserType、operateUser",
+      "targets": [
+        "xhy_process",
+        "processMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "流程记录状态被更新（非空字段才写入）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L106"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.updateByPrimaryKeySelective(process) 按主键更新 xhy_process 的 processStatus，取消分支还写入 nodeId、operateUserType、operateUser",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L106"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 processId 或 processStatus（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败或绑定校验失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "仅在 L351 if (group == null) 成立时触发：公司审核首节点对应的流程组不存在",
+      "result": "返回 HTTP 200、业务码 447，提示「当前组不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L352",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "processId 不存在时 selectByPrimaryKey 返回 null，切片随后直接 process.setId(processId)，可能抛 NPE（未列为业务异常）。",
+    "getStartNode/getFirstNode 使用 findFirst().get()，缺少 START 节点时会抛 NoSuchElementException，未做业务包装。",
+    "取消分支的节点查询依赖 ZPExample 动态条件（onShow 等），完整 SQL 由运行期参数决定。"
+  ]
+}

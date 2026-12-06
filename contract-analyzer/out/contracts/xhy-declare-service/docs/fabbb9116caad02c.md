@@ -12,7 +12,7 @@
 | 处理方法 | `com.declare.controller.MmsProjectDecController#setDeclareResult(java.util.List,java.lang.Long,java.lang.Long)` |
 | 声明返回类型 | `com.shy.common.entity.ApiResult<java.lang.Boolean>` |
 | 源码位置 | `xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L288-L297` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：17） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：18） |
 
 ## 2. 安全与横切策略链
 
@@ -44,8 +44,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -97,7 +97,7 @@
 ### 5.3 边界条件与异常分支
 
 - 缺少必填请求参数 recordIds 或 typeId → Spring MVC 参数绑定抛出 MissingServletRequestParameterException，由 GlobeExceptionHandler 转换为 HTTP 200、businessCode 443。（`xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L294-L295`）
-- 请求参数类型转换或校验失败（如 recordIds/typeId/nodeId 类型不匹配） → 抛出 TypeMismatch/BindException，由 GlobeExceptionHandler 转换为 HTTP 200、businessCode 445。（`xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L294-L295`）
+- 请求参数类型转换或校验失败（如 recordIds/typeId/nodeId 类型不匹配） → 抛出 MethodArgumentTypeMismatchException，由 GlobeExceptionHandler 转换为 HTTP 200、businessCode 445。（`xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L294-L295`）
 - recordIds 为空集合（或 null）或 typeId == null（含非 String @RequestParam 传入空白串被转 null 的情况） → 不执行任何数据库操作，直接返回 ApiResult.ok(false)（HTTP 200、businessCode 0）。（`xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3976-L3978`）
 - nodeId != null 且 resultTypeDao.findById(typeId) 返回 null（评审结果类型不存在） → AssertUtils.error 抛出 cn.hutool.core.exceptions.ValidateException（提示“评审结果类型不存在！请检查提交内容”），返回 HTTP 200、businessCode 447。（`xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclarationResultLogDaoImpl.java#L66-L67`）
 - nodeId != null 且同 (recordId, nodeId) 在 xhy_project_declaration_result_log 中存在多条记录 → Collectors.toMap 使用 (a, b) -> a 合并策略，仅取第一条记录进行更新，其余历史记录不会被更新。（`xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclarationResultLogDaoImpl.java#L69-L70`）
@@ -148,6 +148,7 @@
 - `[L2 service]` `com.declare.dao.impl.XhyProjectDeclarationResultLogDaoImpl#setDeclareResult(java.util.List,java.lang.Long,java.lang.Long)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclarationResultLogDaoImpl.java#L64-L100`（条件：`L3983 else !(nodeId == null)`）
 - `[L2 service]` `com.declare.service.impl.ProjectDeclarationServiceImpl#markVoteResultsModified(java.lang.Integer,java.util.List,java.util.Map,java.lang.Long)` → `xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L4004-L4033`（条件：`L3988 if (updated && shId != null)`）
 - `[L3 service]` `com.declare.service.impl.ProjectResultTypeServiceImpl#getRelResultType(java.util.List,java.lang.Long)` → `xhy-declare-service/src/main/java/com/declare/service/impl/ProjectResultTypeServiceImpl.java#L130-L174`（条件：`L3996 if (nodeId != null)`）
+- `[L3 service]` `com.declare.service.impl.ProjectResultTypeServiceImpl#getRelResultType(java.util.List,java.lang.Long)` → `xhy-declare-service/src/main/java/com/declare/service/impl/ProjectResultTypeServiceImpl.java#L130-L174`
 - `[L3 service]` `com.declare.dao.impl.XhyProjectDeclarationResultLogDaoImpl#getResultLogs(java.util.List,java.lang.Long)` → `xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclarationResultLogDaoImpl.java#L31-L47`（条件：`L3983 else !(nodeId == null)`）
 - `[L3 dao]` `com.declare.entity.common.XhyBaseDaoImpl#batchInsert(java.util.List)` → `xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L68-L74`（条件：`L92 if (CollUtil.isNotEmpty(adds))`）
 - `[L3 dao]` `com.declare.entity.common.XhyBaseDaoImpl#batchUpdate(java.util.List)` → `xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L76-L82`（条件：`L95 if (CollUtil.isNotEmpty(updates))`）

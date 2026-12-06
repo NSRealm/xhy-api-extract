@@ -116,8 +116,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（8 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -147,7 +147,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端按动态条件搜索指定证书模板下的会员证书接口（POST /mina/wx/cert/searchByCondition），请求体传 conditions，query 传必填 certId、xh_id、page、size。鉴权为 /mina/** 匿名准入叠加 Bearer/内网认证与请求签名；@DesensitizationData 启用响应脱敏。流程先校验搜索条件、读取并校验证书模板（同协会且 searchShow=true），再按条件查询表单答案、按答案 recordId 分页查询有效会员证书并回填证书名/类型，返回 {list,total}；全流程只读，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器绑定 @RequestBody List<SearchFieldVo> conditions、@RequestParam Integer certId/page/size 与 @RequestParam(name="xh_id") Integer shId，调用 certService.searchCertByCondition。 | certService.searchCertByCondition, conditions | 必填参数缺失/类型错误由 GlobeExceptionHandler 返回 443/445，合法入参进入查询流程。 | `xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L198-L205`, `xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L45` |
+| 2 | 无条件（前置校验通过后执行） | fieldSearchService.checkKeyWord(shId, conditions, certId.longValue(), SubjectEnum.CERT.getSubjectType(), false) 校验条件非空、fieldId 必须在配置中、必填项必须有值、全非必填时至少一项有效，最后移除空条件。 | FieldSearchServiceImpl.checkKeyWord | 违规分别抛 ValidateException（业务码 447），通过后 conditions 仅保留有效条件。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L637`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L114-L154` |
+| 3 | 无条件（前置校验通过后执行） | searchConditionMapper.getConditionsWithFieldName(shId,subjectId,subjectType) 查 xhy_field_search_condition（联查 xhy_form_field），再由 SearchFieldGetHandlerContext 按 SubjectEnum.CERT 分发补字段名与参数类型。 | xhy_field_search_condition, xhy_form_field | 得到证书列表可用搜索条件；subjectType 无对应处理器时抛 BizException“不支持该列表类型”。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L39-L48`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/context/SearchFieldGetHandlerContext.java#L60-L67` |
+| 4 | 无条件（前置校验通过后执行） | certMapper.selectByPrimaryKey(certId) 读取 zp_cert 模板；校验 cert 非空且 cert.getShId() 等于请求 shId，否则抛 ValidateException。 | zp_cert | 不满足返回 447“未找到证书信息！”；通过则继续后续查询。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L638-L642` |
+| 5 | 无条件（前置校验通过后执行） | 校验 Boolean.TRUE.equals(cert.getSearchShow())，关闭“开启查询”的模板对外不可查，命中时抛 ValidateException。 | zp_cert.searchShow | 不满足返回 447“该证书暂不支持查询”，防止按 certId 绕过入口直接调用。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L644-L646` |
+| 6 | 无条件（前置校验通过后执行） | getHiddenMemberCert(shId, certId) 读 xhy_global_config：配置为空抛 447；oweFeeDisplay 为真或模板非默认个人/单位证书时返回 null，否则 memberCertMapper.getExpiredMemberCert(shId) 查过期会员证书。 | xhy_global_config, xhy_member | 得到需排除的 hiddenMemberCert 集合，供会员证书查询过滤。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L647`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L619-L633`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberConfigReadSpiImpl.java#L17-L29` |
+| 7 | 无条件（前置校验通过后执行） | formService.getByConditions(shId, formId, conditions)：setStaticFieldId 读 xhy_form_field 补静态字段 id/匹配类型/地区等，再 answerMapper.getByConditions 以动态 SQL 查 xhy_form_answer；结果为空则直接返回空 HashMap。 | xhy_form_answer, xhy_form_field | 得到符合条件的答案记录及其 recordId 列表；无命中时提前返回空响应体（不含 list/total）。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L648-L651`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4344-L4352`, `xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L42-48` |
+| 8 | 无条件（前置校验通过后执行） | PageHelper.startPage(page,size) 后 getMemberCertsByIds(shId,mcIds,hiddenMemberCert) 查 zp_member_cert（id in + deleted=0 + shId + awardStatus=1 + invalid=0 + online=1 + auditStatus=1，hidden 非空时 andNotIn）；随后回填 certName 与 certType。 | zp_member_cert | 得到当前页有效会员证书列表，每条带证书名与类型。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L652-L658`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L154-L171` |
+| 9 | 无条件（前置校验通过后执行） | 组装 map：list 为会员证书列表，total 取 PageInfo.of(memberCerts).getTotal()；控制器 ResponseUtil.ok(result) 返回。 | PageInfo.of(memberCerts) | 返回 HTTP 200、业务码 0，响应体含 list 与 total。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L659-L662`, `xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L203-L204` |
+
+### 5.3 边界条件与异常分支
+
+- conditions 为空列表 → 返回 HTTP 200、业务码 447，提示“请输入查询条件！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L117`）
+- 传入的 fieldId 不在证书搜索条件配置中 → 返回 HTTP 200、业务码 447，提示“不存在的搜索条件！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L125`）
+- 配置为必填的搜索条件未填值 → 返回 HTTP 200、业务码 447，提示“{fieldName}为必填项！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L129`）
+- 全部条件均为非必填且没有任何一项有值 → 返回 HTTP 200、业务码 447，提示“必须存在一项有效的搜索条件！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L148`）
+- 证书模板不存在或不属于请求的 shId → 返回 HTTP 200、业务码 447，提示“未找到证书信息！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L641`）
+- 证书模板 searchShow 非 true（已关闭对外查询） → 返回 HTTP 200、业务码 447，提示“该证书暂不支持查询”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L645`）
+- 协会全局配置 xhy_global_config 缺失 → 返回 HTTP 200、业务码 447，提示“未找到配置信息！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L623`）
+- subjectType 在 SearchFieldGetHandler 上下文中无对应处理器 → 返回 HTTP 200、业务码 447（BizException），提示“不支持该列表类型”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/context/SearchFieldGetHandlerContext.java#L63`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 表单答案查询与会员证书查询之间共用 PageHelper 分页，total 口径依赖两次 SQL，未完全静态确认。
+- formService.getByConditions 的 XML 为 foreach/if/trim 动态拼接，实际 SQL 取决于所传条件。
+- getHiddenMemberCert 返回值依赖协会全局配置的欠费可见与默认证书设置。
+- 条件查询无命中时直接返回空 HashMap（不含 list/total），前端兼容性未在契约中体现。
+- 缺少必填参数或类型错误的 443/445 映射沿用全局异常处理，未逐条在闭包中列出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,143 @@
+{
+  "summary": "管理端分页查询分支机构列表：GET /admin/organization/branchList，需 Bearer 管理端令牌、请求签名校验与 @RequestShId 租户注入。先读 zp_chamber 判断是否补总会行，分页读 zp_chamber_branch，再批量读 xhy_org_session 当前届与 xhy_member_offer_candidate 待处理候选人数；仅读库，无写库与 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 注入 shId 与查询参数后调用 branchList；service 用 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，shouldIncludeHeadquarters 判断是否补总会行，page<1 归一为 1。",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "确定是否包含总会行及页码",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L82-L89",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L472-L475"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L544 if (!includeHeadquarters || size == null || size <= 0) 成立时触发",
+      "action": "PageHelper.startPage(pageNo,size) 后 chamberBranchMapper.selectByExample 查询 zp_chamber_branch（shId、deleted=0、branchType!=3，可选 branchType 与 branchName 模糊，按 branch_type,sort_order 排序）。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "取得批量分支分页数据（含 PageInfo total）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L545-L546",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L167-L169"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L544 if (!includeHeadquarters || size == null || size <= 0) 不成立时触发",
+      "action": "改用 PageHelper.offsetPage(branchOffset,branchLimit)（第一页给总会预留一个名额）后调用 getChamberBranches 读取 zp_chamber_branch 分页数据。",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "按偏移量取得分支分页数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L548-L559"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L478 if (includeHeadquarters && pageNo == 1) 成立时触发",
+      "action": "buildHeadquartersBranch(chamber) 生成 id=0 的虚拟总会行（名称取简称/全称/“总会”，换届状态缺省 NORMAL）并插入列表首位。",
+      "targets": [
+        "TkChamberBranch 总会虚拟行"
+      ],
+      "outcome": "第一页列表首行增加总会",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L478-L480",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L527-L537"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getCurrentSessionsByBranches 汇总 currentSessionId 后 orgSessionMapper.selectByExample 批量读取 xhy_org_session，再按分支 id 回填 session。",
+      "targets": [
+        "xhy_org_session"
+      ],
+      "outcome": "每条分支带上当前届对象（无则 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1030"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberOfferCandidateService.countPendingByBranchIds 调 candidateMapper.countPendingByBranchIds（XML foreach 动态 SQL）统计 xhy_member_offer_candidate 待处理数并回填 candidateCount。",
+      "targets": [
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "分支行带 candidateCount（缺省 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L283",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberOfferCandidateMapper.xml#L5-16"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L488 if (Boolean.TRUE.equals(onlyWithCurrentSessionMembers)) 成立时触发",
+      "action": "getBranchIdsWithCurrentSessionMembers 以当前届 sessionIds 查 xhy_org_session_member（deleted=false、offerId 非空）得 branchId 集合，过滤列表，总会无成员时移除总会行。",
+      "targets": [
+        "xhy_org_session_member"
+      ],
+      "outcome": "仅保留当前届有成员的分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L488-L495",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L575"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 map：total=真实分支总数加总会行计数，list=分支行列表，经 ResponseUtil.ok 返回。",
+      "targets": [
+        "响应体 total/list"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 与分页分支列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L497-L500",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 keyword、page 或 size",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "page/size/branchType 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "onlyWithCurrentSessionMembers=true 且分支无当前届成员",
+      "result": "列表被过滤为空或仅剩有成员分支，total 仍按原分页总数计算",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L488-L499"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "PageHelper 在 size 为空或小于等于 0 时的实际分页行为由插件决定，digest 未展开。",
+    "countPendingByBranchIds 的 XML 动态 SQL 具体统计列仅见 foreach 摘要。",
+    "总会行 total 计数与分页边界处理仅据源码推断，未经运行时验证。"
+  ]
+}

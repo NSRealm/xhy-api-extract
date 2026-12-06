@@ -82,7 +82,54 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：编辑从业登记记录中单个表单字段答案的 POST 接口，需 Bearer 令牌（开发环境内网直连可免登并注入租户身份），并受请求体缓存、签名校验与慢 SQL 日志约束。流程为查登记→查从业→查字段→按 refId 分支处理主体归属及手机号/单位校验，再经 upsertSingleFieldAnswer 更新 xhy_form_answer、按静态字段更新实体表并发布 MemberModifyEvent。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @RequestBody SingleFieldAnswer，调用 practitionerService.updateSingleFieldAns，成功后 return ResponseUtil.ok() | /mms/practitioner/updateSingleFieldAns | 返回 HTTP 200、业务码 0 的 JSON 响应 | `xhy-api/src/main/java/com/shy/mms/controller/MmsPractitionerController.java#L103-L108`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+| 2 | 无条件（前置校验通过后执行） | registrationMapper.selectByPrimaryKey 读 xhy_practitioner_registration，非空后 practitionerMapper.selectByPrimaryKey 读 xhy_practitioner；任一为空抛 447（未找到登记记录/未找到从业信息） | xhy_practitioner_registration, xhy_practitioner | 登记记录与从业记录均存在才继续；否则抛 ValidateException（业务码 447） | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L897-L900` |
+| 3 | 无条件（前置校验通过后执行） | formService.getFieldById 查 xhy_form_field（fieldMapper.selectByPrimaryKey），为空抛“未找到字段信息！” | xhy_form_field | 查到字段继续；否则抛 ValidateException（业务码 447） | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L901-L902`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3469-L3470` |
+| 4 | 仅在 L903 if (formField.getRefId() > 0) 时触发 | getById 按 practitioner.id 查 xhy_actor_type_ref（actorTypeRefMapper.selectByPrimaryKey），并以主体 subjectId 覆盖 recordId | xhy_actor_type_ref | 关联行命中则取 subjectId 作为 recordId（关联行为空则置 null），继续后续校验 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L903-L906`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L42` |
+| 5 | 仅在 L907 if (formField.getFieldProperty().equals(MOBILE.getFieldProperty())) 时触发 | userService.checkMobileWithId 以 selectByExampleLimitOne 查 xhy_user，命中其他用户则抛 447 手机号已被占用 | xhy_user | 手机号未被占用继续；已占用抛 ValidateException（业务码 447） | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L166-L168`, `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L907-L908` |
+| 6 | 仅在 L910 if (formField.getFieldProperty().equals(COMPANY_NAME.getFieldProperty())) 时触发 | bindingCompany 查 xhy_user（userMapper.selectByPrimaryKey）与 xhy_company，再 userMapper.updateByPrimaryKeySelective 写 xhy_user | xhy_user, xhy_company | 回填 companyId/authStatus 后提交，xhy_user 被更新 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 7 | 无条件（前置校验通过后执行） | formService.updateSingleFieldAns(fieldAnswer,true,false) 内重新 getFieldById 查 xhy_form_field，并校验 editable/userEditForbidden（违反抛 BizException） | xhy_form_field | 校验通过进入 upsertSingleFieldAnswer；字段不可编辑时抛 BizException | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4716-L4726` |
+| 8 | 仅在 L4079 if (fieldAnswer.getAnswerId() != null) 成立时触发 | answerMapper.selectByPrimaryKeyWithTenant(fieldAnswer.getAnswerId(),field.getShId()) 按答案 id+租户读 xhy_form_answer，为空抛 447「未找到表单答案！」 | xhy_form_answer | 取到答案后继续；未找到抛 ValidateException（业务码 447） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4079-L4084` |
+| 9 | 仅在 L4079 else !(fieldAnswer.getAnswerId() != null) 成立时触发 | getAnsByRecordId 经 answerMapper.selectByExample(example) 按 formId+recordId 读 xhy_form_answer；为空则 getRootField 回退引用字段再查，按页过滤后答案数不为 1 抛 447 | xhy_form_answer | 取到唯一页答案后继续；否则抛 447（未找到表单答案！/修改失败！） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1267-L1272`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4085-L4107` |
+| 10 | 无条件（前置校验通过后执行） | updateStatAns：answerMapper.selectByPrimaryKeyWithTenant 查 xhy_form_answer，再 answerMapper.updateByPrimaryKeySelective 更新统计答案 | xhy_form_answer | 统计答案按字段配置更新，返回继续主流程 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4773`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785` |
+| 11 | 无条件（前置校验通过后执行） | 主流程 answerMapper.updateByPrimaryKeySelective(answer) 更新 xhy_form_answer 答案 JSON，随后 SpringUtil.publishEvent(MemberModifyEvent) | xhy_form_answer, MemberModifyEvent | 答案落库并发布会员信息变更事件 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4132-L4136` |
+| 12 | 仅在 L4743 if (!StaticFieldPool.bizFields().contains(field.getFieldProperty())) 时触发 | answerMapper.updateSingleColumnById 按 staticField 动态更新实体表单列（目标表名与 SET 列无法静态绑定，记 <unknown>） | <unknown> | 实体表对应列被更新为答案值；staticField 为空或列入忽略表字段时提前返回 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4743-L4744`, `xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L34-L36` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：answerMapper.updateByPrimaryKeySelective(answer) 更新答案 JSON（主流程 L4134）与统计答案（updateStatAns L4785）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785`）
+- **db_write** `xhy_user`：companyName 分支 bindingCompany→bindUserCompany：userMapper.updateByPrimaryKeySelective(user) 更新用户单位信息（L577）（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577`, `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L910`）
+- **db_write** `<unknown>`：字段存在 staticField 且非 bizFields 时 answerMapper.updateSingleColumnById 动态更新实体表单列（目标表名/列无法静态绑定）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4744`, `xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L34-L36`）
+- **transaction** `PractitionerFormServiceImpl.updateSingleFieldAns / FormServiceImpl.updateSingleFieldAns / upsertSingleFieldAnswer`：@Transactional(rollbackFor=Exception.class) 事务边界，任一校验或计算异常整体回滚（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L895`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4074`）
+- **event** `MemberModifyEvent`：SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build()) 发布会员信息变更事件（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136`）
+- **redis** `选项计数键（FIELD_OPTION_COUNT 前缀）`：dealOptionCounter 通过 redisUtil.get / redisUtil.incr 维护选项计数，数量不足抛“数量已满！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+
+### 5.3 边界条件与异常分支
+
+- recordId 在 xhy_practitioner_registration 中不存在 → 返回 HTTP 200、业务码 447，提示“未找到登记记录！”（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L898`）
+- 登记记录关联的 xhy_practitioner 不存在 → 返回 HTTP 200、业务码 447，提示“未找到从业信息！”（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L900`）
+- fieldId 对应 xhy_form_field 不存在 → 返回 HTTP 200、业务码 447，提示“未找到字段信息！”（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L902`）
+- 表单服务侧再次按 fieldId 取字段为空 → 返回 HTTP 200、业务码 447，提示“字段不存在”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4717`）
+- MOBILE 字段提交的手机号已被其他用户占用 → 返回 HTTP 200、业务码 447，提示手机号码已被占用及占用者姓名/单位（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L168`）
+- answerId 非空但按租户查不到对应表单答案 → 返回 HTTP 200、业务码 447，提示“未找到表单答案！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4083`）
+- recordId 路径下查不到答案，或字段所在页答案数不为 1 → 返回 HTTP 200、业务码 447，分别提示“未找到表单答案！”或“修改失败！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4096`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4105`）
+- 选项计数余量不足（count + diff < 0） → 返回 HTTP 200、业务码 447，提示“选项：xxx，数量已满！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateSingleColumnById 的目标表与 SET 列由 staticField 动态解析，静态分析未能绑定（<unknown>）
+- FormAnswerUtils.normalizePresentAnswers 源码被截断，“至今”等日期展示值的归一化规则未知
+- dealOptionCounter、dealAnswerScore、updateStatAns、dealJump 源码被截断，计分与跳题内部规则无法确认
+- @OpLogAnnotation(UPDATE_PRACTITIONER_FIELD) 操作日志的落库表与字段未在上下文中给出
+- 请求签名与请求体合并过滤器的逐项校验细节由 xhy-common 横切代码实现，未纳入本说明
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

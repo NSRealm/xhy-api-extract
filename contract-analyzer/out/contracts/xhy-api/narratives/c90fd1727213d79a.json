@@ -1,0 +1,124 @@
+{
+  "summary": "「流程回退」接口，需 Bearer 令牌（开发环境内网直连免登）。控制器以 @RequestUser userId 与 @RequestParam processId 调 processAuditService.processRollback（@Transactional）：校验流程审核中、取最后未回滚日志与节点、按单位管理员或上一审批人校验权限、核对回退目标，把日志置为已回退后交 ProcessPipelineEngine 流转。副作用为更新 xhy_process_log、xhy_process 并发布节点事件，业务异常统一返回 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 接收 @RequestUser userId、@RequestParam processId，经 processService 与 ProcessAuditServiceImpl.processRollback（@Transactional）调 applicationService.rollback",
+      "targets": ["MmsProcessController#rollback"],
+      "outcome": "进入回退事务；成功后 HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsProcessController.java#L101-L106"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读 xhy_process（selectByPrimaryKey）校验存在且审核中，读 xhy_process_log 最后一条未回滚日志，读 xhy_process_node 构建 ProcessContext(phase=ENTRY)",
+      "targets": ["xhy_process", "xhy_process_log", "xhy_process_node"],
+      "outcome": "得到流程/最后日志/当前节点；流程不存在、已结束或日志为空抛 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L264-L279",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L53-L60"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L282 if (Objects.equals(node.getOperateUserType(),ProcessUserTypeEnum.COMPANY.getType()) || ProcessNodeTypeEn...) 成立时校验单位管理员；L282 else !(...) 分支校验上一审批人",
+      "action": "单位分支经 getAdminIds 读 xhy_member/xhy_company 并断言 userId 是管理员；否则断言 lastLog.operateUser==userId，不通过均抛 447",
+      "targets": ["xhy_member", "xhy_company", "xhy_process_log.operateUser"],
+      "outcome": "单位节点仅单位管理员、非单位节点仅上一审批操作人可回退，否则 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L282-L288"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 lastLog.operateStatus 取 node.passId 或 node.rejectId 作回退目标，断言等于 process.nodeId，否则抛 447 提示刷新重试",
+      "targets": ["xhy_process_node.passId/rejectId", "xhy_process.nodeId"],
+      "outcome": "回退目标与流程当前节点一致才继续，否则 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L289-L291"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "setRolledBack(true) 后 updateLog -> processLogMapper.updateByPrimaryKeySelective(lastLog) 写 xhy_process_log；rejectRemark 清空",
+      "targets": ["xhy_process_log"],
+      "outcome": "最后一条审批日志标记已回退并刷新 updateTime",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L66-L68"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L64 if (result.isWait())、L73 if (expectedNodeId == null) 或 L51 if (ctx.getPhase() == Phase.ENTRY && result.isSkip()) 分支成立时触发",
+      "action": "pipelineEngine.execute：transitProcess 以 processMapper.updateByPrimaryKeySelective(process) 或 updateByExampleSelective(update,example) 写 xhy_process；auto skip 时 processLogMapper.insertSelective(processLog) 写 xhy_process_log，并发布节点事件",
+      "targets": ["xhy_process", "xhy_process_log", "ApplicationEventPublisher.publishEvent"],
+      "outcome": "流程流转落库或进入等待；条件更新未命中抛 447「流程已被他人处理，请刷新后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L64-L93",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L38-L53"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "updateByPrimaryKeySelective(lastLog) 标记 rolledBack=true；auto skip 时 insertSelective(processLog) 插入自动通过日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L66-L68",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L38-L53"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "transitProcess 条件更新：updateByPrimaryKeySelective(process)（expectedNodeId==null）或 updateByExampleSelective(update,example)",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L71-L93"]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProcessAuditServiceImpl#processRollback / ProcessApplicationService#rollback",
+      "detail": "@Transactional(rollbackFor=Exception.class) 方法级事务，异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L200"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher.publishEvent",
+      "detail": "流程结束发布 Approved/Rejected 事件，节点流转发布 NodeEntered/NodeLeft 事件",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "processId 对应流程不存在",
+      "result": "HTTP 200、业务码 447，提示「未找到流程信息！」",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L265"]
+    },
+    {
+      "condition": "流程已结束（非审核中）",
+      "result": "HTTP 200、业务码 447，提示「流程已结束，无法回退！」",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L31-L34"]
+    },
+    {
+      "condition": "流程没有未回滚的审批日志",
+      "result": "HTTP 200、业务码 447，提示「未找到上一条审批日志！」",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L270"]
+    },
+    {
+      "condition": "单位节点用户非管理员，或非单位节点用户非上一审批操作人",
+      "result": "HTTP 200、业务码 447，提示「没有操作权限」或「您不是上一条审批日志的操作人！」",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L284-L287"]
+    },
+    {
+      "condition": "回退目标节点不匹配，或并发流转保护未命中",
+      "result": "HTTP 200、业务码 447，提示节点与回退目标不匹配 / 流程已被他人处理，请刷新后重试",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L290-L291",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L71-L72"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "pipeline 引擎仅展示前 24/80 个核心方法，各 NodeHandler 的具体分支行为未完全展开。",
+    "Approved/Rejected/NodeEntered/NodeLeft 事件由哪些监听器消费及副作用未在摘要中给出。"
+  ]
+}

@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -88,7 +88,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端抽签详情查询：GET /admin/expertExtract/resultList，需管理端登录态并由 @RequestShId 注入租户 shId。按 extractId 分页查询抽签结果（多表联查，可按 status 与 keyword 过滤），按会所配置决定是否给手机号打掩码，再统计通过/待办/拒绝/回避数量并按租户回查抽签事项，最终返回列表、各项计数、toDraw 与事项配置。纯读接口，无写库、无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AdminExpertExtractController#resultList 接收 @RequestShId shId、status、@RequestParam extractId(必填)、page(默认1)、size(默认10)、keyword，调用 expertExtractService.resultList(...) 后用 ResponseUtil.ok 包装返回 | /admin/expertExtract/resultList | HTTP 200、业务码 0，返回 Map 结果 | `xhy-api/src/main/java/com/shy/admin/controller/AdminExpertExtractController.java#L44-L50` |
+| 2 | 无条件（前置校验通过后执行） | 执行 PageHelper.startPage(page,size) 开启分页，再调用 expertExtractResultMapper.resultList(shId,status,extractId,keyword)（带 if 动态条件的多表联查）返回 ExpertExtractResultVo 列表 | xhy_expert_extract_result, zp_expert_info, zp_expert_tag, xhy_classification, xhy_user | 返回当前租户当前页的抽签结果列表 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L331-L333`, `xhy-biz/xhy-biz-expert/src/main/resources/com/shy/db/dao/XhyExpertExtractResultMapper.xml#L29-70` |
+| 3 | 无条件（列表非空时执行） | checkListCoverMobile 调用 chamberConfigService.checkListCoverMobile(shId,true)，经 globalConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_config.listCoverMobile，开启时用 MobileCoverUtil.coverMobile 脱敏 mobile | xhy_global_config, mobile | 按会所配置决定列表手机号是否已掩码 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L357-L367`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L58` |
+| 4 | 无条件（前置校验通过后执行） | 依次调用 countByStatus(shId,1/0/-1/-2,extractId)，每次执行 expertExtractResultMapper.selectCountByExample(example) 统计通过、待办、拒绝、回避数量 | xhy_expert_extract_result | 得到 passExpertNum、todoNum、rejectNum、avoidedNum 四个计数 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L336-L339`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L379-L383` |
+| 5 | 无条件（统计完成后执行） | 调用 requireExtract(extractId,shId) 执行 expertExtractMapper.selectByPrimaryKeyWithTenant(extractId,shId) 按租户回查抽签事项，为 null 或 deleted=true 时抛 447「抽签事项不存在」 | xhy_expert_extract | 取得事项配置；不存在则返回 447 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L341`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L218-L220` |
+| 6 | 无条件（前置校验通过后执行） | 组装 HashMap：total 取 PageInfo.of(list) 总数、list、passExpertNum、todoNum、rejectNum、avoidedNum、toDraw=selectNum-passExpertNum-todoNum、expertExtract 后返回 | 响应体 total/list/各计数/expertExtract | HTTP 200、业务码 0，返回抽签详情聚合数据 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L342-L351` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 extractId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- status/extractId/page/size 传入非整数值等参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 无法解析登录租户 shId（上下文注入缺失） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- extractId 对应抽签事项不存在、已删除或不属于当前租户 → 返回 HTTP 200、业务码 447，提示「抽签事项不存在」（在列表与计数查询之后抛出）（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L219-L220`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- resultList 为带 if 动态条件与多表关联的 XML SQL，具体联表方式与 keyword 匹配范围仅能按 xmlEvidence 行段确认。
+- toDraw 由 selectNum-passExpertNum-todoNum 计算，selectNum 偏小时可能为负，接口未做下限保护。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

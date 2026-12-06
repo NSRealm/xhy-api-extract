@@ -170,6 +170,16 @@ def response_evidence(resp: dict, contract: dict) -> list:
     # Global exception/envelope mappings
     if trigger == "return" and code == 0 and resp.get("bodyKind") != "json":
         base = []
+    elif trigger == "binding" and code == 443:
+        desc = resp.get("description") or ""
+        has_missing = "MissingServletRequestParameterException" in desc
+        has_bind = "BindException" in desc or "MethodArgumentNotValidException" in desc
+        if has_missing and not has_bind:
+            base = [f"{GLOBE_EX}#L73-L76", f"{RESP_UTIL}#L83-L85"]
+        elif has_bind and not has_missing:
+            base = [f"{GLOBE_EX}#L62-L66", f"{RESP_UTIL}#L83-L85"]
+        else:
+            base = [f"{GLOBE_EX}#L73-L76", f"{GLOBE_EX}#L62-L66", f"{RESP_UTIL}#L83-L85"]
     else:
         base = GLOBAL_RESPONSE_EVIDENCE.get((trigger, code), [])
     for sp in base:

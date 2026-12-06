@@ -58,8 +58,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -90,7 +90,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端文件库列表接口：先按 @LoginInfo 登录主体计算文件库资源角色码，再读商会全局配置决定是否全量可见；全量时跳过标签过滤，否则汇总可读会员标签，分页查询 zp_special_file 后统一清空 fileUrl 并回填 permission 展示名。租户角色为空时会批量补写 zp_role，无跨服务 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（参数绑定成功后执行） | 控制器接收 shId、page（默认1）、size（默认10）、可选 tagId/keyword 与 @LoginInfo 主体，调用 specialFileService.getListWithRoleCode(shId,page,size,principal,tagId,keyword) | WxSpecialFileController#getListWithRoleCode, specialFileService.getListWithRoleCode | 转发到 7 参数重载，进入列表查询流程 | `xhy-api/src/main/java/com/shy/wx/controller/WxSpecialFileController.java#L44-L52` |
+| 2 | 无条件（登录主体已注入） | resourcePermissionSpi.getUserRoleCode → UserPermissionServiceImpl.getRoleCodeByResourceId 计算 roleCode：匿名/非本租户返回访客，再依次按会员职务、任职、单位权限、专家身份取最高角色 | resourcePermissionSpi.getUserRoleCode, roleCode | 得到 roleCode，作为文件库列表的可见等级过滤值 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/ResourcePermissionSpiImpl.java#L56-L59`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserPermissionServiceImpl.java#L35-L82` |
+| 3 | 无条件（前置角色计算完成后执行） | chamberConfigService.getGlobalConfig(shId) 经 globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，取 fileShowAll 决定是否全量可见 | xhy_global_config, chamberConfigService.getGlobalConfig | 配置存在则继续；为 null 抛 ValidateException「invalid argument!」，返回业务码 447 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L164-L167`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59` |
+| 4 | 仅在 L169 的 showAll 为 false（fileShowAll 非 TRUE）时触发 | 调用 getReadableMemberTagIds(shId,userId) 汇总可读标签：读 xhy_member_user/xhy_member、xhy_company_employee_permission、xhy_tag_subject、xhy_tag | xhy_tag_subject, xhy_company_employee_permission, xhy_tag | 得到 memberTagIds；showAll=true 时直接使用空集合，跳过标签过滤 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L168-L173`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L113-L134` |
+| 5 | 无条件（全局配置校验通过后执行） | PageHelper.startPage(page,size) 后调用 specialFileMapper.getListWithPermission(shId,roleCode,memberTagIds,showAll,tagId,keyword) 查询 zp_special_file（XML 含 foreach/if 动态条件） | zp_special_file, specialFileMapper.getListWithPermission | 返回按角色等级与标签权限过滤后的文件列表，权限条件在分页前生效 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L170-L172`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/ZpSpecialFileMapper.xml#L28-50` |
+| 6 | 仅在 L36 if (roleList == null \|\| roleList.isEmpty()) 时触发 | setFilePermission 中 roleService.getList(shId) 查 zp_role，租户角色为空时 roleMapper.batchInsertSelective(list) 批量补默认角色后重查；再按标签或等级回填 permission 展示名 | zp_role, roleMapper.batchInsertSelective, xhy_tag | 每条文件 permission 为角色名、标签名、「已删除」或访客描述 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L33-L47`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L93-L111` |
+| 7 | 无条件（列表权限回填完成后执行） | 遍历列表把 fileUrl 置空，组装 map：total 取 PageInfo.of(list).getTotal()，list 为文件集合，最后 ResponseUtil.ok(map) 返回 | ResponseUtil.ok, total | HTTP 200、业务码 0，data 含 total 与 list | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L343-L355`, `xhy-api/src/main/java/com/shy/wx/controller/WxSpecialFileController.java#L51` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_role`：roleService.getList 发现租户角色为空时 roleMapper.batchInsertSelective(list) 批量补写默认角色到 zp_role（受 branch L36 控制）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L43`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- shId/page/size/tagId 传入无法转换的整数值 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 租户全局配置不存在（chamberSetting == null） → 返回 HTTP 200、业务码 447（ValidateException「invalid argument!」）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L164-L166`）
+- @LoginInfo 上下文缺失，XhyPrincipal 无法注入 → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 请求未携带登录身份（userId 为空或 0） → roleCode 直接取访客等级，仅能看到访客等级可读的文件（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserPermissionServiceImpl.java#L37-L39`）
+- tagId 与 keyword 均为空 → 动态 SQL 不追加标签/关键字过滤，返回该租户符合角色与标签权限的全部文件（`xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/ZpSpecialFileMapper.xml#L28-50`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- specialFileMapper.getListWithPermission 的 XML 动态条件逐条细节未完全展开。
+- fileShowAll 为 null 时按非全量处理，具体默认值依赖 xhy_global_config 数据。
+- 列表侧标签/等级过滤在 XML 内实现，具体比较语义未在切片中展开。
+- getTagIdsBySubjectIds 下层切片被截断，标签汇总细节未知。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

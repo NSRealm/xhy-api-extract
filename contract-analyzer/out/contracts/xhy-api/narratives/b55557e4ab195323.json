@@ -1,0 +1,220 @@
+{
+  "summary": "POST /mms/skillExam/score/abandon 将某考生本卷全部试题记 0 分（弃考）。需 Bearer 令牌（开发环境内网直连可免登）并通过请求签名校验；控制器先校验 isPaperExaminer，不通过返回业务码 403。服务层校验参数、考卷、考评员、考试时间窗与批次上线状态、考生记录及弃考状态，事务外组装每页前后快照后，事务内条件更新抢占 xhy_skill_exam_user 状态，再写 xhy_form_answer 答案、xhy_skill_exam_score 评分与 xhy_skill_exam_score_log 日志，返回考生拓展记录 ID（ok 0）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器权限门：dto 为空或 isPaperExaminer（读 xhy_skill_exam_paper、xhy_skill_examiner）为 false 时直接返回 403。",
+      "targets": ["xhy_skill_exam_paper", "xhy_skill_examiner"],
+      "outcome": "非本卷考评员或请求体为空返回 HTTP 200、业务码 403「无考评权限」。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSkillExamController.java#L121-L124",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L759-L766"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "abandonScore 校验参数非空；getPaperDetail 读 xhy_skill_exam_paper、isExamExaminer 读 xhy_skill_examiner、assertInExamTime 读 xhy_skill_exam 校验时间窗与上线状态。",
+      "targets": ["xhy_skill_exam_paper", "xhy_skill_examiner", "xhy_skill_exam"],
+      "outcome": "参数缺失/考卷或批次不存在/无权限/未开始/已结束/已下线均抛 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1681-L1684",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L398-L407"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 paper.getFormId() 非空；selectExamUserBySignUser 读 xhy_skill_exam_user（examId+signUserId）；assertAbandonable 拒绝 scoreStatus=2/3。",
+      "targets": ["xhy_skill_exam_user"],
+      "outcome": "未配打分表单/考生记录不存在/已弃考/已完成考评均抛 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1685-L1688",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1700-L1703"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getFields 读 xhy_form_field 与 xhy_global_form_config 判定手写签名字段；getPageList 读 xhy_form_page；needSign 且 signUrl 空或 pages 为空抛 447。",
+      "targets": ["xhy_form_field", "xhy_form_page", "xhy_global_form_config"],
+      "outcome": "未签名抛 447「请先完成签名」；无试题抛 447「暂无考卷试题！」；signUrl 按需 trim 后备保存。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1690-L1695",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L995"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildAbandonPages 事务外组装：loadScoresByPage 读 xhy_skill_exam_score，getFieldsWithAnswer 读 xhy_form_answer 与字段，生成每页前后评分快照。",
+      "targets": ["xhy_skill_exam_score", "xhy_form_answer"],
+      "outcome": "仅生成内存快照，不写库；随后进入 transactionTemplate.execute 事务。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1712-L1734",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1737-L1741"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "事务内先抢状态：skillExamUserMapper.updateByExampleSelective(update,example) 更新 xhy_skill_exam_user（score_status=3、total_score=0、finish_time），按 score_status in (0,1) 条件更新。",
+      "targets": ["xhy_skill_exam_user"],
+      "outcome": "rows>0 表示抢状态成功，继续写弃考答案与评分；rows==0 转入冲突判定分支。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1805-L1814"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1815 if (rows == 0) 成立时触发",
+      "action": "rejectAbandonConflict 调 skillExamUserMapper.selectByPrimaryKey(examUserId) 回读 xhy_skill_exam_user 并抛 447。",
+      "targets": ["xhy_skill_exam_user"],
+      "outcome": "抛 HTTP 200、业务码 447（「该考生已弃考，请勿重复操作」或「该考生已完成考评，不能弃考」）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1815-L1817",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1824-L1828"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L3094 if (exist.containsKey(pageBo.getId())) 成立时触发",
+      "action": "保存弃考答案：answerMapper.batchInsertSelectiveWithoutGeneratedKeys 插入、batchUpdateSelective 批量更新、updateByExampleSelective 更新 xhy_form_answer。",
+      "targets": ["xhy_form_answer"],
+      "outcome": "按页写入/更新弃考答案行（含签名与 0 分答案数据）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1870 if (CollUtil.isNotEmpty(toUpdate)) 成立时触发",
+      "action": "更新已有评分：skillExamScoreMapper.batchUpdateSelective(toUpdate) 将 xhy_skill_exam_score 已有记录改为 0 分及弃考快照。",
+      "targets": ["xhy_skill_exam_score"],
+      "outcome": "已有评分记录被批量更新为弃考 0 分数据。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1871"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1873 if (CollUtil.isNotEmpty(toInsert)) 成立时触发",
+      "action": "新增缺失评分：skillExamScoreMapper.batchInsertSelectiveWithoutGeneratedKeys(toInsert) 向 xhy_skill_exam_score 插入各题 0 分记录。",
+      "targets": ["xhy_skill_exam_score"],
+      "outcome": "原无评分记录的试题被补写为 0 分记录。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1874"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L1917 if (CollUtil.isNotEmpty(logs)) 成立时触发",
+      "action": "写评分日志：skillExamScoreLogMapper.batchInsertSelectiveWithoutGeneratedKeys(logs) 写入 xhy_skill_exam_score_log；完成后返回考生拓展记录 ID。",
+      "targets": ["xhy_skill_exam_score_log"],
+      "outcome": "每页弃考快照落日志，接口返回 HTTP 200、业务码 0 与考生记录 ID。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1917-L1918",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1819-L1821"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_exam_user",
+      "detail": "skillExamUserMapper.updateByExampleSelective(update,example) 抢占弃考状态：score_status=3、total_score=0、finish_time",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1814"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 保存弃考答案行",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_exam_score",
+      "detail": "skillExamScoreMapper.batchUpdateSelective(toUpdate) 与 batchInsertSelectiveWithoutGeneratedKeys(toInsert) 写各题 0 分评分记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1871",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1874"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_exam_score_log",
+      "detail": "skillExamScoreLogMapper.batchInsertSelectiveWithoutGeneratedKeys(logs) 写弃考评分变更日志",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1918"]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#saveAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹弃考答案保存；弃考主流程另用 transactionTemplate.execute 控制抢状态与评分/日志写入",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3042"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体 dto 为空，或当前用户不是该考卷所属批次考评员",
+      "result": "返回 HTTP 200、业务码 403「无考评权限」，不进入弃考流程。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSkillExamController.java#L122-L124"]
+    },
+    {
+      "condition": "shId、paperId 或 signUserId 为空",
+      "result": "返回 HTTP 200、业务码 447「参数错误！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1681"]
+    },
+    {
+      "condition": "考卷不存在/已删除，或考试批次不存在",
+      "result": "返回 HTTP 200、业务码 447（「未找到考卷！」/「未找到考试批次！」）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L391",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L402"
+      ]
+    },
+    {
+      "condition": "考试尚未开始、已结束或考试批次已下线",
+      "result": "返回 HTTP 200、业务码 447（对应「考试尚未开始，暂不能考评！」等提示）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L404-L406"]
+    },
+    {
+      "condition": "当前用户无该批次考评员资格",
+      "result": "返回 HTTP 200、业务码 447「无考评权限！」。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1683"]
+    },
+    {
+      "condition": "考卷未配置打分表单，或按 examId+signUserId 查不到考生拓展记录",
+      "result": "返回 HTTP 200、业务码 447（「考卷未配置打分表单！」/「考生记录不存在！」）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1685",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1687"
+      ]
+    },
+    {
+      "condition": "考生已弃考（scoreStatus=3）或已完成考评（scoreStatus=2），含并发抢状态时 rows==0",
+      "result": "返回 HTTP 200、业务码 447（「该考生已弃考，请勿重复操作」/「该考生已完成考评，不能弃考」）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1701-L1702",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1826-L1827"
+      ]
+    },
+    {
+      "condition": "评分表单含手写签名字段但 signUrl 为空，或考卷无试题",
+      "result": "返回 HTTP 200、业务码 447（「请先完成签名」/「暂无考卷试题！」）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1692",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1695"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "doAbandonScore/saveAbandonAnswers/persistAbandonScores/persistAbandonLogs 源码被切片截断，单页内实际写入顺序与批量分组细节未完全证实。",
+    "FormServiceImpl#saveAnswer 的内层 @Transactional 与 transactionTemplate 的传播/回滚组合未逐行确认。",
+    "xhy_form_answer 三条写路径（插入/批量更新/条件更新）在同一页内的选择条件仅以 branch=exist.containsKey 概括，未展开。",
+    "手写签名字段 isHandSignField 的判定规则未在切片中展示。",
+    "rejectAbandonConflict 的具体判断逻辑被截断，仅知 rows==0 时抛 447。",
+    "弃考答案保存复用表单保存链路，是否触发成员、统计公式等校验分支无法静态证实。"
+  ]
+}

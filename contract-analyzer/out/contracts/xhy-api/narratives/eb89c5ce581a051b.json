@@ -1,0 +1,122 @@
+{
+  "summary": "会员端「读取并清除暂存的学时 id」接口（GET /{minaCp.name}/wx/classHour/consumeApplyIds），从 Redis 取出上一步 stashApplyIds 暂存的学时 id 串并立即删除，供证书申请页回填。请求走 /mina/** 匿名准入 + Bearer 令牌与内网直连免登，并做请求签名/防重放校验；xh_id 与 shId 可选但至少一个，userId 由 @RequestUser 注入。服务层不访问数据库与其它服务，仅在参数有效时执行 redisUtil.get 与 redisUtil.del，解析逗号分隔串返回字符串列表。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "解析租户：resolveShId(shId, xhId) 取 shId 优先，AssertUtils.error(resolved == null,\"缺少商会参数\")，为空抛 447",
+      "targets": [
+        "shId",
+        "xh_id"
+      ],
+      "outcome": "得到非空租户 id，否则返回业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxClassHourController.java#L159-L167",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxClassHourController.java#L163"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅当 shId 为空、userId 为空、userId<=0 任一成立时触发",
+      "action": "前置守卫：直接 return Collections.emptyList()，不再访问 Redis",
+      "targets": [
+        "返回值"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为空列表且不删除任何键",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L670-L672"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "拼接 key = Constants.CLASS_HOUR_APPLY_STASH + shId + \":\" + userId，再调用 redisUtil.get(key) 读取暂存值",
+      "targets": [
+        "Redis key ClassHourApplyStash:{shId}:{userId}"
+      ],
+      "outcome": "得到暂存原始值 raw，可能为 null 或空白串",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L673-L674",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L146"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行，先读后删）",
+      "action": "调用 redisUtil.del(key) 删除该暂存键，单 key 分支执行 redisTemplate.delete(key[0])，即一次性消费",
+      "targets": [
+        "Redis key ClassHourApplyStash:{shId}:{userId}"
+      ],
+      "outcome": "暂存键被清除，重复调用将取不到值",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L675",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L104"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "解析 raw：raw 为 null 或空白返回空列表；否则按逗号 split、trim 并过滤空串，返回 List<String>",
+      "targets": [
+        "List<String>"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为学时 id 字符串列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L676-L682",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxClassHourController.java#L95-L107"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis key Constants.CLASS_HOUR_APPLY_STASH + shId + \":\" + userId",
+      "detail": "先 redisUtil.get(key) 读取，再 redisUtil.del(key) 删除（RedisUtil 内部单 key 分支 redisTemplate.delete(key[0])），实现暂存 id 的一次性消费",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L674-L675"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "xh_id 与 shId 均未传（或均为空）",
+      "result": "返回 HTTP 200、业务码 447，提示「缺少商会参数」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxClassHourController.java#L163"
+      ]
+    },
+    {
+      "condition": "shId 或 xh_id 传非整数/空白串",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "userId 为 null 或 <=0（未登录/未注入有效用户）",
+      "result": "返回 HTTP 200、业务码 0，data 为空数组，不读写 Redis",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L670-L672"
+      ]
+    },
+    {
+      "condition": "Redis 中无对应暂存键或值已过期",
+      "result": "返回 HTTP 200、业务码 0，data 为空数组（del 对不存在的键无副作用）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberClassHourServiceImpl.java#L676-L678"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（如 @RequestUser 抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "Constants.CLASS_HOUR_APPLY_STASH 的前缀字面值未在 digest 中展开，真实 Redis key 前缀无法静态确认。",
+    "RedisUtil.get 无 catch，Redis 连接异常会向上抛出，其最终错误码由全局异常处理器决定，未在 digest 中给出。",
+    "暂存值由 stashApplyIds 写入逗号分隔串，跨接口格式依赖调用方一致性，未做格式校验。"
+  ]
+}

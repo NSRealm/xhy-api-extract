@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminEleInvoiceController#getProductCodeTree(java.lang.Integer)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminEleInvoiceController.java#L124-L129` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：31） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：32） |
 
 ## 2. 安全与横切策略链
 
@@ -74,7 +74,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /admin/eleInvoice/getProductCodeTree 供管理端获取电子发票商品编码树，需管理端鉴权与请求签名，shId 由 @RequestShId 注入。票税通实现先读 xhy_ele_invoice_info 并获取有效 token（过期时 Redisson 单飞锁刷新、有效期变化则 updateByPrimaryKeySelective 回写），再查 Redis 键 INVOICE_PRODUCT_TREE：命中直接返回，未命中则远程请求 /cube-ar/arGoods/spbmTree 拉取并写回 Redis（永久）；诺诺实现仅读同一 Redis 键。结果经 ResponseUtil.ok 返回，无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入后执行） | 调用 invoiceHandlerContext.getHandler(shId)，执行 eleInvoiceMapper.selectByExampleLimitOne(example) 读取 xhy_ele_invoice_info（openOn=1、deleted=0） | xhy_ele_invoice_info | 无配置时抛 ValidateException，返回 HTTP 200、业务码 447“请先开通自动开票功能！” | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L57`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L43-L49` |
+| 2 | 无条件（分派到票税通处理器后执行） | getEffectiveToken 读取并校验 xhy_ele_invoice_info：openOn 为空或 0 抛 447，tenantId/eiUsername/eiPassword/taxNo 任一为空抛 447；token 未过期直接复用 | xhy_ele_invoice_info | 返回有效配置；校验失败返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L302-L313`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L84-L90` |
+| 3 | 仅在 L106 if (expireIn == null \|\| !expireIn.equals(eleInvoice.getExpireIn())) 成立时触发 | token 过期时用 redisUtil.getLock(INVOICE_TOKEN_REFRESH_LOCK + shId) 取 Redisson 锁并重读配置，调用 PstEleInvoiceUtil.getTokenInfo 刷新后执行 eleInvoiceMapper.updateByPrimaryKeySelective(eleInvoice) 回写 xhy_ele_invoice_info | xhy_ele_invoice_info, INVOICE_TOKEN_REFRESH_LOCK:{shId} | 新 token 与有效期写回数据库；刷新/加锁异常仅记录日志不阻断 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L92-L114`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L60-L63` |
+| 4 | 无条件（token 校验完成后执行） | 调用 redisUtil.hasKey 与 redisUtil.get(Constants.INVOICE_PRODUCT_TREE) 查询 Redis 商品编码树缓存 | Redis 缓存键 INVOICE_PRODUCT_TREE | 命中则直接返回缓存对象；未命中继续远程拉取 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L170-L179`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L68-L82` |
+| 5 | 无条件（Redis 缓存未命中时执行） | 调用 PstEleInvoiceUtil.getProductCodeTree 远程请求票税通 /cube-ar/arGoods/spbmTree，把响应 data 解析为 List<ItemNoTree> | 票税通 /cube-ar/arGoods/spbmTree | 返回商品编码树列表；data 为 null 时的解析行为未静态确认 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L549-L561` |
+| 6 | 无条件（远程拉取成功后执行） | 调用 redisUtil.set(Constants.INVOICE_PRODUCT_TREE, productCodeTree, -1) 把商品编码树写入 Redis | Redis 缓存键 INVOICE_PRODUCT_TREE | time=-1 走普通 set 永久保存，返回码树对象 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L176-L178`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198` |
+| 7 | 无条件（分派到诺诺处理器时执行） | 诺诺实现 getProductCodeTree 直接返回 redisUtil.get(Constants.INVOICE_PRODUCT_TREE)，不请求第三方 | Redis 缓存键 INVOICE_PRODUCT_TREE | 返回缓存对象，可能为 null | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/NuoNuoEleInvoiceHandler.java#L69-L72`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L146` |
+| 8 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok(productCodeTree) | HTTP 响应 | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminEleInvoiceController.java#L124-L129`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_ele_invoice_info`：token 刷新且 expireIn 变化时调用 eleInvoiceMapper.updateByPrimaryKeySelective(eleInvoice) 回写 xhy_ele_invoice_info 的 accessToken/refreshToken/expireIn（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L62`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L106-L108`）
+- **redis** `INVOICE_TOKEN_REFRESH_LOCK:{shId}`：redisUtil.getLock(INVOICE_TOKEN_REFRESH_LOCK + shId) 获取 Redisson 锁，tryLock 5 秒后 finally 释放，保证 token 刷新单飞（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L92-L114`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L651`）
+- **cache** `INVOICE_PRODUCT_TREE`：redisUtil.hasKey/get/set 读写商品编码树缓存，命中直接返回，未命中远程拉取后 set(key, value, -1) 永久写入（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L173-L177`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198`）
+- **other** `票税通 /cube-ar/arGoods/spbmTree`：PstEleInvoiceUtil.getProductCodeTree 发起第三方 HTTP GET（非 Feign）拉取商品编码树（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L549-L561`）
+
+### 5.3 边界条件与异常分支
+
+- xhy_ele_invoice_info 无 openOn=1、deleted=0 记录 → 返回 HTTP 200、业务码 447“请先开通自动开票功能！”（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L44-L47`）
+- 配置 openOn 为空或 0 → 返回 HTTP 200、业务码 447“抱歉，您还没有开启自动开票功能，请联系协会易进行开通”（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L304-L307`）
+- tenantId/eiUsername/eiPassword/taxNo 任一为空 → 返回 HTTP 200、业务码 447“请先完善自动开票信息！”（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L308-L311`）
+- token 刷新失败且响应非空 → 返回 HTTP 200、业务码 447（错误信息取响应 error_description）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L153-L159`）
+- 票税通登录请求网络异常 → 抛出 BizException（HTTP 200，通用业务错误码，具体码未在 digest 给出）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L847-L852`）
+- @RequestShId 上下文注入缺失 → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 票税通 /cube-ar/arGoods/spbmTree 返回 data 为 null 时 PstEleInvoiceUtil.getProductCodeTree 直接 toList 的行为未静态确认。
+- INVOICE_PRODUCT_TREE 为全局缓存键，多租户/多 thirdType 共用同一缓存的影响未静态确认。
+- PstEleInvoiceUtil.get(...)（HTTP 底层，已按预算截断）的超时与异常映射未完全展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -101,7 +138,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/31 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/32 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

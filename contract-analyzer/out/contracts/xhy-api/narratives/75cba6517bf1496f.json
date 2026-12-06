@@ -1,0 +1,178 @@
+{
+  "summary": "管理端 POST /admin/sms/sendPassword 批量发送密码短信：@RequestShId 注入的 shId 覆盖请求体租户，先校验短信内容/收件人/批次参数，再还原待发记录并在短事务内补全用户、会员、任职、单位信息（含按手机号补建用户与表单答案），事务提交后事务外调用短信网关，最后落批次台账与发送明细并扣减协会短信余额。接口带 @Idempotent 防重与 @AdminOperateLog 审计，需管理端 Bearer 鉴权；主要副作用为 xhy_user、xhy_form_answer、zp_sms_batch、zp_sms_record、zp_chamber 五表写入及 Redis 导入名单读取。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 POST /admin/sms/sendPassword，@RequestShId 注入 shId 后 dto.setShId(shId)；@Idempotent 防重、@AdminOperateLog 记录审计",
+      "targets": ["/admin/sms/sendPassword", "SmsRecordForSendDto"],
+      "outcome": "进入 sendPasswordByParam；上下文注入缺失返回业务码 426",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSmsController.java#L243-L251"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertSendParamValid(dto)：content 空白、recipients 为空、batchId 非空但 shId 为 null 三种情况分别抛 ValidateException",
+      "targets": ["assertSendParamValid", "SmsRecordForSendDto"],
+      "outcome": "校验通过继续；否则返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L623-L635"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "sendPasswordByParam 计算 needPassword=content.contains(Constants.MSG_VAR_PASSWORD)，以 batch=null 调用 sendByParam(dto,needPassword,null)",
+      "targets": ["sendPasswordByParam", "sendByParam"],
+      "outcome": "密码短信不落批次，直接进入公共发送链路",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L591-L596"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildSendRecords(dto) 还原待发记录：batchId 非空走 buildRecordsFromImportBatch（redisUtil.get 取导入名单），否则 buildRecordsFromRecipients 逐行还原；空结果抛 ValidateException",
+      "targets": ["buildSendRecords", "ZpSmsRecordForSend"],
+      "outcome": "得到待发送记录列表；为空返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L637-L649", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L651-L660"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "prepareAndSendSms 用 transactionTemplate.executeWithoutResult 开短事务执行 fillSmsRecordNecessaryInfo，回查会员/任职/单位并补全记录信息，随后调用 sendMessageForeach",
+      "targets": ["prepareAndSendSms", "fillSmsRecordNecessaryInfo"],
+      "outcome": "本地信息补全在短事务内提交，提交后才进入短信发送",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L574-L580", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L761-L819"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L145 if (!newMobiles.isEmpty()) 成立时触发",
+      "action": "短事务内按手机号补建用户与表单答案：userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) 写表 xhy_user；answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)/batchUpdateSelective(updateList) 写表 xhy_form_answer",
+      "targets": ["xhy_user", "xhy_form_answer"],
+      "outcome": "新手机号补建用户并回填 userId，表单答案批量插入或更新，随短事务提交",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（短事务提交后执行）",
+      "action": "sendMessageForeach(recordList,SmsSendSourceEnum.MANUAL,batch) 在事务外逐条调用短信网关发送，避免网关耗时包进事务",
+      "targets": ["sendMessageForeach", "SmsSendSourceEnum.MANUAL"],
+      "outcome": "逐条发送短信；网关调用与重试细节依赖被截断方法实现",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L579"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L557 if (newBatch != null) 成立时触发",
+      "action": "插入批次台账 smsBatchMapper.insertSelective(newBatch) 写表 zp_sms_batch，并 smsRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(smsRecords) 批量写表 zp_sms_record",
+      "targets": ["zp_sms_batch", "zp_sms_record"],
+      "outcome": "批次行与发送明细行落库，记录携带 batch.getId()",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L555-L570"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L563 if (finalSmsCostCount > 0) 成立时触发",
+      "action": "chamberMapper.reduceChamberSmsNumber(shId,finalSmsCostCount) 更新表 zp_chamber 扣减协会短信余额",
+      "targets": ["zp_chamber", "chamberMapper.reduceChamberSmsNumber"],
+      "outcome": "协会短信余额按本次成功扣费条数减少",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L564", "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L64-66"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L566 if (resendSourceBatch != null) 成立时触发",
+      "action": "smsBatchMapper.updateByPrimaryKeySelective(resendSourceBatch) 更新表 zp_sms_batch，回写补发来源批次状态",
+      "targets": ["zp_sms_batch", "smsBatchMapper.updateByPrimaryKeySelective"],
+      "outcome": "补发场景下源批次记录被更新",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L568"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "按手机号补建用户：userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers)",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "补建用户链路内 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 插入、answerMapper.batchUpdateSelective(updateList) 更新表单答案",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_sms_batch",
+      "detail": "smsBatchMapper.insertSelective(newBatch) 插入批次台账；补发场景 smsBatchMapper.updateByPrimaryKeySelective(resendSourceBatch) 更新源批次",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L560", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L568"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_sms_record",
+      "detail": "smsRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(smsRecords) 批量插入发送明细",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L562"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.reduceChamberSmsNumber(shId,finalSmsCostCount) 扣减协会短信余额",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L564", "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L64-66"]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate（fillSmsRecordNecessaryInfo）",
+      "detail": "prepareAndSendSms 用 transactionTemplate.executeWithoutResult 开启短事务仅包裹信息补全与本地写，提交后再事务外调用短信网关；xhy_user/xhy_form_answer 写入位于该短事务内",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L574-L580"]
+    },
+    {
+      "kind": "redis",
+      "target": "redis:导入批次名单 key(shId,batchId)",
+      "detail": "batchId 非空时 SmsImportBatchStore 通过 redisUtil.get(key(shId,batchId)) 读取服务端暂存的 Excel 名单行",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/support/SmsImportBatchStore.java#L73"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "dto 为 null 或 dto.content 空白",
+      "result": "返回 HTTP 200、业务码 447（短信内容不能为空！），事务未开启无写入",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L625-L626", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "dto.recipients 为空",
+      "result": "返回 HTTP 200、业务码 447（可发送人员为0人，请核对人员信息后重试！）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L628-L629"]
+    },
+    {
+      "condition": "batchId 非空且 shId 为 null（导入路径缺租户）",
+      "result": "返回 HTTP 200、业务码 447（参数有误，请刷新页面后重试！）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L632-L633"]
+    },
+    {
+      "condition": "还原后的待发记录列表为空",
+      "result": "返回 HTTP 200、业务码 447（可发送人员为0人，请核对人员信息后重试！）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L640-L641"]
+    },
+    {
+      "condition": "导入批次 Redis 名单缺失/为空，或前端传入手机号在名单中找不到",
+      "result": "返回 HTTP 200、业务码 447（SmsImportBatchStore.MISSING_HINT，提示重新导入）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L699-L700", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L726-L728"]
+    },
+    {
+      "condition": "协会不存在（chamberMapper.selectByPrimaryKey 返回 null）",
+      "result": "返回 HTTP 200、业务码 447（协会不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L920-L921"]
+    },
+    {
+      "condition": "该类短信服务已关闭（类型命中关闭配置）",
+      "result": "返回 HTTP 200、业务码 447（此类短信服务已关闭！）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L927-L928"]
+    },
+    {
+      "condition": "发送该模板短信时协会短信余额不足",
+      "result": "返回 HTTP 200、业务码 447（短信余额不足，无法发送…请前往充值）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L513-L514"]
+    }
+  ],
+  "uncertainties": [
+    "sendMessageForeach（L463-L497）等切片被截断，短信网关调用、失败重试与短信条数统计细节未静态确认。",
+    "xhy_form_answer 写入是否在本接口（密码短信路径）实际触发依赖补建用户的表单配置，未完全展开。",
+    "genPassword 密码生成与 #{password} 占位符替换细节未在切片中展示。",
+    "@Idempotent 的 key 组成与锁超时由 IdempotentKeyUtil 运行时参数决定，未展开。",
+    "批次写入与余额扣减在 batch=null 的密码短信路径中何时发生需运行期确认。"
+  ]
+}

@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -83,7 +83,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：公开分支任职风采列表接口 GET /pcWeb/memberOffer/branchShowList，属公开接口：安全链白名单跳过认证与主体校验，但仍受全局 IP+URI 频控与请求签名防重放拦截。接口先校验 shId/branchId/page/size 合法性以及分支归属租户、未删除、已上线（分别抛业务码 445/426），再读取 xhy_global_form_config 与展示字段配置判断姓名是否需脱敏，随后分页查询通讯录数据（XML 关联 xhy_member_offer、xhy_user、zp_job、zp_chamber_branch），组装脱敏后的 list/total 并以业务码 0 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 branchShowList(@DomainMapping mappingShId, @RequestParam Integer branchId, page=1, size=20) 调用 memberOfferService.getBranchShowList(mappingShId, branchId, page, size) | /pcWeb/memberOffer/branchShowList, getBranchShowList | 进入公开分支任职风采查询流程，branchId 为必填参数 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberOfferController.java#L49-L52` |
+| 2 | 无条件（前置校验通过后执行） | 校验 shId、branchId 非空且 >0，page>=1，size 在 1~100 之间；不满足时抛 new BizException(445, "参数值不正确") | shId, branchId, page/size | 参数非法时中断查询并返回业务码 445 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L298-L301` |
+| 3 | 无条件（前置校验通过后执行） | chamberBranchService.getById(branchId) 执行 chamberBranchMapper.selectByPrimaryKey(id) 读取 zp_chamber_branch，校验 shId 一致、deleted==0、upline==1，不满足抛 new BizException(426, "无访问权限") | zp_chamber_branch, chamberBranchMapper.selectByPrimaryKey(id) | 分支不存在或无权访问时返回业务码 426；通过则继续查询 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L302-L307`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L274-L276` |
+| 4 | 无条件（前置校验通过后执行） | formService.getGlobalFormConfig(shId) 执行 formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config，取 offerForm 表单 id | xhy_global_form_config, formConfigMapper.selectByPrimaryKey(shId) | 得到任职风采表单 formConfig.getOfferForm() | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L309`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38` |
+| 5 | 无条件（前置校验通过后执行） | dynamicFieldShowService.getShowFields(shId, formConfig.getOfferForm(), 1) 读取 xhy_dynamic_field_show、xhy_form_field、xhy_static_list_column_config，判断 USERNAME 字段 needCover 是否为 true | xhy_dynamic_field_show, xhy_form_field, xhy_static_list_column_config | 得到布尔值 coverName，决定后续列表中的 username 是否脱敏 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L310-L313`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L206-L208` |
+| 6 | 无条件（前置校验通过后执行） | PageHelper.startPage(page, size) 后执行 memberOfferMapper.getPhoneList(shId, branchId, null, null) 分页查询通讯录，XML 关联 xhy_member_offer、xhy_user、zp_job、zp_chamber_branch，PageInfo 取 total | xhy_member_offer, xhy_user, zp_job/zp_chamber_branch | 得到当页 ZpPhoneList 记录与总条数 total | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L314-L316`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberOfferMapper.xml#L162-L204` |
+| 7 | 无条件（前置校验通过后执行） | 逐条组装 offerId/branchId/username/jobName/ownAvatar/companyName/companyJob；coverName 为 true 时 username 经 MobileCoverUtil.coverByProperty 脱敏；ResponseUtil.ok 返回 list/total | MobileCoverUtil.coverByProperty, ResponseUtil.ok | HTTP 200、业务码 0，返回脱敏后的公开任职风采列表与 total | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L318-L335`, `xhy-common/src/main/java/com/shy/common/util/MobileCoverUtil.java#L56-L58`, `xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberOfferController.java#L52` |
+
+### 5.3 边界条件与异常分支
+
+- shId/branchId 缺失或 <=0、page<1、size<1 或 size>100 → 返回 HTTP 200、业务码 445，提示「参数值不正确」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L298-L301`）
+- 分支不存在、shId 不匹配、分支已删除或 upline 不等于 1（未上线） → 返回 HTTP 200、业务码 426，提示「无访问权限」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L302-L307`）
+- 缺少必填请求参数 branchId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- branchId/page/size 参数类型转换失败（非整数） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 域名未映射到租户，@DomainMapping 上下文注入缺失 → 返回 HTTP 200、业务码 426（NoAuthorityException 由全局异常处理器映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getPhoneList 的 XML 动态条件（if）未完全展开，具体排序列与过滤字段无法完全确认。
+- formConfig.getOfferForm() 为 null 时 getShowFields 的查询行为（可能查不到记录返回空列表）摘要未给出。
+- BizException(445/426) 的响应体字段细节由全局异常处理器决定，摘要仅给出 status=200 与业务码。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

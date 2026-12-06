@@ -1,0 +1,178 @@
+{
+  "summary": "POST /mms/signUp/companyPre/cancel 取消单位预报名：需 Bearer 令牌与 @LoginInfo 登录主体。控制器校验 preId、登录协会及预报名记录/报名配置归属后，事务内对 xhy_sign_up_request_pre 加锁校验记录属主与 PENDING 状态，CAS 更新为 CANCELLED 并更新 xhy_sign_up_user 报名状态，最后经券服务把 xhy_voucher_record 由 USED 改 CANCELLED 并按数量恢复 xhy_voucher。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（Bearer 令牌认证与 @LoginInfo 主体注入后执行）",
+      "action": "cancelCompanyPre 接收 @RequestParam preId 与 principal，requirePrincipalShId/requirePrincipalUserId 取 shId、userId（失败 447/NeedLoginException）",
+      "targets": ["MmsSignUpController#cancelCompanyPre", "XhyPrincipal"],
+      "outcome": "进入预报名记录校验",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L329-L337",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L444-L454"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（控制器前置校验）",
+      "action": "requireCompanyPre：preId 为空抛 447；signUpRequestPreMapper.selectByPrimaryKey(preId) 读 xhy_sign_up_request_pre，校验记录存在、未删除且属于当前协会（447）",
+      "targets": ["xhy_sign_up_request_pre", "signUpRequestPreMapper.selectByPrimaryKey(preId)"],
+      "outcome": "预报名记录归属校验通过",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L525-L532"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（预报名记录校验通过后）",
+      "action": "requireSignUpInfo 读 xhy_sign_up_info 按 pre.suId 校验报名配置存在、未删除且属于当前协会（447）",
+      "targets": ["xhy_sign_up_info", "requireSignUpInfo"],
+      "outcome": "报名配置归属校验通过",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L456-L461",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L62"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（进入 cancelCompanyPre 事务后）",
+      "action": "requestPreMapper.selectByIdForUpdate(preId) 加锁读 xhy_sign_up_request_pre；记录不存在/已删除、userId 非本人、状态非 PENDING 分别抛 447",
+      "targets": ["xhy_sign_up_request_pre", "requestPreMapper.selectByIdForUpdate(preId)"],
+      "outcome": "锁定并校验可取消的预报名记录",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L190-L199"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（可取消校验通过后）",
+      "action": "CAS requestPreMapper.updateStatusByIdAndStatus 将 xhy_sign_up_request_pre 由 PENDING 置 CANCELLED，updated != 1 抛 447（预报名状态已变化）",
+      "targets": ["xhy_sign_up_request_pre", "requestPreMapper.updateStatusByIdAndStatus"],
+      "outcome": "预报名记录状态更新为已取消",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L200-L205"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（状态 CAS 更新成功后）",
+      "action": "signUpUserMapper.updateByPrimaryKeySelective(updateUser) 更新 xhy_sign_up_user：按 pre.signUserId 置 registrationStatus=CANCEL 并刷新 updateTime",
+      "targets": ["xhy_sign_up_user", "signUpUserMapper.updateByPrimaryKeySelective(updateUser)"],
+      "outcome": "报名用户状态置为已取消",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L208-L212"]
+    },
+    {
+      "order": 7,
+      "condition": "存在 USED 状态的券核销记录时执行（releaseVoucherBySignUsers 判空后循环）",
+      "action": "voucherSpi.releaseVoucherBySignUsers 读 xhy_voucher_record（USED），逐条 CAS updateByExampleSelective 把 useStatus 改为 CANCELLED 并记录 cancelTime",
+      "targets": ["xhy_voucher_record", "voucherRecordMapper.updateByExampleSelective(update,cas)"],
+      "outcome": "券核销记录由 USED 改为 CANCELLED",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L446-L468"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L470 if (recoverNum > 0 && record.getVoucherId() != null) 成立时触发",
+      "action": "recoverVoucherQuantity 调用 voucherMapper.recoverVoucherQuantity(voucherId,recoverNum) 写 xhy_voucher 恢复代金券可用数量",
+      "targets": ["xhy_voucher", "voucherMapper.recoverVoucherQuantity(voucherId,recoverNum)"],
+      "outcome": "代金券可用数量按 useQuantity 恢复",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L469-L472",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L593-L594"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（取消与券释放完成后）",
+      "action": "控制器 ResponseUtil.ok() 返回成功响应",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L335-L336"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request_pre",
+      "detail": "requestPreMapper.updateStatusByIdAndStatus 将预报名状态由 PENDING CAS 更新为 CANCELLED",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L201"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByPrimaryKeySelective(updateUser) 将报名用户 registrationStatus 置为 CANCEL",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L212"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_voucher_record",
+      "detail": "voucherRecordMapper.updateByExampleSelective(update,cas) 把 USED 券核销记录改为 CANCELLED",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L466"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_voucher",
+      "detail": "voucherMapper.recoverVoucherQuantity(voucherId,recoverNum) 恢复代金券数量；仅 recoverNum > 0 且 voucherId 非空时执行",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L594"]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpRequestPreServiceImpl.cancelCompanyPre / VoucherServiceImpl.releaseVoucherBySignUsers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖取消预报名与券释放两段写操作",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L188",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L441"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "preId 为 null",
+      "result": "HTTP 200、业务码 447（预报名记录不存在！）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L526"]
+    },
+    {
+      "condition": "预报名记录不存在、已删除或不属于当前协会",
+      "result": "HTTP 200、业务码 447（预报名记录不存在！）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L528-L529"]
+    },
+    {
+      "condition": "预报名记录的 userId 不是当前登录用户",
+      "result": "HTTP 200、业务码 447（无操作权限！）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L194-L195"]
+    },
+    {
+      "condition": "预报名记录状态不是 PENDING",
+      "result": "HTTP 200、业务码 447（当前状态不可取消！）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L197-L198"]
+    },
+    {
+      "condition": "CAS 更新状态影响行数不为 1（并发取消或状态已变）",
+      "result": "HTTP 200、业务码 447（预报名状态已变化，请刷新后重试！）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L204-L205"]
+    },
+    {
+      "condition": "报名配置不存在、已删除或跨协会",
+      "result": "HTTP 200、业务码 447（未找到当前协会的报名配置！）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L457-L459"]
+    },
+    {
+      "condition": "缺少必填参数 preId 或类型转换失败",
+      "result": "HTTP 200、业务码 443（参数缺失）/ 445（类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@LoginInfo 登录主体缺失或 userId 无效",
+      "result": "HTTP 200、业务码 426（登录/权限上下文缺失全局映射）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L449-L452",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "取消预报名（外层事务）与券释放（内层 @Transactional）经 SPI 转发调用，内层事务的传播实际效果未在 digest 中明确。",
+    "xhy_sign_up_request_pre.userId 与 signUserId 的业务关系（预报名由谁创建）未在切片中说明。",
+    "VoucherUseStatusEnum 的 USED/CANCELLED 键值及 xhy_voucher 数量字段语义未在 digest 中给出。",
+    "requireCompanyPre 先 selectByPrimaryKey、服务层再 selectByIdForUpdate，两次读取之间的一致性依赖事务/行锁，未在 digest 中展开。",
+    "voucherMapper.recoverVoucherQuantity 对应 XML（XhyVoucherMapper.xml#L61-67）的具体 SQL 与并发行为未在 digest 中展示。"
+  ]
+}

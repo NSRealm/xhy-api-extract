@@ -1,0 +1,218 @@
+{
+  "summary": "会员端『我的待办』列表接口：经 /mina/** 匿名准入、Bearer/开发内网免登与请求签名等横切后，WxProcessController#getMyTodo 以登录主体 shId 为租户（客户端 shId 不参与查询），解析管理员/流程组/部门/单位/任职等可见操作人范围后分页查询待办并补全展示信息。接口无写库与事务；申请事项搜索与标题补全在 provider 非空时跨服务调用 xhy-declare 的 DeclareClient.searchApplySubject / getApplySubject。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "WxProcessController#getMyTodo 解析 page/limit（默认 1/10）、@RequestUser userId 与 @LoginInfo principal，以 principal.getShId() 为租户调用 processService.getMyTodo",
+      "targets": ["WxProcessController#getMyTodo", "ProcessServiceImpl#getMyTodo"],
+      "outcome": "进入待办查询流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxProcessController.java#L46-L70",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "queryMyTodo 调 adminService.getByUserId(userId)，经 adminMapper.selectByExampleLimitOne(example) 查询 xhy_admin 管理员记录与 adminBranch",
+      "targets": ["xhy_admin"],
+      "outcome": "得到管理员记录（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L76"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L1332 if (admin != null && admin.getIsAdmin() >= 3) 时触发",
+      "action": "getOperateUsers 超管分支：加入本人 id 后 groupMapper.selectByExample(example) 查 xhy_process_group 全部组 id，再经 secretariatDeptMapper.selectByExample(example) 补 xhy_secretariat_dept 部门 id",
+      "targets": ["xhy_process_group", "xhy_secretariat_dept"],
+      "outcome": "操作人范围含全部流程组与部门",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1354",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L244"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1332 else !(admin != null && admin.getIsAdmin() >= 3) 时触发",
+      "action": "getOperateUsers 普通分支：groupUserMapper.findGroupByUserId(shId,userId) 查 xhy_process_group_user 用户组，再经 secretariatDeptMemberMapper.selectByExample(example) 补 xhy_secretariat_dept_member 所在部门",
+      "targets": ["xhy_process_group_user", "xhy_secretariat_dept_member"],
+      "outcome": "操作人范围=本人+所属用户组+所属部门",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1342",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/SecretariatDeptServiceImpl.java#L297"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L129 if (!isConsole) 时触发",
+      "action": "assembleCompanyOpUsers 把单位并入操作人范围：memberUserMapper.getMemberInfoByUserId(userId) 查 xhy_member_user/xhy_member 取 companyId，再 getCompanyIdsByAdminIds 补充管理单位 id",
+      "targets": ["xhy_member_user", "xhy_member"],
+      "outcome": "操作人范围追加会员单位/管理单位 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L314-L323",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "resolveOfferBranchJobPairs 调 memberOfferReadSpi.listActiveOfferBranchJobsByUserId 查 xhy_member_offer 取在任（机构,职务）对，用于匹配任职类节点",
+      "targets": ["xhy_member_offer"],
+      "outcome": "得到任职对列表，无任职时为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L175-L182",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberOfferReadSpiImpl.java#L224"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L139 if (processType != null || isConsole) 时触发",
+      "action": "applySubject 非空时进入 searchApplySubject：先校验 processType 为空并抛『请选择申请类型！』，再经 ProcessMetadataRegistry#get(processType) 取 provider",
+      "targets": ["ProcessMetadataRegistry#get"],
+      "outcome": "得到 provider；processType 为空返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L217-L229"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L222 if (provider != null) 时触发",
+      "action": "provider.searchApplySubject 经 DeclareClient.searchApplySubject 跨服务搜索申请事项对应流程 id，结果为空抛『未找到匹配的申请事项！』",
+      "targets": ["DeclareClient.searchApplySubject (/admin/declaration/server/searchApplySubject)"],
+      "outcome": "得到匹配流程 id 列表；空则 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L57",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L217-L229"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L139 else !(processType != null || isConsole) 时触发",
+      "action": "会员端跨类型：processMapper.findMemberTodoCandidates 查 xhy_process/xhy_process_node 候选，filterMemberCandidates 按显示标题过滤，候选为空直接返回空列表",
+      "targets": ["xhy_process", "xhy_process_node"],
+      "outcome": "得到候选流程 id；为空时 200/0 返回空 list",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L145",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L389-L435"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PageHelper.startPage 分页后 processMapper.findByOperateUser 查询待办（xhy_process、xhy_process_node、xhy_user、xhy_process_log 等）",
+      "targets": ["xhy_process", "xhy_process_node", "xhy_process_log"],
+      "outcome": "得到当前页 ProcessToDoVo 列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L153",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessMapper.xml#L55-L88"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "setInfo 逐条补全申请人/单位/机关等展示信息后组装 Map{list,count}，count 取 PageInfo.of(processList).getTotal()",
+      "targets": ["setInfo"],
+      "outcome": "HTTP 200、业务码 0 返回 {list,count}",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L325-L385",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L94-L107"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L360 if (provider != null) 时触发",
+      "action": "setInfo 补全显示标题时经 provider.getApplySubject 调 DeclareClient.getApplySubject 跨服务取申请事项标题",
+      "targets": ["DeclareClient.getApplySubject (/admin/declaration/server/getApplySubject)"],
+      "outcome": "补全待办显示标题",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L38"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.searchApplySubject (/admin/declaration/server/searchApplySubject)",
+      "detail": "仅在 L222 if (provider != null) 时按申请事项搜索流程 id，目标服务 xhy-declare",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L57"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getApplySubject (/admin/declaration/server/getApplySubject)",
+      "detail": "仅在 L360 if (provider != null) 时补全申请事项显示标题，目标服务 xhy-declare",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/metadata/ProjectDeclareMetadataProvider.java#L38"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userId 为 0（无登录用户）",
+      "result": "HTTP 200、业务码 0，直接返回空对象（不再查询待办）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L98-L100"
+      ]
+    },
+    {
+      "condition": "console 分支 applySubject 非空但 processType 为空",
+      "result": "HTTP 200、业务码 447，提示『请选择申请类型！』",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L220"
+      ]
+    },
+    {
+      "condition": "provider 按申请事项搜索结果为空",
+      "result": "HTTP 200、业务码 447，提示『未找到匹配的申请事项！』",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L225"
+      ]
+    },
+    {
+      "condition": "会员端候选待办数超过 MAX_VISIBLE_CANDIDATES",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(MSG_VISIBLE_TOO_LARGE)",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L404"
+      ]
+    },
+    {
+      "condition": "L139 else !(processType != null || isConsole) 分支跨类型搜索条件不足",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(MSG_SEARCH_UNAVAILABLE)",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L419"
+      ]
+    },
+    {
+      "condition": "标题命中数超过 MAX_TITLE_HITS",
+      "result": "HTTP 200、业务码 447，抛 ValidateException(MSG_HITS_TOO_MANY)",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L430"
+      ]
+    },
+    {
+      "condition": "page/limit/processType 等参数类型转换失败",
+      "result": "HTTP 200、业务码 445，参数类型转换或绑定失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@LoginInfo/@RequestUser 上下文注入缺失",
+      "result": "HTTP 200、业务码 426，上下文注入异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "filterMemberCandidates/normalizeKeyword 源码切片被截断，标题匹配与候选上限的具体规则无法静态确认。",
+    "searchApplySubject 由 metadataRegistry 动态分发到各申请类型 provider，非申报类 provider 的检索实现未展开。",
+    "getApplySubject 在 setInfo 中的具体调用位置与触发条件被截断，仅能确认 provider 非空时跨服务。",
+    "setInfo 内按申请类型补全 xhy_oa_apply/xhy_oa_template/xhy_point_apply 的细节未在切片展开。"
+  ]
+}

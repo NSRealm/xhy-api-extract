@@ -1,0 +1,147 @@
+{
+  "summary": "公开白名单接口（SecurityConfig 忽略路径，完全跳过鉴权与主体校验），复制表单答案时跳过绑定流程节点的表单页及其子表单补录内容。流程先查询节点页（xhy_form_page）并剔除节点页答案，再读取 xhy_form_answer 与 xhy_form_field，重写主键与 recordId 后批量写入 xhy_form_answer；整体在事务中执行，无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "pageMapper.selectByExample(pageExample) 查询 xhy_form_page 中 formId 相同、nodeId 非空且 deleted=0 的页面，得到节点页 ID 集合 nodePageIds。",
+      "targets": [
+        "xhy_form_page"
+      ],
+      "outcome": "得到绑定流程节点的表单页 ID 集合，后续据此丢弃节点补录答案。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6739",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAnsByRecordId(formId, originRecordId) 执行 answerMapper.selectByExample(example) 读取 xhy_form_answer 原答案，并按 nodePageIds 调用 removeIf 剔除节点页答案。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "得到不含流程节点补录内容的答案列表 answerList。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1271",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6742-L6745"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getFields(shId, formId, false) 执行 fieldMapper.selectByExample(example) 读取 xhy_form_field，筛选 paramType=SUB_FORM 字段并排除节点页上的子表单引用。",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "得到待复制的子表单引用 ID 列表 refFormIds（已排除节点页来源）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6747-L6753"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L6754 if (!refFormIds.isEmpty()) 成立时触发",
+      "action": "answerList.addAll(getAnswerByFormIds(...))，内部执行 answerMapper.selectByExample(example) 读取 xhy_form_answer 子表单答案（idx asc,id asc）。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "子表单答案并入 answerList；refFormIds 为空时跳过该读取。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6704",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6754-L6755"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历 answerList：setId(SequenceUtils.getLongSequence())、setRecordId(recordId)、重设 createTime 与 updateTime，与原复制口径一致。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "待复制答案全部改为新主键并归属新记录 recordId。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6758-L6763",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L124"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L6764 if (!answerList.isEmpty()) 成立时触发",
+      "action": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 批量插入答案到 xhy_form_answer。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "新记录下生成对应答案行；answerList 为空则跳过写入，接口仍返回 true。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6765"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 批量插入剔除节点页后的答案行，使用新主键与新 recordId。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6764-L6765"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#copyFormAnswerWithoutNodePages 事务",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹节点页查询、答案过滤与批量写入，异常时整体回滚。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6734"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis FIELD_OPTION_COUNT 键",
+      "detail": "FormFieldReadSupport.fillOptionCounter 通过 redisUtil.get 读取字段选项计数，读取异常被静默忽略。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 shId/formId/originRecordId/recordId 之一",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一包装）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "请求参数类型转换失败，如 shId 传非整数",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一包装）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "表单所有答案都落在绑定流程节点的页面上，剔除后 answerList 为空",
+      "result": "跳过批量写入，不产生库写入，接口仍返回 HTTP 200 与 true。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6742-L6745",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6764-L6765"
+      ]
+    },
+    {
+      "condition": "生成新主键时检测到系统时钟回拨（nowTime < lastStamp）",
+      "result": "SequenceUtils 抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，事务回滚，由全局异常处理器返回错误响应。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "nodeId 非空的判定依赖 xhy_form_page 数据，节点页与流程节点的绑定关系无法静态确认。",
+    "子表单答案排序按 XML 的 idx asc,id asc 执行，历史脏数据顺序无法静态确认。",
+    "Redis 选项计数读取依赖运行期缓存数据且异常被吞掉，无法判定计数是否完整。"
+  ]
+}

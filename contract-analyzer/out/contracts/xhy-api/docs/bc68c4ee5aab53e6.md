@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminSignUpController#exportRequestList(java.lang.Long,java.lang.String,java.lang.Integer,java.lang.Integer,java.lang.Integer,java.lang.Integer,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L240-L255` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：32） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：29） |
 
 > Javadoc: 导出待审核的活动记录
 
@@ -59,7 +59,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -92,7 +92,45 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端导出待审核报名记录接口（GET /admin/signUp/exportRequestList），需管理员 Bearer 令牌与 admin 主体类型，租户由 @RequestShId 注入，并用 @AdminOperateLog(EXPORT_ACTIVITY_AUDIT) 记录操作审计。先按 keyword+keyType 解析用户或报名申请范围，再联表查询审核列表并补齐票种费用、报名人与审核人信息，生成 Excel 上传 COS 后返回文件 URL；全程只读库，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | Controller 接收 suId、keyword、keyType、shId、auditStatus、type、feeId，@AdminOperateLog(EXPORT_ACTIVITY_AUDIT) 记录导出审计后调用 signUpRequestService.exportActivityFeeAuditing(...) | AdminOperateLog 审计, exportActivityFeeAuditing | 进入导出服务，最终返回 COS 文件 URL | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L251-L254`, `xhy-common/src/main/java/com/shy/common/interceptor/OperateLog/AdminOperateLogInterceptor.java#L37-L69` |
+| 2 | 仅在 L288 if (keyType == 2) 成立时触发 | 调用 payNotifyService.getUserIdsByCondition(keyword, shId, null) 按关键词反查用户 id 集合 | userPoolSpi, 会员范围查询 | userIds 为空时抛 ValidateException(“暂无数据！”)，业务码 447 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L287-L292`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L435-L441` |
+| 3 | 仅在 L438 if (StringUtils.isNotBlank(keyword)) 成立时触发 | userPoolSpi.getIdsByUsernameOrCompanyName 经 UserServiceImpl 转发到 userQueryService，最终 userMapper.selectByExample(example) 查 xhy_user | xhy_user | 按姓名或单位名关键字命中用户 id 列表 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L438-L442`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L184` |
+| 4 | 仅在 L445 if (adminId != null) 成立时触发 | memberUserSpi.getUserIdsByAdminId → memberUserMapper.getUserIdsByAdminId 查 xhy_member_user，并经 memberQueryService.getByAdminId 走 memberMapper.selectByExample 查 xhy_member，合并去重 | xhy_member_user, xhy_member | 返回管理员关联的会员用户 id；与关键词结果取交集 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L445-L451`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1157-L1162`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L147` |
+| 5 | 仅在 L293 if (keyType == 1) 成立时触发 | 调用 signUpUserQuerySupport.getRequestIdByCondition(keyword, shId, suId)，由 signUpUserMapper.getRequestIdByCondition 查 xhy_sign_up_user 反查报名申请 id | xhy_sign_up_user | requestIds 为空时抛 ValidateException(“暂无数据！”)，业务码 447 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L293-L297`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L86-L88` |
+| 6 | 无条件（前置校验通过后执行） | requestMapper.getActivityAuditing(shId, suId, userIds, auditStatus, type, requestIds, feeId) 执行 XML 动态联表查询，读取 xhy_sign_up_request、xhy_sign_up_info、xhy_sign_up_user、xhy_user、xhy_member、xhy_sign_request_fee、zp_pay_notify | xhy_sign_up_request, xhy_sign_request_fee, zp_pay_notify | 得到 ActivityFeeAuditingExportBo 审核记录列表 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L300`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpRequestMapper.xml#L53-L152` |
+| 7 | 仅在 L311 if (!requestIds.isEmpty()) 成立时触发 | setFeeName 内 requestFeeMapper.getFeeListByRequestIds(requestIds) 查 xhy_sign_request_fee、xhy_sign_up_fee，按 requestId 分组后回填 feeName 与 totalFee | xhy_sign_request_fee, xhy_sign_up_fee | 导出行的票种名称与总费用被补齐 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L310-L324`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L327-L330` |
+| 8 | 无条件（前置校验通过后执行） | setSignUpUsername 经 signUpUserQuerySupport.getByRequestIds(requestIds) 批量查 xhy_sign_up_user 回填报名人；fillAuditUserNames 经 MemberUserService.getByIds 查 xhy_user 回填审核人 | xhy_sign_up_user, xhy_user | 导出行的报名人姓名与审核人展示名被补齐，审核人缺失时填短横线 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L201-L211`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L216-L228` |
+| 9 | 无条件（前置校验通过后执行） | ExcelUtils.writeExcel(activityAuditing, 活动审核列表, null, ActivityFeeAuditingExportBo.class) 生成 xlsx 字节，再 cosClientUtils.uploadFile(bytes, shId, CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX) 上传 COS | Excel 字节流, COS 文件 | 生成 shy/{shId}/...xlsx 文件并返回访问 URL（COS 异常时返回空串） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L304-L306`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120` |
+| 10 | 无条件（前置校验通过后执行） | Controller 用 ResponseUtil.ok(url) 包装导出文件地址返回 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为导出文件 URL | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L253-L254`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **file** `COS shy/{shId} 目录下导出 Excel`：ExcelUtils.writeExcel 生成 xlsx 字节流，cosClientUtils.uploadFile 上传 COS 并返回访问 URL（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L304-L306`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120`）
+
+### 5.3 边界条件与异常分支
+
+- keyType=2 且关键词未命中任何用户（仅在 L290 if (CollUtil.isEmpty(userIds)) 成立时） → 返回 HTTP 200、业务码 447，提示“暂无数据！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L290-L291`）
+- keyType=1 且关键词未命中报名申请（仅在 L295 if (CollUtil.isEmpty(requestIds)) 成立时） → 返回 HTTP 200、业务码 447，提示“暂无数据！”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L295-L296`）
+- Excel 导出时表头数据为空（仅在 L113 if (needHead && headers == null && clazz == null) 成立时） → 返回 HTTP 200、业务码 447，提示“excel表头数据不能为空！”（`xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114`）
+- suId、keyType、auditStatus、type、feeId 等参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 上下文注入缺失（@RequestShId 解析不到租户身份） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- COS 上传抛 CosClientException → 记录错误日志并返回空 URL（backUrl 为空串），接口仍按 200/业务码 0 返回空地址（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L286-L295`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 本接口调用 getUserIdsByCondition 时 adminId 传 null，方法内 L445 if (adminId != null) 的管理员范围分支实际不会触发。
+- getActivityAuditing 的 XML 动态 SQL（foreach/if/trim）具体生效条件未完全展开，空筛选时的回退行为无法静态确认。
+- ActivityFeeAuditingExportBo 的导出列定义与 ExcelUtils 写出细节未纳入切片。
+- COS 上传失败仅记录日志并返回空串，前端如何处理空 URL 未静态确认。
+- memberUserMapper.getUserIdsByAdminId 与 MemberQueryServiceImpl 的分批、去重细节未在切片中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -107,10 +145,7 @@
 | `read` (SELECT) | `xhy_sign_up_user` | L293 if (keyType == 1) | `signUpUserMapper.getRequestIdByCondition(keyword,shId,suId)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L87` / XML `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L1111-1120` |
 | `read` (SELECT) | `xhy_sign_request_fee` | L311 if (!requestIds.isEmpty()) | `requestFeeMapper.getFeeListByRequestIds(requestIds)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L328` / XML `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignRequestFeeMapper.xml#L42-58` |
 | `read` (SELECT) | `xhy_sign_up_fee` | L311 if (!requestIds.isEmpty()) | `requestFeeMapper.getFeeListByRequestIds(requestIds)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L328` / XML `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignRequestFeeMapper.xml#L42-58` |
-| `read` (SELECT) | `xhy_member` | L445 if (adminId != null) | `memberUserMapper.getUserIdsByAdminId(shId,adminId)` | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1158` / XML `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L192-213` |
-| `read` (SELECT) | `xhy_member_user` | L445 if (adminId != null) | `memberUserMapper.getUserIdsByAdminId(shId,adminId)` | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1158` / XML `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L192-213` |
 | `read` (SELECT) | `xhy_user` | L438 if (StringUtils.isNotBlank(keyword)) | `userMapper.selectByExample(example)` | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L184` |
-| `read` (SELECT) | `xhy_member` | L445 if (adminId != null) | `memberMapper.selectByExample(example)` | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L147` |
 
 **业务异常 / 校验抛出**：
 
@@ -123,7 +158,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/32 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/29 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 
@@ -137,7 +172,6 @@
 - `[L2 other]` `com.shy.common.export.excel.ExcelUtils#writeExcel(java.util.List,java.lang.String,java.util.List,java.lang.Class,com.alibaba.excel.write.handler.WriteHandler[])` → `xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L96-L98`
 - `[L2 component]` `com.shy.common.util.COSClientUtils#uploadFile(byte[],java.lang.Integer,com.shy.common.enums.CosFilePathEnum,com.shy.common.enums.FileSuffixEnum)` → `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121`
 - `[L3 service]` `com.shy.db.member.spi.UserPoolSpiImpl#getIdsByUsernameOrCompanyName(java.lang.Integer,java.lang.String)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/UserPoolSpiImpl.java#L30-L34`（条件：`L438 if (StringUtils.isNotBlank(keyword))`）
-- `[L3 service]` `com.shy.db.member.spi.MemberUserSpiImpl#getUserIdsByAdminId(java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L44-L48`（条件：`L445 if (adminId != null)`）
 - `[L3 service]` `com.shy.db.service.impl.SignUpRequestServiceImpl#getRequestFeeByRequestIds(java.util.List)` → `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L327-L330`（条件：`L311 if (!requestIds.isEmpty())`）
 - `[L3 component]` `com.shy.db.service.support.SignUpUserQuerySupport#getByRequestIds(java.util.List)` → `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L58-L79`（条件：`L202 if (CollUtil.isNotEmpty(list))`）
 - `[L3 service]` `com.shy.db.service.impl.MemberUserServiceImpl#getByIds(java.util.List)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L144-L147`
@@ -145,9 +179,10 @@
 - `[L3 other]` `com.shy.common.util.UUIDGen#getUUID()` → `xhy-common/src/main/java/com/shy/common/util/UUIDGen.java#L16-L18`
 - `[L3 component]` `com.shy.common.util.COSClientUtils#uploadFile(byte[],java.lang.String)` → `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296`
 - `[L4 service]` `com.shy.db.service.impl.UserServiceImpl#getIdsByUsernameOrCompanyName(java.lang.Integer,java.lang.String)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L172-L175`（条件：`L438 if (StringUtils.isNotBlank(keyword))`）
-- `[L4 service]` `com.shy.db.service.impl.MemberUserServiceImpl#getUserIdsByAdminId(java.lang.Integer,java.lang.Long)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1156-L1163`（条件：`L445 if (adminId != null)`）
 - `[L4 service]` `com.shy.db.service.impl.UserQueryServiceImpl#getByIds(java.util.List)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L57-L69`
 - `[L4 other]` `com.shy.common.export.excel.ExcelUtils#writeExcel(java.util.List,java.lang.String,java.util.List,java.lang.Class,boolean,java.util.List,com.alibaba.excel.write.handler.WriteHandler[])` → `xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L111-L148`
 - `[L4 component]` `com.shy.common.util.COSClientUtils#getCosClient()` → `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L142-L144`
 - `[L4 component]` `com.shy.common.util.COSClientUtils#genKey(java.lang.String,int)` → `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L330-L333`
 - `[L5 service]` `com.shy.db.service.impl.UserQueryServiceImpl#getIdsByUsernameOrCompanyName(java.lang.Integer,java.lang.String)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L178-L185`（条件：`L438 if (StringUtils.isNotBlank(keyword))`）
+- `[L5 other]` `com.shy.common.export.excel.ExcelUtils#truncateExcelRows(java.util.List)` → `xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L72-L90`
+- `[L5 other]` `com.shy.common.export.excel.ExcelUtils#cellStyle()` → `xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L194-L212`

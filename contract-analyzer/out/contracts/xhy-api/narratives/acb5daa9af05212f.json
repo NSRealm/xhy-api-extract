@@ -1,0 +1,137 @@
+{
+  "summary": "公开白名单接口（SecurityConfig 忽略路径，跳过认证与主体校验），仅受全局 IP+URI 频控与 MyBatis 慢 SQL 日志约束。按 corpId 查询 zp_wechat_work 定位企业，为空或不存在时返回业务码 -1；随后读取 Redis 缓存的 agent ticket，缓存缺失时依次获取 suite token、corp token 并调用企业微信 ticket/get 接口生成后回写缓存。最终返回 ticket 与 agentId，成功业务码 0。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入方法即执行）",
+      "action": "校验入参 corpId：CommonUtil.isBlank(corpId) 为真时直接 ResponseUtil.fail(-1,\"企业ID不能为空\")",
+      "targets": ["corpId"],
+      "outcome": "corpId 为空返回 HTTP 200、业务码 -1；非空继续",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L76-L80"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 wechatWorkService.findByCorpId(corpId)，底层执行 zpWechatWorkMapper.selectByExampleLimitOne(example) 读取 zp_wechat_work（corpId 匹配且 deleted=false）",
+      "targets": ["zp_wechat_work", "WechatWorkServiceImpl.findByCorpId"],
+      "outcome": "返回 ZpWechatWork 或 null",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L77-L82"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在查库结果为 wechatWork == null 时触发",
+      "action": "返回 ResponseUtil.fail(-1,\"企业ID不存在\")，终止后续 ticket 获取",
+      "targets": ["WechatWorkController#getTicket"],
+      "outcome": "HTTP 200、业务码 -1",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L82-L84"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（企业存在时执行）",
+      "action": "调用 wechatWorkUtil.getTicket(corpId, permanentCode)：以 REDIS_KEY_CROP_TICKET+corpId 为键执行 redisUtil.hasKey/get，命中则直接返回缓存 ticket",
+      "targets": ["Redis REDIS_KEY_CROP_TICKET"],
+      "outcome": "缓存命中直接返回 ticket，不走企业微信 HTTP 调用",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L313-L318"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 ticket 缓存未命中（!redisUtil.hasKey(key)）时触发",
+      "action": "调用 getCorpToken 读取 REDIS_KEY_CROP_TOKEN+corpId 缓存的企业凭证（redisUtil.hasKey/get）",
+      "targets": ["Redis REDIS_KEY_CROP_TOKEN"],
+      "outcome": "缓存命中直接得到 access_token 并用于拼接 ticket/get URL",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L140-L145"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 corp token 缓存未命中（getCorpToken 的 !redisUtil.hasKey(key)）时触发",
+      "action": "调用 getSuiteToken()：读 REDIS_KEY_SUITE_TOKEN 缓存，未命中则 getSuiteTicket() 取 REDIS_KEY_SUITE_TICKET 并 POST /cgi-bin/service/get_suite_token，回写缓存",
+      "targets": ["企业微信 get_suite_token", "Redis REDIS_KEY_SUITE_TOKEN"],
+      "outcome": "返回 suite_access_token；失败为空串",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L111-L133", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L208-L210"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 corp token 响应包含 access_token（L153 if (resObj.containsKey(\"access_token\"))）成立时触发",
+      "action": "POST https://qyapi.weixin.qq.com/cgi-bin/service/get_corp_token（auth_corpid、permanent_code），并 redisUtil.set(key, token, expires_in) 回写 REDIS_KEY_CROP_TOKEN",
+      "targets": ["企业微信 get_corp_token", "Redis REDIS_KEY_CROP_TOKEN"],
+      "outcome": "企业 access_token 写入缓存并返回",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L146-L156"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 ticket 缓存未命中（!redisUtil.hasKey(key)）时触发",
+      "action": "GET https://qyapi.weixin.qq.com/cgi-bin/ticket/get?type=agent_config&access_token=...，由 RestHttpUtil.sendGetRequest 发出并解析 ticket/expires_in",
+      "targets": ["企业微信 ticket/get", "RestHttpUtil.sendGetRequest"],
+      "outcome": "得到 ticket；响应无 ticket 字段时为 null",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L319-L325", "xhy-common/src/main/java/com/shy/common/util/RestHttpUtil.java#L57-L59"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L326 if (CommonUtil.isNotEmpty(ticket)) 成立时触发",
+      "action": "redisUtil.set(key, ticket, expires) 将新 ticket 回写 REDIS_KEY_CROP_TICKET 缓存",
+      "targets": ["Redis REDIS_KEY_CROP_TICKET"],
+      "outcome": "缓存写入成功（RedisUtil 内部捕获异常返回 false）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L326-L329"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（ticket 生成流程返回后执行）",
+      "action": "组装 result{ticket, agentId} 并 return ResponseUtil.ok(result)",
+      "targets": ["WechatWorkController#getTicket"],
+      "outcome": "HTTP 200、业务码 0，data 含 ticket 与 agentId",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L85-L88", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "cache",
+      "target": "Redis REDIS_KEY_CROP_TICKET、REDIS_KEY_CROP_TOKEN、REDIS_KEY_SUITE_TOKEN、REDIS_KEY_SUITE_TICKET",
+      "detail": "读取并回写企业微信 ticket/corp token/suite token 缓存（redisUtil.hasKey/get/set，写值带 expires_in 秒级过期）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L313-L332", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L111-L133"]
+    },
+    {
+      "kind": "other",
+      "target": "企业微信开放平台 HTTP API",
+      "detail": "GET /cgi-bin/ticket/get?type=agent_config；POST /cgi-bin/service/get_corp_token、/cgi-bin/service/get_suite_token（RestHttpUtil.sendGetRequest/sendPostRequestJson）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/RestHttpUtil.java#L57-L59", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L319-L321"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "corpId 为空或全空白",
+      "result": "返回 HTTP 200、业务码 -1，message 为“企业ID不能为空”，不查库",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L78-L80"]
+    },
+    {
+      "condition": "corpId 在 zp_wechat_work 中不存在或 deleted=true",
+      "result": "返回 HTTP 200、业务码 -1，message 为“企业ID不存在”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L81-L84", "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L77-L82"]
+    },
+    {
+      "condition": "ticket 缓存未命中且企业微信 ticket/get 响应无 ticket 字段",
+      "result": "ticket 为 null，不写 Redis 缓存，接口仍返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L319-L330"]
+    },
+    {
+      "condition": "get_corp_token 响应不含 access_token",
+      "result": "corp token 保持空串继续请求 ticket，接口仍返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L152-L157"]
+    },
+    {
+      "condition": "Redis hasKey 执行异常",
+      "result": "RedisUtil.hasKey 捕获异常返回 false，降级为企业微信 HTTP 重新获取；RedisUtil.get 仅 finally 释放连接不吞异常",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L74-L81"]
+    },
+    {
+      "condition": "正常返回分支",
+      "result": "ResponseUtil.ok 返回 HTTP 200、业务码 0，data 为 ticket/agentId 组成的 Map",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "uncertainties": [
+    "企业微信 HTTP 调用失败或网络异常时 RestTemplate 抛出的异常类型与全局错误码未在 digest 中给出。",
+    "RedisUtil.get 未捕获异常（仅 finally 释放连接），Redis 不可用时的最终响应行为未静态判定。",
+    "REDIS_KEY_SUITE_TICKET 的写入来源不在本接口闭包内，suite_ticket 为空时依赖企业微信侧返回。",
+    "agentId 字段来源未在 digest 中单独说明，仅知来自 ZpWechatWork 实体。"
+  ]
+}

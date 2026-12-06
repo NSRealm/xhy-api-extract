@@ -1,0 +1,171 @@
+{
+  "summary": "POST /mms/exception/log/save 记录前端上报的异常日志：控制器补全客户端 IP 后调用 XhyExceptionLogServiceImpl.saveExceptionLog，按 exceptionType、message 前 5 行 hash 与 requestUrl 与最近 N 个异常去重，未命中才向 xhy_exception_log 插入记录并返回 traceId。接口要求 Bearer 令牌（开发环境内网直连可按 shId 免登）并受请求签名等横切规则约束；去重命中或写库失败都不会报错，仍返回 traceId。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器即执行参数绑定与校验）",
+      "action": "saveExceptionLog 绑定 @RequestBody @Validated(Valid.Create.class) 的 XhyExceptionLog exceptionLog",
+      "targets": [
+        "POST /mms/exception/log/save",
+        "XhyExceptionLog"
+      ],
+      "outcome": "绑定与校验通过后进入业务逻辑",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsExceptionLogController.java#L33-L46"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L42 if (exceptionLog != null && StringUtils.isBlank(exceptionLog.getIpAddress())) 成立时触发",
+      "action": "IpUtil.getClientIp() 优先取 X-Real-IP，缺失时取 request.getRemoteAddr()，回填 exceptionLog.setIpAddress(...)",
+      "targets": [
+        "IpUtil.getClientIp",
+        "exceptionLog.ipAddress"
+      ],
+      "outcome": "ipAddress 被填充为客户端 IP；无请求上下文时返回 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsExceptionLogController.java#L33-L46",
+        "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L18-L34"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（IP 补齐后执行）",
+      "action": "exceptionLogService.saveExceptionLog(exceptionLog) 进入 XhyExceptionLogServiceImpl.saveExceptionLog",
+      "targets": [
+        "exceptionLogService.saveExceptionLog"
+      ],
+      "outcome": "返回 traceId 作为接口 data",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsExceptionLogController.java#L41-L45"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L72 if (exceptionLog.getId() == null) 成立时触发",
+      "action": "exceptionLog.setId(SequenceUtils.getLongSequence()) 生成序列号，并以该 id 作为 newTraceId",
+      "targets": [
+        "SequenceUtils.getLongSequence",
+        "exceptionLog.id"
+      ],
+      "outcome": "获得非空 newTraceId；时钟回拨时抛 RuntimeException",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L70-L75",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（traceId 确定后执行）",
+      "action": "checkAndUpdateExceptionCache 在 exceptionCacheLock 同步块内遍历 exceptionCacheList，按 exceptionType+message 前5行 hash+requestUrl 比对；未命中则加入并超 MAX_CACHE_SIZE 时 remove(0)",
+      "targets": [
+        "checkAndUpdateExceptionCache",
+        "exceptionCacheList"
+      ],
+      "outcome": "命中返回缓存中的旧 traceId，未命中返回 newTraceId",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L100-L133"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L79 if (traceId.equals(newTraceId)) 成立时触发",
+      "action": "exceptionLogMapper.insertSelective(exceptionLog) 向 xhy_exception_log 插入异常日志；写库异常被 try/catch 捕获仅 log.error 不向外抛出",
+      "targets": [
+        "exceptionLogMapper.insertSelective",
+        "xhy_exception_log"
+      ],
+      "outcome": "新异常落库并返回 traceId；写库失败仍返回 traceId，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L82"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L79 if (traceId.equals(newTraceId)) 不成立时触发",
+      "action": "记录 info 日志（异常与最近 N 个异常相同）并跳过数据库写入，返回命中缓存中的旧 traceId",
+      "targets": [
+        "exceptionCacheList"
+      ],
+      "outcome": "不写 xhy_exception_log，接口仍返回 traceId，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L70-L92"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（业务处理完成后执行）",
+      "action": "ApiResult.ok(traceId) 包装返回",
+      "targets": [
+        "响应体"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为 traceId",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsExceptionLogController.java#L33-L46",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_exception_log",
+      "detail": "exceptionLogMapper.insertSelective(exceptionLog) 在 L79 if (traceId.equals(newTraceId)) 成立时插入异常日志；写库异常被 catch 吞掉",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L82"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "exceptionCacheList（进程内异常去重缓存，上限 MAX_CACHE_SIZE）",
+      "detail": "checkAndUpdateExceptionCache 在同步块内按 exceptionType+message 前5行 hash+requestUrl 去重，未命中则追加并淘汰最旧",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L100-L133"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "exceptionLog.ipAddress 为空且存在请求上下文",
+      "result": "用 X-Real-IP（缺失时取 remoteAddr）补全后继续处理，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L18-L34"
+      ]
+    },
+    {
+      "condition": "上报的异常与最近 N 条中的某条完全相同（exceptionType、message 前5行、requestUrl 一致）",
+      "result": "跳过 xhy_exception_log 写入，返回旧 traceId，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L70-L92"
+      ]
+    },
+    {
+      "condition": "写库时抛出数据库异常",
+      "result": "异常被 try/catch 捕获仅 log.error，接口仍返回 HTTP 200、业务码 0 及 traceId",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L82"
+      ]
+    },
+    {
+      "condition": "服务器时钟回拨（SequenceUtils 中 nowTime < lastStamp）",
+      "result": "抛出 RuntimeException（Clock moved backwards. Refusing to generate id），按 digest 业务异常 status=200",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "请求体异常日志已携带 id",
+      "result": "跳过 SequenceUtils.getLongSequence()，直接以该 id 作为 newTraceId 参与去重判断",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L70-L92"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@Validated(Valid.Create.class) 校验失败时的异常码头映射未在 digest 的 responses 中给出。",
+    "MAX_CACHE_SIZE 具体数值及缓存是否多实例共享未在切片中展示。",
+    "xhy_exception_log 表结构与 insertSelective 字段映射未展示。",
+    "IpUtil 信任 X-Real-IP 的上游网关前提未在切片中展示。",
+    "全局异常处理器对 RuntimeException 的业务码映射未在 digest 中给出。"
+  ]
+}

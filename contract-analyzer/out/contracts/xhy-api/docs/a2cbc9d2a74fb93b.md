@@ -61,8 +61,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -330,7 +330,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：小程序会员端通讯录查询接口（GET /mina/wx/my/coverPhoneList），shId 必填，branchId/page/size/username/jobId/regionCode/nativeCode/industryTagId/isOffer 等可选，受 @RoleLimit(CALL_BOOK, ACCESS) 角色授权、@DesensitizationData 响应脱敏以及 /mina/** 准入与请求签名校验约束。按 isOffer 分支分别走 memberMapper.getPhoneListByOrg 或 memberOfferMapper.getPhoneList 分页查询，再补充公司/联系人、职务对外名与行业/自定义标签后返回，全部为读操作不写库。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | WxMyInfoController.coverPhoneList 接收 shId（必填）及 12 个可选参数，默认 branchId=0、page=1、sort=0、size=10、isOffer=false；方法标注 @RoleLimit(CALL_BOOK, ACCESS) 与 @DesensitizationData。 | WxMyInfoController#coverPhoneList | 参数绑定完成后调用 wxMyInfoService.getPhoneList | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L432-L440` |
+| 2 | 无条件（前置校验通过后执行） | username 非空时前后拼 %；RegionCache.getDistrictsByCodeLike 将 nativeCode/regionCode 转为区县 code 前缀；memberRegions 为空串时直接返回空列表。 | ZpPhoneList 查询参数, RegionCache#getDistrictsByCodeLike | 得到模糊匹配串、userNatives 与 memberRegions；region 无匹配时提前返回 [] | `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L186-L193`, `xhy-common/src/main/java/com/shy/common/util/RegionCache.java#L129-L142` |
+| 3 | 仅在 L196 if (nativeCode != null && nativeCode == 0) 成立时触发 | chamberService.getNativeRegionCode(shId) 经 chamberConfigService.getPhotoListConfig(shId) → phoneListConfigMapper.selectByPrimaryKey(shId) 读取 xhy_phone_list_config 生成 nativeRegionCode（无配置或 nativeLevel=3 时返回 "%%"）。 | xhy_phone_list_config, nativeRegionCode | 得到籍贯区域 code 前缀，供后续会员查询过滤 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L278-L286`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L126-L129` |
+| 4 | 仅在 L200 if (industryTagId != null) 成立时触发 | userIndustryService.getCompanyIdsByIndustryId(industryTagId) 执行 memberIndustryMapper.selectByExample(example) 按 industryId、deleted=0 查询 zp_member_industry 得到 companyIds；为空则直接返回空列表。 | zp_member_industry, companyIds | 得到公司 ID 过滤集合；无匹配公司时提前返回 [] | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L90-L95`, `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L200-L205` |
+| 5 | 仅在 L208 if (!isOffer) 成立时触发 | jobService.filterNotDisplayMember(shId, branchId) 读取职务并过滤出不展示职务的 jobId 集合；chamberConfigService.getBranchIdNeed2Null(shId, branchId) 处理 branchId（当前实现原样返回）。 | notShownJobIds, branchId | 得到需排除的职务 ID 列表与最终 branchId | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L831-L838`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L305-L323` |
+| 6 | 仅在 L208 if (!isOffer) 成立时触发 | PageHelper.startPage(page, size) 后调用 memberService.getPhoneListByOrg(...)，底层 memberMapper.getPhoneListByOrg 以 <if>/<foreach> 动态 SQL 查询会员通讯录。 | xhy_member, xhy_user, zp_job | 返回当前页 List<ZpPhoneList> 会员通讯录 | `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L213-L215`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L390-L397` |
+| 7 | 仅在 L208 if (!isOffer) 成立时触发 | setCompanyAndMemberUsers(shId, list) 补充公司 logo/名称与联系人：companyService.getByIds、memberUserService.getByMemberIds(memberIds, 3)、setContactTagName，读取 xhy_company、xhy_member_user、xhy_user、xhy_classification。 | xhy_company, xhy_member_user, xhy_user | 每条记录填充 companyLogo/companyName、memberUsers 联系人及联系标签 | `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L128-L147`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L863-L879` |
+| 8 | 仅在 L208 if (!isOffer) 成立时触发 | jobService.dealExternalJobName(list) 读会员与职务信息、以对外展示名替换 jobName；dealJobName(list) 用 JobNameFormatUtil 修正职务名并补 regionPlace/nativePlace。 | xhy_member, zp_job, jobName | jobName 被替换为对外展示名并完成格式修正与区域名补全 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L1078-L1111`, `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L281-L289` |
+| 9 | 仅在 L208 if (!isOffer) 成立时触发 | dealIndustryTag(shId, list) 读取 xhy_classification 与 zp_member_industry 拼接行业标签；dealCustomMemberTag(shId, list) 处理自定义会员标签（下层切片被截断）。 | xhy_classification, zp_member_industry, industryTag | industryTag 与自定义会员标签写入返回对象 | `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L261-L278`, `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L219-L223` |
+| 10 | 仅在 L208 else !(!isOffer) 成立时触发 | isOffer 为 true 时 PageHelper.startPage(page, size) 后调用 memberOfferService.getPhoneListByOrg(shId, branchId, username, jobId)，底层 memberOfferMapper.getPhoneList 动态 SQL 查询。 | xhy_member_offer, xhy_user, zp_job | 返回报价会员分页列表 List<ZpPhoneList> | `xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L224-L227`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L835-L838` |
+| 11 | 无条件（前置校验通过后执行） | ResponseUtil.ok(phoneList) 返回统一响应体，响应经 @DesensitizationData 脱敏拦截器处理。 | HTTP 响应体 | HTTP 200、业务码 0，data 为脱敏后的通讯录分页列表 | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L441-L444`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- branchId/page/size/isOffer 等参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- regionCode 经 getDistrictsByCodeLike 得到的 memberRegions 为空字符串 → HTTP 200、业务码 0，直接返回空列表 []，不执行后续分页查询（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L191-L193`）
+- industryTagId 对应的公司集合为空 → HTTP 200、业务码 0，直接返回空列表 []，不执行后续分页查询（`xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L200-L205`）
+- nativeCode=0 但商会未配置通讯录籍贯信息（config 为空或 nativeLevel=3） → getNativeRegionCode 返回 "%%"，接口不报错，按全部籍贯范围查询（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L281-L285`）
+- @RoleLimit(resourceType=CALL_BOOK, operation=ACCESS) 权限校验不通过 → 被 AuthorityInterceptor 拦截，不下发通讯录数据（具体响应码 digest 未给出）（`xhy-api/src/main/java/com/shy/wx/aop/AuthorityInterceptor.java#L31-L59`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- dealCustomMemberTag 及若干下层方法源码切片被预算截断，其内部数据来源与处理细节无法静态确认。
+- isOffer=true 路径与 MemberOfferQuerySupport/MemberQueryServiceImpl 中 L753 if (isOffer) 分支的对应关系未在 digest 中明示。
+- 返回对象 ZpPhoneList 的字段结构与脱敏规则（哪些字段被掩码）未在 digest 中展开。
+- 动态 SQL 的 <if>/<foreach> 组合条件较多，分页总数与过滤结果需按 XhyMemberMapper.xml 运行时判定。
+- roleLimit 校验失败时的具体错误码与响应结构未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

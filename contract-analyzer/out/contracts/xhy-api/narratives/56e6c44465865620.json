@@ -1,0 +1,160 @@
+{
+  "summary": "管理端删除会费缴纳记录：@RequestShId 注入租户、@AdminOperateLog(EDIT_MEMBER_FEE) 审计后调用 MembershipPaymentServiceImpl.delete（@Transactional）。先按 membershipId 查 xhy_membership_payment 并校验租户，再逻辑删除该记录；若关联支付单 payId 非空，查询同单剩余缴费记录，仍有则从 zp_pay_notify 订单总金额中扣除本笔，否则逻辑删除该支付通知。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器取 @RequestShId 的 shId 与 @RequestParam membershipId，记录 @AdminOperateLog(EDIT_MEMBER_FEE) 审计后调用 membershipPaymentService.delete(shId, membershipId)",
+      "targets": [
+        "membershipId",
+        "shId（@RequestShId 租户）"
+      ],
+      "outcome": "成功返回 HTTP 200、业务码 0；缺少 membershipId 返回 443，类型错误返回 445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberShipController.java#L144-L151"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "membershipPaymentMapper.selectByPrimaryKey(membershipId) 读取 xhy_membership_payment 缴费记录",
+      "targets": [
+        "xhy_membership_payment"
+      ],
+      "outcome": "记录为空/已删除/不属于当前 shId 返回 HTTP 200、业务码 447「未找到会费缴纳记录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L887-L893"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "membershipPaymentMapper.logicDeleteById(membershipId) 逻辑删除 xhy_membership_payment 记录",
+      "targets": [
+        "xhy_membership_payment"
+      ],
+      "outcome": "缴费记录 deleted 标记置位；后续步骤抛异常时随事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L894"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L896 if (membershipPayment.getPayId() != null) 时触发",
+      "action": "getListByPayId(payId) 调 membershipPaymentMapper.selectByExample(example) 查询该支付单下 deleted=0 的剩余缴费记录",
+      "targets": [
+        "xhy_membership_payment"
+      ],
+      "outcome": "得到 payId 关联的剩余缴费记录列表，用于判断订单是否还有其它缴费",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L896-L898",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L613-L621"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L898 if (!paymentList.isEmpty()) 时触发",
+      "action": "payNotifyService.updateTotalFee(payId,payment) 经 payNotifyMapper.updateTotalFee(payId,payment) 从 zp_pay_notify 订单总金额中扣除本笔缴费",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "支付通知 total_fee 扣减本笔金额，订单保留",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2466-L2469"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L898 else !(!paymentList.isEmpty()) 时触发",
+      "action": "payNotifyService.delete(payId) 经 payNotifyMapper.logicDeleteById(id) 逻辑删除 zp_pay_notify 支付通知",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "该支付单已无其它缴费记录时订单被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L175-L178"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_membership_payment",
+      "detail": "membershipPaymentMapper.logicDeleteById(membershipId) 逻辑删除指定会费缴纳记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L889",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L894"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "仍有其它缴费记录时 payNotifyMapper.updateTotalFee(payId,payment) 扣减订单金额；否则 payNotifyMapper.logicDeleteById(id) 逻辑删除订单",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2468",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L177"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MembershipPaymentServiceImpl.delete",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹查询、逻辑删除缴费记录与订单金额调整，任一失败整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L887"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 membershipId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "membershipId 非整数导致参数类型转换或绑定失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（未登录或令牌无租户，抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "缴费记录不存在、已逻辑删除或不属于当前 shId",
+      "result": "返回 HTTP 200、业务码 447「未找到会费缴纳记录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L890-L892"
+      ]
+    },
+    {
+      "condition": "pending 缴费记录的 payId 为空",
+      "result": "仅逻辑删除缴费记录，不查询、不调整 zp_pay_notify 订单",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L896"
+      ]
+    },
+    {
+      "condition": "同一支付单下仍有其它未删除缴费记录 / 已无其它缴费记录",
+      "result": "仍有则从 zp_pay_notify 总金额扣除本笔；已无则逻辑删除该支付通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2468",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L177"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "logicDeleteById 对应的删除标记与 SQL 位于 Mapper XML，未在本次 digest 切片中展开。",
+    "updateTotalFee 的扣减语义来自方法名与 XML 片段（TkPayNotifyMapper.xml#L39-41），聚合规则未逐行核对。",
+    "@AdminOperateLog 审计日志的落库与异步细节在拦截器内，未在本次切片中展开。"
+  ]
+}

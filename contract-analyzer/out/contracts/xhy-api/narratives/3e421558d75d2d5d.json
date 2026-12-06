@@ -1,0 +1,140 @@
+{
+  "summary": "MmsPayController 的会费年度缴纳校验接口（GET /mms/pay/checkPaymentYear），需 Bearer 令牌并通过 @LoginInfo 注入登录主体，叠加内网免登与请求签名等横切。先校验登录协会与用户身份，再按会员可见性规则读取会员及单位代缴资格，最后以 year-12-31 为基准统计 xhy_membership_payment 中覆盖该年度且 effective=true 的缴费记录，返回是否已缴；只读，无写库、无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（入口鉴权校验）",
+      "action": "requirePrincipalShId 校验 principal 及其 shId，缺失时抛 ValidateException(\"未找到当前登录协会！\")。",
+      "targets": ["principal"],
+      "outcome": "得到 shId；缺失返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L359-L362"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requirePrincipalUserId 校验登录用户，principal 或 userId 为空、非正时抛 NeedLoginException。",
+      "targets": ["principal.userId"],
+      "outcome": "得到登录 userId；否则登录态异常。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L364-L369"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L377 if (memberId == null || memberId <= 0 || Objects.equals(memberId, principal.getMemberId())) 不成立时触发",
+      "action": "memberService.getMemberById(memberId) 读取 xhy_member，校验会员存在、未删除且属本协会，否则抛 ValidateException(\"未找到会员信息！\")。",
+      "targets": ["xhy_member"],
+      "outcome": "得到目标会员；不满足返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L380-L382",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L914-L917"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L383 if (Objects.equals(member.getUserId(), userId)) 时触发",
+      "action": "会员 userId 等于登录 userId 时直接放行，不再做单位会员代缴资格校验。",
+      "targets": ["xhy_member"],
+      "outcome": "memberId 可见，继续执行年度缴纳校验。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L383-L385"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L386 if (Integer.valueOf(2).equals(member.getMemberType())) 时触发",
+      "action": "单位会员时读取登录用户及关联会籍：getByIdWithMemberInfo 经 userMapper.selectByPrimaryKey 读 xhy_user、memberUserMapper.getMemberInfoByUserId 读 xhy_member_user/xhy_member，并计算 companyAuthorized。",
+      "targets": ["xhy_user", "xhy_member_user", "xhy_member"],
+      "outcome": "得到带 memberInfos 的用户对象与单位授权标志。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L132-L136",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L386 if (Integer.valueOf(2).equals(member.getMemberType())) 时触发",
+      "action": "memberEligibilityService.canPayCompanyMemberFee 判定代缴资格（含 xhy_company_employee_permission 配置与单位管理员校验），不通过则最终抛 ValidateException(\"无权查看该会员订单！\")。",
+      "targets": ["xhy_company_employee_permission", "xhy_company"],
+      "outcome": "通过则放行；否则返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberEligibilityServiceImpl.java#L40-L64",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L395"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（可见性校验通过后执行）",
+      "action": "checkPaymentYear 将 year 拼接 \"-12-31\"，existsPaymentCoveringYear 调用 membershipPaymentMapper.selectCountByExample(example) 按 deleted=0、shId、memberId、startTime<=year、endTime>=year、effective=true 统计 xhy_membership_payment。",
+      "targets": ["xhy_membership_payment"],
+      "outcome": "count>0 时 ResponseUtil.ok 返回 true，否则 false；HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L986-L997",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "principal 为空或 principal.shId 为空",
+      "result": "返回 HTTP 200、业务码 447（未找到当前登录协会！）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L360"]
+    },
+    {
+      "condition": "principal 或 userId 为空、userId 非正",
+      "result": "抛出 NeedLoginException（登录态校验失败，具体业务码未在 digest 中给出）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L366"]
+    },
+    {
+      "condition": "会员不存在、已删除或不属于本协会",
+      "result": "返回 HTTP 200、业务码 447（未找到会员信息！）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L381-L382"]
+    },
+    {
+      "condition": "非本人会籍且非单位会员（memberType 不等于 2）",
+      "result": "返回 HTTP 200、业务码 447（无权查看该会员订单！）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L395"]
+    },
+    {
+      "condition": "单位会员但代缴资格校验不通过（无权限配置且非单位管理员）",
+      "result": "返回 HTTP 200、业务码 447（无权查看该会员订单！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberEligibilityServiceImpl.java#L49-L63",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L395"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 memberId 或 year",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（如 memberId 非数字）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@LoginInfo 上下文注入缺失（登录主体解析失败）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "year 仅按字符串拼接 \"-12-31\" 后参与 startTime/endTime 比较，入参格式校验逻辑未静态确认。",
+    "canPayCompanyMemberFee 的权限配置读取与管理单位判定部分被截断，资格细节未完全静态确认。",
+    "NeedLoginException 在 GlobeExceptionHandler 中对应的具体业务码未在 digest 中给出。",
+    "getByIdWithMemberInfo 内部任职/行业补全逻辑被截断，memberInfos 内容细节未完全静态确认。"
+  ]
+}

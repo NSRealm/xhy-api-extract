@@ -57,8 +57,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -274,7 +274,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端按板块分页查询论坛主题帖接口（GET /mina/wx/forum/topic/list）。鉴权级别 mina_bearer_or_legacy，必填 shId，categoryId 可选，pageNum/pageSize 默认 1/10，userId 由 @RequestUser(value=false) 可选注入。服务层先 PageHelper.startPage 分页，再调 xhyForumTopicPostMapper.selectTopicPostsWithLike 以单条动态 SQL 联查 xhy_forum_topic_post、xhy_user、xhy_forum_like，最后 PageInfo 包装返回；只读，无写库、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 请求经 mina_bearer_or_legacy 鉴权链与签名校验进入 getTopicPostsByCategory，绑定可选 categoryId、必填 shId、默认 pageNum=1/pageSize=10 及可选 @RequestUser userId。 | WxForumTopicPostController#getTopicPostsByCategory, shId, pageNum/pageSize | 参数绑定成功后调用 forumTopicPostService.getTopicPostsByCategory(categoryId, shId, pageNum, pageSize, userId)。 | `xhy-api/src/main/java/com/shy/wx/controller/WxForumTopicPostController.java#L50-L58`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 无条件（前置校验通过后执行） | ForumTopicPostServiceImpl 执行 PageHelper.startPage(pageNum, pageSize)，为紧随的查询开启物理分页。 | PageHelper.startPage | 后续 Mapper 查询被分页拦截，结果携带分页信息。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L39` |
+| 3 | 无条件（前置校验通过后执行） | 调用 xhyForumTopicPostMapper.selectTopicPostsWithLike(shId, categoryId, userId)，单条动态 SQL 联查 xhy_forum_topic_post、xhy_user、xhy_forum_like 以标记当前用户点赞状态。 | xhyForumTopicPostMapper.selectTopicPostsWithLike, xhy_forum_topic_post, xhy_user | 返回主题帖 DTO 列表；无匹配数据时为空列表。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L40`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L68-L84` |
+| 4 | 无条件（前置校验通过后执行） | 用 new PageInfo<>(forumTopicPosts) 包装分页结果，控制器封装为 ApiResult.ok(PageInfo) 返回。 | PageInfo, ApiResult.ok | HTTP 200、业务码 0，data 为分页主题帖列表（含 total/pages 等分页字段）。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L41`, `xhy-api/src/main/java/com/shy/wx/controller/WxForumTopicPostController.java#L57` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 全局映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- pageNum/pageSize 等参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 全局映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（上下文注入缺失全局映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 查询无匹配主题帖 → 返回 HTTP 200、业务码 0，data 为空 PageInfo（列表为空、total=0）。（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L39-L41`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectTopicPostsWithLike 的完整动态 SQL 未展开，categoryId 为空时是否省略板块条件只能由 XML if 标签推断。
+- xhy_forum_like 参与联查的具体关联条件与点赞标记字段未在切片中展开。
+- @RequestUser(value=false) 在未登录时是否静默注入 null 而非抛 426，无法静态判定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

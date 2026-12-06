@@ -1,0 +1,222 @@
+{
+  "summary": "该接口为会员端互动点赞/浏览更新接口（POST /mina/wx/interactive/updateInteractive_new），按 /mina/** 匿名准入，有 token 时解析登录身份、无 token 时按匿名 principal 继续，不阻断点赞。控制器校验 id 后进入业务层：views 非空走 addView 原子累加，否则选择性更新 zp_article_interactive；进度更新场景回读记录并发布学习时长事件，点赞场景异步发放文章点赞积分并写入 xhy_point。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 interactive.getId()，为空时直接返回 ResponseUtil.badArgument()，不再进入业务层。",
+      "targets": [
+        "ZpArticleInteractive.id"
+      ],
+      "outcome": "id 为空返回 HTTP 200、业务码 443；非空继续。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxInteractiveController.java#L46-L50",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "通过 tokenUtils.getPrincipalWithOutCheck(request) 从 Redis 会话解析 Bearer 身份，无 token 或会话为空时返回匿名 principal(userId=0,memberId=0)。",
+      "targets": [
+        "XhyPrincipal"
+      ],
+      "outcome": "有 token 用登录身份，无 token 匿名身份不阻断点赞与浏览更新。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L64-L72",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L74-L79"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L207 if (interactive.getViews() != null) 成立时触发",
+      "action": "调用 articleInteractiveMapper.addView(interactive.getId()) 对 zp_article_interactive 记录执行原子浏览量累加（动态 SQL）。",
+      "targets": [
+        "zp_article_interactive"
+      ],
+      "outcome": "浏览量自增，不改动其它字段，也不设置更新时间。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L208",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/ZpArticleInteractiveMapper.xml#L23-28"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L207 else !(interactive.getViews() != null) 成立时触发",
+      "action": "设置 updateTime 后调用 articleInteractiveMapper.updateByPrimaryKeySelective(interactive) 选择性更新 zp_article_interactive。",
+      "targets": [
+        "zp_article_interactive"
+      ],
+      "outcome": "按传入的非空字段更新互动记录（点赞、进度等）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L211"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L213 if (interactive.getDuration() != null || interactive.getHoursAdd() != null) 成立时触发",
+      "action": "执行 articleInteractiveMapper.selectByPrimaryKey(interactive.getId()) 回读记录，交给 publishStudyTimeChanged 判断是否为学习记录。",
+      "targets": [
+        "zp_article_interactive"
+      ],
+      "outcome": "得到含 type/userId 的最终记录，供事件发布使用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L215"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L213 if (interactive.getDuration() != null || interactive.getHoursAdd() != null) 成立时触发",
+      "action": "type=7 且 userId>0 时 eventPublisher.publishEvent(TrainingStudentChangedEvent.studyTime(shId,userId,studyTime)) 发布学习时长事件。",
+      "targets": [
+        "TrainingStudentChangedEvent"
+      ],
+      "outcome": "发布学习时长变更事件；非观看记录或匿名用户静默跳过。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L345"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L220 if (interactive.getHasLike() != null && interactive.getHasLike() == 1 && principal != null) 成立时触发",
+      "action": "再次执行 articleInteractiveMapper.selectByPrimaryKey(interactive.getId()) 读取该互动记录的类型与租户。",
+      "targets": [
+        "zp_article_interactive"
+      ],
+      "outcome": "type 为 1 或 3（新闻/活动）时进入点赞积分发放。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L221"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L222 if (exist != null && (exist.getType() == 1 || exist.getType() == 3)) 成立时触发",
+      "action": "调用 userPointAutoGrantService.addUserPoint(shId,memberId,userId,articleId,ARTICLE_LIKES) 异步发放点赞积分。",
+      "targets": [
+        "UserPointAutoGrantServiceImpl#addUserPoint"
+      ],
+      "outcome": "异步链路校验积分规则与会员/专家身份后加分，不满足条件直接返回。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L205-L227"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "积分规则与判重通过后调用 pointMapper.insertSelective(record) 写入 xhy_point，记录 ruleId/point/memberId/userId/uniqueKey。",
+      "targets": [
+        "xhy_point"
+      ],
+      "outcome": "积分入库；规则不存在、非会员、非专家或重复时不写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "业务层完成后控制器返回 ResponseUtil.ok()，响应体不带业务数据。",
+      "targets": [
+        "HTTP 200 JSON 响应"
+      ],
+      "outcome": "HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxInteractiveController.java#L46-L56",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_article_interactive",
+      "detail": "views 非空时执行 articleInteractiveMapper.addView(id)，否则执行 articleInteractiveMapper.updateByPrimaryKeySelective(interactive)。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L208",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L211"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "点赞积分异步链路中规则与判重校验通过后执行 pointMapper.insertSelective(record) 写入 xhy_point。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "TrainingStudentChangedEvent",
+      "detail": "duration/hoursAdd 更新且记录为 type=7、userId>0 时发布 TrainingStudentChangedEvent.studyTime 学习时长变更事件。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L345"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserPointAutoGrantServiceImpl#addUserPoint / UserPointServiceImpl#addPoint",
+      "detail": "@Async 异步执行并指定 @DataSource(WRITE)；addPoint 使用 @Transactional(rollbackFor=Exception.class)。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L75",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L91"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未传 interactive.id",
+      "result": "返回 HTTP 200、业务码 443（badArgument），不执行任何读写。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "点赞但记录 type 不是 1 或 3（非新闻/活动）",
+      "result": "不触发点赞积分发放，仅完成浏览/更新。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L205-L227"
+      ]
+    },
+    {
+      "condition": "匿名或未登录点赞（principal.userId=0）",
+      "result": "点赞照常保存，但 addUserPoint 因 userId==0 直接返回，不产生积分。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L73-L133"
+      ]
+    },
+    {
+      "condition": "异步积分添加失败且未忽略异常",
+      "result": "抛出 ValidateException，返回 HTTP 200、业务码 447「添加积分失败」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L110"
+      ]
+    },
+    {
+      "condition": "积分规则不存在或不属于本协会",
+      "result": "返回 HTTP 200、业务码 447「规则不存在」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L164"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 生成 id 时检测到系统时钟回拨",
+      "result": "抛出 RuntimeException「Clock moved backwards. Refusing to generate id」，请求中断。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "进度更新场景中记录不是 type=7 或 userId<=0",
+      "result": "仅回读记录，不发布学习时长变更事件。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L338-L347"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "addView 的 XML 动态 SQL 具体更新列未在 digest 中展开，仅给出 xmlEvidence 行号范围。",
+    "异步 addUserPoint 与主请求返回的时序不受同一事务约束，积分失败不会回滚互动更新。",
+    "xhy_member/xhy_user/xhy_member_user/zp_expert_info 等表仅在积分规则类型匹配时按条件读取。",
+    "addPointWithScoreConfig 源码切片被截断，score 配置对最终加分的具体影响未完全静态确认。"
+  ]
+}

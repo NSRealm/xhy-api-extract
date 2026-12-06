@@ -1,0 +1,177 @@
+{
+  "summary": "管理端获取某主题的申请表单（发起活动页渲染）：入参 topicId，要求管理端登录态（Bearer/内网免登、管理员主体、请求签名）与 @LoginInfo 主体。服务层先做登录 shId 与入参 shId 的租户一致性校验，再校验主题存在、已上线且未过申报截止，并按主题阶段配置取第一阶段第一张任务作为申请表单；分支机构身份存在未提交申请时补出 activityId、remark 与草稿答案页。全程只读，无写库与 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（控制器注入 @LoginInfo 主体后进入服务层）",
+      "action": "permissionChecker.currentPrincipal() 取登录主体，assertSameShId(currentShId(principal),shId) 校验登录租户与入参 shId 一致",
+      "targets": [
+        "XhyPrincipal",
+        "StagePermissionChecker"
+      ],
+      "outcome": "一致则继续；主体或 shId 为空抛 NoAuthorityException(426)，租户不一致抛 NoAuthorityException(426)",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L230-L231",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L49-L55"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "topicService.assertTopicApplyable：getTopic 内 AssertUtils.notNull(topicId) 后 topicMapper.selectByPrimaryKey(topicId) 读 xhy_committee_activity_topic，校验主题未删、已上线、未过截止",
+      "targets": [
+        "xhy_committee_activity_topic"
+      ],
+      "outcome": "通过返回主题实体；主题不存在/已删除/已下线/已过截止分别抛 447 业务异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L241-L244",
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L254-L257"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（主题校验通过后执行）",
+      "action": "findApplyTask：stageTemplateService.getTemplateList(shId,BIZ_TYPE,topicId) 经 stageMapper.selectByExample 读 xhy_stage、stageTaskMapper.selectByExample 读 xhy_stage_task，取第一阶段第一张任务",
+      "targets": [
+        "xhy_stage",
+        "xhy_stage_task"
+      ],
+      "outcome": "返回 StageTaskVo；阶段列表为空抛 447「该主题尚未初始化阶段配置」，任务列表为空抛 447「申请表单尚未配置」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L592-L601",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L90"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（申请任务定位成功后执行）",
+      "action": "组装 CommitteeApplyFormVo：setTaskId(applyTask.getId()) / setTaskName / setFormId(applyTask.getFormId())",
+      "targets": [
+        "CommitteeApplyFormVo"
+      ],
+      "outcome": "出参包含 taskId、taskName、formId",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L236-L239"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L546 if (branchId != null && branchId > HQ_BRANCH_ID) 成立时触发",
+      "action": "committeeActivityMapper.selectUnsubmittedApply(shId,topicId,branchId) 读 xhy_committee_activity 及阶段实例快照/提交表，查该分支机构未提交申请",
+      "targets": [
+        "xhy_committee_activity",
+        "xhy_stage_instance_task_snapshot"
+      ],
+      "outcome": "命中返回台账实体；未命中为 null，跳过草稿回填",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L546-L548"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L548 if (unsubmitted != null) 成立时触发",
+      "action": "setActivityId 后 findInstanceApplyTaskId 取实例首个阶段首张任务，stageInstanceService.getTaskDraft 经 instanceTaskMapper.selectByPrimaryKey、instanceMapper.selectByPrimaryKey、taskSubmitMapper.selectByExample 读草稿",
+      "targets": [
+        "xhy_stage_instance",
+        "xhy_stage_instance_task_snapshot",
+        "xhy_stage_task_submit"
+      ],
+      "outcome": "回填 activityId 与 remark；draft 非空时取 draftId 作为答案 recordId",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L549-L556",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L303-L304"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getPagesWithAnswer(shId,formId,recordId,false) 读 xhy_global_form_config、xhy_form_page、xhy_form_field、xhy_form_answer、xhy_apply_field 装配表单页与草稿答案，setPages 后返回",
+      "targets": [
+        "xhy_form_page",
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，body 为 taskId/taskName/formId/pages（有未提交申请时含 activityId/remark）",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L558-L559",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1606-L1607"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 选项计数缓存键",
+      "detail": "字段开启计数且有选项时，读取过程执行 redisUtil.get(Constants.FIELD_OPTION_COUNT + 字段id + ':' + 选项id) 读缓存，无写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 topicId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "topicId 传空白串或非数字，参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "未登录或 @LoginInfo 主体/上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L52",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "登录协会 shId 与入参/数据 shId 不一致（跨租户越权）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L100-L102"
+      ]
+    },
+    {
+      "condition": "topicId 对应主题不存在或已被删除",
+      "result": "返回 HTTP 200、业务码 447，提示「主题不存在或已被删除」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L257"
+      ]
+    },
+    {
+      "condition": "主题 publishStatus 非上线状态",
+      "result": "返回 HTTP 200、业务码 447，提示「该主题已下线，不能发起活动」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L242"
+      ]
+    },
+    {
+      "condition": "主题 deadlineTime 已早于当前时间（已过申报截止）",
+      "result": "返回 HTTP 200、业务码 447，提示「该主题已过申报截止时间，不能发起活动」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityTopicServiceImpl.java#L243-L244"
+      ]
+    },
+    {
+      "condition": "主题未初始化阶段配置，或第一阶段未配置申请表单任务",
+      "result": "返回 HTTP 200、业务码 447，分别提示「该主题尚未初始化阶段配置」和「申请表单尚未配置」",
+      "evidence": [
+        "xhy-biz/xhy-biz-committee/src/main/java/com/shy/db/service/impl/CommitteeActivityServiceImpl.java#L595-L600"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getPagesWithAnswer 下层表单页/答案装配源码被预算截断（SLICE_TRUNCATED），字段与答案最终拼装细节未完全静态确认。",
+    "主题阶段与任务的排序由通用配置层保证，StageTemplateServiceImpl 相关切片被截断，排序与默认生成细节未确认。",
+    "未提交申请草稿 recordId 与答案页匹配规则依赖下层实现，完整方法体未在切片中展示。"
+  ]
+}

@@ -1,0 +1,300 @@
+{
+  "summary": "管理端 POST /admin/eleInvoice/invoiceConfirm 确认开票（提交第三方开具并回写票况）。接口要求管理端登录态（Bearer 令牌与 /admin 主体校验、请求签名）、@Idempotent 防重，并由 @RequestShId/@RequestUser 注入租户与操作人；流程为按 billNumber 查 zp_pay_notify 与 zp_invoice_record、校验非红冲处理中、选择电子发票处理器向第三方提交开票，再按真实票况更新 zp_invoice_record 并写 zp_invoice_operate_log 流水。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payNotifyService.getByTradeNo(billNumber) 执行 payNotifyMapper.selectByExampleLimitOne(example) 查询 zp_pay_notify（outTradeNo=billNumber、deleted=0）",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "未查到抛 ValidateException(\"未找到订单信息！\")，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1504-L1507",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1736-L1741"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "invoiceService.getById(payNotify.getInvoiceId()) 执行 invoiceRecordMapper.selectByPrimaryKey(invoiceId) 查询 zp_invoice_record，并记录 originStatus 作为原状态",
+      "targets": [
+        "zp_invoice_record"
+      ],
+      "outcome": "record 为空抛 ValidateException(\"未找到发票信息！\")，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1508-L1518",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L177-L183"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 record.getStatus() 是否等于 InvoiceStatusEnum.RED_PUNCH_ING.getInvoiceStatus()，红冲处理中禁止开票",
+      "targets": [
+        "zp_invoice_record.status"
+      ],
+      "outcome": "红冲处理中抛 ValidateException(\"该发票正在红冲处理中，请先确认红冲结果后再开票\")，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1512-L1516"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "invoiceHandlerContext.getHandler(shId) 内 eleInvoiceService.getByShId 执行 eleInvoiceMapper.selectByExampleLimitOne(example) 查 xhy_ele_invoice_info（openOn=1、deleted=0）并按 thirdType 取处理器",
+      "targets": [
+        "xhy_ele_invoice_info",
+        "电子发票处理器"
+      ],
+      "outcome": "配置缺失抛 ValidateException(\"请先开通自动开票功能！\")，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L43-L49",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L51-L58"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "invoiceHandler.invoiceConfirm(shId, billNumber)：诺诺取发票图片生成二维码并 cosClientUtils.uploadTmpFile 上传 COS；票税通查有效票/待开记录、校验设备后 commitInvoice 提交开具；返回 null 即未出票",
+      "targets": [
+        "第三方开票接口",
+        "收票二维码图片"
+      ],
+      "outcome": "返回 null 抛 ValidateException(\"开票已提交，第三方暂未返回发票，请稍后刷新查看结果！\")，返回业务码 447；否则得到真实票况",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1519-L1525",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L246-L291"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "当 eleInvoice.getExpireIn() 为空或早于当前时间时触发",
+      "action": "PstEleInvoiceHandler.getEffectiveToken 中 redisUtil.getLock(INVOICE_TOKEN_REFRESH_LOCK + shId) 取 Redisson 锁并 tryLock(5s)，重读配置后调 PstEleInvoiceUtil.getTokenInfo 刷新 token",
+      "targets": [
+        "INVOICE_TOKEN_REFRESH_LOCK",
+        "票税通 token"
+      ],
+      "outcome": "刷新成功后内存对象 token/expireIn 更新，异常仅告警不阻断开票；finally 持锁则 unlock",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L84-L118",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L645-L652"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L106 if (expireIn == null || !expireIn.equals(eleInvoice.getExpireIn())) 成立时触发",
+      "action": "eleInvoiceService.updateById(eleInvoice) 内部执行 eleInvoiceMapper.updateByPrimaryKeySelective(eleInvoice)，把刷新后的 token 有效期限回写 xhy_ele_invoice_info",
+      "targets": [
+        "xhy_ele_invoice_info"
+      ],
+      "outcome": "有效期变化才写库；无变化不写",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L60-L63",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L105-L108"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 confirmResult.invoiceStatus 设置 record 的 status、downloadUrl、invoiceNum、redInvoiceNum、redReqBillNo、autoInvoiceReason 与 updateTime，再 invoiceService.updateById(record,false) 执行 invoiceRecordMapper.updateByPrimaryKeySelective(invoiceRecord)",
+      "targets": [
+        "zp_invoice_record"
+      ],
+      "outcome": "发票记录按第三方真实票况与原因落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1526-L1541",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L263-L270"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "当 confirmResult.invoiceStatus 等于 InvoiceStatusEnum.FINISHED 时触发",
+      "action": "saveInvoiceOperateLog(...,InvoiceOperateLogTypeEnum.INVOICE,InvoiceOperateLogStatusEnum.SUCCESS,...) 经 zpInvoiceOperateLogMapper.insertSelective(row) 写 zp_invoice_operate_log",
+      "targets": [
+        "zp_invoice_operate_log"
+      ],
+      "outcome": "开票成功流水落库，并返回 confirmResult.getQrCodeImageUrl() 作为 data",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1543-L1548",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L390"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1554 if (!Objects.equals(InvoiceStatusEnum.RED_PUNCH.getInvoiceStatus(),originStatus)) 成立时触发",
+      "action": "已红冲分支补记红冲流水：saveInvoiceOperateLog(...,InvoiceOperateLogTypeEnum.RED_PUNCH,SUCCESS,...,\"红字发票号：…\") 经 zpInvoiceOperateLogMapper.insertSelective(row) 写 zp_invoice_operate_log",
+      "targets": [
+        "zp_invoice_operate_log"
+      ],
+      "outcome": "首次同步到已红冲补一条流水（重复确认不重复写），方法返回空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1551-L1559",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L390"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "当票况既非 FINISHED 也非 RED_PUNCH（开具失败/作废等兜底）时触发",
+      "action": "saveInvoiceOperateLog(...,InvoiceOperateLogTypeEnum.INVOICE,InvoiceOperateLogStatusEnum.FAIL,...) 经 zpInvoiceOperateLogMapper.insertSelective(row) 写 zp_invoice_operate_log，随后抛 ValidateException",
+      "targets": [
+        "zp_invoice_operate_log"
+      ],
+      "outcome": "失败流水落库后抛 ValidateException(confirmResult.getReason() 或状态描述)，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1561-L1569",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L390"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "条件分支：若 updateById 传 needUpdateForm=true，dealFormAnswer→formService.saveAnswers 经 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)/batchUpdateSelective(updateList)/updateByExampleSelective(answer,example) 写 xhy_form_answer；本接口传 false 不触发",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案按页存在则更新、不存在则新增；本接口运行时该分支不可达",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.updateByPrimaryKeySelective(invoiceRecord) 更新发票状态、下载地址、发票号、红冲单号与自动开票原因",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L263-L270"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_operate_log",
+      "detail": "zpInvoiceOperateLogMapper.insertSelective(row) 写开票成功/红冲/失败流水；红冲流水仅在 L1554 首次收敛分支写",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L390"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_ele_invoice_info",
+      "detail": "eleInvoiceMapper.updateByPrimaryKeySelective(eleInvoice) 回写刷新后的 token/expireIn，仅在 L106 有效期变化分支执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L60-L63"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)/batchUpdateSelective(updateList)/updateByExampleSelective(answer,example) 写表单答案，仅 L3254 分页更新分支经 saveAnswers 触发（本接口 needUpdateForm=false 不可达）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl.saveAnswers",
+      "detail": "表单答案保存方法带 @Transactional(rollbackFor=Exception.class)，答案写入与用户信息更新同事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "SpringUtil.publishEvent 发布人员信息同步事件，仅在 L3260 if (updateUserInfo) 成立时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "INVOICE_TOKEN_REFRESH_LOCK / FIELD_OPTION_COUNT",
+      "detail": "Redisson 锁单飞刷新票税通 token；表单选项计数经 redisUtil.get/incr 读写 Redis 缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L92",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 临时文件（QR_CODE）",
+      "detail": "cosClientUtils.uploadTmpFile(bytes,CosFilePathEnum.QR_CODE,FileSuffixEnum.JPG) 上传收票二维码图片并返回 URL",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1158-L1169"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "按 billNumber 查询 zp_pay_notify 结果为空",
+      "result": "返回 HTTP 200、业务码 447，提示\"未找到订单信息！\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1504-L1507"
+      ]
+    },
+    {
+      "condition": "订单对应 zp_invoice_record 记录为空",
+      "result": "返回 HTTP 200、业务码 447，提示\"未找到发票信息！\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1508-L1511"
+      ]
+    },
+    {
+      "condition": "发票状态为红冲处理中（RED_PUNCH_ING）",
+      "result": "返回 HTTP 200、业务码 447，提示\"该发票正在红冲处理中，请先确认红冲结果后再开票\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1512-L1516"
+      ]
+    },
+    {
+      "condition": "第三方已提交但尚未返回发票（confirmResult == null）",
+      "result": "返回 HTTP 200、业务码 447，提示\"开票已提交，第三方暂未返回发票，请稍后刷新查看结果！\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1520-L1525"
+      ]
+    },
+    {
+      "condition": "票况为开具失败/作废等其它状态",
+      "result": "先写失败流水再返回 HTTP 200、业务码 447，提示为第三方原因或状态描述",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1561-L1569"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 billNumber/appid/invoiceTo",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "invoiceTo 参数类型转换或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "租户未开通自动开票（getHandler 查不到 xhy_ele_invoice_info）",
+      "result": "返回 HTTP 200、业务码 447，提示\"请先开通自动开票功能！\"",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L46"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "第三方（诺诺/票税通）返回体结构与超时配置未展开，confirmResult.invoiceStatus 到枚举的映射细节不确定。",
+    "xhy_form_answer 写入依赖 needUpdateForm=true，本接口 updateById 传 false，运行时不可达，仅静态闭包计入。",
+    "@Idempotent 幂等键生成与重复请求拦截响应（IdempotentKeyUtil）未展开。",
+    "EleInvoiceApiException 与网络 BizException 的业务码映射未在切片中展示，按 447 推断。",
+    "cosClientUtils.uploadTmpFile 的存储桶与返回 URL 规则未展开。",
+    "Pst 处理器 getInvoiceConfirmResult 对历史票况的判定细节（L330-L375）源码被截断。"
+  ]
+}

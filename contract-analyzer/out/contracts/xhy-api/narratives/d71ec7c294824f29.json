@@ -1,0 +1,179 @@
+{
+  "summary": "按回执消息 ID 重新发起通知（GET /admin/receiptMessage/notifyAgain）。需管理端登录与请求签名校验（/admin 主体校验，开发环境内网直连免登并按 shId 注入租户），receiptId 必填。先按租户读取 zp_receipt_message 校验存在性，再查询 xhy_user_message 中 deleted=0 且 readStatus<2 的待通知记录并去重，最后异步 batchPush 逐条发送并回写 xhy_user_message 发送状态（update/insert 二选一）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestShId 注入的 shId 与必填查询参数 receiptId(Long)，进入控制器 notifyAgain 并调用 receiptMessageService.notifyAgain(shId,receiptId)",
+      "targets": ["receiptId"],
+      "outcome": "参数绑定完成，进入服务层重新通知流程",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminReceiptMessageController.java#L195-L200"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 receiptMessageMapper.selectByPrimaryKeyWithTenant(receiptId,shId) 按租户从 zp_receipt_message 读取消息记录",
+      "targets": ["zp_receipt_message"],
+      "outcome": "得到消息记录或 null",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L747"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L748 if (receiptMessage == null || Boolean.TRUE.equals(receiptMessage.getDeleted())) 成立时触发",
+      "action": "抛出 ValidateException(\"未找到消息信息！\")，终止重新通知流程",
+      "targets": ["异常分支"],
+      "outcome": "HTTP 200、业务码 447，消息不存在或已删除",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L748-L749"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "messageService.getUnDealUser(shId,receiptId) 经 userMessageMapper.selectByExample(example) 查询 xhy_user_message（deleted=0、readStatus<2），再按 userId、smsContent、params.memberId 去重",
+      "targets": ["xhy_user_message"],
+      "outcome": "得到去重后的待通知 messageList",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L347-L353",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L752-L756"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L757 if (messageList.isEmpty()) 成立时触发",
+      "action": "抛出 ValidateException(\"无人员可通知！\")，终止重新通知流程",
+      "targets": ["异常分支"],
+      "outcome": "HTTP 200、业务码 447，无待通知人员",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L757-L758"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 subscribeTemplateService.batchPush(receiptMessage.getShId(),type,messageList,SMS, null, receiptMessage, MANUAL) 异步发起批量通知，控制器随即返回成功",
+      "targets": ["SubscribeTemplateServiceImpl.batchPush"],
+      "outcome": "通知任务提交至 @Async noticeTaskExecutor 线程池",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L761-L762",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L197-L200"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "batchPush 读取推送上下文：getTemplateIdByScenarioId 查 zp_subscribe_template、chamberReadSpi.getById 查 zp_chamber、getMpAppIdByShId 查 zp_wx_mp_authorize、loginReadSpi.getByUserIds 查 zp_login",
+      "targets": ["zp_subscribe_template", "zp_chamber", "zp_wx_mp_authorize"],
+      "outcome": "得到订阅模板、机构信息、公众号 appId 与登录信息",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L204-L234"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L217 if (CommonUtil.isNotBlank(mpAppId)) 成立时触发",
+      "action": "wxOpenReadSpi.getMpOpenIdByUserIds(shId,userIds,mpAppId) 经 zpWxOpenFansMapper.getMpOpenIdByUserIds(foreach) 读取 zp_login、zp_wx_open_fans 得到公众号 openId 映射，并取模板 ID",
+      "targets": ["zp_wx_open_fans", "zp_login"],
+      "outcome": "得到 userId 到 mpOpenId 的映射与 mpTemplateId，否则为空 Map",
+      "evidence": ["xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L67-L80"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L55 if (!users.isEmpty()) 成立时触发",
+      "action": "memberUserSpi.getByIds 级联读取 xhy_member_user、xhy_member、xhy_member_offer、zp_chamber_branch、zp_job，填充短信变量中的会员、任职与职务信息",
+      "targets": ["xhy_member_user", "xhy_member_offer", "zp_job"],
+      "outcome": "得到用户到会员信息/资源变量的映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L224-239"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "循环每条 XhyUserMessage 构建 NoticeParam 后调用 compositeNoticeHandler.notice(param)，成功则设置 msg.subStatus，单条异常捕获后置发送失败状态并继续",
+      "targets": ["compositeNoticeHandler.notice"],
+      "outcome": "逐条完成通知发送，单条失败不中断整批",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L236-L278"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L282 if (messages.get(0).getId() != null) 成立时触发",
+      "action": "执行 userMessageMapper.batchUpdateSelective(messages)，批量更新 xhy_user_message 的发送状态等字段",
+      "targets": ["xhy_user_message"],
+      "outcome": "已有消息记录被更新落库",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L281-L283"]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L282 else !(messages.get(0).getId() != null) 成立时触发",
+      "action": "先 messages.forEach 赋 SequenceUtils.getLongSequence() 生成主键，再执行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages) 批量插入 xhy_user_message",
+      "targets": ["xhy_user_message"],
+      "outcome": "新消息记录被批量插入落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L285-L286",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L281-L282"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "batchPush 循环结束后依 messages.get(0).getId() 是否为空二选一写入 xhy_user_message：非空执行 userMessageMapper.batchUpdateSelective(messages) 批量更新，为空则赋 SequenceUtils.getLongSequence() 后执行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages) 批量插入",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L281-L286"]
+    },
+    {
+      "kind": "other",
+      "target": "@Async noticeTaskExecutor",
+      "detail": "@Async(\"noticeTaskExecutor\") 异步执行 SubscribeTemplateServiceImpl.batchPush，重新通知在异步线程中完成，HTTP 响应不等通知结果",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L197-L200"]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 微信开放平台 access token（Constants.MINA_TOKEN+appId）",
+      "detail": "获取公众号模板消息时经 RedisUtil.get/set 读写微信开放平台令牌缓存（WxQrCodeUtil）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "L748 if (receiptMessage == null || Boolean.TRUE.equals(receiptMessage.getDeleted()))，消息不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447（未找到消息信息！）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L748-L749"]
+    },
+    {
+      "condition": "L757 if (messageList.isEmpty())，去重后无待通知人员",
+      "result": "返回 HTTP 200、业务码 447（无人员可通知！）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L757-L758"]
+    },
+    {
+      "condition": "缺少必填查询参数 receiptId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"]
+    },
+    {
+      "condition": "receiptId 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "L102 if (nowTime < lastStamp)，SequenceUtils 生成主键时检测到时钟回拨",
+      "result": "抛出 RuntimeException\"Clock moved backwards...\"，落库前中断（异步链路）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"]
+    },
+    {
+      "condition": "邮件发送失败（MailUtil 抛出 ValidateException）",
+      "result": "异步通知任务内异常，结果为业务码 447（邮件发送失败!）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75"]
+    }
+  ],
+  "uncertainties": [
+    "资源变量替换分支（ActivityResourceReadSpiImpl 按 paramCode 读取 zp_activity_resource、xhy_activity、xhy_meeting_seat 等）未逐步展开",
+    "compositeNoticeHandler.notice 的短信/微信具体渠道与失败重试逻辑未展开",
+    "SequenceUtils 与邮件异常发生在 @Async 线程内，是否回传调用方无法静态确认",
+    "zp_subscribe_template 查询不到模板时的降级发送行为未展开"
+  ]
+}

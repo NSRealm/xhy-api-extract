@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -80,7 +80,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除分支机构历程接口（POST /admin/organization/deleteBranchProgress），admin_required（Bearer 令牌/开发内网直连）并按 @RequestShId 注入租户 shId，另受请求签名校验约束。流程先按 progressId+shId 读取 xhy_branch_progress 校验历程归属，再做分会数据权限收口，最后逻辑删除该历程；删除位于 @Transactional 事务内，无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（鉴权与签名校验通过后执行） | branchProgressMapper.selectByPrimaryKeyWithTenant(progressId, shId) 按 id+租户读取 xhy_branch_progress，exist 为 null 时 AssertUtils.error 抛业务异常“历程不存在！” | xhy_branch_progress, branchProgressMapper.selectByPrimaryKeyWithTenant | 得到历程记录；不存在返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L722-L730`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L727` |
+| 2 | 当登录主体为分会管理员（currentAdminBranch() 大于 0）时校验，总会管理员直接放行 | branchScopeGuard.assertBranch(exist.getBranchId()) 比对登录分会与历程所属分会，不一致抛 NoAuthorityException | MemberBranchScopeGuard.assertBranch | 校验通过继续；越权返回 HTTP 200、业务码 426 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L74-L86`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L728` |
+| 3 | 无条件（归属与权限校验通过后执行） | 调用 deleteBranchProgress(progressId)，由 branchProgressMapper.logicDeleteById(progressId) 对 xhy_branch_progress 执行逻辑删除 | xhy_branch_progress, branchProgressMapper.logicDeleteById | 历程被逻辑删除，接口返回 ResponseUtil.ok()（HTTP 200、业务码 0） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L716-L720`, `xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L116-L121` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_branch_progress`：branchProgressMapper.logicDeleteById(progressId) 对 xhy_branch_progress 做逻辑删除（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L719`）
+- **transaction** `OrganizationServiceImpl.deleteBranchProgress`：@Transactional(rollbackFor=Exception.class) 包裹归属查询、权限校验与逻辑删除，异常整体回滚（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L723`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L717`）
+
+### 5.3 边界条件与异常分支
+
+- 历程不存在或不属于当前租户（selectByPrimaryKeyWithTenant 返回 null） → HTTP 200、业务码 447，提示“历程不存在！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L727`）
+- 分会管理员删除非本分会历程（adminBranch 与历程 branchId 不一致） → HTTP 200、业务码 426（NoAuthorityException）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84`）
+- 缺少必填查询参数 progressId → HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- progressId 无法转换为 Long（MethodArgumentTypeMismatchException） → HTTP 200、业务码 445（参数类型/绑定失败映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（无登录态/租户身份解析失败） → HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- logicDeleteById 为 mapper 方法，切片未展示其 SQL，仅能确认按 id 做逻辑删除的语义。
+- 删除历程是否联动清理其它关联历程数据无静态证据。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

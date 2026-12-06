@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.wx.controller.WxUserController#addContact(com.shy.common.dto.bizForm.UserFormDto)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L321-L327` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：88） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：89） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 ## 2. 安全与横切策略链
@@ -144,7 +144,47 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：小程序端新增会员单位联络人，POST /mina/wx/user/addContact。接口走 /mina/** 匿名准入（Bearer 令牌/内网免登）与请求签名防重放，控制器带 @Idempotent 幂等锁，contact 为必填 body（UserFormDto）。流程在 @Transactional 内校验联系人编辑开关与单位会员、手机号查重后回填单位名与表单字段，经 updatePersonInfo 写/更新 xhy_user 与 xhy_form_answer，再插 xhy_member_user、更新 zp_login 并发布 MemberModifyEvent，返回 userId。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 addContact 受 @Idempotent 防重后调用 memberService.addContact(contact,true)；MemberWriteServiceImpl 以 @Transactional 开启事务并记录操作日志。 | WxUserController.addContact | 进入添加联络人事务流程 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L321-L326`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L373-L375` |
+| 2 | 仅在 L377 if (needCheck) 成立时触发 | needCheck=true 时 checkContactEditable(shId) 经 getGlobalConfig 读 xhy_global_config，contactEditable=false 抛 447「不允许修改联系人信息」。 | xhy_global_config | 开关允许编辑联系人，否则 200/447 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59` |
+| 3 | 仅在 L380 if (contact.getMemberId() == null) 成立时触发 | getByCompanyId(companyId) 经 memberMapper.selectByExampleLimitOne 读 xhy_member 回填 memberId，查不到抛 447「未找到单位会员信息！」。 | xhy_member | 补全会员 id 或 200/447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L380-L384` |
+| 4 | 仅在 L795 if (userType == null) 成立时触发 | getByMemberIdAndUserType(memberId,null) 经 memberUserMapper.getContactUsers/getDelegateUser 读 xhy_member_user、xhy_member、xhy_user 汇总手机号。 | xhy_member_user, xhy_member, xhy_user | 得到单位会员下代表人与联络人列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L793-L800` |
+| 5 | 无条件（前置校验通过后执行） | 断言 memberId、formAnswers 非空（否则 447）；读到的用户按手机号查重：needCheck 抛 447「该手机号已是代表人或联络人！」，userType=3 抛 447「该手机号已是联络人！」。 |  | 手机号查重通过，否则 200/447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L385-L397` |
+| 6 | 无条件（前置校验通过后执行） | companyQueryService.findById 读 xhy_company、zp_company_content、zp_honesty_wx_evaluate，回填 companyName 并置 authStatus=true。 | xhy_company, zp_company_content, zp_honesty_wx_evaluate | 联系人 DTO 带上单位名称 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L76-L84` |
+| 7 | 仅在 L225 if (fieldBo == null) 成立时触发 | ensureContactCompanyNameFormField 缺公司名字段时读 xhy_global_form_config、xhy_form_field，按配置补出公司名答案项。 | xhy_global_form_config, xhy_form_field | 表单答案补全公司名字段 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L220-L237` |
+| 8 | 仅在 L297 if (exist == null) 成立时触发新增、L297 else !(exist == null) 成立时触发更新 | updatePersonInfo 经 userMapper.insertSelective(user) 新增或 userMapper.updateByPrimaryKeySelective(user) 更新 xhy_user，并做姓名/手机号/证件冲突校验抛 447。 | xhy_user | 联系人用户记录新增或更新 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71-L80` |
+| 9 | 仅在 L3738 if (exist == null) 成立时触发插入、L3738 else !(exist == null) 成立时触发更新、L3254 if (exist.containsKey(entry.getKey())) 成立时触发批量写入 | saveAnswers 写表单答案：answerMapper.insertSelective/updateByPrimaryKeySelective（L3738）、batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective（L3254）写 xhy_form_answer。 | xhy_form_answer | 联系人表单答案落库 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742-L3749`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456` |
+| 10 | 无条件（事务内顺序执行） | memberUserMapper.insertSelective(memberUser) 写 xhy_member_user；bindingMemberByUserId 经 loginMapper.updateByExampleSelective 更新 zp_login，发布 MemberModifyEvent 后返回 userId。 | xhy_member_user, zp_login | HTTP 200、业务码 0，data=联系人 userId | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1125-L1136`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L63-L71` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_user`：userMapper.insertSelective(user)（L297 if (exist == null)）/updateByPrimaryKeySelective(user)（L297 else !(exist == null)）写 xhy_user。（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71-L80`）
+- **db_write** `xhy_form_answer`：answerMapper.insertSelective/updateByPrimaryKeySelective（L3738）、batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective（L3254）写 xhy_form_answer。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742`）
+- **db_write** `xhy_member_user`：memberUserMapper.insertSelective(memberUser) 新增联络人与会员关联。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1135`）
+- **db_write** `zp_login`：loginMapper.updateByExampleSelective(login,example) 更新登录记录的会员绑定。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L70`）
+- **transaction** `MemberWriteServiceImpl.addContact`：@Transactional(rollbackFor=Exception.class) 包裹多表写入。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L374`）
+- **event** `MemberModifyEvent (SpringUtil.publishEvent)`：发布会员变更事件供下游同步。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L194`）
+
+### 5.3 边界条件与异常分支
+
+- needCheck=true 且协会配置 contactEditable=false → HTTP 200、业务码 447「不允许修改联系人信息」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L477-L479`）
+- companyId 查不到未删除的单位会员 → HTTP 200、业务码 447「未找到单位会员信息！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L381-L382`）
+- memberId 为空或 formAnswers 为空 → HTTP 200、业务码 447「会员id不能为空！」/「表单信息不能为空！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L385-L386`）
+- 手机号已是该单位代表人或联络人（needCheck），或已作为联络人（userType=3） → HTTP 200、业务码 447「该手机号已是代表人或联络人！」/「该手机号已是联络人！」（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L389-L397`）
+- 同一表单重复提交或选项数量已满 → HTTP 200、业务码 447「您已提交，请勿重复提交」/「选项：xxx，数量已满！」（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updatePersonInfo 内 xhy_user 的 L599、UserPoolFormSupport#L348 等更新路径触发条件未展示。
+- @Idempotent 幂等键生成规则（IdempotentKeyUtil）未展开。
+- 表单答案批量写入（L3254）与 bindingMemberByUserId 的查询条件未展示源码。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -223,7 +263,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/88 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/89 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

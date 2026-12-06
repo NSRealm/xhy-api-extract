@@ -1,0 +1,126 @@
+{
+  "summary": "管理端导出报名人员列表：按 suId 读取报名配置后按报名类型分流（1 活动报名、2 培训、其余考试）生成 Excel 并返回文件地址。需管理端 Bearer 令牌与管理端主体类型校验、@RequestShId 注入租户 shId，并经请求签名与防重放；全流程只读，无写库、无跨服务 Feign，仅按需读取字段选项计数的 Redis 缓存。suId 为空或报名配置不存在返回业务码 456，无数据等业务校验失败抛 ValidateException 返回 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入即执行）",
+      "action": "读取 @RequestShId 注入的 shId 与 query 参数 suId，suId 为空立即返回 ResponseUtil.fail(456, \"请先选择需要导出的报名事项！\")",
+      "targets": ["AdminSignUpController#exportActivityUserList", "suId"],
+      "outcome": "suId 为空返回 HTTP 200、业务码 456；否则继续",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L259-L262"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 signUpInfoService.getSignUpInfoById(suId) → signUpInfoMapper.selectByPrimaryKey(id) 读取报名配置，为空返回 ResponseUtil.fail(456, \"未找到导出事项的报名配置！\")",
+      "targets": ["xhy_sign_up_info", "signUpInfoMapper.selectByPrimaryKey"],
+      "outcome": "取到 XhySignUpInfo 继续；为空返回 HTTP 200、业务码 456",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L60-L61", "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L263-L266"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L268 if (signUpInfo.getType() == 1) 成立时触发",
+      "action": "进入 activityUserService.activityUserListForExport(searchBo,null,true)，先以 signUpUserMapper.getActivityUserList(searchBo) 取报名用户，列表为空抛 ValidateException(\"暂无数据！\")",
+      "targets": ["xhy_sign_up_user", "xhy_sign_up_request", "activityUserListForExport"],
+      "outcome": "得到报名用户列表；为空抛 ValidateException，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L407", "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1032-L1040"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L268 if (signUpInfo.getType() == 1) 成立时触发",
+      "action": "继续读取活动 activityMapper.selectByPrimaryKey(activityId)、票种 feeMapper.getFeeBySuIdWithTypeInfo(shId,suId) 与列表列配置，组装环节、签到管理员与订单列等导出表头",
+      "targets": ["xhy_activity", "xhy_sign_up_fee", "xhy_list_column_config"],
+      "outcome": "得到导出表头与数据；报名信息缺失抛 ValidateException(\"报名信息不存在！\")，列配置为空返回空字符串",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L884", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpFeeQuerySupport.java#L34"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1111 if (hasTicketType) 成立时触发",
+      "action": "有票种时按 requestIds 查询订单/支付/开票信息：payNotifyMapper.selectByExample(example)、invoiceRecordMapper.selectByExample(example)、requestMapper.selectByExample(example) 等；无票种活动跳过",
+      "targets": ["zp_pay_notify", "zp_invoice_record", "xhy_sign_up_request"],
+      "outcome": "补齐订单、支付、开票列数据；无票种活动导出不追加这些列",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyQueryServiceImpl.java#L56", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L100"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L276 if (signUpInfo.getType() == 2) 成立时触发",
+      "action": "调用 trainingService.exportUsers(subjectId)；内部 courseMapper.selectByPrimaryKey(courseId) 取课程，报名用户为空抛 ValidateException(\"暂无报名人员，无法导出！\")，题目为空抛 ValidateException(\"没有题目，无法导出！\")",
+      "targets": ["zp_training_course", "xhy_sign_up_user", "xhy_form_field"],
+      "outcome": "生成培训报名 Excel 并上传对象存储，返回文件地址；异常时 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L885", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L882"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L276 else !(signUpInfo.getType() == 2) 成立时触发",
+      "action": "调用 examinationService.exportUsers(subjectId)；examinationMapper.selectByPrimaryKey(examinationId) 取考试，报名人员为空或无题目均抛 ValidateException",
+      "targets": ["zp_examination", "xhy_form_answer"],
+      "outcome": "生成考试报名 Excel 并上传，返回文件地址；异常时 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1412", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1410"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（任一导出分支执行完成后）",
+      "action": "返回 ResponseUtil.ok(path) 业务码 0，path 为对应分支导出的 Excel 文件地址",
+      "targets": ["导出文件地址"],
+      "outcome": "HTTP 200、业务码 0，data 为 Excel 文件地址",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L281", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis FIELD_OPTION_COUNT 选项计数键",
+      "detail": "组装导出列时读取字段选项计数缓存 redisUtil.get(Constants.FIELD_OPTION_COUNT + e.getId() + \":\"+ a.getId())，仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未传 suId（suId 为 null）",
+      "result": "返回 HTTP 200、业务码 456，提示请先选择需要导出的报名事项！",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L260-L262"]
+    },
+    {
+      "condition": "按 suId 查不到报名配置（signUpInfo == null）",
+      "result": "返回 HTTP 200、业务码 456，提示未找到导出事项的报名配置！",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L263-L266"]
+    },
+    {
+      "condition": "活动报名导出用户列表为空且 throwException=true",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「暂无数据！」",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1036"]
+    },
+    {
+      "condition": "活动导出过程中报名信息不存在（L1047 if (signUpInfo == null)）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「报名信息不存在！」",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1048"]
+    },
+    {
+      "condition": "培训导出时报名人员为空（L881 if (trainingUsers.isEmpty())）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「暂无报名人员，无法导出！」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L882"]
+    },
+    {
+      "condition": "培训导出时题目为空（L889 if (questions == null || questions.isEmpty())）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「没有题目，无法导出！」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L890"]
+    },
+    {
+      "condition": "考试导出时报名人员为空（L1409 if (examinationUsers.isEmpty())）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「暂无报名人员，无法导出！」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1410"]
+    },
+    {
+      "condition": "suId 参数类型转换失败（如非数字）",
+      "result": "返回 HTTP 200、业务码 445（GlobeExceptionHandler 统一映射）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    }
+  ],
+  "uncertainties": [
+    "活动导出分支 activityUserListForExport 源码切片被截断，Excel 生成与对象存储上传的具体调用未展示。",
+    "73 条带分支的读库调用为全闭包统计，步骤仅覆盖主要分流与代表性查询，未逐一枚举。",
+    "培训导出 exportUsers 源码截断，仅依据静态事实与业务异常证据描述其内部流程。",
+    "列表列配置与表单查询含动态 SQL（foreach/if），实际 SQL 以运行时条件为准。",
+    "各分支返回的文件地址由对象存储工具生成，具体命名与存储路径未在 digest 中体现。"
+  ]
+}

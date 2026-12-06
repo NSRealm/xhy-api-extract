@@ -41,8 +41,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -86,7 +86,7 @@
 
 ### 5.3 边界条件与异常分支
 
-- 缺少必填参数 recordId 或参数类型转换/绑定校验失败（MissingServletRequestParameterException / TypeMismatch / BindException） → 由 GlobeExceptionHandler 返回 HTTP 200，业务码 443 或 445（`xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L194`）
+- 缺少必填参数 recordId 或参数类型转换/绑定校验失败（MissingServletRequestParameterException / MethodArgumentTypeMismatchException） → 由 GlobeExceptionHandler 返回 HTTP 200，业务码 443 或 445（`xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L194`）
 - projectDeclareRecordDao.findById(recordId) 返回 null（对应申报记录不存在） → 不抛出异常，三元表达式直接返回 null，经 ResponseUtil.ok(null) 包装为 HTTP 200、业务码 0 响应（`xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2538-L2539`）
 
 ### 5.4 静态不可判定 / 待核实项

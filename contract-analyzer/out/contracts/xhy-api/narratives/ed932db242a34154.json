@@ -1,0 +1,163 @@
+{
+  "summary": "会员端考试题目列表（GET /mina/wx/examination/questionList，@ApiDeprecated(version=\"5.0\")）。鉴权 mina_bearer_or_legacy（匿名准入/Bearer 会话/内网免登）并受请求签名约束。getQuestionRandom(needTimer=true) 读 zp_examination、按需读 xhy_exercise；固定试卷来源返回 zp_exam_paper_question 题目，否则按 zp_examination_setting 抽题并补选项；最后写 Redis RACE_TIME 倒计时，只读库。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器绑定参数后调 getQuestionRandom；getExaminationById 调 examinationMapper.selectByPrimaryKey(examinationId) 读 zp_examination",
+      "targets": [
+        "examinationService.getQuestionRandom",
+        "zp_examination"
+      ],
+      "outcome": "考试不存在抛 447；缺参/类型错误返回 443/445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxExaminationController.java#L167-L170",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L259-L268"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L116 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发",
+      "action": "setExerciseInfo 校验 exerciseId 后调 getExercise，经 exerciseMapper.selectByPrimaryKey(exerciseId) 读 xhy_exercise 回填练习配置",
+      "targets": [
+        "xhy_exercise"
+      ],
+      "outcome": "补全练习字段；exerciseId 为空或 <=0 时跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L100"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L2811 if (isPaperSource(examination)) 成立时触发；其中 Redis 倒计时写仅在 L2960 if (needTimer) 成立时触发",
+      "action": "getPaperQuestionRandom 取 paperId 后调 getPaperQuestions，经 examPaperQuestionMapper.selectByExample 读 zp_exam_paper_question 返回固定题目并写 Redis 倒计时",
+      "targets": [
+        "zp_exam_paper_question",
+        "Constants.RACE_TIME"
+      ],
+      "outcome": "未配置试卷或题目为空返回 447；写倒计时后返回试卷题目",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L407-L412",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2961"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L2811 if (isPaperSource(examination)) 不成立时触发",
+      "action": "校验 questionnaireId 非空，getExaminationSetting 读 zp_examination_setting（空回退正式），getQuestionsByQuestionnaireIds 读 zp_questionnaire_questions",
+      "targets": [
+        "zp_examination_setting",
+        "zp_questionnaire_questions"
+      ],
+      "outcome": "得到题目池；未配置题库或题目未设置返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2815-L2835",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1262"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L2811 if (isPaperSource(examination)) 不成立时触发",
+      "action": "按 bankMode 抽题：bankMode==1 逐 setting 在对应题库 shuffle 取 num 题，否则跨题库均值随机，汇总 randomIds",
+      "targets": [
+        "randomIds"
+      ],
+      "outcome": "题量不足抛 447「出题失败，…数量不足」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2840-L2911"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L2811 if (isPaperSource(examination)) 不成立时触发",
+      "action": "getQuestionList 经 questionsMapper.selectByExample 读 zp_questionnaire_questions 取详情，examinationType!=2 时按题型 sort_order 排序",
+      "targets": [
+        "zp_questionnaire_questions"
+      ],
+      "outcome": "得到排序后的题目列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1222"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1226 if (needOptions) 成立时触发",
+      "action": "setOptions 经 getOptionsByQuestionIds 调 optionsMapper.selectByExample 读 zp_questionnaire_options 补全选项",
+      "targets": [
+        "zp_questionnaire_options"
+      ],
+      "outcome": "题目携带选项；needOptions 为假时跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1131"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L2938 if (needTimer) 成立时触发（位于 L2811 非固定试卷分支内）",
+      "action": "redisUtil.set(RACE_TIME+userId+\":\"+examinationId,1,timeLimit*60+30) 登记倒计时后返回题目列表",
+      "targets": [
+        "Constants.RACE_TIME"
+      ],
+      "outcome": "写入 Redis 键；返回 HTTP 200、业务码 0 的题目列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2939"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.RACE_TIME",
+      "detail": "答题倒计时键：固定试卷 L2960（L2961 写入）与非固定试卷 L2938（L2939 写入）均在 needTimer 成立时写入（timeLimit*60+30）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2939"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId/examinationId 或类型转换失败",
+      "result": "返回 HTTP 200、业务码 443（缺参）或 445（类型错误）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "L262 if (examination == null)，考试不存在",
+      "result": "返回 HTTP 200、业务码 447「未找到考试信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L263"
+      ]
+    },
+    {
+      "condition": "L2816 题库为空、L2821 题目设置为空或 L2831 题库 ID 解析为空",
+      "result": "返回 HTTP 200、业务码 447：未配置题库 / 考试题目未设置 / 考试题库配置错误",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2817",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2824",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2832"
+      ]
+    },
+    {
+      "condition": "L2855 分开抽题或 L2875 统一抽题时题量不足",
+      "result": "返回 HTTP 200、业务码 447「出题失败，题目数量不足」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2856",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2876"
+      ]
+    },
+    {
+      "condition": "固定试卷未配置试卷（L2955）或试卷题目为空（L192）",
+      "result": "返回 HTTP 200、业务码 447「未配置试卷」或「试卷题目为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2955",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L192"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getQuestionList/setOptions 切片截断，选项组装与排序未完全确认。",
+    "L2925 之后排序与动态 SQL 未完全展开。"
+  ]
+}

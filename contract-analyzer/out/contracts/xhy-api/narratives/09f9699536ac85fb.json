@@ -1,0 +1,191 @@
+{
+  "summary": "管理端 GET /admin/point/excelExport 导出积分明细接口，admin_required（Bearer 令牌、管理端主体类型、签名等横切校验），租户由 @RequestShId 注入，type 默认 1、year 可选。先以动态 SQL 查询导出明细，空则抛 447；再按 type 是否会员积分查询排行榜数据，组装两个 sheet 由 ExcelUtils 生成 xlsx 字节，最后上传 COS 并返回文件地址。接口只读数据库，主要副作用是向对象存储写入文件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@GetMapping 接收 @RequestShId shId、@RequestParam(defaultValue=\"1\") type 与可选 year，调用 userPointService.excelExport(shId, type, year)。",
+      "targets": [
+        "/admin/point/excelExport",
+        "AdminUserPointController#excelExport"
+      ],
+      "outcome": "进入积分明细导出服务方法。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserPointController.java#L101-L106"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 pointMapper.getPointExportListByShId(shId,year,type) 查询导出明细，动态 SQL 关联 xhy_point、xhy_member、xhy_user、xhy_company、xhy_point_rule_new。",
+      "targets": [
+        "xhy_point",
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "得到 UserPointExportDto 明细列表（含 xhy_company、xhy_point_rule_new 的关联数据）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L367",
+        "xhy-biz/xhy-biz-point/src/main/resources/com/shy/db/dao/XhyPointMapper.xml#L390-L415"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L368 if (list.isEmpty()) 成立时触发",
+      "action": "导出明细为空时抛出 ValidateException(\"暂无数据！\")，不再生成文件。",
+      "targets": [
+        "UserPointExportDto"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，提示“暂无数据！”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L368-L369"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 getPointStatus(expireTime, now) 为每条明细回填状态：expireTime 为空为“永久有效”，晚于当前时间为“有效”，否则“已过期”。",
+      "targets": [
+        "UserPointExportDto.status"
+      ],
+      "outcome": "导出明细状态字段被赋值。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L371-L372",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L410-L415"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L375 if (type == PointTypeEnum.MEMBER_POINT.getType()) 成立时触发",
+      "action": "执行 pointMapper.getMemberPointListByShId(shId,null,year,type,0,null) 查询会员积分榜，动态 SQL 关联 xhy_point、xhy_member、xhy_user、xhy_company。",
+      "targets": [
+        "xhy_point",
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "得到会员积分列表 pointList。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L375-L376",
+        "xhy-biz/xhy-biz-point/src/main/resources/com/shy/db/dao/XhyPointMapper.xml#L92-L147"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L375 else !(type == PointTypeEnum.MEMBER_POINT.getType()) 成立时触发",
+      "action": "执行 pointMapper.getUserPointListByShId(shId,null,year,type,0) 查询用户积分榜，动态 SQL 关联 xhy_point、xhy_user。",
+      "targets": [
+        "xhy_point",
+        "xhy_user"
+      ],
+      "outcome": "得到用户积分列表 pointList。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L377-L378",
+        "xhy-biz/xhy-biz-point/src/main/resources/com/shy/db/dao/XhyPointMapper.xml#L199-L238"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 totalPoint=score，按 score 倒序生成“积分排行榜”sheet，并以 PointTypeEnum.getByType(type).getTypeName() 为 sheet 名组装明细 FixedSheetData。",
+      "targets": [
+        "FixedSheetData",
+        "UserPointVo",
+        "MemberPointVo"
+      ],
+      "outcome": "得到待写入 Excel 的两个 sheet 数据。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L381-L404"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 ExcelUtils.writeExcel(dtoList) 逐 sheet 写入 EasyExcel 并返回 byte[]，期间注册样式与超长文本截断处理器。",
+      "targets": [
+        "ExcelUtils.writeExcel"
+      ],
+      "outcome": "生成 xlsx 文件字节数组。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L406",
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L150-L192"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 cosClientUtils.uploadFile(bytes, shId, sheetName, CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX)，按 \"shy/{shId}...{title}-{timestamp}.xlsx\" 命名上传 COS 并返回地址。",
+      "targets": [
+        "COSClientUtils.uploadFile",
+        "COS 对象存储"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为导出文件访问地址。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L407",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 对象存储 shy/{shId}...xlsx",
+      "detail": "cosClientUtils.uploadFile 将 ExcelUtils 生成的 xlsx 字节上传 COS，成功返回访问地址，CosClientException 被捕获时返回空字符串。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "导出明细查询结果为空（L368 判断成立）",
+      "result": "返回 HTTP 200、业务码 447，提示“暂无数据！”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L368-L369"
+      ]
+    },
+    {
+      "condition": "写入 Excel 时 sheet 的 headers 与 clazz 同时为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“excel表头数据不能为空！”。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L175-L176"
+      ]
+    },
+    {
+      "condition": "写入 Excel 过程中抛出异常",
+      "result": "ExcelUtils 捕获后记录日志并返回空 byte[]，导出的空文件仍可能被上传。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L187-L191"
+      ]
+    },
+    {
+      "condition": "上传 COS 时抛出 CosClientException",
+      "result": "异常被捕获记录日志并返回空字符串，接口仍返回 HTTP 200、业务码 0，data 为空地址。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L288-L295"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（未登录或无租户上下文，抛出 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserPointController.java#L103"
+      ]
+    },
+    {
+      "condition": "type 或 year 参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "PointTypeEnum.getByType(type) 对非法 type 可能返回 null，L381 解引用存在 NPE 风险且未列入 responses。",
+    "getPointExportListByShId 的动态 SQL 具体 join 与筛选条件未展开（仅给出 XML 行号范围）。",
+    "COS genKey 生成地址的完整格式（域名/前缀）因切片截断无法确认。",
+    "Excel 行数与单元格超长截断的具体阈值与策略未完整展示。"
+  ]
+}

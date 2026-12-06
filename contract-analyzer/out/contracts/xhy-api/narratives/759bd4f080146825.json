@@ -1,0 +1,87 @@
+{
+  "summary": "官网首页协会联系方式接口（GET /pcWeb/home/chamberContact），属 SecurityConfig 白名单公开路径，跳过认证但受全局 IP+URI 频控、请求签名防重放与 @DomainMapping 域名映射约束。控制器取域名映射的 shId 调用 chamberService.getContactDetail，方法标注 @DataSource(DataSourceType.WRITE) 强制走写库数据源，先按主键 shId 读 zp_chamber_contact；记录不存在时补建一条 id=shId 的空联系方式并 insertSelective 写入，随后原样返回该记录。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器用 @DomainMapping 解析官网域名对应租户 shId，调用 chamberService.getContactDetail(shIdMapping)",
+      "targets": ["PcHomeController#chamberContact", "pcWeb.domainShId"],
+      "outcome": "进入联系方式查询",
+      "evidence": ["xhy-api/src/main/java/com/shy/pcWeb/controller/PcHomeController.java#L179-L183"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "在 @DataSource(DataSourceType.WRITE) 数据源下执行 contactMapper.selectByPrimaryKey(shId) 读取 zp_chamber_contact（主键即租户 shId）",
+      "targets": ["zp_chamber_contact", "contactMapper.selectByPrimaryKey"],
+      "outcome": "记录存在则直接返回；为空进入补建分支",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L319-L322"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L323 if (chamberContact == null) 成立时触发",
+      "action": "新建 ZpChamberContact 并 setId(shId)、setCreateTime/setUpdateTime，执行 contactMapper.insertSelective(chamberContact) 写入 zp_chamber_contact",
+      "targets": ["zp_chamber_contact", "contactMapper.insertSelective"],
+      "outcome": "首次访问时隐式初始化一条空联系方式记录（其余字段取表默认值）",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L323-L328"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器把 contactDetail 包装为 ResponseUtil.ok(contactDetail) 返回",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，body 为联系方式对象（可能是本次补建的空对象）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L329-L331",
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcHomeController.java#L181-L182"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_contact",
+      "detail": "contactMapper.insertSelective(chamberContact) 在按 shId 查无记录时插入 id=shId、createTime/updateTime 的初始记录",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L328"]
+    },
+    {
+      "kind": "other",
+      "target": "@DataSource(DataSourceType.WRITE)",
+      "detail": "getContactDetail 方法标注 @DataSource(DataSourceType.WRITE)，读与补建均强制走写库数据源（非事务注解）",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L320"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "域名映射上下文注入缺失（@DomainMapping 解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "请求签名校验或防重放校验不通过",
+      "result": "被 SignValidInterceptor 前置拦截，不进入控制器（响应码由 RequestSignProperties 配置决定）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L46",
+        "xhy-common/src/main/java/com/shy/common/interceptor/SignValidInterceptor.java#L29-L512"
+      ]
+    },
+    {
+      "condition": "租户从未保存过联系方式（表内无 id=shId 记录）",
+      "result": "不报错，返回 HTTP 200、业务码 0 及本次补建的空对象",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L322-L330"]
+    },
+    {
+      "condition": "同一 IP+URI 触发全局频控阈值",
+      "result": "被 RateLimitConfig 过滤器拦截，请求不进入控制器",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48"]
+    }
+  ],
+  "uncertainties": [
+    "只读语义的接口在记录缺失时会插入空记录，属首次访问隐式初始化，其余字段默认值由 xhy 表结构决定。",
+    "域名未映射导致 shIdMapping 为 null 时 selectByPrimaryKey(null) 与 id 为 null 的插入后果未静态验证。",
+    "@DataSource(DataSourceType.WRITE) 仅指定数据源，未声明事务，插入失败时的回滚行为未知。"
+  ]
+}

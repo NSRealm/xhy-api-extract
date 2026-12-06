@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminChamberAuditController#updateAndBranch(com.shy.common.dto.MemberFullInfoDto)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberAuditController.java#L112-L119` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：139） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：140） |
 
 ## 2. 安全与横切策略链
 
@@ -112,6 +112,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（32 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -136,7 +137,55 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改入驻企业/会员资料（POST /admin/chamber_audit/updateUser），需 admin 主体 Bearer 令牌鉴权、@Idempotent 幂等锁与 @Validated 请求体校验。事务内先按 id+租户校验会员归属与类型，再按会员类型更新单位/行业、负责人、会员等级排序、委员会与表单答案，最后发布 MemberAddOrUpdateEvent；共写 xhy_member、xhy_company、zp_company_content、xhy_user、zp_member_committee、zp_member_committee_log、zp_member_industry、xhy_form_answer 8 张表。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | validUpdate 按 id+租户查 xhy_member 并校验会员类型，getUserById 读 xhy_user，手机号非空时 checkMobileWithId 查重。 | xhy_member, xhy_user | 校验失败返回 HTTP 200、业务码 447；通过后得到旧会员 exist 与负责人 primary。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L443-L475`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L95-L102` |
+| 2 | 仅在 L104 if (exist.getMemberType() == 2) 成立时触发 | upsertCompanyInfo 更新或新建单位：companyMapper.updateByPrimaryKeySelective(company)/insertSelective(company) 写 xhy_company，companyContentMapper 写 zp_company_content。 | xhy_company, zp_company_content | 单位资料落库，单位名变化时回填冗余单位名。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L104-L108`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116` |
+| 3 | 仅在 L117 if (company.getIndustryIds() != null) 成立时触发；批量新增另受 L71 if (!adds.isEmpty()) 控制 | UserIndustryServiceImpl 维护 zp_member_industry：memberIndustryMapper.updateByExampleSelective 更新、batchInsertSelectiveWithoutGeneratedKeys 批量新增。 | zp_member_industry | 单位行业关联按传入 industryIds 更新或批量插入。 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72` |
+| 4 | 仅在 L297 if (exist == null) 成立时触发 | updatePersonInfo 内 userMapper.insertSelective(user) 新建 xhy_user 负责人账号（UserWriteServiceImpl.insertUser）。 | xhy_user | 负责人用户记录新建。 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80` |
+| 5 | 仅在 L297 else !(exist == null) 成立时触发 | updatePersonInfo 内 userMapper.updateByPrimaryKeySelective(user) 更新已有 xhy_user 负责人资料。 | xhy_user | 负责人用户记录更新；姓名与系统不一致等校验失败抛 447。 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71` |
+| 6 | 仅在 L112 if (opName.equals(OpEnum.SYSTEM_ADMIN.getCode())) 成立时触发 | AssertUtils.error 校验会员 jobId 非空（空抛 447），并计算 jobIds/oldJobIds 供等级比较。 | xhy_member | 等级为空时返回 HTTP 200、业务码 447“请选择会员等级！”。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L112-L118` |
+| 7 | 仅在 L120 if (memberInfo.getJoinTime() == null \|\| memberInfo.getExpireTime() == null) 成立时触发（L137 if (memberInfo.getJoinTime() == null \|\| memberInfo.getExpireTime() == null) 同条件二次触发） | memberMapper.clearTime(memberInfo.getMemberId(),memberInfo.getJoinTime(),memberInfo.getExpireTime()) 清空 xhy_member 入会/到期时间，L138 再次执行。 | xhy_member | 入会时间/到期时间按入参清空。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L121`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L138` |
+| 8 | 仅在 L112 if (opName.equals(OpEnum.SYSTEM_ADMIN.getCode())) 成立时触发 | judgeMemberNoWithMemberId 经 MemberRowWriteSupport 校验会员编号占用，编号非空且已存在则抛 447。 | xhy_member | 编号冲突返回 HTTP 200、业务码 447“会员编号已存在！”。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L123`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRowWriteSupport.java#L68-L75` |
+| 9 | 仅在 L131 if (!CollUtil.isEqualList(jobIds,oldJobIds) \|\| !Objects.equals(memberInfo.getMemberType(),exist.getMembe...) 成立时触发 | memberSortService.setMemberSort(member,jobIds,exist.getJobId()) 重算等级排序后 memberMapper.updateByPrimaryKeySelective(member) 写 xhy_member。 | xhy_member | 会员等级/排序字段更新；等级与会员类型不匹配抛 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L52`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L131-L133` |
+| 10 | 仅在 L131 else !(!CollUtil.isEqualList(jobIds,oldJobIds) \|\| !Objects.equals(memberInfo.getMemberType(),exist.getMembe...) 成立时触发 | 等级与会员类型均未变化时，memberMapper.updateByPrimaryKeySelective(member) 直接更新 xhy_member。 | xhy_member | 会员基础资料按入参更新。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L135` |
+| 11 | 仅在 L112 if (opName.equals(OpEnum.SYSTEM_ADMIN.getCode())) 成立时触发 | updateOrInsertMemberCommitteesWithLimit 增删 zp_member_committee，批量写 zp_member_committee_log，并 publishMemberAddOrUpdate 发布会员事件。 | zp_member_committee, zp_member_committee_log, MemberAddOrUpdateEvent | 委员会成员与变更日志落库且事件发布；超等级上限新增抛 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L116`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332` |
+| 12 | 无条件（前置校验通过后执行） | memberFormService.saveFromAnswer 组装 formAnswers 后调用 formService.saveAnswers 保存 xhy_form_answer，控制器返回 ResponseUtil.ok()。 | xhy_form_answer | 会员表单答案落库，接口返回 HTTP 200、业务码 0。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L147`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormServiceImpl.java#L123-L136` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_member`：memberMapper.clearTime 清空入会/到期时间，memberMapper.updateByPrimaryKeySelective(member) 更新会员资料与等级排序。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L121`）
+- **db_write** `xhy_company`：companyMapper.insertSelective/updateByPrimaryKeySelective 新建或更新单位，单位名变更时 updateStaffCompanyName 回填冗余单位名。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116`）
+- **db_write** `zp_company_content`：companyContentMapper.insertSelective/updateByPrimaryKeySelective 维护单位内容扩展记录。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111`）
+- **db_write** `xhy_user`：userMapper.insertSelective/updateByPrimaryKeySelective 新建或更新负责人，单位名变更时 updateStaffCompanyName 同步。（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71`）
+- **db_write** `zp_member_committee`：memberCommitteeMapper.updateByExampleSelective 删除、batchInsertSelectiveWithoutGeneratedKeys 批量新增委员会成员。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L116`）
+- **db_write** `zp_member_committee_log`：memberCommitteeLogMapper.batchInsertSelectiveWithoutGeneratedKeys(logs) 批量写委员会成员变更日志。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332`）
+- **db_write** `zp_member_industry`：memberIndustryMapper.updateByExampleSelective 更新、batchInsertSelectiveWithoutGeneratedKeys 批量新增单位行业关联。（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288`）
+- **db_write** `xhy_form_answer`：answerMapper.insertSelective/updateByPrimaryKeySelective/batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective 保存会员表单答案。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742`）
+- **transaction** `MemberWriteServiceImpl#updateMemberInfo`：@Transactional(rollbackFor=Exception.class) 覆盖 updateMemberInfo 全流程，内层单位/用户/表单服务方法另有独立事务。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L88`）
+- **event** `Spring ApplicationEventPublisher`：publishEvent(new MemberAddOrUpdateEvent(memberId,userId,shId,isNew,oldJobName,joinTime)) 发布会员新增/更新事件。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L169`）
+
+### 5.3 边界条件与异常分支
+
+- memberInfo.memberId 为空 → 返回 HTTP 200、业务码 447“会员id不能为空！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L444-L445`）
+- 按 memberId+登录租户查不到会员（跨租户或已删除） → 返回 HTTP 200、业务码 447“未找到会员信息”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L449-L450`）
+- 入参会员类型与库中会员类型不一致（试图修改类型） → 返回 HTTP 200、业务码 447“会员类型无法修改！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L451-L452`）
+- SYSTEM_ADMIN 分支下 memberInfo.jobId 为空 → 返回 HTTP 200、业务码 447“请选择会员等级！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L113`）
+- 会员编号非空且在同租户/分支下已被占用 → 返回 HTTP 200、业务码 447“会员编号已存在！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRowWriteSupport.java#L72-L73`）
+- 单位会员改单位名且新单位名在租户内已存在 → 返回 HTTP 200、业务码 447“单位名称已存在，请删除原信息后重新添加！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L466-L470`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- MemberSortServiceImpl#calcSortOrder 排序重算源码被截断，细节未展开。
+- FormServiceImpl.saveAnswers 内 xhy_form_answer 插入/更新分支（L3254/L3738）未逐行展开。
+- MemberCommitteeServiceImpl 等级上限的具体来源（配置或全局）未展开。
+- @Idempotent 幂等锁 Redis key 生成与冲突返回码未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -223,7 +272,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/139 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/140 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

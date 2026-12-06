@@ -1,0 +1,219 @@
+{
+  "summary": "小程序从业流程申请详情接口 GET /mina/practitioner/applyDetail，属 /mina/** 匿名准入并兼容 Bearer 令牌与开发环境内网直连免登，@RequestUser 注入登录用户。先按 applyId 查 xhy_practitioner_apply 并校验未删除，再按本人/流程当前候选人/已有流程日志/xhy_process_cc 抄送关系判定查看权限（不通过抛 ValidateException→447），最后回填类型信息、两套表单答案与单位/用户/流程节点展示字段后返回；全程只读，另按需读取表单选项计数 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "绑定 @RequestParam applyId 与 @RequestUser userId 后进入 applyDetail",
+      "targets": [
+        "applyId",
+        "userId"
+      ],
+      "outcome": "参数绑定成功进入服务层；缺失 applyId 或类型错误由全局处理器兜底",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L213-L218",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取申请单：practitionerApplyMapper.selectByPrimaryKey(applyId) 查 xhy_practitioner_apply",
+      "targets": [
+        "xhy_practitioner_apply"
+      ],
+      "outcome": "得到 XhyPractitionerApply 记录（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L378"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在申请记录为 null 或 deleted=true 时触发",
+      "action": "AssertUtils.error 抛出 ValidateException(\"申请记录不存在！\")",
+      "targets": [
+        "xhy_practitioner_apply"
+      ],
+      "outcome": "HTTP 200、业务码 447，data 为错误提示",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L379",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 userId == null || userId <= 0 时拦截；apply.userId 与 userId 相同则直接放行",
+      "action": "assertWxAuditDetailPermission 校验登录态与申请归属，非本人时继续后续流程权限判定",
+      "targets": [
+        "xhy_practitioner_apply"
+      ],
+      "outcome": "无效用户抛 447 无权限；本人跳过后续候选人/日志/抄送校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L789-L793"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 userId 有效且申请非本人、processId 与 shId 均非空时触发",
+      "action": "processService.getCurOperateUserInfo 读取 xhy_process、xhy_process_node、xhy_process_log，判定 canAudit 且候选人包含 userId 则放行",
+      "targets": [
+        "xhy_process",
+        "xhy_process_node",
+        "xhy_process_log"
+      ],
+      "outcome": "命中当前候选人则放行，否则继续后续校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L794-L802",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L42-L51"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅当流程候选人校验未放行时触发",
+      "action": "processService.findByProcessId → processLogMapper.findByProcessId 只读查 xhy_process_log（关联 xhy_user、xhy_company、xhy_process_node），非空即放行",
+      "targets": [
+        "xhy_process_log"
+      ],
+      "outcome": "存在本人流程日志则放行，否则继续抄送校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L803-L805",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L71-L76"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅当前述权限校验均未放行时触发",
+      "action": "processCcMapper.selectByExampleLimitOne(ccExample) 查 xhy_process_cc（shId、processId、sendUser=userId、deleted=false）",
+      "targets": [
+        "xhy_process_cc"
+      ],
+      "outcome": "无抄送记录时抛 ValidateException(\"无权限查看该申请！\")，HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L807-L814",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅当 apply.practitionerTypeId 非空且 getTypeInfo 返回非空时触发",
+      "action": "getTypeInfo 读 xhy_actor_type/xhy_practitioner_type_config/zp_cert；getPagesWithAnswer 读 xhy_form_page、xhy_form_field、xhy_form_answer、xhy_global_form_config 等回填两套答案列表",
+      "targets": [
+        "xhy_practitioner_type_config",
+        "xhy_form_page",
+        "xhy_form_answer"
+      ],
+      "outcome": "practitionerFormAnswerList 与 registrationFormAnswerList 被填充（类型或表单缺失时为 null 并跳过）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L675-L696",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1603-L1617"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L851 if (apply.getProcessId() != null) 成立时读取流程，L855 if (process.getNodeId() != null) 成立时读取节点详情",
+      "action": "按类型 id 取类型名，按 oldCompanyId/targetCompanyId 读 xhy_company、按 userId 读 xhy_user 回填名称；findProcessById 读 xhy_process、getNodeById 读 xhy_process_node 回填流程状态与当前节点",
+      "targets": [
+        "xhy_company",
+        "xhy_user",
+        "xhy_process"
+      ],
+      "outcome": "展示字段填充完成；无 processId 时按 applyStatus 映射流程状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L817-L870",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L832-L835"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回填充后的 XhyPractitionerApply，由 ResponseUtil.ok 包装",
+      "targets": [
+        "XhyPractitionerApply"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为申请详情",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L216-L218",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "表单选项计数缓存（Constants.FIELD_OPTION_COUNT + fieldId + \":\" + optionId）",
+      "detail": "表单字段读取时用 RedisUtil.get 读取选项计数缓存，内部经 RedisTemplate.opsForValue 取连接并在 finally 中 unbindConnection；仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142-L144"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 applyId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "applyId 参数类型转换失败",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "applyId 对应申请不存在或已逻辑删除",
+      "result": "HTTP 200、业务码 447，提示“申请记录不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L379"
+      ]
+    },
+    {
+      "condition": "登录用户无效（userId 为 null 或 <=0）",
+      "result": "HTTP 200、业务码 447，提示“无权限查看该申请！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L790"
+      ]
+    },
+    {
+      "condition": "非本人查看且 apply 的 processId 或 shId 缺失",
+      "result": "HTTP 200、业务码 447，提示“无权限查看该申请！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L794-L796"
+      ]
+    },
+    {
+      "condition": "非本人且既非当前候选人、无本人流程日志，也无本人 xhy_process_cc 抄送记录",
+      "result": "HTTP 200、业务码 447，提示“无权限查看该申请！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L813-L814"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestUser 解析不到登录用户信息）",
+      "result": "HTTP 200、业务码 426（NoAuthorityException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "申请 practitionerTypeId 为空或类型/表单配置查询不到",
+      "result": "跳过答案填充，不抛异常，仍返回 HTTP 200、业务码 0 及基础申请信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerApplyServiceImpl.java#L675-L689"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "fillDisplayFields 依赖的 companyService.findById、userService.getById 下层源码被截断，具体查询条件未展开。",
+    "OperateUserResolverRegistry.resolve 的策略分发与候选人解析规则未在包内展开。",
+    "getPagesWithAnswer 的页面/字段/答案组装及选项计数缓存键结构未完全静态展开。",
+    "xhy_process_cc 抄送放行与候选人、流程日志的判定顺序在并发流程流转下的最终结果未静态展开。",
+    "8 处业务异常中部分来自表单/类型配置下层方法，具体触发上下文受外部配置影响。"
+  ]
+}

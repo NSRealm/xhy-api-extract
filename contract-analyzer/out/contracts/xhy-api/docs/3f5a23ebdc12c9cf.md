@@ -67,6 +67,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -94,7 +95,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端上报前端异常日志，需 admin 主体 Bearer 令牌，并受请求签名、全局 IP+URI 频控等横切约束；请求体 IP 为空时自动取 X-Real-IP 或 remoteAddr 回填。服务端以雪花 ID 作 traceId，先在进程内最近 N 条异常缓存按类型、消息前 5 行哈希、请求地址去重，未命中才向 xhy_exception_log 插入记录，命中则复用旧 traceId；最终返回 traceId。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 仅在 L42 if (exceptionLog != null && StringUtils.isBlank(exceptionLog.getIpAddress())) 成立时触发 | IpUtil.getClientIp() 优先取 X-Real-IP 请求头，否则取 remoteAddr，回填 exceptionLog.ipAddress | X-Real-IP, ipAddress | 异常日志的客户端 IP 被补全 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminExceptionLogController.java#L42-L44`, `xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L27-L33` |
+| 2 | 仅在 exceptionLog.getId() == null 时触发 | SequenceUtils.getLongSequence() 生成雪花 ID 作为 traceId；时钟回拨时抛 RuntimeException("Clock moved backwards. Refusing to generate id") | traceId | 得到新 traceId，或抛出运行时异常 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L72-L75`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103` |
+| 3 | 无条件（前置校验通过后执行） | checkAndUpdateExceptionCache 在 exceptionCacheLock 同步块内比对最近 N 条异常的 exceptionType、message 前 5 行哈希与 requestUrl，命中返回旧 traceId | exceptionCacheList | 命中则复用旧 traceId；未命中则把新异常加入缓存并返回新 traceId | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L107-L132` |
+| 4 | 仅在 L79 if (traceId.equals(newTraceId)) 成立时触发 | exceptionLogMapper.insertSelective(exceptionLog) 写入 xhy_exception_log；写入失败仅记录 error 日志、不向外抛出 | xhy_exception_log | 异常日志落库；失败时仍按 traceId 返回 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L79-L85` |
+| 5 | 无条件（前置校验通过后执行） | 返回 ApiResult.ok(traceId)，HTTP 200、业务码 0 | traceId | 响应体携带 traceId | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminExceptionLogController.java#L45`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_exception_log`：exceptionLogMapper.insertSelective(exceptionLog) 记录异常日志；仅当 traceId.equals(newTraceId)（未命中最近 N 条异常缓存）时执行；branch=L79 if (traceId.equals(newTraceId))（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L82`）
+- **cache** `exceptionCacheList（进程内异常去重缓存）`：synchronized(exceptionCacheLock) 更新最近 MAX_CACHE_SIZE 条 ExceptionCache，超出时移除最旧；命中相同异常则不写库（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L112-L128`）
+
+### 5.3 边界条件与异常分支
+
+- 与最近 N 条异常相同（exceptionType、message 前 5 行哈希、requestUrl 均一致） → 复用旧 traceId，跳过 xhy_exception_log 写入，HTTP 200、业务码 0（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L86-L90`）
+- xhy_exception_log 插入抛异常 → 异常被 catch，仅记录 error 日志，仍返回 traceId，HTTP 200、业务码 0（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L83-L85`）
+- 系统时钟回拨（nowTime < lastStamp） → 抛出 RuntimeException("Clock moved backwards. Refusing to generate id")；HTTP 状态与业务码未在 digest 中给出（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+- 无 Web 请求上下文导致 IpUtil.getClientIp() 返回 null → ipAddress 保持为空，后续仍按流程去重与落库（`xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L23-L26`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- MAX_CACHE_SIZE 与 exceptionCacheList 的初始化值未在切片中展示。
+- Clock moved backwards 及通用 RuntimeException 对应的全局 HTTP 状态/业务码未在 digest 中给出。
+- 请求体不满足 Valid.Create 校验时由 @Validated 触发参数校验失败，具体错误码未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,221 @@
+{
+  "summary": "管理端「发起/重新盖章」接口：管理端主体鉴权（Bearer/内网直连 + @LoginInfo）与 @Idempotent 防重后，assertSecretariatAdmin 要求秘书处管理员或平台超管。加载 xhy_official_document 校验状态（盖章中/未签发拒绝），盖章失败且有爱签合同号时投递恢复事件立即返回；否则校验模板印章与爱签授权，先 updateSealPlaceholder 占位写公文表，再发布 DocumentSealRequestedEvent 异步盖章并立即返回。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertSecretariatAdmin 鉴权：adminMapper.selectByExampleLimitOne(example) 查 xhy_admin 判定平台超管，再 userMapper.selectByPrimaryKey(userId) 查 xhy_user 补全信息，不通过抛 447",
+      "targets": [
+        "xhy_admin",
+        "xhy_user"
+      ],
+      "outcome": "通过则进入盖章状态校验；否则返回 HTTP 200、业务码 447「无权限」",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L70",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L139 if (userId == 0L) 成立时触发",
+      "action": "adminRoleRoutingMapper.selectByExample(example) 查 xhy_admin_role_routing 全部路由，再 routeMapper.selectByExample(example) 查 xhy_route 判定 /process/document 前缀权限",
+      "targets": [
+        "xhy_admin_role_routing",
+        "xhy_route"
+      ],
+      "outcome": "命中公文管理菜单路由即视为秘书处管理员",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleRouteServiceImpl.java#L233",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleRouteServiceImpl.java#L254"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L139 else !(userId == 0L) 成立时触发",
+      "action": "adminUserRoleMapper.selectByExample(example) 查 xhy_admin_user_role 取角色，再 adminRoleRoutingMapper.selectByExample(example) 查 xhy_admin_role_routing、routeMapper.selectByExample(example) 查 xhy_route",
+      "targets": [
+        "xhy_admin_user_role",
+        "xhy_admin_role_routing",
+        "xhy_route"
+      ],
+      "outcome": "无角色或未命中 /process/document 前缀路由则无权限（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L74",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleRouteServiceImpl.java#L54"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loadDocument 经 documentMapper.selectOneByExample(example) 按 id、shId、deleted=false 查 xhy_official_document，为空抛 447「公文不存在」",
+      "targets": [
+        "xhy_official_document"
+      ],
+      "outcome": "读到公文后取出 status 与 templateId",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L641",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L149"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 status：为 STATUS_SEALING 抛 447「该公文正在盖章中」；非 STATUS_ISSUED 且非 STATUS_SEAL_FAILED 抛 447「公文尚未签发」",
+      "targets": [
+        "XhyOfficialDocument"
+      ],
+      "outcome": "仅已签发(2)或盖章失败(5)的公文可继续发起盖章",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L151-L156"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在盖章失败(5)且 asignContractNo 非空时触发",
+      "action": "applicationEventPublisher.publishEvent(new DocumentSealRequestedEvent(shId,docId,true)) 后直接 return，由异步逻辑查旧合同状态决定补取件或重发",
+      "targets": [
+        "DocumentSealRequestedEvent"
+      ],
+      "outcome": "不占位、不重复发起爱签合同，接口直接返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L160-L163"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loadTemplate 经 templateMapper.selectOneByExample(example) 查 xhy_official_document_template，模板为空或 asignSealId 空白抛 447「模板未配置印章」",
+      "targets": [
+        "xhy_official_document_template"
+      ],
+      "outcome": "模板配置了印章才继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L652",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L167-L168"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertAuthorized 校验爱签配置，再经 asignAuthMapper.selectByShId(shId) 查 xhy_official_document_asign_auth 的 companyId/personId，任一为空抛 447「尚未完成爱签授权」",
+      "targets": [
+        "xhy_official_document_asign_auth"
+      ],
+      "outcome": "爱签授权齐全才允许占位并触发盖章",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L626-L630",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L362"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "documentMapper.updateSealPlaceholder(shId,docId,false) 对 xhy_official_document 执行 UPDATE 盖章占位；返回 0 行表示并发或状态已变，直接返回不报错",
+      "targets": [
+        "xhy_official_document"
+      ],
+      "outcome": "占位成功继续投递事件；0 行则静默返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L172-L176"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "applicationEventPublisher.publishEvent(new DocumentSealRequestedEvent(shId,docId)) 投递异步盖章事件，controller 随即 ResponseUtil.ok() 返回",
+      "targets": [
+        "DocumentSealRequestedEvent"
+      ],
+      "outcome": "HTTP 200、业务码 0，盖章转入异步线程执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L179",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentSealController.java#L94-L97"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_official_document",
+      "detail": "documentMapper.updateSealPlaceholder(shId,docId,false) 对公文表执行 UPDATE 写入盖章占位状态，占位必须早于任何爱签调用",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L172",
+        "xhy-biz/xhy-biz-document/src/main/resources/com/shy/db/dao/XhyOfficialDocumentMapper.xml#L217-236"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "DocumentSealRequestedEvent",
+      "detail": "applicationEventPublisher.publishEvent 共两处：盖章失败且有爱签合同号时发 resume 事件(L162)，正常路径占位成功后发盖章事件(L179)",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L162",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L179"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 id（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "id 参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "调用者既非平台超管也无公文管理菜单授权",
+      "result": "返回 HTTP 200、业务码 447，「无权限」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentPermissionSupport.java#L76"
+      ]
+    },
+    {
+      "condition": "按 id+shId+deleted=false 查不到公文",
+      "result": "返回 HTTP 200、业务码 447，「公文不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L149"
+      ]
+    },
+    {
+      "condition": "公文状态为盖章中（STATUS_SEALING）",
+      "result": "返回 HTTP 200、业务码 447，「该公文正在盖章中，请稍后刷新」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L151-L152"
+      ]
+    },
+    {
+      "condition": "公文状态既非已签发也非盖章失败",
+      "result": "返回 HTTP 200、业务码 447，「公文尚未签发」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L154-L156"
+      ]
+    },
+    {
+      "condition": "公文模板不存在或模板未配置 asignSealId",
+      "result": "返回 HTTP 200、业务码 447，「该公文的模板未配置印章，请先到「发文配置」选择印章」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L167-L168"
+      ]
+    },
+    {
+      "condition": "爱签未配置或授权行缺 companyId/personId",
+      "result": "返回 HTTP 200、业务码 447，「爱签电子签章未配置…」或「尚未完成爱签授权，请先认证」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealServiceImpl.java#L626-L630"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "DocumentSealRequestedEvent 的异步监听器（updateSealResume/updateSealExecute）实现不在切片内，实际盖章与失败回写细节无法静态确认。",
+    "updateSealPlaceholder 的 XML 动态 choose/otherwise/when 分支未展开，占位更新的具体条件无法确证。",
+    "@Idempotent 的幂等键生成规则由 IdempotentKeyUtil 实现，切片未展示具体 key 组成与并发窗口。",
+    "盖章失败且存在合同号时只投递恢复事件，异步侧查询爱签旧合同状态的判定逻辑不可见。",
+    "事件消费所用线程池配置与异步执行时序未在 digest 中给出。"
+  ]
+}

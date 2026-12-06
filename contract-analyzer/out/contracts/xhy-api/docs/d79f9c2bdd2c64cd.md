@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -79,7 +79,28 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：根据 id 删除用户答案的会员端接口 WxFormController#deleteAnswer，POST /mina/wx/form/{id}/deleteAnswer，路径参数 id 由 @PathVariable 绑定、当前用户由 @RequestUser 从认证上下文注入，处于 /mina/** 匿名准入、Bearer 令牌（Redis 会话）与请求签名校验等横切规则之下。方法体仅执行 return ResponseUtil.levelUp()，接口标注 @ApiDeprecated(version = "3.0.8")，无数据库删除、无 Feign 调用、无事务副作用，统一以 HTTP 200 JSON 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器方法前执行） | 绑定路径参数 id，并由 @RequestUser 解析器从认证上下文注入当前用户 ID requestUser；上下文缺失时抛 NoAuthorityException。 | id, requestUser | 得到 id 与 requestUser；注入缺失返回 HTTP 200、业务码 426，路径参数类型错误返回 445。 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormController.java#L81`, `xhy-common/src/main/java/com/shy/common/config/RequestUserResolver.java#L31-L70` |
+| 2 | 无条件（参数绑定与上下文注入完成后执行） | 执行 deleteAnswer，直接 return ResponseUtil.levelUp()，未调用任何 Mapper 按 id 删除答案记录，也未发起 Feign 调用。 | WxFormController#deleteAnswer, ResponseUtil.levelUp() | 返回统一的 levelUp 响应对象，数据库无任何删除或更新。 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormController.java#L78-L83` |
+| 3 | 无条件（控制器方法返回后执行） | 将返回对象序列化为 JSON，以 HTTP 200、application/json 返回调用方，无其它副作用。 | HTTP 200 JSON 响应 | 调用方收到 HTTP 200 的 JSON 响应体。 | `xhy-api/src/main/java/com/shy/wx/controller/WxFormController.java#L82` |
+
+### 5.3 边界条件与异常分支
+
+- @RequestUser 上下文注入缺失（NoAuthorityException）时 → 由 GlobeExceptionHandler 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 缺少必填参数或参数绑定失败时 → 由 GlobeExceptionHandler 分别返回 HTTP 200、业务码 443（缺参）或 445（类型转换失败）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ResponseUtil.levelUp() 的具体响应体字段与业务码未包含在 digest 中，无法确认其内容。
+- @RequestUser 的取值来源（令牌/Redis 会话键）由 RequestUserResolver 实现决定，digest 未展开细节。
+- 方法名为 deleteAnswer 但 digest 的 dbOps/tablesWritten 均为空，无法确认是否有被截断的下层删除逻辑。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

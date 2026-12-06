@@ -1,0 +1,124 @@
+{
+  "summary": "管理端创建用户组接口（通知场景），POST /admin/group/create；需 Bearer 令牌、管理端主体类型校验与 @RequestShId 登录租户注入。控制器用登录租户覆盖表单 shId，服务层先按 shId+groupName+deleted=0 查重（重名抛 447），再生成雪花主键与排序号（当前最大排序+1），最后 insertSelective 写入 zp_group 并返回新分组 ID；无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 group.setShId(shId)，用登录租户覆盖表单传入的 shId",
+      "targets": [
+        "ZpGroup"
+      ],
+      "outcome": "分组 shId 固定为当前登录租户",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminGroupController.java#L45-L46"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 groupMapper.selectByExampleLimitOne(example) 按 shId+groupName+deleted=0 查询 zp_group 判断是否重名",
+      "targets": [
+        "zp_group"
+      ],
+      "outcome": "exist 为同名分组或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L107-L109"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅当 L110 if (exist != null && !exist.getId().equals(id)) 成立时触发",
+      "action": "throw new ValidateException(\"分组名称已存在!\")",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务码 447，不再创建",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L110-L111"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（名称校验通过后执行）",
+      "action": "调用 SequenceUtils.getLongSequence() 生成主键，内部 getNowTime 取时间戳，时钟回拨时抛 RuntimeException",
+      "targets": [],
+      "outcome": "得到新分组 ID，或触发时钟回拨异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（主键生成后执行）",
+      "action": "调用 groupMapper.getMaxSort(group.getShId()) 读取当前最大排序，并 +1 写入 sortOrder",
+      "targets": [
+        "zp_group"
+      ],
+      "outcome": "sortOrder 为当前租户最大排序值 +1",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L59",
+        "xhy-biz/xhy-biz-message/src/main/resources/com/shy/db/dao/ZpGroupMapper.xml#L25-27"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（名称校验与主键生成通过后执行）",
+      "action": "setCreateTime/setUpdateTime 后调用 groupMapper.insertSelective(group) 写入 zp_group",
+      "targets": [
+        "zp_group"
+      ],
+      "outcome": "新分组记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L55-L60"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（插入完成后执行）",
+      "action": "返回 ResponseUtil.ok(groupId)，HTTP 200、业务码 0",
+      "targets": [],
+      "outcome": "响应体携带新分组 ID",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminGroupController.java#L47-L48"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_group",
+      "detail": "groupMapper.insertSelective(group) 插入新分组记录（含雪花 ID、create_time/update_time、sort_order）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L60"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "当前租户下已存在同名且未删除的分组",
+      "result": "返回 HTTP 200、业务码 447，message=分组名称已存在!",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L110-L111",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨（getNowTime < lastStamp）",
+      "result": "返回 HTTP 200 的异常响应，RuntimeException「Clock moved backwards. Refusing to generate id」（业务码未在 responses 中列明）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getMaxSort 为 XML 自定义查询，具体 SQL 及并发下排序号重复风险未展开。",
+    "分组名称查重仅应用层完成，数据库是否有唯一约束未知。",
+    "时钟回拨 RuntimeException 在全局异常处理器中的最终业务码未在 digest 中给出。"
+  ]
+}

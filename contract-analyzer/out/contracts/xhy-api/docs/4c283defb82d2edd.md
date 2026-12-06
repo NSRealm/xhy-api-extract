@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -77,7 +77,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端旧版接口 GET /mina/wx/user/getStaticFieldsByType，按 xh_id（商会 id）与 fieldType（默认 3）获取特定类型的默认字段及答案（已标注废弃）。路由属于 /mina/** 匿名准入并受请求签名校验，兼容开发环境内网免登与 Bearer 令牌认证。控制器方法体仅返回 ResponseUtil.levelUp()，无数据库读写、无跨服务调用、无事务与事件副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定 GET 查询参数：xh_id 为必填 Integer，memberId/companyId/myUserId 可选 Long，fieldType 可选 Integer 且默认值 3，进入 WxUserOldApiController#getStaticFieldsByType | /mina/wx/user/getStaticFieldsByType | 参数绑定成功则进入方法体；缺 xh_id 返回业务码 443，类型不符返回 445 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserOldApiController.java#L166-L173` |
+| 2 | 无条件（前置校验通过后执行） | 调用 ResponseUtil.levelUp() 构造统一包装响应，未调用任何 mapper、Feign 客户端或缓存 | ResponseUtil.levelUp() | 得到统一响应包装对象，不产生任何持久化或远端副作用 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserOldApiController.java#L174` |
+| 3 | 无条件（前置校验通过后执行） | 将 ResponseUtil.levelUp() 的返回值直接作为 application/json 响应返回 | application/json | 返回 HTTP 200 JSON 响应 | `xhy-api/src/main/java/com/shy/wx/controller/WxUserOldApiController.java#L169-L175` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 xh_id → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- xh_id/memberId/companyId/myUserId/fieldType 参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 非 String 类型的查询参数传空白串 → 空白串按 null 解析后再参与绑定；xh_id 因此为空时返回 HTTP 200、业务码 443；fieldType 为空时取默认值 3（`xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L44-L54`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ResponseUtil.levelUp() 的具体响应体字段与业务码未在 digest 中给出，无法静态确认。
+- fieldType 默认值 3 对应的字段类型枚举含义未在 digest 中给出。
+- memberId、companyId、myUserId 入参在方法体内未被使用，其业务用途无法从源码判定。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

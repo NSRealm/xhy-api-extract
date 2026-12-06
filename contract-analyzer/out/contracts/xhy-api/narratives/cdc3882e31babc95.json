@@ -1,0 +1,129 @@
+{
+  "summary": "管理端删除供求：管理端鉴权后调用 delete(id)（内部委托 delete(id,null)）；先按 id 执行 updateByPrimaryKeySelective 将 zp_supply_demand 置 deleted=true 软删，成功后 Feign 调用 InfoClient.deleteBySupplyDemand 通知 xhy-info-service 清理首页轮播，并将 zp_supply_demand_tag 批量置 deleted=1，外层 @Transactional 包裹。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器前执行）",
+      "action": "管理端 Bearer 令牌与 /minaAdmin 主体类型校验通过后，绑定 query/form 参数 id 并调用 supplyDemandService.delete(id)，同时经过签名校验与频控过滤器。",
+      "targets": ["id"],
+      "outcome": "id 可缺省；类型转换失败返回业务码 445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L96-L101",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L344 if (shId != null) 成立时触发",
+      "action": "delete(id) 委托 delete(id,null)，仅当 shId 非空时 requireSupplyDemand 执行 supplyDemandMapper.selectByPrimaryKeyWithTenant(id,shId) 校验归属，记录缺失或已删除抛 447。",
+      "targets": ["zp_supply_demand"],
+      "outcome": "本路由 shId 为 null，跳过租户归属校验。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L344-L345",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L167"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（租户校验通过或跳过时执行）",
+      "action": "构造 id+deleted=true 的 ZpSupplyDemand，执行 supplyDemandMapper.updateByPrimaryKeySelective(zpSupplyDemand) 软删除 zp_supply_demand。",
+      "targets": ["zp_supply_demand"],
+      "outcome": "返回受影响行数；小于 1 时直接 return，不执行后续清理。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L350"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（软删除成功即受影响行数大于等于 1 时执行）",
+      "action": "调用 InfoClient.deleteBySupplyDemand(id)，请求 xhy-info-service 的 /info/server/homeSlide/deleteBySupplyDemand 删除首页轮播关联。",
+      "targets": ["InfoClient.deleteBySupplyDemand", "/info/server/homeSlide/deleteBySupplyDemand"],
+      "outcome": "跨服务调用结果未接收，不影响本接口返回。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L354"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（Feign 调用后执行）",
+      "action": "调用 sdTagService.deleteAllTagById(id)，通过 demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 将 zp_supply_demand_tag 中该供求的标签置 deleted=1。",
+      "targets": ["zp_supply_demand_tag"],
+      "outcome": "标签关联软删除完成，无标签记录时不报错。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L100",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L355"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand",
+      "detail": "supplyDemandMapper.updateByPrimaryKeySelective(zpSupplyDemand) 将供求主表置 deleted=true 软删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L350"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand_tag",
+      "detail": "demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 批量软删标签关联",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L100"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.deleteBySupplyDemand (/info/server/homeSlide/deleteBySupplyDemand)",
+      "detail": "通知 xhy-info-service 删除该供求关联的首页轮播",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L354"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SupplyDemandServiceImpl.delete",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹软删除与标签清理",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L342"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 非空且记录不存在或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：未找到供求详情！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L169"
+      ]
+    },
+    {
+      "condition": "id 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "主表 updateByPrimaryKeySelective 受影响行数小于 1",
+      "result": "接口仍返回 HTTP 200、业务码 0，Feign 与标签清理被跳过（静默成功）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L350-L353"
+      ]
+    },
+    {
+      "condition": "该供求没有标签关联记录",
+      "result": "updateByExampleSelective 影响 0 行，接口正常返回。",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L96-L100"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本路由传 shId=null，管理端租户归属校验不生效，仅凭 id 即可软删记录。",
+    "delete(Long) 内部自调用 delete(Long,Integer)，内层 @Transactional 可能因自调用不生效，实际事务边界以外层注解为准。",
+    "InfoClient 为 Feign 客户端，超时与失败策略不可见，且调用结果未检查。",
+    "updateByExampleSelective 为通用 Mapper 方法，SQL 与 deleted 字段映射由 Mapper 实现决定。"
+  ]
+}

@@ -52,7 +52,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -366,7 +366,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 GET /admin/user/getExistCompanyMember，按单位名称查询已存在的单位会员信息；属 admin_required（Bearer 令牌、管理端主体校验、请求签名），@RequestShId 注入租户 shId。参数经 MemberCompanyServiceImpl 直接转发到 CompanyQueryServiceImpl，由 companyMapper.getExistCompanyMemberByCompanyName(shId,companyName) 联查 xhy_company 与 xhy_member，返回单个 XhyCompany，未命中为 null。仅读库，无写库与 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AdminMemberController.getExistCompanyMember 绑定必填 companyName，由 @RequestShId 注入租户 shId，调用 MemberCompanyService.getExistCompanyMemberByCompanyName(shId,companyName) | AdminMemberController.getExistCompanyMember, tenant.shId | 完成参数绑定与租户上下文注入；缺 companyName 交由全局异常处理器返回 443 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L741-L745` |
+| 2 | 无条件（前置校验通过后执行） | MemberCompanyServiceImpl.getExistCompanyMemberByCompanyName 直接转发 memberCompanyQueryService 同名方法 | MemberCompanyServiceImpl.getExistCompanyMemberByCompanyName | 进入 CompanyQueryServiceImpl.getExistCompanyMemberByCompanyName 查询实现 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCompanyServiceImpl.java#L49-L52` |
+| 3 | 无条件（前置校验通过后执行） | companyMapper.getExistCompanyMemberByCompanyName(shId,companyName) 联查 xhy_company 与 xhy_member，取单个单位会员单位对象 | xhy_company, xhy_member | 返回单个 XhyCompany；SQL 未命中时返回 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L181-L183`, `xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyCompanyMapper.xml#L188-196` |
+| 4 | 无条件（查询完成后执行） | ResponseUtil.ok(company) 包装为统一响应体返回 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为单位对象或 null | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L744-L745`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 companyName → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- @RequestShId 无法取得当前租户上下文 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 单位名称在库中不存在 → HTTP 200、业务码 0，data 为 null（控制器未二次判空）（`xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L743-L745`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getExistCompanyMemberByCompanyName 的 XML 具体列与匹配方式（精确/模糊）未在 digest 中展示
+- 控制器对 null 结果未做显式判断，data 为 null 时的前端语义未静态确认
+- unit 名称为空白串时是否走全表匹配依赖 XML 动态条件，未逐行确认
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

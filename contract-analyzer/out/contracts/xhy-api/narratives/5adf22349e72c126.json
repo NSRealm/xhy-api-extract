@@ -1,0 +1,202 @@
+{
+  "summary": "管理端查询某主体当前可选择的搜索字段：需管理端 Bearer 令牌、管理端主体类型与请求签名校验，租户由 @RequestShId 注入。按 subjectType 解析 SubjectEnum 后分派到从业类型或证书分类处理器，分别读取 xhy_actor_type、xhy_practitioner_type_config、xhy_form_field、zp_cert 并过滤可搜索字段，最后回填 Redis 选项计数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器以 @RequestShId 注入 shId，按 @RequestParam 接收 subjectId、subjectType，调用 getSearchField 后 ResponseUtil.ok(searchFields) 返回。",
+      "targets": [
+        "shId",
+        "subjectId",
+        "subjectType"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的字段列表",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminFieldSearchController.java#L51-L53"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "SearchFieldGetHandlerContext 用 SubjectEnum.getByType(subjectType) 解析枚举，handlerMap 不含该枚举时抛 BizException（不支持该列表类型），否则路由到对应 handler。",
+      "targets": [
+        "SubjectEnum",
+        "handlerMap"
+      ],
+      "outcome": "不支持的类型返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/context/SearchFieldGetHandlerContext.java#L52-L57"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 subjectType 命中从业类型 handler 时触发",
+      "action": "PractitionerSearchFieldGetHandler 转 PractitionerServiceImpl.getSearchField(subjectId) 再到 PractitionerDirectoryServiceImpl，先取从业类型并校验非空。",
+      "targets": [
+        "PractitionerDirectoryServiceImpl"
+      ],
+      "outcome": "类型不存在时返回业务码 447（未找到对应的从业类型！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/handler/searchField/PractitionerSearchFieldGetHandler.java#L26-L27",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L72-L73"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 subjectType 命中从业类型 handler 时触发",
+      "action": "getTypeInfo 最终执行 configMapper.getTypeInfo(practitionerType)，按 XML 联查 xhy_actor_type、xhy_practitioner_type_config、zp_cert 取类型配置。",
+      "targets": [
+        "xhy_actor_type",
+        "xhy_practitioner_type_config",
+        "zp_cert"
+      ],
+      "outcome": "得到租户、登记表单等类型配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L90-L98",
+        "xhy-biz/xhy-biz-practitioner/src/main/resources/com/shy/db/dao/XhyPractitionerTypeConfigMapper.xml#L78-102"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 subjectType 命中从业类型 handler 时触发",
+      "action": "formService.getFields 分别按 formId、registrationFormId 经 FormQueryServiceImpl 的 fieldMapper.selectByExample 读 xhy_form_field，合并后按 canSearch 过滤并排除 DEPART_TIME。",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "返回从业类型可搜索字段列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L75-L79",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L394 if (subjectType == SubjectEnum.CLASSIFICATION.getSubjectType()) 成立时触发",
+      "action": "getClassificationFields 执行 certMapper.selectByExample(certExample)，按 shId、classificationId、deleted=0 读 zp_cert，结果为空抛 447。",
+      "targets": [
+        "zp_cert"
+      ],
+      "outcome": "得到分类下证书模板列表，空列表返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L928-L929"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L394 if (subjectType == SubjectEnum.CLASSIFICATION.getSubjectType()) 成立时触发",
+      "action": "getFieldsByFormIds 执行 fieldMapper.selectByExample(example)，按 formIds、deleted=0、onShow=1、shId 读 xhy_form_field 并取多表单字段交集。",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "交集为空返回业务码 447（未找到共同的默认字段）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2926-L2936",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L395-L396"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L394 if (subjectType == SubjectEnum.CLASSIFICATION.getSubjectType()) 不成立时触发",
+      "action": "certMapper.selectByPrimaryKey(subjectId) 读 zp_cert 校验证书模板存在（空则抛 447），再 formService.getFields 读 xhy_form_field 并按 canSearch 过滤。",
+      "targets": [
+        "zp_cert",
+        "xhy_form_field"
+      ],
+      "outcome": "返回证书模板可搜索字段列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L410-L413"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "action": "读取字段后由 FormFieldReadSupport.fillOptionCounter 逐项执行 redisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + \":\" + optionId) 回填选项计数，异常吞掉。",
+      "targets": [
+        "redisFieldOptionCount"
+      ],
+      "outcome": "选项 c 字段被回填计数，Redis 异常不影响返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L50",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 键 FIELD_OPTION_COUNT+fieldId+optionId",
+      "detail": "按字段选项读取 redis 缓存计数并回填选项 c 字段（RedisUtil.get），读取异常被 catch 静默忽略，不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L54",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L144"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "subjectType 无法匹配 SubjectEnum 或 handlerMap 中无对应处理器",
+      "result": "返回 HTTP 200、业务码 447（BizException：不支持该列表类型）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/context/SearchFieldGetHandlerContext.java#L53-L54"
+      ]
+    },
+    {
+      "condition": "从业类型 handler 下未找到对应的从业类型",
+      "result": "返回 HTTP 200、业务码 447（AssertUtils.error：未找到对应的从业类型！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L72-L73"
+      ]
+    },
+    {
+      "condition": "分类下没有证书模板",
+      "result": "返回 HTTP 200、业务码 447（该分类下没有证书,请先前往模板编辑中设置！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L929"
+      ]
+    },
+    {
+      "condition": "分类下证书未找到共同的默认字段",
+      "result": "返回 HTTP 200、业务码 447（该分类下的证书未找到共同的默认字段，无法配置查询条件！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L396"
+      ]
+    },
+    {
+      "condition": "非分类分支按 subjectId 查不到证书模板",
+      "result": "返回 HTTP 200、业务码 447（未找到证书模板！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L410-L411"
+      ]
+    },
+    {
+      "condition": "缺少必填 query 参数 subjectId 或 subjectType",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "subjectId、subjectType 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法注入当前登录租户（未登录或上下文缺失）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "configMapper.getTypeInfo 的 XML 联表字段与 zp_cert 关联条件仅给出证据行 L78-102，未展开具体 SQL",
+    "getTypeInfo(Long) 实际以 shId=null 进入 L90-L98，L94 的租户归属校验在本调用链不生效",
+    "handlerMap 注册的 SubjectEnum 全集与 subjectType 取值未在 digest 中列全",
+    "getIntersectionFieldMap 依赖多表单字段分组交集，字段顺序与分组数量边界未展开"
+  ]
+}

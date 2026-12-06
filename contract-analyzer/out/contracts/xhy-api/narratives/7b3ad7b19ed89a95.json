@@ -1,0 +1,266 @@
+{
+  "summary": "管理端创建培训考试（TrainingServiceImpl 固定 type=4）：Bearer 令牌+管理端主体校验，@Idempotent 防重、@Validated(Create) 校验请求体，@RequestShId 注入租户 shId 后回填考试。流程：valid 校验（type!=1 跳过重名）→ dealExercise 维护练习配置 xhy_exercise → insertSelective 写 zp_examination → saveExaminationSettings 重建 zp_examination_setting；静态闭包中 type=1 的报名表单/报名信息/费用/积分关系与二维码事件分支因 type=4 提前返回实际不可达。整体处于 @Transactional 事务内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入考试创建服务后先执行）",
+      "action": "valid(examination)：TrainingServiceImpl 已置 type=4，checkTitleExist 因 type!=1 直接返回；随后校验 bitSwitch、正式/模拟考试次数与试卷或题库、结果公布参数、起止时间，任一不满足抛 ValidateException。",
+      "targets": ["zp_examination"],
+      "outcome": "校验通过继续；失败返回 HTTP 200、业务码 447（如 请设置开启的考试类型！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L515-L571",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L586-L602"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L107 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发",
+      "action": "dealExercise 走 updateExercise：exerciseMapper.updateExerciseConfig(exerciseId,normalizedSource,questionnaireIds,joinPaperIds(paperIds),openOn) 更新 xhy_exercise 练习配置。",
+      "targets": ["xhy_exercise"],
+      "outcome": "既有练习配置被覆盖更新。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L103-L112",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L73"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L109 if (exerciseEnable.getOpenExercise() != null && exerciseEnable.getOpenExercise()) 成立时触发",
+      "action": "dealExercise 走 createExercise：exerciseMapper.insertSelective(exercise) 新增 xhy_exercise 练习配置，并把新 exerciseId 回填到考试对象。",
+      "targets": ["xhy_exercise"],
+      "outcome": "生成新的练习配置记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L103-L112",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L65"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（valid 校验与练习配置处理后执行）",
+      "action": "设置 createTime/updateTime 与 SequenceUtils.getLongSequence() 生成的 id 后执行 examinationMapper.insertSelective(examination)，写入 zp_examination 主记录。",
+      "targets": ["zp_examination"],
+      "outcome": "考试主记录落库，控制器返回该 examination.getId()。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1012-L1043",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1028"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1079 if (((examination.getBitSwitch() >> 1) & 1) == 1) 成立时触发",
+      "action": "saveExaminationSettings 先 examinationSettingMapper.deleteByExample(deleteExample) 清旧配置，再 examinationSettingMapper.batchInsertSelective(examinationSetting) 写入 zp_examination_setting 抽题设置（固定试卷来源整段跳过）。",
+      "targets": ["zp_examination_setting"],
+      "outcome": "正式/模拟考试按题型抽题设置被重建。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L663",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L703"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1053 else !(oldId != null) 成立时触发",
+      "action": "addSignUpInfo 中 oldId 为空走 formService.initForm：formMapper.insertSelective(form) 新建报名表单 xhy_form。",
+      "targets": ["xhy_form"],
+      "outcome": "生成报名表单主记录，formId 回填 signUpInfo。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1045-L1071",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 成立时触发",
+      "action": "fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入 xhy_form_field 表单字段。",
+      "targets": ["xhy_form_field"],
+      "outcome": "报名表单字段落库。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L214 if (!pageList.isEmpty()) 成立时触发",
+      "action": "pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量写入 xhy_form_page 表单分页。",
+      "targets": ["xhy_form_page"],
+      "outcome": "报名表单分页落库。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 examination.getType() == 1（即 L1033 if (examination.getType() != 1) 提前返回不成立）时触发",
+      "action": "signUpInfoMapper.insertSelective(signUpInfo) 写入 xhy_sign_up_info 报名信息（type=3，含 formId/title/certId）。",
+      "targets": ["xhy_sign_up_info"],
+      "outcome": "生成考试报名信息记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1045-L1071",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1059"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L77 if (feeList != null && !feeList.isEmpty()) 成立时触发",
+      "action": "signUpFeeService.addFeeList 调 feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量写入 xhy_sign_up_fee 报名费用（补考费 feeType=-1）。",
+      "targets": ["xhy_sign_up_fee"],
+      "outcome": "报名费用配置落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1061-L1070"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L596 if (userPointEnum != null) 成立时触发",
+      "action": "pointRuleId 为空时 addPointRelation 调 pointRelationMapper.clearPointRelation(subjectId,userPointEnum.getAutoType()) 清除 xhy_point_relation 积分关联。",
+      "targets": ["xhy_point_relation"],
+      "outcome": "该考试的积分规则关联被清空。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L601-L618",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L607 if (relation == null) 成立时触发；否则仅在 L613 if (!relation.getPointRuleId().equals(pointRuleId)) 成立时触发",
+      "action": "addPointRelation 按积分关系是否存在分别 pointRelationMapper.insertSelective(relation) 新增或 updateByPrimaryKeySelective(relation) 更新 xhy_point_relation。",
+      "targets": ["xhy_point_relation"],
+      "outcome": "积分规则关联按考试挂载或更新。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L601-L618",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_exercise",
+      "detail": "exerciseMapper.updateExerciseConfig（L107 分支）与 exerciseMapper.insertSelective（L109 分支）维护练习配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L73",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L65"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_examination",
+      "detail": "examinationMapper.insertSelective(examination) 新增考试主记录",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1028"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_examination_setting",
+      "detail": "examinationSettingMapper.deleteByExample 清旧配置后 batchInsertSelective 写入抽题设置（L1079 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L663",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L703"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "formMapper.insertSelective(form) 新建报名表单（L1053 else !(oldId != null) 分支）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入表单字段（L207 分支）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_page",
+      "detail": "pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量写入表单分页（L214 分支）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_info",
+      "detail": "signUpInfoMapper.insertSelective(signUpInfo) 新增报名信息（type=3）",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1059"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_fee",
+      "detail": "feeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量写入报名费用（L77 分支）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L86"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "pointRelationMapper.clearPointRelation（L596 分支）/ insertSelective（L607 分支）/ updateByPrimaryKeySelective（L613 分支）维护积分关联",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L615"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExaminationServiceImpl.createExamination",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务包裹考试创建全过程",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1013"]
+    },
+    {
+      "kind": "event",
+      "target": "WxCodeGenEvent",
+      "detail": "applicationContext.publishEvent(new WxCodeGenEvent(...)) 发布考试二维码生成事件（type=1 分支，事务提交后异步）",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1041"]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 表单字段计数缓存",
+      "detail": "redisUtil.get(Constants.FIELD_OPTION_COUNT + 表单id + 字段id) 读取字段计数缓存",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未设置开启的考试类型（bitSwitch 为 null）",
+      "result": "返回 HTTP 200、业务码 447（请设置开启的考试类型！）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L521"]
+    },
+    {
+      "condition": "开启正式考试但考试次数为空/0/大于 1000/小于 -1",
+      "result": "返回 HTTP 200、业务码 447（请设置正确的考试次数！）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L532-L534"]
+    },
+    {
+      "condition": "固定试卷来源且未选择正式考试试卷",
+      "result": "返回 HTTP 200、业务码 447（请选择正式考试试卷！）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L539-L540"]
+    },
+    {
+      "condition": "题库随机抽题来源但未设置正式题库或题目数量与分值",
+      "result": "返回 HTTP 200、业务码 447（请设置正式考试题库！/请设置正式考试题目数量和分值！）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L541-L543"]
+    },
+    {
+      "condition": "设置了起止时间但缺结束/开始时间，或开始时间晚于结束时间",
+      "result": "返回 HTTP 200、业务码 447（请设置考试结束时间！/请设置考试开始时间！/考试开始时间不得晚于结束时间！）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L560-L569"]
+    },
+    {
+      "condition": "同协会下已存在同名独立考试（type=1 路径的 checkTitleExist）",
+      "result": "返回 HTTP 200、业务码 447（考试名称已存在！）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L600-L601"]
+    },
+    {
+      "condition": "不公布考试结果（deployType=-1）却公布答案或开启签名确认",
+      "result": "返回 HTTP 200、业务码 447（不公布考试结果时不能公布考试答案！/不能开启签名确认！）。",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L574-L581"]
+    },
+    {
+      "condition": "@RequestShId 等登录上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本路由 type 恒为 4（TrainingServiceImpl L1479），ExaminationServiceImpl L1033 判 type!=1 后提前返回，报名表单/报名信息/费用/积分/二维码事件分支实际不可达。",
+    "normalizeSimulationPapers、validateResultPublicationSettings、applyPaperCreditFromSelectedPapers 源码被截断，具体校验细则无法确认。",
+    "表单初始化/复制（initForm/copyForm）内部字段与分页的组装细节被截断，写入的字段/分页数量无法确认。",
+    "pointRuleId 为空判定与 clearPointRelation 的 XML 条件未展开，积分关系清理范围无法确认。"
+  ]
+}

@@ -1,0 +1,183 @@
+{
+  "summary": "公开白名单接口（SecurityConfig 忽略路径，跳过认证与主体校验），PC 端轮询二维码登录状态。必须携带 pollSecret 并与票面 SHA-256 哈希常量时间比对；等待扫码返回业务码 554（errmsg 为剩余 TTL）；扫码后加锁二次校验，按 actionId 组装管理员身份或用户 token，最后消费清理 Redis 票，不写数据库、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入即执行）",
+      "action": "QrV2Controller.status 调 statusV2(ticket,pollSecret)；pollSecret 空抛 BizException(456)，normalizeTicket 校验格式，checkRate 限流 120/60",
+      "targets": [
+        "POST /qr/v2/status/{ticket}",
+        "pollSecret/ticket"
+      ],
+      "outcome": "校验失败返回业务码 456；通过继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/QrV2Controller.java#L49-L52",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L404-L409"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "hget(key,actionId) 为空抛 456；pollSecretHash 与 sha256Hex(pollSecret) 常量时间比对不一致抛 456",
+      "targets": [
+        "Redis v2 票 hash",
+        "pollSecretHash"
+      ],
+      "outcome": "票不存在或 secret 不匹配返回 456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L411-L420"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L423 if (QrV2Constants.STATUS_WAIT.equals(status)) 时触发",
+      "action": "等待态读旧票 userId：有值则 hset userId/status=SCANNED/scanProofType，否则 redisUtil.getExpire 后抛 BizException(554,ttl)",
+      "targets": [
+        "Redis v2 票 hash",
+        "旧票 userId"
+      ],
+      "outcome": "回填为已扫码；未扫码返回 554（errmsg=剩余 TTL）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L422-L433"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "tryLock(lockKey,LOCK_TTL_MILLIS) 失败抛 456；hgetLong 二次取 userId 并要求 status=SCANNED，否则抛 456",
+      "targets": [
+        "Redis 锁键",
+        "userId/status"
+      ],
+      "outcome": "持锁且状态未变才继续，否则业务码 456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L439-L452"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getByIdWithMemberInfo(userId) 读 xhy_user/xhy_member，空或已删除清票抛 466；chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，缺失/停用抛 456",
+      "targets": [
+        "xhy_user/xhy_member",
+        "zp_chamber"
+      ],
+      "outcome": "用户与协会均有效才继续，否则 466/456",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L454-L468",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L471 if (QrActionEnum.CONSOLE_LOGIN.getActionId().equals(actionId)) 时触发",
+      "action": "adminService.getByUserId 查 xhy_admin（deleted=false）为空抛 567；applyDefaultAdminIdentity 读角色表组装身份并 putBranchName",
+      "targets": [
+        "xhy_admin",
+        "xhy_admin_user_role/xhy_admin_role"
+      ],
+      "outcome": "管理员身份写入 result；非管理员返回 567",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L471-L477",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L76"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L471 else !(QrActionEnum.CONSOLE_LOGIN.getActionId().equals(actionId)) 时触发",
+      "action": "disposeJobNameForWxUserInfo 后 tokenGenerator.getToken(userId,USER) 生成 token；AuthenticationCredentialsNotFoundException 时清票抛 466",
+      "targets": [
+        "result.token",
+        "Redis 票证"
+      ],
+      "outcome": "token 写入 result；失败清票返回 466",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L478-L488"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（业务分支完成后执行）",
+      "action": "result 写入 chamberInfo 与 z-token=AESUtil.aesEncrypt(chamberId)；hset status=CONSUMED 后 del(v2 key) 与 del(旧票)",
+      "targets": [
+        "HTTP 响应",
+        "Redis v2 票/旧票"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，票被消费清理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L490-L495"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "QR 票证 Redis hash（v2 key + 旧票 ticket）与限流/锁键",
+      "detail": "hget/hgetLong 读票面，hset 回写 userId/status/scanProofType 与 CONSUMED，getExpire 取 TTL，tryLock 加锁，incr/expire 限流，del 清票",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L411-L420",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L493-L495"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "数据源路由 @DataSource(DataSourceType.WRITE)",
+      "detail": "XhyPrincipalService.getPrincipal 标注 @DataSource(WRITE)，身份/用户解析读取走主库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L41"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 pollSecret",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException 统一包装）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "pollSecret 为空白串、ticket 为空或不符合 TICKET_PATTERN",
+      "result": "HTTP 200、业务码 456「二维码已过期，请重新获取！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L405-L406",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L555-L564"
+      ]
+    },
+    {
+      "condition": "票已过期（actionId 缺失）或 pollSecretHash 与 sha256Hex(pollSecret) 不一致",
+      "result": "HTTP 200、业务码 456「二维码已过期，请重新获取！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L413-L419"
+      ]
+    },
+    {
+      "condition": "等待扫码（status=WAIT）且旧票 userId 缺失",
+      "result": "HTTP 200、业务码 554，errmsg 为票剩余 TTL 秒数",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L423-L432"
+      ]
+    },
+    {
+      "condition": "分布式锁获取失败或 userId/status 二次校验不通过（状态已变化）",
+      "result": "HTTP 200、业务码 456「二维码状态已变化，请重新获取！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L440-L451"
+      ]
+    },
+    {
+      "condition": "用户不存在/已注销、token 生成抛 AuthenticationCredentialsNotFoundException，或协会缺失/停用/非管理员",
+      "result": "HTTP 200，用户失效或 466，协会缺失或停用 456，CONSOLE_LOGIN 非管理员 567",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L454-L458",
+        "xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L460-L474"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "源码切片仅保留 24/55 个核心方法（SLICE_TRUNCATED），身份/用户装载完整调用链为静态推断。",
+    "putBranchName、TokenGenerator.getToken、disposeJobNameForWxUserInfo 方法体被截断，仅确认调用关系。",
+    "未展示 QrV2Constants 常量值，TTL、锁时长、限流窗口以常量名为准。"
+  ]
+}

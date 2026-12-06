@@ -1,0 +1,196 @@
+{
+  "summary": "管理端无支付凭证通知接口（POST /admin/pay_notify/noPayOrderInform），需 admin_required（Bearer 会话 + /admin 主体校验，开发环境内网直连可免登），@RequestShId 注入租户 shId，notifyIds 经 @RequestParam 传入。先逐单校验支付单租户归属，再批量读 zp_pay_notify、按 shId 分组并按 NOTICE_BATCH_SIZE 分批构造 NO_PAY_ORDER 消息，交由 @Async batchPush 异步发送，最后仅在首条消息已有 ID 时批量更新、否则批量插入 xhy_user_message。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端鉴权与参数绑定：@RequestShId 注入 shId、@RequestParam 绑定 notifyIds；CollUtil.isEmpty(notifyIds) 时返回 ResponseUtil.badArgumentValue()",
+      "targets": ["AdminPayNotifyController#noPayOrderInform", "notifyIds", "tenant.shId"],
+      "outcome": "notifyIds 为空返回 HTTP 200、业务码 445；缺少参数 443、上下文缺失 426",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L698-L703"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历 notifyIds 逐个 validatePayNotify，调用 payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId,shId) 读 zp_pay_notify 校验归属，查不到即抛 BizException(456)",
+      "targets": ["zp_pay_notify", "payNotifyMapper.selectByPrimaryKeyWithTenant"],
+      "outcome": "任一支付单不存在或跨租户返回 HTTP 200、业务码 456（未找到支付订单！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L498",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L504"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "noPayOrderInform 调用 getByIds→payNotifyQueryService.getByIds，经 payNotifyMapper.selectByExample 按 id in 且 deleted=0 读 zp_pay_notify",
+      "targets": ["zp_pay_notify", "payNotifyMapper.selectByExample"],
+      "outcome": "得到 notifyId→支付单映射；空入参返回空列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyQueryServiceImpl.java#L56",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L745"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "过滤 userId 为空后按 shId 分组，再用 CollUtil.split(Constants.NOTICE_BATCH_SIZE) 分批组装 NO_PAY_ORDER 类型 XhyUserMessage（标题与 linkId）",
+      "targets": ["XhyUserMessage", "Constants.NOTICE_BATCH_SIZE"],
+      "outcome": "得到按租户与批次划分的待发消息列表",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1442-L1456"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "逐批调用 subscribeTemplateService.batchPush(shId,messageType,messageList,ALL,null)，目标方法标注 @Async(noticeTaskExecutor) 异步执行",
+      "targets": ["SubscribeTemplateServiceImpl#batchPush", "noticeTaskExecutor"],
+      "outcome": "主线程不等待通知完成，接口继续返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1456-L1457",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L198-L199"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "batchPush 读取通知配置：getTemplateIdByScenarioId 读 zp_subscribe_template，chamberReadSpi.getById 读 zp_chamber",
+      "targets": ["zp_subscribe_template", "zp_chamber", "getTemplateIdByScenarioId"],
+      "outcome": "得到订阅模板与协会信息，二者均可能为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L204-L205",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateConfigServiceImpl.java#L30",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "wxOpenReadSpi.getMpAppIdByShId(shId,2) 经 zpWxMpAuthorizeMapper.selectOneByExample 读 zp_wx_mp_authorize 取公众号 appId",
+      "targets": ["zp_wx_mp_authorize", "getMpAppIdByShId"],
+      "outcome": "得到 mpAppId（可为 null，后续公众号分支据此判断）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L214",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L50"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L217 if (CommonUtil.isNotBlank(mpAppId)) 成立时触发",
+      "action": "调用 zpWxOpenFansMapper.getMpOpenIdByUserIds(shId,userIds,appId) 读 zp_login/zp_wx_open_fans 取会员公众号 openId，并 getMpTemplateId 取模板",
+      "targets": ["zp_login", "zp_wx_open_fans", "zpWxOpenFansMapper.getMpOpenIdByUserIds"],
+      "outcome": "得到 userId→mpOpenId 映射与 mpTemplateId；mpAppId 为空时跳过该分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L217-L219",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L72"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loginReadSpi.getByUserIds 读 zp_login 组装 NoticeParam，循环 messages 调 compositeNoticeHandler.notice(param)，单条异常置 subStatus 失败值并继续",
+      "targets": ["zp_login", "CompositeNoticeHandler#notice"],
+      "outcome": "每条消息得到发送状态，单条失败不中断整批",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L221-L278",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L58"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L282 if (messages.get(0).getId() != null) 成立时触发",
+      "action": "调用 userMessageMapper.batchUpdateSelective(messages) 批量更新 xhy_user_message 的发送状态",
+      "targets": ["xhy_user_message", "userMessageMapper.batchUpdateSelective"],
+      "outcome": "已有 ID 的消息批量更新落库",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L282 else !(messages.get(0).getId() != null) 成立时触发",
+      "action": "先 messages.forEach 用 SequenceUtils.getLongSequence 生成 id，再 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages) 批量插入 xhy_user_message",
+      "targets": ["xhy_user_message", "userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "新消息批量插入落库",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "messages 非空时按首条消息 ID 分支：L282 if (messages.get(0).getId() != null) 走 userMessageMapper.batchUpdateSelective(messages)；L282 else !(messages.get(0).getId() != null) 先生成雪花 ID 再 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages)",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "subscribeTemplateService.batchPush",
+      "detail": "@Async(noticeTaskExecutor) 异步批量推送站内信/短信/微信通知，单条失败置失败状态不中断整批；不在请求线程事务内",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L185",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L198-L199"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "notifyIds 为空列表",
+      "result": "返回 HTTP 200、业务码 445（ResponseUtil.badArgumentValue）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L701-L703",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 notifyIds",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "notifyIds 元素类型转换失败或参数绑定异常",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法注入 shId（登录上下文缺失）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "任一 notifyId 无对应支付单或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 456（BizException：未找到支付订单！），后续通知不执行",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L504"]
+    },
+    {
+      "condition": "异步批量通知中单条发送抛出异常",
+      "result": "该条 subStatus 置失败值（-1 同义），其余消息继续处理，整批记录仍会落库",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L271-L277"]
+    },
+    {
+      "condition": "异步通知中邮件发送失败",
+      "result": "抛出 ValidateException 并以业务码 447 处理（邮件发送失败!）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75"]
+    },
+    {
+      "condition": "SequenceUtils 生成消息 ID 时检测到时钟回拨（nowTime 小于 lastStamp）",
+      "result": "抛出 RuntimeException（Clock moved backwards. Refusing to generate id），消息落库中断",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    }
+  ],
+  "uncertainties": [
+    "batchPush 为 @Async，实际通知结果与落库结果对 HTTP 响应不可见，失败重试策略未见",
+    "Constants.NOTICE_BATCH_SIZE 的具体取值未在切片中给出，单批消息规模不确定",
+    "CompositeNoticeHandler 的渠道顺序与降级细节由协会 noticeOrder 配置动态决定，未静态展开",
+    "资源变量/会员变量替换读库（L128/L131/L142/L145/L55 分支）是否执行取决于被截断的 needResourceVarReplace/needMemberVarReplace 判定，本调用 path 下 receiptMessage 为 null",
+    "订阅模板 scenarioId=3 的模板配置为动态数据，消息标题与链接最终文本未展开"
+  ]
+}

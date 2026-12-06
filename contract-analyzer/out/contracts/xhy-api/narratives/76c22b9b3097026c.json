@@ -1,0 +1,220 @@
+{
+  "summary": "生成会员证书二维码接口：GET /mms/cert/genCertQrCode，需 Bearer 令牌认证并由 @LoginInfo 注入登录主体，同时受请求签名校验等横切规则约束。控制器先校验登录协会与用户，再按会员证书归属判定本人/单位成员/管理员可读性，随后调用 certService.genCertQrCode：证书已有二维码直接返回，否则按协会信息生成二维码并回写 zp_member_cert。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后即执行）",
+      "action": "requirePrincipalShId 校验 principal 与 shId 非空，requirePrincipalUserId 校验 userId 有效（无效抛 NeedLoginException）",
+      "targets": [
+        "principal",
+        "shId"
+      ],
+      "outcome": "协会缺失返回 HTTP 200、业务码 447；用户无效抛 NeedLoginException",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L281-L284",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L286-L291"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 memberCertId 非空（AssertUtils.error(memberCertId == null, \"证书参数错误！\")）",
+      "targets": [
+        "memberCertId"
+      ],
+      "outcome": "为空时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L302"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "certService.getMemberCertByMcId(memberCertId) 经 memberCertMapper.selectByPrimaryKey(mcId) 读取 zp_member_cert",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "得到会员证书实体（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L151"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 memberCert 非空、未删除且 shId 与当前协会一致",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "不满足时返回 HTTP 200、业务码 447“未找到您的证书记录！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L304-L306"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L311 if (memberCert.getCompanyId() != null && memberCert.getCompanyId() > 0) 成立时触发",
+      "action": "单位归属分支：isCompanyMemberOrAdmin→isManagedCompany 查 xhy_company 与单位管理员，belongsToCompany→memberUserMapper.getMemberInfoByUserId 查 xhy_member_user、xhy_member",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member",
+        "xhy_company"
+      ],
+      "outcome": "命中单位成员/单位管理员关系则放行，否则进入后续可管理用户判定",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L311-L318",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L319 if (allowStaffRead && memberCert.getUserId() != null && memberCert.getUserId() > 0 && canManageTargetUser(shId, memberCert.getUserId(), principal)) 成立时触发",
+      "action": "员工可管理分支：canManageTargetUser 经 xhy_user 读取目标用户，再遍历可管理单位（xhy_company、xhy_member_user）判定归属",
+      "targets": [
+        "xhy_user",
+        "xhy_company",
+        "xhy_member_user"
+      ],
+      "outcome": "命中可管理关系则放行，否则返回 HTTP 200、业务码 447“未找到您的证书记录！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L319-L323",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "certService.genCertQrCode(memberCertId) 内部按 id（shId 传 null）再次读取 zp_member_cert",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "查询结果为空时抛 ValidateException“未找到证书”（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2005"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 memberCert.qrCode 为空白（已有二维码时在 L2010-L2011 提前返回）时触发",
+      "action": "chamberReadSpi.getById(shId) 读取 zp_chamber，并调用 WxQrCodeUtil 生成二维码（Redis 缓存 MINA_TOKEN）",
+      "targets": [
+        "zp_chamber",
+        "Redis Constants.MINA_TOKEN"
+      ],
+      "outcome": "得到二维码内容；token 缓存缺失时先 set 7000 秒再调用小程序接口",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 memberCert.qrCode 为空白（生成新二维码后）时触发",
+      "action": "persistQrCode 调用 memberCertMapper.updateByPrimaryKeySelective(memberCert) 回写 zp_member_cert 的 qrCode",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "二维码持久化到会员证书记录，下次请求直接复用",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L949"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok(code) 返回二维码字符串",
+      "targets": [
+        "code"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为二维码内容",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L204-L205"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "persistQrCode 经 memberCertMapper.updateByPrimaryKeySelective(memberCert) 回写生成的二维码",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L949"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis Constants.MINA_TOKEN + appId",
+      "detail": "WxQrCodeUtil 读取小程序 token 缓存，缺失时 set(token, 7000) 缓存后再生成二维码",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "principal 为 null 或 principal.shId 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到当前登录协会！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L282"
+      ]
+    },
+    {
+      "condition": "principal 为 null、userId 为 null 或 userId <= 0",
+      "result": "抛出 NeedLoginException，由全局异常处理统一登录失效响应",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L288"
+      ]
+    },
+    {
+      "condition": "memberCertId 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“证书参数错误！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L302"
+      ]
+    },
+    {
+      "condition": "证书不存在、已删除或 shId 与当前协会不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到您的证书记录！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L304-L306"
+      ]
+    },
+    {
+      "condition": "非本人且不满足单位成员/单位管理员/员工管理关系",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到您的证书记录！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsCertController.java#L323"
+      ]
+    },
+    {
+      "condition": "genCertQrCode 中按 id 查询会员证书结果为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到证书”",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2008"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 memberCertId 或参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 443（缺少必填参数）或 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@LoginInfo 解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "NeedLoginException 的业务码映射未在 digest 的 responses 表中给出，无法确定。",
+    "genQrCode 内部调用微信接口的 HTTP 细节与失败处理不在 Feign 闭包内，无法静态判定。",
+    "persistQrCode 的 updateByPrimaryKeySelective 具体字段与影响行数由 Mapper/XML 决定，digest 未给出。",
+    "getUsersByCompanyId / getMemberInfoByUserId 的 XML 关联查询条件未展开，归属判定的 SQL 语义依赖 XML。",
+    "二维码生成或回写失败时的异常类型与回滚行为未在 digest 中体现（本接口无事务）。"
+  ]
+}

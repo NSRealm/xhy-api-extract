@@ -1,0 +1,249 @@
+{
+  "summary": "管理端发起换届接口（POST /admin/organization/changeSession），admin_required：Bearer 令牌或开发内网直连，@RequestShId 注入租户并受请求签名校验，入口要求总会权限。流程读取目标届并校验非分支届、总会未在换届中、不往前换届，随后归档被结束届任职、逻辑删除存量任职，并在 @Transactional 事务内切换当前届（总会写 zp_chamber，branchId>0 写 zp_chamber_branch）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（鉴权与请求签名校验通过后执行）",
+      "action": "入口执行 branchScopeGuard.assertHeadquarters()：currentAdminBranch() 大于 HQ_BRANCH_ID 时抛 NoAuthorityException",
+      "targets": [
+        "MemberBranchScopeGuard.assertHeadquarters"
+      ],
+      "outcome": "总会管理员继续；分会管理员返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L88-L95",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L123-L130"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（总会权限收口通过后执行）",
+      "action": "orgSessionMapper.selectByPrimaryKeyWithTenant(sessionId,shId) 读 xhy_org_session，校验届次存在未删、非分支届、总会未在换届中",
+      "targets": [
+        "xhy_org_session",
+        "orgSessionMapper.selectByPrimaryKeyWithTenant"
+      ],
+      "outcome": "届次合法继续；否则 HTTP 200、业务码 447（届次不存在/请到分支主页/请到任职管理）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L584-L592",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L877-L881"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（目标届校验通过后执行）",
+      "action": "assertChangeoverNotBackward 先 getCurrentOrgSession 读当前届，目标届号为空或小于当前届号时 AssertUtils.error 抛“不支持往前换届”",
+      "targets": [
+        "OrganizationServiceImpl.assertChangeoverNotBackward"
+      ],
+      "outcome": "未倒退则继续；否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1057-L1067",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L975-L985"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（不往前换届校验通过后执行）",
+      "action": "getCurrentOrgSession 读取当前届 ID，getSessionById 再 orgSessionMapper.selectByPrimaryKey(sessionId) 读 xhy_org_session，确定切换前当前届 closedSession",
+      "targets": [
+        "xhy_org_session",
+        "getCurrentOrgSession"
+      ],
+      "outcome": "得到被结束届 closedSession（当前届未设置时为 null，交由下一步兜底）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L975-L985",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1012-L1015"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L595 if (closedSession == null) 成立时触发",
+      "action": "getSessionByNum 执行 orgSessionMapper.selectByExampleLimitOne(example) 按届号-1 读 xhy_org_session 取上一届，仍为空则归档到目标届自身",
+      "targets": [
+        "xhy_org_session",
+        "orgSessionMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "确定被结束届 closedSession 及其 branchId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L595-L601",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L967-L973"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（归档目标确定后执行）",
+      "action": "getSessionMembers、getOrgJobsByShId、getByBranchId 查询 xhy_org_session_member、zp_organization_job、xhy_member_offer 及用户信息，组装待归档成员",
+      "targets": [
+        "xhy_org_session_member",
+        "zp_organization_job",
+        "xhy_member_offer"
+      ],
+      "outcome": "得到待归档的现任任职与用户信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L447-L458",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L322-L332"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L641 if (!sessionMemberList.isEmpty()) 成立时触发",
+      "action": "组装 XhyOrgSessionMember（id 由 SequenceUtils.getLongSequence() 生成）后 sessionMemberMapper.batchInsertSelectiveWithoutGeneratedKeys(sessionMemberList) 批量写 xhy_org_session_member",
+      "targets": [
+        "xhy_org_session_member",
+        "sessionMemberMapper.batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "被结束届的现任任职归档落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L641-L643",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（届成员归档写入之后执行）",
+      "action": "memberOfferWriteService.deleteByBranchId(shId,session.getBranchId()) 执行 memberOfferMapper.updateByExampleSelective(record,example) 将 xhy_member_offer 存量任职置 deleted=true",
+      "targets": [
+        "xhy_member_offer",
+        "memberOfferMapper.updateByExampleSelective"
+      ],
+      "outcome": "该分支存量任职被逻辑删除，等待下一届重新任职",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferWriteServiceImpl.java#L24-L32",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferWriteServiceImpl.java#L31"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1046 else !(branchId != null && branchId > 0) 成立时触发（branchId 为 0/null，else 分支）",
+      "action": "updateCurrentSessionId 构造 TkChamber 后 chamberMapper.updateByPrimaryKeySelective(update)，将目标届 id 写入 zp_chamber.current_session_id",
+      "targets": [
+        "zp_chamber",
+        "chamberMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "总会当前届切换为目标届，接口返回 ResponseUtil.ok()（HTTP 200、业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1042-L1055",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1054"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1046 if (branchId != null && branchId > 0) 成立时触发",
+      "action": "chamberBranchService.updateCurrentSessionId 先 findByBranchIdAndShId 读 zp_chamber_branch，再 chamberBranchMapper.updateByPrimaryKeySelective(update) 写分支当前届",
+      "targets": [
+        "zp_chamber_branch",
+        "chamberBranchMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "分支当前届切换为目标届（本流程 L588 已排除分支届次，该路径实际不可达）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L838-L847",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L846"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_org_session_member",
+      "detail": "sessionMemberMapper.batchInsertSelectiveWithoutGeneratedKeys(sessionMemberList) 批量归档被结束届任职",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L642"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.updateByExampleSelective(record,example) 逻辑删除存量任职",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferWriteServiceImpl.java#L31"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.updateByPrimaryKeySelective(update) 写入总会当前届 current_session_id",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1054"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_branch",
+      "detail": "chamberBranchMapper.updateByPrimaryKeySelective(update) 写入分支当前届",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L846"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "OrganizationServiceImpl.changeSession",
+      "detail": "@Transactional(rollbackFor=Exception.class)：归档、任职删除与当前届切换同一事务提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L582"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "分会管理员调用发起换届（currentAdminBranch() 大于 HQ_BRANCH_ID）",
+      "result": "HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L93"
+      ]
+    },
+    {
+      "condition": "所选届次不存在或已逻辑删除",
+      "result": "HTTP 200、业务码 447，提示“届次不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L587"
+      ]
+    },
+    {
+      "condition": "所选届次属于分支机构（session.getBranchId() 大于 0）",
+      "result": "HTTP 200、业务码 447，提示“分支机构请到分支主页使用准备换届与一键换届”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L589"
+      ]
+    },
+    {
+      "condition": "总会已处于换届中（changeoverStatus=CHANGING）",
+      "result": "HTTP 200、业务码 447，提示“换届中请到任职管理使用一键换届”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L591"
+      ]
+    },
+    {
+      "condition": "目标届号小于当前届号或目标届号为空",
+      "result": "HTTP 200、业务码 447，提示“不支持往前换届”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1065"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 sessionId（MissingServletRequestParameterException）",
+      "result": "HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "sessionId 无法转换为 Long（MethodArgumentTypeMismatchException）",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getCurrentSessionId 的 branchId>0 分支（读 zp_chamber_branch）被 L588 校验排除，本流程实际不执行。",
+    "memberOfferJobNameSupport.fillJobName 等支撑类下层查询未在切片中展开。",
+    "getList 的 countOrganization 分支属静态闭包，changeSession 未调用，是否会执行无法静态判定。"
+  ]
+}

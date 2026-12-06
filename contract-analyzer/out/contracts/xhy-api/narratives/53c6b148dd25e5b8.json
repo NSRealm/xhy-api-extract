@@ -1,0 +1,257 @@
+{
+  "summary": "会员等级变更申请接口（POST /mms/changeApply/changeJob），Bearer 令牌认证并启用请求签名、@Idempotent 幂等与 @RequestUser 用户注入。服务端校验会员身份、目标等级（任职职务不可变更）与重复申请，读取分支/等级信息后写入 xhy_change_apply 申请记录，再按 memberJobChangeApply 模板创建 xhy_process 流程实例与 xhy_process_log 启动日志并回填流程 ID；全链路 @Transactional。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberId==0 时抛 ValidateException“请先加入会员”，终止等级变更申请",
+      "targets": [
+        "XhyMember"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447；否则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L355-L357"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberService.getMemberById(memberId) 读取会员；checkJob 用 jobService.findById(jobId) 读 zp_job，job.type==2 抛“无法变更任职职务”",
+      "targets": [
+        "zp_job"
+      ],
+      "outcome": "目标等级为任职职务（type==2）返回 HTTP 200、业务码 447；否则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L359-L360",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L275"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "changeApplyMapper.selectByExampleLimitOne(example) 按 shId+memberId+changeType=JOB+auditStatus=0 查重，非空抛“已存在变更申请,请不要重复提交”",
+      "targets": [
+        "xhy_change_apply"
+      ],
+      "outcome": "存在待审等级变更申请时返回 HTTP 200、业务码 447；否则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L302",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L363-L366"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberBranchMapper.selectByExample(example) 查分支机构构建 branchMap 取 CHANGE_BRANCH_NAME；jobService.findById(jobId) 读 zp_job 取 CHANGE_JOB_NAME 组装 afterInfo",
+      "targets": [
+        "zp_chamber_branch",
+        "zp_job"
+      ],
+      "outcome": "得到变更后分支机构与等级信息，供变更申请 afterInfo 使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L169",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L275"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L357 if (needChamberName) 时触发",
+      "action": "chamberMapper.selectByPrimaryKey(shId) 读取商会名称（shortName 优先），写入 branchMap key=0 作为 member.branchId=0 时的 CHANGE_BRANCH_NAME",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "获得商会名称；仅影响 branchId=0 的变更后分支名称",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L357-L361"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "changeApplyMapper.insertSelective(changeApply) 写入等级变更申请（changeType=JOB）；applyScanResource 非空白时再 changeApplyMapper.updateByPrimaryKeySelective(patch) 回填扫描件",
+      "targets": [
+        "xhy_change_apply"
+      ],
+      "outcome": "返回新申请记录 id 作为后续流程 subjectId；扫描件允许为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L835",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L202"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processConfigMapper.selectByPrimaryKey(shId) 读取流程配置；memberJobChangeApply 模板 id 为空或 0 抛“秘书处未设置会员等级变更申请审核流程，无法进行提交！”",
+      "targets": [
+        "xhy_global_process_config"
+      ],
+      "outcome": "未配置模板返回 HTTP 200、业务码 447；否则取得等级变更流程模板 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1041",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L277-L284"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "findNodesByTemplateIdAndNodeType 取 START 节点；processMapper.insertSelective(process) 插入流程实例；processLogMapper.insertSelective(processLog) 写启动日志",
+      "targets": [
+        "xhy_process_node",
+        "xhy_process",
+        "xhy_process_log"
+      ],
+      "outcome": "生成审核中（AUDITING）流程实例与启动审核日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "changeApplyMapper.updateByPrimaryKeySelective(updateApply) 将流程实例 id 回填到 xhy_change_apply.processId",
+      "targets": [
+        "xhy_change_apply"
+      ],
+      "outcome": "申请记录与流程实例关联完成，接口返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L291-L294"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L73 if (expectedNodeId == null) 时触发",
+      "action": "流程节点流转时 processMapper.updateByPrimaryKeySelective(process) 更新流程当前节点与状态",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "流程推进到下一节点，可能发布节点进入/离开事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L64 if (result.isWait()) 时触发",
+      "action": "processMapper.updateByExampleSelective(update,example) 按条件批量更新流程等待状态",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "会签/等待类节点下流程状态批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_change_apply",
+      "detail": "changeApplyMapper.insertSelective(changeApply) 新增等级变更申请；changeApplyMapper.updateByPrimaryKeySelective(patch/updateApply) 回填扫描件与流程 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L835",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L294"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective(process) 新增流程实例；transitProcess 中 updateByPrimaryKeySelective/updateByExampleSelective 更新流程节点与等待状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写入流程启动审核日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ChangeApplyServiceImpl.applyChangeJob / ProcessApplicationService.start",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖申请写入与流程启动，任一步异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L353",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L386"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher.publishEvent",
+      "detail": "流程节点流转/终止时发布审批或节点进入离开事件，是否发布取决于节点类型",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L171"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberId==0（申请人未加入会员，L355 分支）",
+      "result": "返回 HTTP 200、业务码 447，提示“请先加入会员”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L355-L357"
+      ]
+    },
+    {
+      "condition": "目标等级 jobId 对应类型 type==2（任职职务，L415 分支）",
+      "result": "返回 HTTP 200、业务码 447，提示“无法变更任职职务”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L413-L416"
+      ]
+    },
+    {
+      "condition": "该会员已有待审等级变更申请（L364 分支 changeApply!=null）",
+      "result": "返回 HTTP 200、业务码 447，提示“已存在变更申请,请不要重复提交”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L363-L366"
+      ]
+    },
+    {
+      "condition": "秘书处未配置会员等级变更流程模板（templateId 为空或 0）",
+      "result": "返回 HTTP 200、业务码 447，提示“秘书处未设置会员等级变更申请审核流程，无法进行提交！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L277-L284"
+      ]
+    },
+    {
+      "condition": "流程模板缺少 START 开始节点（startNode==null）",
+      "result": "返回 HTTP 200、业务码 447，提示“没有找到开始节点，请联系秘书处检查流程配置！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L619-L621"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 shId/jobId/memberId",
+      "result": "返回 HTTP 200、业务码 443，提示缺少必填请求参数",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "参数类型转换或校验失败（如 jobId 非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "流程节点图存在环形引用或下一节点缺失",
+      "result": "返回 HTTP 200、业务码 447，提示“流程节点图可能存在环形引用”或“下一个节点未找到”",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L54",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L70"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "jobId 对应等级不存在时 checkJob 直接解引用，可能抛 NPE 而非业务码，digest 未给出判空分支。",
+    "memberService.getMemberById 的下层 DAO 读取未出现在静态 dbOps 中，实际查询表无法判定。",
+    "ProcessPipelineEngine.execute 节点处理逻辑被截断，实际执行到哪些节点取决于流程模板配置。",
+    "流程审批事件是否发布取决于流程终止节点类型与审批分支。"
+  ]
+}

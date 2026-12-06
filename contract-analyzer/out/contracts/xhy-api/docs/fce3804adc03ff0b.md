@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -193,7 +193,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员标签分组树查询接口 GET /mina/wx/my/memberTagTree，走 /mina/** 匿名准入与 Bearer 会话、请求签名防重放等横切规则，shId 必填。先按 shId、deleted=0 并以 sort_order 排序查 xhy_tag_group 得一级分组；分组非空时再按分组 ID 集合查未删除的 xhy_tag 并按 groupId 回填二级标签，ResponseUtil.ok 返回分组树；只读接口，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定必填参数 shId，调用 tagService.listMemberTagTreeForWx(shId)，依次执行 getGroups 与 setGroupTags。 | TagServiceImpl.listMemberTagTreeForWx | 进入分组树装配流程 | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L281-L285`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 无条件（前置校验通过后执行） | getGroups 构造 ZPExample 按 shId、deleted=0 过滤并 setOrderByClause(sort_order)，调用 groupMapper.selectByExample(example) 读 xhy_tag_group 得到排序后的一级分组。 | xhy_tag_group, groupMapper.selectByExample | 得到按 sort_order 排序的一级分组列表 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L60`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L56-L61` |
+| 3 | 仅在 L71 if (tagGroups.isEmpty()) 为 false 时触发（分组非空） | 收集分组 ID，构造 groupId in 且 deleted=0 的 example，调用 tagMapper.selectByExample(example) 读 xhy_tag。 | xhy_tag, tagMapper.selectByExample | 得到属于这些分组的未删除标签列表 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L70-L77` |
+| 4 | 仅在 L71 if (tagGroups.isEmpty()) 为 false 时触发（分组非空） | 按 XhyTag.getGroupId 分组后 setTags 回填到各一级分组，再以 ResponseUtil.ok 返回分组树。 | XhyTagGroup.setTags, ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为一级分组+二级标签树（无分组时为空数组） | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L78-L80`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId 时 → 返回 HTTP 200、业务码 443，提示缺少必填请求参数（`xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L283`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 传入非数字导致参数类型转换失败时 → 返回 HTTP 200、业务码 445，参数类型转换或校验失败（`xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L283`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 该租户没有任何未删除的一级分组时 → setGroupTags 直接返回，返回 HTTP 200、业务码 0，data 为空数组（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L70-L73`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- xhy_tag 查询未指定排序，二级标签在同一分组内的顺序未在静态切片中确认。
+- XhyTagGroup 序列化字段名（tags/children）由实体定义，未在切片中展开。
+- shId 为空串时先经非 String 参数空白转 null 解析器处理，最终取数范围依赖该横切规则。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

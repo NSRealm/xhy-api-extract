@@ -43,7 +43,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -74,7 +74,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：旧小程序扫普通二维码时的校验接口（GET /qr/checkCode），属于 public_ignore_path 白名单，跳过认证与主体校验。必填 query 参数 code 必须以配置 qrDomain 开头，否则抛业务码 456“二维码不合法！”；随后截取 ticket 从 Redis Hash 读取 actionId，缺失则抛业务码 456“二维码已过期！”，存在则以业务码 0 的 JSON 返回 Integer 类型的 actionId。仅有 1 次 Redis 只读访问，无数据库写入与 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（白名单放行后直接进入控制器） | 控制器接收必填 query 参数 code，调用 qrLoginService.checkCode(code)，结果经 ResponseUtil.ok 包装为业务码 0 的 JSON。 | code, actionId | 返回 HTTP 200、application/json，data 为 Integer 类型的 actionId。 | `xhy-api/src/main/java/com/shy/qr/controller/WxQrController.java#L25-L27`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+| 2 | 无条件（前置校验通过后执行） | 校验 code 是否以配置 qrDomain 开头；不满足时抛 BizException(456, "二维码不合法！")。 | code, qrDomain | 前缀合法继续处理；否则返回 HTTP 200、业务码 456。 | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L173-L176` |
+| 3 | 无条件（前置校验通过后执行） | 调用 code.replace(qrDomain, "") 得到 ticket，再调用 redisUtil.hget(ticket, "actionId") 读取二维码记录的 actionId。 | ticket, actionId | 返回 Redis Hash 中 actionId 对应的 Object，可能为 null。 | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L177-L178`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L225-L227` |
+| 4 | 无条件（前置校验通过后执行） | 判断 actionId 是否为 null：为 null 时抛 BizException(456, "二维码已过期！")；非空则 Integer.valueOf(actionId.toString()) 作为返回值。 | actionId | 非空返回 Integer actionId；为 null 返回 HTTP 200、业务码 456。 | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L179-L182` |
+
+### 5.2 副作用汇总
+
+- **redis** `Redis Hash ticket（code 去掉 qrDomain 前缀）`：只读调用 redisUtil.hget(ticket, "actionId") 查询二维码 actionId，读取后解绑 Redis 连接，不写库。（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L178`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L225-L229`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 code（MissingServletRequestParameterException） → 由全局异常处理器返回 HTTP 200、业务码 443，提示缺少必填请求参数。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- code 不以配置 qrDomain 开头（L174 if (!code.startsWith(qrDomain))） → 抛出 BizException(456, "二维码不合法！")，返回 HTTP 200、业务码 456。（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L175`）
+- Redis 中该 ticket 不存在 actionId（L179 if (actionId == null)） → 抛出 BizException(456, "二维码已过期！")，返回 HTTP 200、业务码 456。（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L180`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- qrDomain 的取值来源（配置或常量）未在 digest 中给出，无法确定具体二维码域名。
+- ticket 与 actionId 由二维码生成侧写入 Redis，写入结构和过期策略不在本接口上下文。
+- Redis 访问异常时 hget 无本地 catch，最终响应映射依赖全局异常处理器，静态无法确定。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 **业务异常 / 校验抛出**：

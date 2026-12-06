@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -312,7 +312,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：官网 GET /pcWeb/home/fieldList（PcHomeController#fieldList）按协会 shId 与表单 formId 返回表单题目字段列表，onlyShow 控制是否仅返回已展示字段。该路由位于安全链白名单，跳过认证与主体校验，受全局 IP+URI 频控、请求签名与空白非字符串参数转 null 约束。数据流只读：查询 xhy_form_field 后对启用计数的选项逐项从 Redis 读取计数回填，Redis 异常被静默吞掉。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定 @RequestParam：Integer shId、Long formId（必填）与 Boolean onlyShow（默认 true），调用 formService.getFields(shId, formId, onlyShow) | PcHomeController#fieldList, FormServiceImpl#getFields | 进入题目查询流程 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcHomeController.java#L211-L214` |
+| 2 | 无条件（前置校验通过后执行） | FormServiceImpl#getFields 转发到 FormQueryService 三参 getFields，再转发到四参重载（hiddenSign 固定传 null） | FormServiceImpl#getFields, FormQueryServiceImpl#getFields | 进入具体查询实现 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L226-L229`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L75-L78` |
+| 3 | 无条件（前置校验通过后执行） | 构造 ZPExample 条件 formId、shId、deleted=0；onlyShow 为 true 时追加 onShow=1；排序 page_id,sort_order；执行 fieldMapper.selectByExample(example) 查询 xhy_form_field | xhy_form_field, fieldMapper.selectByExample | 得到表单题目列表（含选项 JSON） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L84-L94` |
+| 4 | 仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发 | formFieldReadSupport.fillOptionCounter 对每个选项执行 redisUtil.get(Constants.FIELD_OPTION_COUNT + 字段ID + 冒号 + 选项ID)，把计数回填到选项 c 字段 | redis, Constants.FIELD_OPTION_COUNT | 选项计数被回填；Redis 读取异常被 catch 静默忽略 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L56`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145` |
+| 5 | 无条件（前置校验通过后执行） | 通过 ResponseUtil.ok(fieldList) 返回题目列表 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 与题目列表 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcHomeController.java#L214-L215`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.FIELD_OPTION_COUNT + fieldId + 冒号 + optionId`：逐选项从 Redis 读取选项计数并回填 XhyFormField.option.c；读取异常被静默吞掉，不向外抛错（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 shId 或 formId（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443，提示缺少必填参数（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换或绑定失败（如 shId/formId 非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- onlyShow=false → 不追加 onShow=1 条件，返回包含未展示字段在内的题目列表（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L87-L89`）
+- Redis 读取选项计数抛出异常 → 异常被 catch 静默忽略，接口仍返回 HTTP 200、业务码 0，选项计数保持 null（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L54-L55`）
+- 四参重载的 hiddenSign 传入值为 null → 不追加 paramType != HAND_SIGN 条件，手签字段不会被过滤（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L90-L92`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- Constants.FIELD_OPTION_COUNT 键的写入方、过期策略与计数含义未在 digest 展开，仅知读取侧逻辑。
+- onlyShow 显式传空白串时按横切规则可能转为 null，if (onlyShow) 拆箱或抛 NPE，digest 未体现此异常映射。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

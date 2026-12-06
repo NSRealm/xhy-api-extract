@@ -1,0 +1,136 @@
+{
+  "summary": "PC 官网任职名录列表查询（POST /pcWeb/memberOffer/getOfferDirectory），安全链白名单 public_ignore_path 跳过认证，但受全局 IP+URI 频控、请求签名与域名映射横切约束，shId 由 @DomainMapping 注入。服务端把可选搜索条件换算为表单记录 id 交集后，经 memberOfferMapper.getMemberOffersByCondition 关联多表查询名录，按名录配置过滤并脱敏字段，返回 {list,total}；全流程只读，无写库与 Feign 调用，仅可能读取 Redis 字段选项计数缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（安全链白名单放行后，取 mappingShId 与可选 body searchBo）",
+      "action": "控制器调用 memberOfferService.searchOfferDirectory(mappingShId, searchBo)，以 ResponseUtil.ok 包装返回。",
+      "targets": ["PcMemberOfferController#getOfferDirectory"],
+      "outcome": "进入服务层，无认证要求但受全局横切约束。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcMemberOfferController.java#L71-L75",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "searchBo 为 null 时新建 OfferSearchBo，setShId、setOfferStatus(1)、setOnlineBranchOnly(true)。",
+      "targets": ["OfferSearchBo"],
+      "outcome": "强制只查上架且仅线上分支的名录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L274-L281"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（searchBo 初始化后执行）",
+      "action": "applyOfferDirectorySearchCondition 过滤空条件，formConfigMapper 取表单配置，getFieldByIds→fieldMapper.selectByExample(example) 定位字段，按 formId 分组调 searchRecord→answerMapper.getByConditions 求记录交集。",
+      "targets": ["xhy_form_field", "xhy_form_answer"],
+      "outcome": "命中时把 ids/userIds/companyIds 写回 searchBo；任一组为空或异常则返回 false。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L438-L519",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4351"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 searchRecord 查询结果为空时触发（异常被 catch 后返回 false）",
+      "action": "searchRecord 内 getByConditions 为空时 throw new ValidateException(\"暂无数据！\")，被 applyOfferDirectorySearchCondition 捕获。",
+      "targets": ["xhy_form_answer"],
+      "outcome": "异常不冒泡，转为空名录结果。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2525-L2532",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L483-L487"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 applyOfferDirectorySearchCondition(shId, searchBo) 返回 false 时触发",
+      "action": "emptyOfferDirectoryResult() 组装 list=Collections.emptyList()、total=0L 并直接返回。",
+      "targets": ["emptyOfferDirectoryResult"],
+      "outcome": "HTTP 200、业务码 0，返回空名录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L282-L284",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L531-L536"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（搜索条件解析通过后执行）",
+      "action": "getOfferListItemsForPc 先 checkSortField 并按 page/size 分页，再调 memberOfferMapper.getMemberOffersByCondition(searchBo,null,true) 关联查询多表，随后 setMemberFieldAnswer 填充字段答案。",
+      "targets": ["xhy_member_offer", "xhy_member", "zp_job"],
+      "outcome": "得到含字段答案的名录列表。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferSearchServiceImpl.java#L67-L76",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberOfferMapper.xml#L47-L161"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（名录查询完成后执行）",
+      "action": "formConfigMapper.selectByPrimaryKey(shId) 取 offerForm，filterNotShowFieldAndCoverAnswer 过滤字段并用 MobileCoverUtil.coverByProperty 脱敏，再组装 list/total 返回。",
+      "targets": ["xhy_global_form_config", "xhy_dynamic_field_show"],
+      "outcome": "HTTP 200、业务码 0，返回 {list,total}，敏感字段被掩码。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L355-L375"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + fieldId + \":\" + answerId",
+      "detail": "字段 counterEnable 且 option 非空时读取选项计数缓存（redisUtil.get 只读）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "searchBo 未传或为 null（@RequestBody(required = false)）",
+      "result": "按空条件正常返回名录，HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L275-L277"
+      ]
+    },
+    {
+      "condition": "搜索条件对应表单记录为空（ValidateException(\"暂无数据！\")）",
+      "result": "被捕获后返回 list=[]、total=0，HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2528-L2529",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L484-L487"
+      ]
+    },
+    {
+      "condition": "搜索字段所属 formId 不属于 offerForm/memberPool/userPool/companyPool",
+      "result": "返回空名录，HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L489-L506"
+      ]
+    },
+    {
+      "condition": "@DomainMapping 域名映射上下文缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "流程内 ValidateException 未被捕获而冒泡",
+      "result": "返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2529"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "setMemberFieldAnswer 与 getShowFields 切片被截断，字段答案按字段 id 装配的细节未完全确认。",
+    "XhyMemberOfferMapper.xml 为动态 SQL，实际关联表随 searchBo 变化；Redis 计数缓存回填逻辑未展开。"
+  ]
+}

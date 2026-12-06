@@ -1,0 +1,138 @@
+{
+  "summary": "管理端『编辑组织架构』接口（POST /admin/organization/update），admin_required：Bearer 令牌与管理端主体校验之外还带 @AdminPerm(\"orgSetting.edit\")，请求体 shId 被登录租户覆盖。服务层先按 id+shId 取回 zp_organization 校验存在性与机构归属，校验名称唯一后更新 zp_organization，并按 jobIds 差集批量新增或软删 zp_organization_job，带 @Transactional。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "@AdminPerm(\"orgSetting.edit\") 权限校验后注入 @RequestShId shId 并 organization.setShId(shId)，AdminOrganizationController.update 调用 organizationService.updateNew(organization, shId)",
+      "targets": ["AdminOrganizationController.update", "TkOrganization.shId"],
+      "outcome": "权限与租户就绪后进入服务层事务方法",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L197-L204",
+        "xhy-api/src/main/java/com/shy/admin/aop/AdminPermAspect.java#L36-L50"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "organizationMapper.selectByPrimaryKeyWithTenant(organization.getId(),shId) 按 id+租户读取组织架构",
+      "targets": ["zp_organization"],
+      "outcome": "得到 exist 对象或 null",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L231"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（读取后立即校验）",
+      "action": "AssertUtils.error(exist == null,\"组织架构不存在！\") 校验组织架构归属当前协会",
+      "targets": ["zp_organization"],
+      "outcome": "不满足则抛 ValidateException，返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L232"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "branchScopeGuard.assertBranch(exist.getBranchId()) 按记录归属机构收口，分会管理员只能改本机构",
+      "targets": ["MemberBranchScopeGuard.assertBranch"],
+      "outcome": "跨机构时抛 NoAuthorityException，返回业务码 426",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L86"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "validOrgName 调 organizationMapper.selectByExampleLimitOne(example) 按 shId/branchId/orgName/jobType 查重，命中则抛 ValidateException(\"组织架构名称已存在！\")",
+      "targets": ["zp_organization"],
+      "outcome": "重名返回业务码 447，否则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L191",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L193"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "organizationMapper.updateByPrimaryKeySelective(organization) 更新 zp_organization 主体字段",
+      "targets": ["zp_organization"],
+      "outcome": "组织架构主体更新成功",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L202"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（写库后执行）",
+      "action": "getOrgJobs 经 organizationJobMapper.selectByExample(example) 读取该组织已关联的 jobId 列表",
+      "targets": ["zp_organization_job"],
+      "outcome": "得到 oldJobIdsList 用于差集计算",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationJobQueryServiceImpl.java#L27"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L217 if (!addOrgJobs.isEmpty()) 成立时触发",
+      "action": "organizationJobMapper.batchInsertSelective(addOrgJobs) 批量插入 zp_organization_job 新关联",
+      "targets": ["zp_organization_job"],
+      "outcome": "新增的 jobId 关联落库",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L218"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L222 if (!deleteJobIds.isEmpty()) 成立时触发",
+      "action": "deleteOrgJobByIds 调 organizationJobMapper.updateByExampleSelective(record,example) 将 zp_organization_job 中多余关联置 deleted=1",
+      "targets": ["zp_organization_job"],
+      "outcome": "多余 jobId 关联软删完成，接口返回业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L246"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_organization",
+      "detail": "organizationMapper.updateByPrimaryKeySelective(organization) 更新 zp_organization 主体记录",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L202"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_organization_job",
+      "detail": "先 organizationJobMapper.batchInsertSelective(addOrgJobs) 批量新增关联，再 organizationJobMapper.updateByExampleSelective(record,example) 软删多余关联（deleted=1）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L218",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L246"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "OrganizationServiceImpl.updateNew",
+      "detail": "内外两层 updateNew 均标注 @Transactional(rollbackFor=Exception.class)，包裹读库、校验与三处写库",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L227"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "组织架构不存在或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447（组织架构不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L232"]
+    },
+    {
+      "condition": "同 shId/branchId 下已存在同名组织架构",
+      "result": "返回 HTTP 200、业务码 447（组织架构名称已存在！）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L193"]
+    },
+    {
+      "condition": "分会管理员编辑其他机构的组织架构",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "未携带 Authorization 或令牌在 Redis 会话中失效",
+      "result": "返回 HTTP 200、业务码 401（登录过期，客户端需重登后重放）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L136", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"]
+    }
+  ],
+  "uncertainties": [
+    "organization.getJobIds() 为 null 时 L209/L221 的 stream 会抛空指针，digest 未见判空保护。",
+    "@AdminPerm 权限点 orgSetting.edit 与角色配置的映射由数据库决定，digest 未展开；权限不足的返回码也未给出。",
+    "内外两层 updateNew 各自标注 @Transactional，self-invocation 下实际事务边界取决于 Spring 代理方式。"
+  ]
+}

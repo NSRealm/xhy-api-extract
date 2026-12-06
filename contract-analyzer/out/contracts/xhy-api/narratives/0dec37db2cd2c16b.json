@@ -1,0 +1,248 @@
+{
+  "summary": "审核登记记录接口：管理端 POST /admin/practitioner/auditRegistration，@Idempotent 幂等锁、Bearer 令牌与管理端主体校验，@RequestShId 注入租户。先校验审核状态并读取登记、从业记录与类型归属；审核通过时校验重复登记、生成登记编号（写 xhy_no_rule、xhy_no_job_level_config、xhy_form_answer），随后回写 xhy_practitioner_registration；拒绝时异步写 xhy_user_message。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 auditStatus：if (Math.abs(auditStatus) != 1) throw new ValidateException(“审核状态不合法！”)；registrationId 为必填参数，@Idempotent 防并发重复审核",
+      "targets": [
+        "auditStatus",
+        "registrationId"
+      ],
+      "outcome": "不合法时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L221-L222"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "registrationMapper.selectByPrimaryKey(registrationId)（shId 非空时 selectByPrimaryKeyWithTenant）读 xhy_practitioner_registration；为空抛“未找到登记记录！”，auditStatus != 0 抛“该记录已有审核结果！”",
+      "targets": [
+        "xhy_practitioner_registration"
+      ],
+      "outcome": "记录缺失或已审核时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L224-L231"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "practitionerMapper.selectByPrimaryKey/selectByPrimaryKeyWithTenant 读 xhy_practitioner；actorTypeRefService.getById 读 xhy_actor_type_ref 取类型归属",
+      "targets": [
+        "xhy_practitioner",
+        "xhy_actor_type_ref"
+      ],
+      "outcome": "从业信息缺失抛“未找到从业信息！”（HTTP 200、业务码 447）；否则得到 practitionerTypeId",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L233-L242",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L42"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L243 if (auditStatus == 1) 成立时触发",
+      "action": "getEffectiveRegistration 经 registrationMapper.selectByExampleLimitOne 查有效登记（status=1、audit_status=1），非空时 companyService.findById 并抛“审核失败，人员已登记于单位：{}”",
+      "targets": [
+        "xhy_practitioner_registration",
+        "xhy_company"
+      ],
+      "outcome": "已存在有效登记时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L100",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L245-L247"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L249 if (StringUtils.isBlank(registration.getRegistrationNo())) 成立时触发",
+      "action": "incRegistrationNo→xhyNoService.getNoRuleList/genNo 读 xhy_no_rule 并按递增规则写 xhy_no_rule、xhy_no_job_level_config；practitionerTypeService.getTypeInfo 读类型配置",
+      "targets": [
+        "xhy_no_rule",
+        "xhy_no_job_level_config",
+        "xhy_actor_type"
+      ],
+      "outcome": "生成登记编号；无递增规则时抛“请先设置可递增的编号规则！”（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L470",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L249 if (StringUtils.isBlank(registration.getRegistrationNo())) 成立时触发",
+      "action": "formService.upsertStaticFieldAnswer→answerMapper.upsertSingleFieldAnswer 更新 xhy_form_answer 的登记编号静态字段",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "登记号回填到登记表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "registration.setAuditStatus/updateTime 后 registrationMapper.updateByPrimaryKeySelective(registration) 写 xhy_practitioner_registration",
+      "targets": [
+        "xhy_practitioner_registration"
+      ],
+      "outcome": "事务提交并返回 ResponseUtil.ok()（HTTP 200、业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L258-L260"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 auditStatus == -1 且 actorTypeRef != null 时触发",
+      "action": "sendMsgAfterRefuse 构造审核拒绝模板参数并 subscribeTemplateService.push（@Async）；SubscribeTemplateServiceImpl 经 userMessageMapper.insertSelective 写 xhy_user_message",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "异步发送审核拒绝通知，不影响主事务返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L265-L274",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_registration",
+      "detail": "registrationMapper.updateByPrimaryKeySelective(registration)：回写 auditStatus、updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L260"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.upsertSingleFieldAnswer(shId,formId,recordId,...) 写登记编号静态字段答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 更新编号片段；noRuleMapper.incrCurrentValue 推进游标",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue/incrBranchCurrentValue/insertSelective 维护职级/分支机构计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 写入审核拒绝订阅消息",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "PractitionerRegistrationServiceImpl#auditRegistration",
+      "detail": "@Transactional(rollbackFor=Exception.class) 主事务；编号分配使用 REQUIRES_NEW 独立短事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L219",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "MINA_TOKEN:{appId}",
+      "detail": "WxQrCodeUtil 通过 redisUtil.get/set(7000) 缓存微信 token",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "SubscribeTemplateServiceImpl.push (@Async)",
+      "detail": "审核拒绝订阅模板消息异步推送",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85-L88"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "auditStatus 绝对值不等于 1",
+      "result": "返回 HTTP 200、业务码 447（审核状态不合法！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L221-L222"
+      ]
+    },
+    {
+      "condition": "registrationId 对应登记记录不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447（未找到登记记录！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L224-L228"
+      ]
+    },
+    {
+      "condition": "登记记录已有审核结果（auditStatus != 0）",
+      "result": "返回 HTTP 200、业务码 447（该记录已有审核结果！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L230-L231"
+      ]
+    },
+    {
+      "condition": "登记关联的从业信息不存在",
+      "result": "返回 HTTP 200、业务码 447（未找到从业信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L233-L237"
+      ]
+    },
+    {
+      "condition": "审核通过但人员已有有效登记记录",
+      "result": "返回 HTTP 200、业务码 447（审核失败，人员已登记于单位：{单位名}）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L243-L247"
+      ]
+    },
+    {
+      "condition": "登记编号为空且没有可递增的编号规则",
+      "result": "返回 HTTP 200、业务码 447（请先设置可递增的编号规则！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L114-L115",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 registrationId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（registrationId 非数字、auditStatus 非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@Idempotent 幂等锁的键生成与冲突返回在 IdempotentAspect 中实现，digest 未展开，重复请求返回码无法静态确定。",
+    "auditStatus 传空时 Math.abs 拆箱抛 NullPointerException，其全局异常映射（445/447）静态不可判定。",
+    "编号分配与 noRule 策略（XhyNoRuleAllocator、NoRuleFactory）源码被截断，多表写库的精确顺序以 digest 静态事实为准。",
+    "审核拒绝异步推送的模板选择与微信 token 细节未在 digest 中展开。",
+    "动态 SQL（selectByExample、批量 update）具体语句未给出，表与操作以 staticFacts.dbOps 为准。"
+  ]
+}

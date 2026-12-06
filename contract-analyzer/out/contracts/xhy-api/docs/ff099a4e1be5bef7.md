@@ -55,8 +55,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -86,7 +86,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 POST /admin/departUser/delete 用于逻辑删除当前租户下的一条会员退会记录。接口要求管理端登录态（Bearer 令牌 + 管理端主体校验 + 请求签名），id 为必填 @RequestParam，shId 由 @RequestShId 注入。服务层先按 id+shId 调用 userDepartMapper.selectByPrimaryKeyWithTenant 读取 zp_user_depart，记录不存在直接抛 ValidateException；存在则构造 deleted=1 的对象执行 updateByPrimaryKeySelective 更新 zp_user_depart，最后返回删除影响条数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 delete(@RequestParam Integer id, @RequestShId Integer shId) 完成参数绑定与租户上下文注入 | AdminMemberDepartController#delete, tenant.shId | 缺少 id 返回 HTTP 200、业务码 443；类型错误返回 445；上下文缺失返回 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberDepartController.java#L86`, `xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L44-L54` |
+| 2 | 无条件（前置校验通过后执行） | 服务层 delete 先按租户查询：userDepartMapper.selectByPrimaryKeyWithTenant(id, shId) 只读取 zp_user_depart，避免仅凭主键删除他人记录 | zp_user_depart, userDepartMapper.selectByPrimaryKeyWithTenant | 得到 exist 记录或 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L66-L68` |
+| 3 | 仅在 L69 if (exist == null) 成立时触发 | 记录不存在时 throw new ValidateException("退会记录不存在！") | ValidateException | 返回 HTTP 200、业务码 447，提示『退会记录不存在！』 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L69-L70` |
+| 4 | 无条件（前置校验通过后执行） | 构造 TkUserDepart（id=入参 id、deleted=1）后执行 userDepartMapper.updateByPrimaryKeySelective(depart) 写 zp_user_depart，完成逻辑删除 | zp_user_depart, userDepartMapper.updateByPrimaryKeySelective | 退会记录 deleted 置 1，返回受影响行数 num | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L72-L75` |
+| 5 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok("删除成功条数", num) | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 中携带删除成功条数 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberDepartController.java#L87-L88`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_user_depart`：userDepartMapper.updateByPrimaryKeySelective(depart) 将以 deleted=1 的对象按主键选择性更新，实现逻辑删除（无事务包裹）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L72-L75`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 参数类型转换失败（非整数） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（未登录或令牌会话失效，抛出 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 按 id+shId 查不到退会记录（记录不存在、已删除或不属于当前租户） → 返回 HTTP 200、业务码 447，提示『退会记录不存在！』（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L68-L70`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 记录存在但选择性更新未命中任何行（并发删除等） → 接口仍返回 HTTP 200、业务码 0，data 中条数为 0（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L72-L75`, `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberDepartController.java#L87-L88`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的 SQL 是否显式过滤 deleted 字段未在 digest 中给出，已删除记录能否被重复命中的行为无法静态判定。
+- 删除更新无事务包裹，并发删除或后续失败时的最终一致性未定义。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

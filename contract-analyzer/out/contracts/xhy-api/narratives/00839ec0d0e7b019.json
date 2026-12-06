@@ -1,0 +1,219 @@
+{
+  "summary": "秘书处报名管理查询当前登录用户在指定报名事项下的全部报名记录。接口需 Bearer 令牌（开发环境内网直连可免登）与请求签名校验，@LoginInfo 注入 shId/userId，并启用响应脱敏。先按 subjectId+type 读取 xhy_sign_up_info 并校验归属，再按活动/培训/考试补充活动状态或积分规则，最后汇总正式报名与单位预报名条目；活动结束后条目置为不可支付。全程只读，无写库与 Feign，另有少量 Redis 缓存读取。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后先执行）",
+      "action": "requirePrincipalShId/requirePrincipalUserId 校验登录协会与用户，缺失时返回业务码 447 或抛 NeedLoginException",
+      "targets": [
+        "XhyPrincipal"
+      ],
+      "outcome": "得到用于后续租户与用户过滤的 shId、userId",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L182-L183",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L444-L454"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（身份校验通过后执行）",
+      "action": "signUpInfoService.getSignUpInfoBySubjectIdAndType 以 subjectId+type 读取 xhy_sign_up_info；未命中抛 ValidateException(\"参数错误-223\")",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "得到报名配置；不存在时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L77-L84",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L184"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L86 if (type == SignUpTypeEnum.ACTIVITY.getType()) 时触发",
+      "action": "activitySignUpReadSpi.getSignUpInfo 经 activityMapper.selectByPrimaryKey 读取 xhy_activity，回填 activityType 与 auditStatus",
+      "targets": [
+        "xhy_activity",
+        "XhySignUpInfo"
+      ],
+      "outcome": "活动类报名配置补充活动类型与审核状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L86-L89",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L35-L40"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L90 if (type == SignUpTypeEnum.TRAINING.getType()) 或 L95 EXAM 分支成立时触发",
+      "action": "userPointService.findBySubjectId 读取 xhy_point_relation，按在线课堂或考试 subjectType 回填 pointRuleId",
+      "targets": [
+        "xhy_point_relation"
+      ],
+      "outcome": "培训/考试类报名配置补充积分规则 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L90-L99",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L578-L584"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L102 if (signUpInfo.getCertId() != null) 时触发",
+      "action": "certService.getCertById 读取 zp_cert 回填 certName；needCertId 非空时同样回填 needCertName",
+      "targets": [
+        "zp_cert",
+        "XhySignUpInfo"
+      ],
+      "outcome": "报名配置带出证书名称，证书缺失时为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L102-L108",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L242-L245"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（报名配置返回后执行）",
+      "action": "校验 signUpInfo 未删除且 shId 属于当前协会，否则返回业务码 447；校验通过调用 signUpUserService.getMyRegistration",
+      "targets": [
+        "XhySignUpInfo",
+        "RegistrationItem"
+      ],
+      "outcome": "校验通过进入报名记录汇总，否则返回业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L185-L188"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（getMyRegistration 内执行）",
+      "action": "再次读取 xhy_sign_up_info 与 xhy_activity（活动类型时计算 signWithCode/是否结束），再读 xhy_sign_up_request 并构建 formalItems",
+      "targets": [
+        "xhy_sign_up_info",
+        "xhy_activity",
+        "xhy_sign_up_request"
+      ],
+      "outcome": "得到正式报名条目，含费用、支付、发票、证书等明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1959-L1973",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L945-L951"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（正式报名条目构建后执行）",
+      "action": "buildCompanyPreRegistrationItems 读取 xhy_sign_up_request_pre 与 xhy_sign_up_user 生成单位预报名条目，并与正式条目合并",
+      "targets": [
+        "xhy_sign_up_request_pre",
+        "xhy_sign_up_user"
+      ],
+      "outcome": "得到合并后的 RegistrationItem 列表；两者皆空时返回空数组",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpPreRegistrationSupport.java#L77",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1972-L1976"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1982 if (activityEnded) 成立时触发",
+      "action": "活动已结束时将全部条目 canPay 置 false，随后按 createTime 倒序（nullsLast）排序",
+      "targets": [
+        "RegistrationItem"
+      ],
+      "outcome": "返回条目统一不可支付，并按创建时间倒序排列",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1981-L1985"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（正常流程结束时执行）",
+      "action": "ResponseUtil.ok 返回 RegistrationItem 列表，HTTP 200、业务码 0",
+      "targets": [
+        "RegistrationItem"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的报名记录列表",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L189",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis:Constants.SIGN_REQUEST、FIELD_OPTION_COUNT",
+      "detail": "只读调用 redisUtil.getExpire(Constants.SIGN_REQUEST+requestId) 与 redisUtil.get(FIELD_OPTION_COUNT+...) 查询报名请求过期与表单选项计数，无缓存写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2145",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "principal 为 null 或 shId 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到当前登录协会！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L444-L445"
+      ]
+    },
+    {
+      "condition": "principal 的 userId 为 null 或 <= 0",
+      "result": "返回 HTTP 200，抛 NeedLoginException 进入未登录处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L449-L451"
+      ]
+    },
+    {
+      "condition": "按 subjectId+type 查不到报名配置",
+      "result": "返回 HTTP 200、业务码 447，提示“参数错误-223”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L82-L83"
+      ]
+    },
+    {
+      "condition": "报名配置已删除或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到当前协会的报名配置！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L185-L186"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 subjectId 或 type",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "type 参数类型转换失败（如传非整数）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "正式报名与单位预报名条目均为空",
+      "result": "返回 HTTP 200、业务码 0，body 为空数组",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1975-L1976",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    },
+    {
+      "condition": "活动类型报名且活动结束时间早于当前时间",
+      "result": "返回 HTTP 200，所有条目 canPay 被置为 false",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1981-L1984"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "buildFormalRegistrationItems 源码被截断，正式条目字段与费用/发票/证书取值细节无法静态确认",
+    "activitySignUpReadSpi 返回 null 时代码直接解引用 activity，是否存在空指针未静态确认",
+    "Redis 键 TTL 与写入方不在本接口内，缓存语义仅能推断",
+    "getMyRegistration 内部重复查询报名配置，二次查询失败路径未完全展示",
+    "会员、表单等深层读取被截断，条目组装条件仅部分可见",
+    "请求签名、响应脱敏与内网免登的启用条件依赖外部配置，无法静态判定"
+  ]
+}

@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -237,7 +237,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端查询可用代金券列表（GET /mina/wx/voucher/getAvailableVouchers）。先将 registerCompanyId 或查询人所属单位解析为可用单位范围，PageHelper 分页后经动态 SQL 查询 xhy_voucher，并在 holdSignUserId 场景补回已被占用的券。只读接口，无写库、事务与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器绑定 shId/ownerType/ownerId 必填参数与 type/subjectId/registerCompanyId/includeOwnedCompany/holdSignUserId，page 默认 1、size 默认 10，直接调用 voucherService.getAvailableVoucherList | WxVoucherController#getAvailableVouchers | 进入服务层，控制器无额外业务校验 | `xhy-api/src/main/java/com/shy/wx/controller/WxVoucherController.java#L21-L36` |
+| 2 | registerCompanyId != null 时 | resolveAvailableCompanyIds 直接返回 Collections.singletonList(registerCompanyId)，不再查询会员信息 | 单位过滤条件 | companyIds = [registerCompanyId] | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L381-L385` |
+| 3 | registerCompanyId 为空、includeOwnedCompany 为 true 且 ownerType 为个人时 | memberUserSpi.getByIdWithMemberInfo(ownerId)：userMapper.selectByPrimaryKey 查 xhy_user，memberUserMapper.getMemberInfoByUserId 查 xhy_member_user 与 xhy_member，memberMapper.selectByExample 查 xhy_member | xhy_user, xhy_member_user, xhy_member | 得到用户及其会员信息列表；用户不存在时返回 null，不做单位过滤 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L125-L132` |
+| 4 | 上一步得到用户信息后 | memberOfferMapper.selectByExample 查 xhy_member_offer，chamberBranchMapper.selectByExample 查 zp_chamber_branch，jobMapper.selectByExample 查 zp_job 补全任职/分支/职务，并汇总个人所属单位 companyIds | xhy_member_offer, zp_chamber_branch, zp_job | 得到 companyIds 列表；为空时返回 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L26-L38`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L840-L849` |
+| 5 | 无条件（前置校验通过后执行） | PageHelper.startPage(page,size) 后 voucherMapper.getAvailableVoucherList(shId,type,subjectId,ownerType,ownerId,companyIds) 按 XML 动态 SQL（foreach/if）查询 xhy_voucher，用 PageInfo 取 baseTotal | xhy_voucher | 得到当前页代金券列表与总条数 baseTotal | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L291-L294`, `xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyVoucherMapper.xml#L103-L144` |
+| 6 | holdSignUserId != null 时 | appendHeldVouchers → listUsedRecords：voucherRecordMapper.selectByExample(example) 按 signUpUserId in、deleted=0、useStatus=USED 查询 xhy_voucher_record，按 use_time desc 排序 | xhy_voucher_record | 得到该报名人员已占用的代金券记录；无记录则直接返回 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L305-L317`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L423-L434` |
+| 7 | 上一步存在已占用券且其 voucherId 不在当前查询结果中时 | getByIds → BatchExecutor 分批 voucherMapper.selectByExample(example) 按 id IN 查询 xhy_voucher，过滤已删除或跨租户的券后追加到列表 | xhy_voucher | 列表补回已占用券，added 计入返回总数 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L68-L78`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L321-L329` |
+| 8 | 无条件（前置校验通过后执行） | 返回 new ApiPageInfo<>(voucherList, baseTotal + added)，由控制器 ApiResult.ok 包装 | ApiPageInfo | HTTP 200、业务码 0，返回分页代金券列表 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L299`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少 shId/ownerType/ownerId 任一必填查询参数时 → HTTP 200、业务码 443（MissingServletRequestParameterException 全局映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/ownerType/ownerId/type/subjectId 等参数类型转换失败时 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 全局映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- includeOwnedCompany 为 true 但 ownerId 对应用户不存在时 → resolveAvailableCompanyIds 返回 null，不按单位过滤，正常返回可领券列表（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L390-L393`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getAvailableVoucherList 的 XML 动态 SQL 依赖 type/subjectId/companyIds 组合，具体过滤条件优先级未完全展开。
+- PageHelper 分页 total 与 appendHeldVouchers 追加条目后总数的一致性取决于调用方语义，静态无法完全判定。
+- VoucherOwnerTypeEnum.PERSONAL 与 MemberTypeEnum.COMPANY 的具体枚举值未展开，ownerType 传参以枚举为准。
+- 被截断的 MemberQueryServiceImpl/ChamberBranchServiceImpl/JobServiceImpl 内部实现细节未完全展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

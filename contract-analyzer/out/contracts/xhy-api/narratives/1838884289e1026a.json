@@ -1,0 +1,232 @@
+{
+  "summary": "会员端“我的证书”分页查询接口（GET /mina/wx/cert/getMcByUserId），WxCertController 暴露，经 /mina/** 匿名准入、Bearer/内网免登与请求签名拦截，响应加 @DesensitizationData 脱敏。核心链路：按 userId 查 zp_login（查无记录则抛 AuthorityExpiredException），memberId>0 时读 xhy_member 覆盖 companyId，读 xhy_user/xhy_global_config 判租户与欠费，按 certId 或模板读 zp_cert、分页查 zp_member_cert 并回填证书名与审批人。纯读接口，无写库与 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loginService.getByUserId 调用 loginMapper.selectByExampleLimitOne(example) 读取 zp_login（userId 为空或 0 时直接返回 null）",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "返回 ZpLogin 登录记录；查无记录时 login 为 null，后续抛 AuthorityExpiredException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L36-L42",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L248-L251"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L252 if (login.getMemberId() > 0) 成立时触发",
+      "action": "memberService.getMemberById 读取 xhy_member，并把成员所属 companyId 覆盖入参 companyId",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "companyId 被替换为登录会员所在公司 id；成员不存在时保持入参值",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L914-L917",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L252-L257"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userMapper.selectByPrimaryKey(userId) 读 xhy_user 取 shId；xhyGlobalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config 判断欠费展示配置",
+      "targets": [
+        "xhy_user",
+        "xhy_global_config"
+      ],
+      "outcome": "得到租户 shId 与欠费展示开关；配置缺失时视为未开启欠费展示",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberConfigReadSpiImpl.java#L22"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L304 if (!oweFeeDisplay(user.getShId())) 成立时触发",
+      "action": "memberFeeReadSpi.isOweFee 校验该会员是否欠费，欠费时直接返回空 map（内部读取 xhy_member 欠费数据）",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "欠费时提前结束、data 为空 map；未欠费继续查询证书",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L304-L309"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L312 if (certId != null) 成立时触发",
+      "action": "certMapper.selectByPrimaryKey(certId) 读取 zp_cert 指定证书模板，并构造成单元素模板列表",
+      "targets": [
+        "zp_cert"
+      ],
+      "outcome": "得到指定证书模板列表；模板记录不存在时列表含 null 元素",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L313"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L312 else !(certId != null) 成立时触发",
+      "action": "certTemplateService.getCertByShId 经 certMapper.selectByExample(example) 读取 zp_cert 模板列表（按 shId、certType、certName 过滤）",
+      "targets": [
+        "zp_cert"
+      ],
+      "outcome": "得到租户证书模板列表；为空时直接返回空 map",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L124",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L316-L321"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L327 if (companyId != null && companyId > 0) 成立时触发",
+      "action": "getMemberCertsByCompanyId 调用 memberCertMapper.selectByExample(example) 分页读 zp_member_cert（公司+用户维度，online/awardStatus/invalid 等过滤）",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "得到按 award_time desc,id desc 排序的成员证书分页数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L327-L328",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L478"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L327 else !(companyId != null && companyId > 0) 成立时触发",
+      "action": "getMemberCertsByUserId 调用 memberCertMapper.selectByExample(example) 分页读 zp_member_cert（userId 维度，online/awardStatus/invalid 等过滤）",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "得到该用户成员证书分页数据（可能为空列表）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L200"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "setCertName 经 certTemplateService.getCertByIds 调用 certMapper.selectByExample(example) 读 zp_cert，回填 certName/certType 并脱敏手机号",
+      "targets": [
+        "zp_cert",
+        "zp_member_cert"
+      ],
+      "outcome": "每条成员证书补全模板名称与类型，mobile 做掩码处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L486-L491"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L335 if (CollUtil.isNotEmpty(mcIds)) 成立时触发",
+      "action": "memberCertChangeMapper.getLastChanges(user.getShId(),mcIds) 读取 xhy_member_cert_change 每张成员证书最近一次变更记录",
+      "targets": [
+        "xhy_member_cert_change"
+      ],
+      "outcome": "得到 mcId 到 processId 的变更映射；无变更时跳过后续审批人填充",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L336",
+        "xhy-biz/xhy-biz-cert/src/main/resources/com/shy/db/dao/XhyMemberCertChangeMapper.xml#L18-29"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L337 if (CollUtil.isNotEmpty(lastChanges)) 成立时触发",
+      "action": "processApplicationService.getCurOperateUserInfoBatch 读取 xhy_process_log/xhy_process/xhy_process_node（processLogMapper.findNodeLogs 等）填充当前审批人",
+      "targets": [
+        "xhy_process_log",
+        "xhy_process",
+        "xhy_process_node"
+      ],
+      "outcome": "对应成员证书写入 processUserBo 当前操作人信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L120",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L103"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 total（PageInfo 分页总数）与 list（成员证书），控制器 ResponseUtil.ok(map) 统一包装返回",
+      "targets": [
+        "HTTP 响应 data"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 含 total 与 list，响应经 @DesensitizationData 脱敏",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L361-L364",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L258-L259"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis FIELD_OPTION_COUNT 字段选项计数缓存",
+      "detail": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时经 redisUtil.get 读取字段选项计数缓存；属于 withField 表单回填分支，本接口控制器固定传 null，实际不触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 userId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "userId/page/size/certId 等参数类型无法转换",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "userId 无有效 zp_login 记录（含 userId 为 0）",
+      "result": "返回 HTTP 200，抛 AuthorityExpiredException 终止请求，业务码由全局异常映射",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L248-L251"
+      ]
+    },
+    {
+      "condition": "租户未开启欠费展示（oweFeeDisplay=false）且该会员欠费",
+      "result": "返回 HTTP 200、业务码 0，data 为空 map，无 total/list 字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L304-L309"
+      ]
+    },
+    {
+      "condition": "按 certId 或模板条件查不到任何 zp_cert 模板",
+      "result": "返回 HTTP 200、业务码 0，data 为空 map，无 total/list 字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L319-L321"
+      ]
+    },
+    {
+      "condition": "login.getMemberId()<=0 或成员记录不存在",
+      "result": "返回 HTTP 200，companyId 保持请求入参值，不按成员所属公司过滤",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxCertController.java#L252-L257"
+      ]
+    },
+    {
+      "condition": "查询结果为空数组",
+      "result": "返回 HTTP 200、业务码 0，data.total=0、data.list=[]",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L361-L364"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "withField 由控制器固定传 null，L350 分支（xhy_form_field/xhy_global_form_config 及 Redis 读取）实际不执行。",
+    "checkOweFee 下层实现被截断，xhy_member 欠费查询（getOweFeeMembersBy*）的过滤条件细节不确定。",
+    "getCurOperateUserInfo 实现被截断，xhy_process_log/xhy_process/xhy_process_node 的关联 SQL 不确定。",
+    "AuthorityExpiredException 对应的具体业务码未在 digest 中给出，仅确认抛出该异常。",
+    "userId 存在但 xhy_user 已删除时 user 为 null，L304 处可能抛 NPE，全局兜底码未体现。"
+  ]
+}

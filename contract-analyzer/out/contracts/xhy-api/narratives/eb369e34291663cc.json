@@ -1,0 +1,211 @@
+{
+  "summary": "MMS 会员信息聚合接口：shId 必填、userId 由 @RequestUser 注入、memberId/offerId 默认 0，以 healIdentity=false 校验登录身份后聚合用户、管理员、会员、专家、单位、角色资源、积分与会员费资格等数据。受 Bearer 令牌认证、内网免登租户注入与签名校验约束；静态闭包含 zp_login 回写分支（自愈路径，本路由不触发），无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 userInfo 绑定必填 shId、@RequestUser userId、memberId/offerId（默认 0），调用 wxMyInfoService.getUserInfo。",
+      "targets": [
+        "MmsUserController#userInfo",
+        "GET /mms/my/userInfo"
+      ],
+      "outcome": "进入服务层开始聚合；缺 shId 或类型错误由全局处理器返回 443/445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L112-L117",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userService.getById(userId) 查 xhy_user、adminService.getByUserId 查 xhy_admin；用户为空或已删除抛 NeedLoginException。",
+      "targets": [
+        "userService.getById",
+        "xhy_user",
+        "xhy_admin"
+      ],
+      "outcome": "写入 isAdmin、canMinaConsole；否则抛 NeedLoginException（HTTP 200）。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L323-L488",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L329"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberUserService.setMemberInfos(user) 与 disposeJobNameForWxUserInfo(user) 组装 memberInfos、offers 并拼接单位名职务。",
+      "targets": [
+        "memberUserService.setMemberInfos",
+        "memberUserService.disposeJobNameForWxUserInfo"
+      ],
+      "outcome": "user 携带切换身份与全部任职，供后续身份/角色组装。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L627-L631",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1830-L1852"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L340 else !(healIdentity) 成立时触发",
+      "action": "调用 validLoginIdentity(memberId,user)：principalType==5 跳过；memberId>0 且不在 memberInfos 中时抛 NeedLoginException。",
+      "targets": [
+        "WxMyInfoService#validLoginIdentity",
+        "NeedLoginException"
+      ],
+      "outcome": "身份合法继续；否则抛 NeedLoginException（HTTP 200）。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L490-L514"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L340 if (healIdentity) 成立时触发",
+      "action": "healInvalidLoginIdentity 自愈悬空身份，经 loginMapper.updateByExampleSelective(login,example) 回写 zp_login。",
+      "targets": [
+        "zp_login",
+        "loginMapper.updateByExampleSelective"
+      ],
+      "outcome": "登录记录身份被修正；本路由传入 healIdentity=false，实际不执行该写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L99"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberService.getMemberById(memberId) 读取 xhy_member 会员行，有单位时 companyService.findById 查 xhy_company 等；expertService.getByUserId 查 zp_expert_info。",
+      "targets": [
+        "memberService.getMemberById",
+        "xhy_member",
+        "xhy_company"
+      ],
+      "outcome": "得到 member/offer/isExpert/expertId 等基础数据。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L914-L917",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertServiceImpl.java#L211-L214"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L352 if (member != null) 成立时触发",
+      "action": "按当前年度调用 sumPointByYear(shId,userId/year,1) 与 (shId,memberId/year,2)，经 pointMapper.getValidPointSum 查 xhy_point 汇总积分。",
+      "targets": [
+        "pointMapper.getValidPointSum",
+        "xhy_point",
+        "activeDegree/contribution"
+      ],
+      "outcome": "member 上写入本年度活跃度与贡献值。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L441"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L363 if (member == null && offer == null && user.getCompanyId() != null && user.getCompanyId() != 0L) 成立时触发",
+      "action": "memberService.getByCompanyId 查 xhy_member 判定单位员工，拼 identity（会员职务/专家/单位员工/用户）。",
+      "targets": [
+        "memberService.getByCompanyId",
+        "identity"
+      ],
+      "outcome": "map 写入 companyMemberId、companyMemberJobName、isStaff 与 identity 文案。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L172-L175"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调 memberRoleService.getRoleCode 查角色（xhy_member/zp_role/zp_job），roleResourceMapper.selectByExample 查 zp_role_resource，并计算会员费入口/缴费资格。",
+      "targets": [
+        "memberRoleService.getRoleCode",
+        "xhy_member",
+        "zp_role_resource"
+      ],
+      "outcome": "map 写入 roleCode、showMemberFeeEntry、canPayCompanyMemberFee 等。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRoleServiceImpl.java#L44-L62",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L323-L488"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L436 if (member != null) 成立时触发；其中单位从业人员类型另受 L658 if (member != null && member.getCompanyId() != null && member.getCompanyId() > 0) 控制",
+      "action": "member 非空时查 getJobMembership（zp_job/zp_role）、结算分支与 xhy_global_config；再按会员单位调 getCompanyPractitionerType 查 xhy_practitioner 等，ResponseUtil.ok 返回 map。",
+      "targets": [
+        "memberService.getJobMembership",
+        "practitionerMapper.getCompanyPractitionerType",
+        "xhy_global_config"
+      ],
+      "outcome": "map 补 companyPractitionerTypeNames 等字段，返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L652-L670",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L68-L75"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.updateByExampleSelective(login,example) 在 L340 if (healIdentity) 成立的自愈分支回写登录身份；本 MMS 路由 getMemberInfo 传入 healIdentity=false，静态闭包仍计入该写库表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L99"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "登录用户不存在或已删除（L328 if (user == null || user.getDeleted())）",
+      "result": "抛 NeedLoginException，返回 HTTP 200，客户端需重新登录（业务码未单列）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L329"
+      ]
+    },
+    {
+      "condition": "请求 memberId>0 但不属于当前用户任何任职（L510 if (!allMemberIds.contains(memberId))）",
+      "result": "抛 NeedLoginException，返回 HTTP 200",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L511"
+      ]
+    },
+    {
+      "condition": "缺少必填 query 参数 shId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（shId/memberId/offerId 非数字）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 登录主体注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "自愈分支 L340 if (healIdentity) 下未获取到请求信息（AssertUtils.error）",
+      "result": "返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L90",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "SLICE_TRUNCATED：源码仅保留 24/107 个核心方法，healInvalidLoginIdentity、resolveManagedCompany 等实现未展示。",
+    "42 条读库 dbOps 的 Example 条件与 XML 动态片段未逐条展开，实际查询结果随配置/数据变化。",
+    "NeedLoginException/AuthorityExpiredException 的业务码未在 responses 中单列，仅确认 HTTP 200。",
+    "组织（xhy_org_session/zp_chamber）与商会分支读取来自被截断方法，具体触发条件无法静态判定。",
+    "MMS 入口 memberId=0 时会员相关字段是否为空取决于 user.memberInfos 组装结果，未完全展示。"
+  ]
+}

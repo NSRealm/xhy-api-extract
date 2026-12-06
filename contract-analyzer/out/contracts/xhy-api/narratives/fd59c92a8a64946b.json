@@ -1,0 +1,195 @@
+{
+  "summary": "管理端按会员证书 ID 生成小程序码（GET /admin/cert/genCertQrCode），需 Bearer 令牌并通过 /admin 主体类型校验，另受请求签名拦截器约束。先按 shId 是否为空选择 selectByPrimaryKey 或 selectByPrimaryKeyWithTenant 查 zp_member_cert：已有 qrCode 直接复用，否则读 zp_chamber 配置、经 Redis 缓存 token 调微信接口生成码并上传 COS，最后用 updateByPrimaryKeySelective 回写 zp_member_cert；证书不存在抛业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestShId 注入的 shId 与必填 @RequestParam memberCertId，转调 certService.genCertQrCode(memberCertId, shId)",
+      "targets": [
+        "AdminCertController#genCertQrCode"
+      ],
+      "outcome": "返回 ResponseUtil.ok(qrCode)，业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L320-L324"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（依据 shId 是否为 null 选择查询方法）",
+      "action": "按 shId 分支执行 memberCertMapper.selectByPrimaryKey(memberCertId) 或 memberCertMapper.selectByPrimaryKeyWithTenant(memberCertId, shId) 查询 zp_member_cert",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "得到会员证书实体或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2004-L2006"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L2007 if (memberCert == null) 成立时触发",
+      "action": "抛出 ValidateException(\"未找到证书\")，业务码 447",
+      "targets": [
+        "MemberCertServiceImpl#genCertQrCode"
+      ],
+      "outcome": "HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2007-L2009"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 memberCert.getQrCode() 非空时触发",
+      "action": "直接返回 memberCert.getQrCode()，跳过读取协会、生成小程序码与写库",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "业务码 0，data 为已存在的二维码地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2010-L2012"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 memberCert.getQrCode() 为空时触发",
+      "action": "chamberReadSpi.getById(memberCert.getShId())，其内 tkChamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "得到 ChamberBo（appid/secret 等），协会查不到时返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2013",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 memberCert.getQrCode() 为空时触发",
+      "action": "genQrCode 调 wxQrCodeUtil.getWxaCodeUnLimit(chamber.getAppid(), chamber.getSecret(), 证书详情页, chamber.getId(), id, true) 生成码并上传 COS",
+      "targets": [
+        "WxQrCodeUtil#getWxaCodeUnLimit",
+        "COSClientUtils#uploadFile"
+      ],
+      "outcome": "返回 COS/CDN 的 JPG 地址；access_token 获取失败时返回空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1300-L1304",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L202-L216"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 memberCert.getQrCode() 为空（生成二维码完成后）时触发",
+      "action": "persistQrCode 内先执行 memberCertMapper.selectByPrimaryKey(memberCertId) 重新读取 zp_member_cert",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "得到待更新的会员证书实体",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L946"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 memberCert.getQrCode() 为空（重新读取成功后）时触发",
+      "action": "memberCertMapper.updateByPrimaryKeySelective(memberCert) 将 qrCode 与 updateTime 回写 zp_member_cert",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "写库成功，接口返回生成的二维码地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L949"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "persistQrCode 通过 memberCertMapper.updateByPrimaryKeySelective(memberCert) 回写证书 qrCode 与 updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L949"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "getAccessToken 先读取 Redis 缓存的小程序 access_token，未命中时回填并设置 7000 秒过期",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 对象存储",
+      "detail": "getWxaCodeUnLimit 将微信返回的小程序码字节经 cosClientUtils.uploadFile(bytes, shId, QR_CODE, JPG) 上传并返回 CDN 地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L215"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "微信 openapi",
+      "detail": "restTemplate 调用 https://api.weixin.qq.com/cgi-bin/stable_token 获取 token，再调 /wxa/getwxacodeunlimit 生成小程序码",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L81",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L142-L183"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberCert == null（L2007 if (memberCert == null)）",
+      "result": "HTTP 200、业务码 447，提示未找到证书",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2007-L2009"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 memberCertId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "memberCertId 类型转换或绑定校验失败",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败（登录上下文缺失）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "会员证书已有 qrCode（L2010 if (StringUtils.isNotBlank(memberCert.getQrCode()))）",
+      "result": "业务码 0，直接返回已有二维码地址，不生成也不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2010-L2012"
+      ]
+    },
+    {
+      "condition": "微信 access_token 获取失败（appId 为空或返回 token 为空）",
+      "result": "getWxaCodeUnLimit 返回空串，persistQrCode 仍可能把空 qrCode 写库并返回业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L55",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L208-L212"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "协会不存在时 chamberReadSpi.getById 返回 null，genQrCode 直接解引用 chamber，可能抛 NPE，其全局异常映射未在 digest 中给出。",
+    "COS 上传异常被 uploadFile 捕获后返回空串，是否会把空地址写库并作为正常结果返回，静态无法判定。",
+    "请求签名校验与开发环境内网免登的具体放行条件依赖 RequestSignProperties 与环境配置，digest 未展开。",
+    "微信接口返回非图片或业务错误的处理细节未在本接口 digest 中给出。"
+  ]
+}

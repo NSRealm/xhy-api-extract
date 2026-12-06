@@ -1,0 +1,177 @@
+{
+  "summary": "POST /mms/practitioner/upsertRegistration 用于新增或编辑从业机构年审信息：需 Bearer 令牌登录，由 @RequestUser 注入操作人、@Idempotent 做并发防重。控制器 @Validated 校验后进入 PractitionerRegistrationServiceImpl 事务，先读 xhy_practitioner、从业类型配置与当年年审记录并做 447 校验，再按 id 分支更新或插入 xhy_practitioner_registration，最后经 FormServiceImpl.saveAnswers 写入 xhy_form_answer。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "practitionerMapper.selectByPrimaryKey(registrationFormDto.getPractitionerId()) 读取 xhy_practitioner 从业机构，为空则抛出 447「未找到该从业机构！」",
+      "targets": ["xhy_practitioner"],
+      "outcome": "从业机构存在则继续；不存在返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L560-L561"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "practitionerTypeService.getTypeInfo(typeIdOf(practitioner)) 经 actorTypeRefMapper.selectByPrimaryKey(refId) 读 xhy_actor_type_ref，再经 configMapper.getTypeInfo 读 xhy_actor_type、xhy_practitioner_type_config、zp_cert",
+      "targets": ["xhy_actor_type_ref", "xhy_actor_type", "xhy_practitioner_type_config"],
+      "outcome": "得到从业类型配置（registrationFormId）；类型为空时返回 null",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L42", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L98"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExistRegistrationByPractitionerId 经 registrationMapper.selectByExampleLimitOne(example) 读 xhy_practitioner_registration 当年记录；同年且 auditStatus==1 抛 447「提交失败，年审已通过！」，否则回填已有记录 id",
+      "targets": ["xhy_practitioner_registration"],
+      "outcome": "无记录或跨年按新增处理；当年已通过则审批失败（447）",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L476", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L564-L565"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L573 if (registrationFormDto.getId() != null) 成立时触发",
+      "action": "执行 registrationMapper.updateByPrimaryKeySelective(registrationDb) 更新 xhy_practitioner_registration 年审记录（auditStatus=needAudit?0:1、submitter=userId）",
+      "targets": ["xhy_practitioner_registration"],
+      "outcome": "按主键选择性更新当年年审记录",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L574"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L573 else !(registrationFormDto.getId() != null) 成立时触发",
+      "action": "先由 SequenceUtils.getLongSequence() 生成主键并补 shId/createTime，再执行 registrationMapper.insertSelective(registrationDb) 插入 xhy_practitioner_registration",
+      "targets": ["xhy_practitioner_registration"],
+      "outcome": "新增一条年审记录；时钟回拨抛 RuntimeException 并回滚",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L576", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L579"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.saveAnswers(answer, false) 先断言 recordId/shId/formId/answers 均非空，任一为空抛 447",
+      "targets": ["saveAnswers 入参"],
+      "outcome": "入参完整才继续；否则抛 ValidateException（业务码 447）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L3238 if (formAnswers.getUserId() != null && formAnswers.getUserId() > 0) 成立时触发",
+      "action": "checkUniqueField→getCheckUniqueFields 经 fieldMapper.selectByExample(example) 读 xhy_form_field 唯一性字段定义。",
+      "targets": ["xhy_form_field"],
+      "outcome": "得到需唯一性校验的字段列表；为空时直接判定通过。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L238-L243", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3238-L3241"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L4436 if (CollUtil.isNotEmpty(conditions)) 成立时触发",
+      "action": "answerMapper.getByConditions(formId,userId,conditions,result) 读 xhy_form_answer 判重（编辑时排除当前 recordId），命中抛 447「您已提交，请勿重复提交」",
+      "targets": ["xhy_form_answer"],
+      "outcome": "存在唯一字段冲突记录时 pass=false；无冲突继续保存答案。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4436-L4442", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4344-L4352"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAnsByRecordId 读 xhy_global_form_config（formConfigMapper.selectByPrimaryKey）与 xhy_form_answer（answerMapper.selectByExample），经 FormFieldReadSupport.getFormAllFields 读 xhy_form_field，并按页分组已有答案",
+      "targets": ["xhy_global_form_config", "xhy_form_answer", "xhy_form_field"],
+      "outcome": "得到已有答案页映射与表单字段定义",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1213-L1231", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L36"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在存在 SUB_FORM 子表单答案时触发",
+      "action": "dealSubFormAnswer 对每个子表单字段构造 XhyFormAnswer 并递归调用 saveAnswers(e, false) 保存",
+      "targets": ["xhy_form_answer"],
+      "outcome": "子表单答案按其引用表单（refForm）递归落库",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3287-L3299"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "对已存在页执行 answerMapper.batchUpdateSelective(updateList) 与 answerMapper.updateByExampleSelective(answer,example) 更新 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "已存在页的答案被更新",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "对新增页执行 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量插入 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "新增页答案落库",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_registration",
+      "detail": "registrationMapper.updateByPrimaryKeySelective(registrationDb)（编辑分支）或 registrationMapper.insertSelective(registrationDb)（新增分支）写入年审记录 xhy_practitioner_registration",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L574", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L579"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers)、answerMapper.batchUpdateSelective(updateList)、answerMapper.updateByExampleSelective(answer,example) 写入表单答案 xhy_form_answer",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"]
+    },
+    {
+      "kind": "transaction",
+      "target": "PractitionerRegistrationServiceImpl.upsertRegistration / FormServiceImpl.saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，任一异常整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L558", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil / FIELD_OPTION_COUNT 选项计数缓存",
+      "detail": "读取并增减 Redis 中的表单字段选项计数与会话缓存（计数开启或选项数量校验时触发）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "practitionerMapper.selectByPrimaryKey(registrationFormDto.getPractitionerId()) 返回 null（从业机构不存在）",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到该从业机构！」",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L561"]
+    },
+    {
+      "condition": "同一从业机构当年已有年审记录且 auditStatus==1（年审已通过）",
+      "result": "返回 HTTP 200、业务码 447，提示「提交失败，年审已通过！」",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L565"]
+    },
+    {
+      "condition": "saveAnswers 入参 recordId/shId/formId/answers 任一为空",
+      "result": "返回 HTTP 200、业务码 447，提示 recordId不能为空！/shId不能为空！/formId不能为空！/表单答案不能为空！",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"]
+    },
+    {
+      "condition": "答案 userId>0 且唯一字段校验命中其他记录（排除当前 recordId 后仍存在）",
+      "result": "返回 HTTP 200、业务码 447，提示「您已提交，请勿重复提交」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240"]
+    },
+    {
+      "condition": "选项数量校验 diff<0 且 Redis 计数加和后不足（数量已满）",
+      "result": "返回 HTTP 200、业务码 447，提示「选项：xx，数量已满！」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"]
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence() 检测到时钟回拨（nowTime < lastStamp）",
+      "result": "返回 HTTP 200 失败响应，抛 RuntimeException 并回滚本次年审写入",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    },
+    {
+      "condition": "请求未携带有效 Bearer 令牌，或登录/租户上下文注入失败（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426，由 GlobeExceptionHandler 统一转换",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"]
+    },
+    {
+      "condition": "请求体参数校验失败、JSON 解析失败或必填 body 缺失",
+      "result": "返回 HTTP 200、业务码 447（全局异常处理器映射参数/校验异常）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    }
+  ],
+  "uncertainties": [
+    "doUpdatePageAns、doAddPageAns、fillAnswerFields 源码切片被预算截断，页内逐字段写入细节未完全静态确认。",
+    "选项计数依赖 Redis 运行期值与字段 counterEnable 配置，实际增减次数无法静态确定。",
+    "practitionerType 为空时 getTypeInfo 返回 null，后续取 registrationFormId 可能空指针，行为未静态确认。",
+    "本接口构造的 XhyFormAnswer 未设置 userId，唯一字段校验分支是否触发需结合运行期数据判断。",
+    "saveAnswers 以 updateUserInfo=false 调用，内部 UserPersonInfoSyncEvent 用户信息同步分支不会执行。",
+    "开发环境内网直连免登与 Bearer 令牌鉴权的差异由 InnerAccessAuthFilter 控制，未逐分支确认。"
+  ]
+}

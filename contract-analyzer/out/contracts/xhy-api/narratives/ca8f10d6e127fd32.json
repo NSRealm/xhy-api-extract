@@ -1,0 +1,187 @@
+{
+  "summary": "管理端手工新增任职候选接口：控制器带 @Idempotent 并发防重与 @Validated 请求体校验，需管理端 Bearer 登录态。服务层依次做分会机构收口、分支机构/任职职务/人员/关联会籍校验与同分支待定候选查重，再以 SequenceUtils 雪花 id、PENDING 状态、MANUAL 来源插入 xhy_member_offer_candidate 并返回候选 id；整体在 @Transactional 事务内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "branchScopeGuard.assertBranch(dto.getBranchId()) 做分会机构收口",
+      "targets": [
+        "dto.branchId"
+      ],
+      "outcome": "分会管理员操作非本机构分支时抛 NoAuthorityException（HTTP 200、业务码 426）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L74-L86"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertBranch(shId,branchId)：branchId==0 直接放行；否则 AssertUtils.error(branchId==null||branchId<0,\"请选择分支机构\")，再经 chamberBranchMapper.selectByPrimaryKey(branchId) 读 zp_chamber_branch 校验存在",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "分支为空/负数返回 HTTP 200、业务码 447「请选择分支机构」；分支不存在返回 447「分支机构不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L420-L427"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "jobService.findById 经 jobMapper.selectByPrimaryKey(jobId) 读 zp_job，校验非空、shId 一致、未删除，再校验 job.getType()==2",
+      "targets": [
+        "zp_job"
+      ],
+      "outcome": "不满足时返回 HTTP 200、业务码 447（任职职务不存在/请选择任职职务）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L429-L434",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L275"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userQueryService.getById 经 userMapper.selectByPrimaryKey(userId) 读 xhy_user，AssertUtils.error(user == null || shId 不一致,\"人员不存在\")",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "人员不存在或不属于当前协会时返回 HTTP 200、业务码 447「人员不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L119-L120",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅当 memberId 非空且大于 0 时执行（会籍非必填，未传则不校验）",
+      "action": "assertMember 经 memberQueryService.getMemberById 校验会籍存在、属于当前协会，个人会员会籍必须关联本人",
+      "targets": [
+        "会籍记录 memberId"
+      ],
+      "outcome": "会籍不存在/不属于当前协会/个人会员非本人时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L440-L451"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertNoPending 经 findPending → candidateMapper.selectByExampleLimitOne(example) 按 shId+branchId+PENDING+deleted=false+userId 查 xhy_member_offer_candidate",
+      "targets": [
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "已存在同分支待定候选时抛 ValidateException「该人员在当前分支已有候选任职」（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L390-L401"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "nextSort 经 candidateMapper.selectCountByExample(example) 统计同 shId+branchId 的 PENDING 候选数并 +1 作为 sortOrder",
+      "targets": [
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "得到新候选的排序号",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L353-L356"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 XhyMemberOfferCandidate（id=SequenceUtils.getLongSequence()、candidateStatus=PENDING、sourceType=MANUAL、deleted=false）后 candidateMapper.insertSelective(candidate) 写 xhy_member_offer_candidate",
+      "targets": [
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "返回新候选 id，HTTP 200、业务码 0；异常时事务整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L332-L351",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer_candidate",
+      "detail": "candidateMapper.insertSelective(candidate) 插入候选任职（雪花 id、PENDING 状态、MANUAL 来源、sortOrder）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L349"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberOfferCandidateServiceImpl#addManual",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包住全部校验与候选插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L114"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "branchId 为空或负数",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「请选择分支机构」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L424"
+      ]
+    },
+    {
+      "condition": "branchId 非 0 且查不到分支机构",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「分支机构不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L426"
+      ]
+    },
+    {
+      "condition": "任职职务不存在、不属于当前协会或已删除",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「任职职务不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L431"
+      ]
+    },
+    {
+      "condition": "职务类型不为 2（非任职职务）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「请选择任职职务」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L433"
+      ]
+    },
+    {
+      "condition": "人员不存在或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「人员不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L120"
+      ]
+    },
+    {
+      "condition": "关联会籍不存在/已删除、不属于当前协会，或个人会员会籍非本人",
+      "result": "返回 HTTP 200、业务码 447（会籍不存在/会籍不属于当前协会/任职关联的会籍必须为本人！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L445-L449"
+      ]
+    },
+    {
+      "condition": "该人员在同一分支已有待定（PENDING）候选任职",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「该人员在当前分支已有候选任职」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L399"
+      ]
+    },
+    {
+      "condition": "分会管理员操作非本机构分支",
+      "result": "返回 HTTP 200、业务码 426，抛 NoAuthorityException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "memberQueryService.getMemberById 未出现在 dbOps/tablesRead 闭包，会籍读取的具体表与条件未在静态事实内",
+    "@Idempotent 幂等锁的 key 组成与生效范围未在切片展开",
+    "OfferCandidateAddDto 的校验注解未展示，必填项与格式限制不确定",
+    "findPending 中 branchId=0（总会）的匹配语义未在切片展开",
+    "SequenceUtils 雪花算法依赖 appId/START_STAMP 配置，切片仅展示方法体"
+  ]
+}

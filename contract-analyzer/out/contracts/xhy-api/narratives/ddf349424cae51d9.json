@@ -1,0 +1,249 @@
+{
+  "summary": "会员端二维码签名提交接口（POST /mina/wx/sign/qr/submit），校验签名图归属后把票据状态置为已签名并记录签名图 URL。鉴权级别 mina_bearer_or_legacy：/mina/** 匿名准入，@RequestUser(false) 注入当前用户 ID（未登录为 null），另有请求体缓存与参数空白转 null 横切规则。流程含票据/归属/协会/签名图校验、Redis 分布式锁、hset 状态与 signUrl、expire 与 finally 释放锁；无写库、无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "WxSignQrController.submit 接收必填 ticket、signUrl 与 @RequestUser(false) 注入的 userId（未登录为 null），调用 signQrService.submit(ticket, signUrl, userId)",
+      "targets": [
+        "WxSignQrController#submit",
+        "signQrService.submit"
+      ],
+      "outcome": "进入签名提交流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxSignQrController.java#L32-L38"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 userId，为 null 时抛 BizException（请先登录）",
+      "targets": [
+        "SignQrServiceImpl#submit"
+      ],
+      "outcome": "未登录请求被拒绝",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L139-L176"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireTicketKey 校验 ticket 非空白且匹配 TICKET_PATTERN，否则抛 BizException（二维码已过期，请重新生成）",
+      "targets": [
+        "SignQrServiceImpl#requireTicketKey"
+      ],
+      "outcome": "非法 ticket 被拒绝",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L215-L220"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "拼接票据 key（TICKET_KEY_PREFIX + ticket）后执行 redisUtil.hasKey(key)，票据不存在时抛 BizException（二维码已过期，请重新生成）",
+      "targets": [
+        "RedisUtil#hasKey",
+        "SignQrServiceImpl#ticketKey"
+      ],
+      "outcome": "Redis 中无票据时请求被拒绝",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L139-L176",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L68-L82"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取票据 Hash 的 shId、userId（hgetInt/hgetLong），与当前 userId 不一致时抛 BizException（该二维码不属于当前账号）",
+      "targets": [
+        "SignQrServiceImpl#submit"
+      ],
+      "outcome": "票据归属校验通过后继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L139-L176",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L278-L281"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userService.getById(userId) 经 UserQueryServiceImpl 执行 userMapper.selectByPrimaryKey(userId) 查询 xhy_user；用户为空或 shId 与票据不一致时抛 BizException（协会信息不匹配）",
+      "targets": [
+        "xhy_user",
+        "userMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到当前用户实体并完成协会一致性校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "isOwnedSignature 校验 signUrl：XhyStorageUrlUtils.isTrustedStorageUrl 要求 https、无可信端口与用户信息、可信域名且含 /shy/，再要求路径含 /shy/{shId}/sign/{userId}/ 或 /shy/{shId}/activity/{userId}/，否则抛 BizException（签名文件无效）",
+      "targets": [
+        "SignQrServiceImpl#isOwnedSignature",
+        "XhyStorageUrlUtils#isTrustedStorageUrl"
+      ],
+      "outcome": "签名图归属校验通过后继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L235-L247",
+        "xhy-common/src/main/java/com/shy/common/util/XhyStorageUrlUtils.java#L34-L50"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.tryLock(lockKey, 5000) 抢占票据级分布式锁（lockKey = LOCK_KEY_PREFIX + ticket），失败时抛 BizException（签名提交中，请稍候）",
+      "targets": [
+        "RedisUtil#tryLock",
+        "SignQrServiceImpl#submit"
+      ],
+      "outcome": "仅一个并发请求可持锁继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L139-L176",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（获取锁后执行）",
+      "action": "hgetString 读取票据 status，若已为 SignQrConstants.STATUS_SIGNED 则抛 BizException（签名已提交）",
+      "targets": [
+        "SignQrServiceImpl#hgetString"
+      ],
+      "outcome": "重复提交被拒绝",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L139-L176",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L268-L271"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（获取锁且状态非 SIGNED 后执行）",
+      "action": "redisUtil.hset(key, \"status\", SignQrConstants.STATUS_SIGNED) 与 redisUtil.hset(key, \"signUrl\", signUrl) 写入签名结果，并 redisUtil.expire(key, TICKET_TTL_SECONDS) 重置过期时间",
+      "targets": [
+        "RedisUtil#hset",
+        "RedisUtil#expire"
+      ],
+      "outcome": "票据状态变为 SIGNED 且记录签名图 URL",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L170",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L171",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L172"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（finally 中执行）",
+      "action": "redisUtil.del(lockKey) 释放票据级分布式锁",
+      "targets": [
+        "RedisUtil#del"
+      ],
+      "outcome": "锁被释放，允许后续请求处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L174",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok() 返回成功响应",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxSignQrController.java#L32-L38",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 票据 Hash（SignQrConstants.TICKET_KEY_PREFIX + ticket）与锁键（SignQrConstants.LOCK_KEY_PREFIX + ticket）",
+      "detail": "redisUtil.hset 写入 status=STATUS_SIGNED 与 signUrl，redisUtil.expire 重置 TICKET_TTL_SECONDS；redisUtil.tryLock 加锁、finally 中 redisUtil.del 释放锁；redisUtil.hasKey/hget 读取票据。不改数据库、无 Feign、无事务。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L170",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L171",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L172",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L174"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userId 为 null（未登录或 @RequestUser 未取到用户）",
+      "result": "返回 HTTP 200、业务码 426，BizException 提示请先登录",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L142",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "ticket 为空白或不匹配 TICKET_PATTERN",
+      "result": "返回 HTTP 200、业务码 426，BizException 提示二维码已过期，请重新生成",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L217",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "Redis 中票据 key 不存在（二维码已过期）",
+      "result": "返回 HTTP 200、业务码 426，BizException 提示二维码已过期，请重新生成",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L146",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "票据 shId/userId 为空或与当前 userId 不一致",
+      "result": "返回 HTTP 200、业务码 426，BizException 提示该二维码不属于当前账号",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L151",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "用户不存在或用户 shId 与票据 shId 不一致",
+      "result": "返回 HTTP 200、业务码 426，BizException 提示协会信息不匹配",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L155",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "signUrl 非可信存储 URL 或不在当前协会/当前用户签名目录",
+      "result": "返回 HTTP 200、业务码 426，BizException 提示签名文件无效",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L158",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L235-L247"
+      ]
+    },
+    {
+      "condition": "同一票据并发提交未抢到分布式锁",
+      "result": "返回 HTTP 200、业务码 426，BizException 提示签名提交中，请稍候",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L164",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "票据状态已为 STATUS_SIGNED",
+      "result": "返回 HTTP 200、业务码 426，BizException 提示签名已提交",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L168",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L139-L176"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "TICKET_PATTERN、TICKET_TTL_SECONDS、STATUS_SIGNED 与锁键前缀等常量取值未在 digest 中展开",
+    "BizException 的业务码按 responses 中 426 异常分支理解，具体映射由 GlobeExceptionHandler 决定",
+    "可信存储域名白名单 TRUSTED_HOSTS 未在 digest 中展开，签名图实际存储服务无法静态判定"
+  ]
+}

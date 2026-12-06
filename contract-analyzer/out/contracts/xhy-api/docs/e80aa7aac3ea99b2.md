@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -216,7 +216,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端按租户查询行业标签（行业分类）列表，GET /mina/wx/my/industryTags，shId 必填、used 默认 false。会员端 /mina/** 匿名准入，另受 Bearer/开发环境内网免登、参数空白转 null 与请求签名校验等横切规则约束。先无条件按 shId+type=INDUSTRY+deleted=0 查询 xhy_classification 并按 sort_order、id 排序；仅当 used=true 时再查 zp_member_industry 取会员已选行业并过滤分类，最终 ResponseUtil.ok 返回；无写库、无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定 @RequestParam Integer shId（必填）与 @RequestParam(defaultValue = "false") Boolean used，随后调用 userIndustryService.getListByShIdWithMember(shId, used) | GET /mina/wx/my/industryTags, shId, used | 得到 shId 与 used（未传时为 false） | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L275-L279` |
+| 2 | 无条件（前置校验通过后执行） | getListByShIdWithMember 先调用 classificationService.getListByType(shId, INDUSTRY, null)，经 classificationMapper.selectByExample(example) 查询 xhy_classification（shId、type、deleted=0，按 sort_order asc, id 排序） | xhy_classification, classificationMapper.selectByExample | 得到该租户下的行业分类列表 industryTagList | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L43-L60`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L80-L88` |
+| 3 | 仅在 L83 if (used) 成立时触发 | getMemberIndustryByShId(shId) 构造 ZPExample 并调用 memberIndustryMapper.selectByExample(example) 查询 zp_member_industry（shId、deleted=0），映射为 industryId 列表 | zp_member_industry, memberIndustryMapper.selectByExample | 得到会员已选行业 id 列表 memberIndustry | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L273-L277` |
+| 4 | 仅在 L83 if (used) 成立时触发 | industryTagList.removeIf(e -> !memberIndustry.contains(e.getId())) 过滤掉会员未选中的行业分类 | industryTagList, memberIndustry | 分类列表仅保留会员已选行业 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L80-L88` |
+| 5 | 无条件（前置校验通过后执行） | 控制器调用 ResponseUtil.ok(list) 以统一响应体包装行业分类列表 | ResponseUtil.ok, XhyClassification 列表 | 返回 HTTP 200、业务码 0，data 为行业分类数组 | `xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L277-L279`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 未传必填参数 shId（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（缺少必填请求参数，由 GlobeExceptionHandler 统一处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 或 used 类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ClassificationTypeEnum.INDUSTRY 的具体 type 数值未在切片中展开，仅确认以枚举 getType() 传入。
+- ZPExample 生成的 SQL 细节由 MyBatis 框架动态拼装；租户不存在时源码无校验分支，将返回空列表。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

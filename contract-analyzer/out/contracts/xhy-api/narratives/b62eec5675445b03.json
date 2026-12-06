@@ -1,0 +1,199 @@
+{
+  "summary": "管理端宴会排座导出 Excel 接口（GET /admin/banquet/exportToExcel），需管理端 Bearer 认证，@RequestShId 注入租户 shId，query 必填 activityId、resourceId。先按租户校验资源与活动，再读取资源组、已排座宾客与标签数据组装表格，用 EasyExcel 写入内存流，最后经 cosClientUtils.uploadFile 上传到 COS 并返回下载 URL；接口无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "管理端认证通过（Bearer 令牌与 /admin 主体类型校验）后执行",
+      "action": "Controller 通过 @RequestShId 注入 shId，绑定 @RequestParam activityId、resourceId",
+      "targets": [
+        "/admin/banquet/exportToExcel"
+      ],
+      "outcome": "参数绑定完成后进入导出流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L210-L212"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定成功后执行）",
+      "action": "requireResource(resourceId,shId) 调用 getResourceById(resourceId,shId) 即 activityResourceMapper.selectByPrimaryKeyWithTenant 查 zp_activity_resource，为 null 抛 ValidateException(“资源不存在！”)",
+      "targets": [
+        "zp_activity_resource"
+      ],
+      "outcome": "资源不存在或不属于当前租户返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L213",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L257-L262"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（资源校验通过后执行）",
+      "action": "requireActivity(activityId,shId) 调用 activityService.getByIdAndShId → activityMapper.selectByPrimaryKeyWithTenant 查 xhy_activity，为 null 抛 ValidateException(“活动不存在！”)",
+      "targets": [
+        "xhy_activity"
+      ],
+      "outcome": "活动不存在返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L214",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L281-L284"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（Controller 校验通过后执行）",
+      "action": "export 内 activityResourceMapper.selectByPrimaryKey 查 zp_activity_resource，getResourceGroups 查 zp_activity_resource_group 并用 resourceUserMapper.getBanquetUsersByGroupIds 查各桌已排座宾客（联合 xhy_sign_up_user、xhy_user），setTagInfo 填充标签后按 sortOrder 排序",
+      "targets": [
+        "zp_activity_resource_group",
+        "zp_activity_resource_user",
+        "xhy_sign_up_user"
+      ],
+      "outcome": "得到按桌分组的已排座宾客数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L320-L321",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L188-L199"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（资源组查询完成后执行）",
+      "action": "校验资源组列表为空则抛 ValidateException(“当前资源尚未开始分配！”)",
+      "targets": [
+        "zp_activity_resource_group"
+      ],
+      "outcome": "无资源组返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L321-L323"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（资源组非空后执行）",
+      "action": "activityMapper.selectByPrimaryKey(activityId) 查 xhy_activity，为 null 抛 ValidateException(“未找到活动信息！”)",
+      "targets": [
+        "xhy_activity"
+      ],
+      "outcome": "活动不存在返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L325-L327"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（活动信息就绪后执行）",
+      "action": "按资源组构造 ActivityBanquetExportData（复制宾客属性、算实到人数、表号、桌名、组号），用 EasyExcel.writerSheet/writerTable 写入 ByteArrayOutputStream",
+      "targets": [
+        "ByteArrayOutputStream"
+      ],
+      "outcome": "在内存中生成排座 Excel 字节流",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L330-L380"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L386 if (bos != null) 成立时触发",
+      "action": "cosClientUtils.uploadFile(bos.toByteArray(),activity.getShId(),activity.getTitle(),CosFilePathEnum.EXCEL,FileSuffixEnum.XLSX) 上传 Excel 到 COS，返回文件 URL；随后关闭字节流",
+      "targets": [
+        "COS 对象存储",
+        "ByteArrayOutputStream"
+      ],
+      "outcome": "得到文件访问 URL；上传异常的降级见边界说明",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L386-L388",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153-L1155"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（导出完成后执行）",
+      "action": "export 返回 url，Controller 返回 ResponseUtil.ok(url)",
+      "targets": [
+        "HTTP 响应体"
+      ],
+      "outcome": "HTTP 200、业务码 0、data 为导出文件 URL",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L395-L396",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 对象存储（shy/{shId}/EXCEL/{活动标题}-{时间戳}.xlsx）",
+      "detail": "cosClientUtils.uploadFile(bytes,shId,title,CosFilePathEnum.EXCEL,FileSuffixEnum.XLSX) 将生成的 Excel 字节流上传到 COS 并返回访问 URL",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L386-L388",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153-L1155"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 activityId 或 resourceId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "activityId/resourceId 类型转换失败或参数绑定异常",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法解析当前登录租户（上下文注入缺失）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "资源不存在或不属于当前租户（resource == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“资源不存在！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L259-L260"
+      ]
+    },
+    {
+      "condition": "活动不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示“活动不存在！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L282-L283"
+      ]
+    },
+    {
+      "condition": "该活动在该资源下没有任何资源组",
+      "result": "返回 HTTP 200、业务码 447，提示“当前资源尚未开始分配！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L322-L323"
+      ]
+    },
+    {
+      "condition": "按 activityId 查不到活动记录（activity == null）",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到活动信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L326-L327"
+      ]
+    },
+    {
+      "condition": "COS 上传过程抛出 CosClientException",
+      "result": "异常被捕获并返回空串 URL，接口仍返回 HTTP 200、业务码 0 且 data 为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L291-L295"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "EasyExcel 表格样式、表头与相对表头行偏移由 WriteTable/SimpleColumnWidthStyleStrategy 决定，digest 未展开。",
+    "genKey 生成 COS 访问 URL 的实现被截断，返回 URL 的域名与签名规则未静态确定。",
+    "若某资源组的用户列表为空集合，导出时 exportTable.get(0) 可能抛 IndexOutOfBoundsException（静态推断）。",
+    "COS 上传失败属静默降级（返回空串），前端拿到空 url 后的展示行为未确定。"
+  ]
+}

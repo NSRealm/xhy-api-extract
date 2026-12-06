@@ -1,0 +1,212 @@
+{
+  "summary": "会员端从业名录列表查询接口：POST /mina/practitioner/directoryList，按协会 xh_id 与从业类型分页返回已审核从业者名录，location=4 输出 formAnswers。鉴权为 /mina/** 会员端匿名准入/Bearer 令牌，并受全局 IP+URI 频控与请求签名横切约束。数据流为读从业类型配置、按搜索条件反查表单答案/登记/主体/从业者，再分页装配列表；无写库、无 Feign，仅读取 Redis 字段选项计数缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "接收 conditions 请求体与 xh_id、practitionerType、page、size 参数，调用 practitionerService.searchPractitionerDirectory(shId, practitionerType, conditions, page, size)",
+      "targets": [
+        "WxPractitionerController#directoryList"
+      ],
+      "outcome": "转入从业名录查询服务，控制器层不做业务校验",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L246-L254"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "practitionerTypeService.getTypeInfo(practitionerType) 经 configMapper.getTypeInfo(practitionerType) 读 xhy_actor_type、xhy_practitioner_type_config、zp_cert 获取从业类型配置",
+      "targets": [
+        "xhy_actor_type",
+        "xhy_practitioner_type_config",
+        "zp_cert"
+      ],
+      "outcome": "类型为空抛出 ValidateException「未找到从业类型！」，返回业务码 447；否则得到 ActorTypeVo",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L160-L163",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L98"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "fillDirectoryConditions 读 xhy_dynamic_field_show/xhy_form_field 装配 location=4 展示字段（虚拟字段回退 xhy_static_list_column_config），回填字段属性并剔除无搜索值条件",
+      "targets": [
+        "xhy_dynamic_field_show",
+        "xhy_form_field",
+        "xhy_static_list_column_config"
+      ],
+      "outcome": "搜索条件被补全；fieldId 不在主/登记表单展示字段中抛 ValidateException「不存在的搜索条件！」(447)",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L201-L230",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L74"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L167 if (CollUtil.isNotEmpty(conditions)) 成立时触发",
+      "action": "searchPractitionerIdsByConditions 调 formService.getFieldByIds 经 fieldMapper.selectByExample 读 xhy_form_field，并按 isRegistrationCondition 拆分用户条件与登记条件",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "得到字段元数据 Map 及 userCondition/regCondition 两组条件；无搜索条件时跳过本步",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1487",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L232-L241"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L245 if (!regCondition.isEmpty()) 成立时触发",
+      "action": "formService.getByConditions 经 answerMapper.getByConditions 读 xhy_form_answer 取登记表答案，再由 getRegistrationByIds 经 registrationMapper.selectByExample 读 xhy_practitioner_registration 映射 practitionerId",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_practitioner_registration"
+      ],
+      "outcome": "得到登记条件命中的 practitionerIds；答案为空时返回 null，上层最终返回 data=null",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4351",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L508"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L257 if (practitionerIds != null) 成立时触发",
+      "action": "getPractitionerInfoByIds 经 practitionerMapper.selectByExample 读 xhy_practitioner，再经 getActorTypeRefMap 调 actorTypeRefMapper.selectByExample 读 xhy_actor_type_ref 反查 subjectIds",
+      "targets": [
+        "xhy_practitioner",
+        "xhy_actor_type_ref"
+      ],
+      "outcome": "得到主体 id 列表；practitionerIds 或 subjectIds 为空时返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L729",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L81"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L274 if (!userCondition.isEmpty()) 成立时触发",
+      "action": "getGlobalFormConfig 经 formConfigMapper.selectByPrimaryKey 读 xhy_global_form_config 选主体池表单，getByConditionsWithRecordIds 经 answerMapper 读 xhy_form_answer，再按主体反查 xhy_practitioner",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_answer",
+        "xhy_practitioner"
+      ],
+      "outcome": "得到用户池条件命中的 practitionerIds；任一环节答案为空时返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5183"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L94 if (shId != null) 成立时触发",
+      "action": "loadActorType 经 actorTypeMapper.selectByPrimaryKeyWithTenant(typeId, shId) 读 xhy_actor_type 校验类型租户归属并过滤软删记录",
+      "targets": [
+        "xhy_actor_type"
+      ],
+      "outcome": "类型 id/协会 id 为空或类型不存在抛 447；本接口 getTypeInfo 传 shId=null，实际不进入该分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeServiceImpl.java#L87",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L314-L320"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（搜索条件反查结束后执行）",
+      "action": "PageHelper.startPage(page,size) 后调用 getApprovedPractitionerFormInfos 执行 practitionerMapper.selectPractitionerWithRegistration(type.getId(), practitionerIds, 1) 查询已审核从业者",
+      "targets": [
+        "xhy_practitioner",
+        "xhy_actor_type_ref",
+        "xhy_practitioner_registration"
+      ],
+      "outcome": "得到当前页从业者列表，并由 PageInfo 统计 total",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L491-L494",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L174-L176"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L536 if (mergeRegistration && !regShowFields.isEmpty()) 成立时触发",
+      "action": "buildPractitionerFormData 按 location=4 装配名录数据，合并生效登记记录（registrationMapper.selectByExample 读 xhy_practitioner_registration）与 formAnswers 后返回 total+list",
+      "targets": [
+        "xhy_practitioner_registration"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回 {total,list}；装配细节见 uncertainties",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L605",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L177-L182"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 键前缀 Constants.FIELD_OPTION_COUNT",
+      "detail": "读取字段选项计数缓存（redisUtil.get），键为 FIELD_OPTION_COUNT+字段 id+答案 id，仅在字段 counterEnable 且含 option 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "从业类型配置查询结果为空（L161 if (type == null)）",
+      "result": "HTTP 200、业务码 447，返回「未找到从业类型！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L161-L162",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "搜索条件 fieldId 不在主表单或登记表单的展示字段中（L221 if (field == null)）",
+      "result": "HTTP 200、业务码 447，返回「不存在的搜索条件！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L220-L222",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 xh_id 或 practitionerType",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "请求参数类型转换失败（如 page 非整数、xh_id 非整数）",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "conditions 为空或剔除后无任何有效搜索条件",
+      "result": "跳过条件反查，直接分页查询全部已审核从业者并返回 {total,list}",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L166-L168",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L229"
+      ]
+    },
+    {
+      "condition": "条件反查结果为空（登记答案为空或 practitionerIds/subjectIds 为空）",
+      "result": "HTTP 200、业务码 0，data 为 null（多处 return null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L169-L171",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L278-L280"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "buildPractitionerFormData（L501-L591）源码切片被截断，location=4 时 formAnswers 的具体装配规则无法静态确认。",
+    "XhyPractitionerMapper.xml 含 foreach/if 动态 SQL，空 practitionerIds 等运行时拼接分支未完全验证。",
+    "getTypeInfo 传 shId=null，未做类型租户归属校验；跨租户 practitionerType 能否查到取决于数据。",
+    "isRegistrationCondition 与 getEffectiveApprovedRegistrationMap 源码被截断，登记条件归类细节不确定。",
+    "Redis 字段选项计数缓存的键过期与回源策略未在切片中体现。",
+    "条件反查为空时上层直接返回 null、控制器未包装空结构，前端需兼容 data=null。"
+  ]
+}

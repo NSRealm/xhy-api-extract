@@ -74,6 +74,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -99,7 +100,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端添加分类标签：先兜底 parentId 为 0、按同租户+类型+父级校验 tagName 唯一性（重名报 447），再取同类型最大排序号+1 并 insertSelective 写入 xhy_classification，最后按前缀批量删除 Redis 导航栏缓存。接口需管理端 Bearer 令牌（/admin 主体校验，开发环境内网免登按 shId 注入租户），分类归属强制取 @RequestShId 注入的登录租户、忽略表单 shId。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入接口后执行） | 控制器以 @Validated(Valid.Create) 接收 XhyClassification 表单，忽略表单 shId 并强制 record.setShId(@RequestShId 注入值)，再调用 classificationService.addOne(record) | XhyClassification, AdminClassificationController#addOne | 进入新增逻辑，分类归属固定为登录租户 | `xhy-api/src/main/java/com/shy/admin/controller/AdminClassificationController.java#L47-L50` |
+| 2 | 仅在 L65 if (classification.getParentId() == null) 成立时触发 | 入参 parentId 为空时统一兜底为 0（一级分类），保证新旧调用方兼容 | XhyClassification.parentId | parentId=0，继续名称校验 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L65-L67` |
+| 3 | 仅在 L145 if (classification.getId() != null) 成立时触发 | 解析名称校验用 parentId 时，若入参未带 parentId 且 id 非空，按主键回查原记录 parentId：classificationMapper.selectByPrimaryKey(classification.getId()) | xhy_classification, classificationMapper.selectByPrimaryKey | 得到原记录 parentId；查不到则回退 0 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L146-L151` |
+| 4 | 无条件（前置校验通过后执行） | checkName 按 sh_id+type+parentId+deleted=0+tagName 构造 ZPExample，classificationMapper.selectByExampleLimitOne(example) 查询 xhy_classification，命中即 AssertUtils.error 抛 447「分类名称已存在！」 | xhy_classification, classificationMapper.selectByExampleLimitOne | 重名返回 HTTP 200、业务码 447；否则继续 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L132-L133` |
+| 5 | 无条件（前置校验通过后执行） | 同 sh_id+type 下取最大排序号：classificationMapper.getMaxSort(shId,type)，setSortOrder(max+1)，同时写入 createTime/updateTime | classificationMapper.getMaxSort, XhyClassification.sortOrder | 排序号在同类内全局递增（一级与二级共用） | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L84`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L71-L72` |
+| 6 | 无条件（前置校验通过后执行） | classificationMapper.insertSelective(classification) 插入新分类记录，落表 xhy_classification | xhy_classification, classificationMapper.insertSelective | 新增一条分类标签记录（shId/type/parentId/tagName/sortOrder 等） | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L74` |
+| 7 | 无条件（前置校验通过后执行） | redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + classification.getShId() + ':') 按前缀 SCAN 并删除导航栏缓存 key | RedisUtil#batchDel, Constants.PC_WEB_NAVIGATION | 该租户 PC 端导航栏缓存失效 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L77`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L129` |
+| 8 | 无条件（新增流程执行完成后） | 控制器返回 ResponseUtil.ok()（无 data） | ResponseUtil.ok | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminClassificationController.java#L51` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_classification`：classificationMapper.insertSelective(classification) 新增分类标签记录（L74）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L74`）
+- **redis** `Constants.PC_WEB_NAVIGATION + shId + ':' 前缀`：redisUtil.batchDel 按前缀 SCAN 并删除该租户导航栏缓存 key，删除后导航缓存失效（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L77`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L129`）
+
+### 5.3 边界条件与异常分支
+
+- 同 sh_id+type+parentId（未传 parentId 时按 0）下 tagName 已存在且 deleted=0 → 返回 HTTP 200、业务码 447，提示「分类名称已存在！」（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L132-L133`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- @RequestShId 上下文注入失败（无登录租户） → 返回 HTTP 200、业务码 426（NoAuthorityException → GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 入参未传 parentId → 统一兜底为 0（一级分类），不报错，返回 HTTP 200、业务码 0（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L65-L67`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- Valid.Create 分组的具体字段校验注解未在 digest 展开，必填项与格式约束无法确认。
+- getMaxSort 仅给出 XML 片段（L24-30），并发新增时排序号可能重复的竞态未在 digest 中说明。
+- batchDel 删除的导航栏缓存 key 实际含 siteId，其覆盖范围按代码注释与前缀推断。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

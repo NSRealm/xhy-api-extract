@@ -190,7 +190,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端查询全局流程配置：GET /admin/chamberConfig/processConfig，@RequestShId 注入当前租户 shId，属管理端接口，需 Bearer 令牌、管理端主体类型与请求签名校验。控制器调用 processTemplateService.getProcessConfig(shId)，以 shId 为主键读取 xhy_global_process_config 后由 ResponseUtil.ok 原样返回，无写库、无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 请求进入后执行 | 控制器 processConfig(@RequestShId Integer shId) 接收 GET 请求，由 @RequestShId 解析器注入当前登录租户 ID | shId | 进入流程配置查询；shId 注入缺失时由全局异常处理器返回业务码 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberConfigController.java#L55-L59`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 前置校验通过后执行 | processTemplateService.getProcessConfig(shId) 调用 processConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_process_config | xhy_global_process_config | 返回 XhyGlobalProcessConfig 配置对象；无对应记录时返回 null | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1039-L1042` |
+| 3 | 前置校验通过后执行 | 控制器 ResponseUtil.ok(processConfig) 将配置对象包装为统一响应返回 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为全局流程配置（可能为 null） | `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberConfigController.java#L57-L58`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- @RequestShId 上下文注入缺失（未登录或管理端主体类型不符） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- shId 在 xhy_global_process_config 中无对应记录 → selectByPrimaryKey 返回 null，接口仍返回 HTTP 200、业务码 0，data 为 null（无显式空值处理）（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1039-L1042`, `xhy-api/src/main/java/com/shy/admin/controller/AdminChamberConfigController.java#L57-L58`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyGlobalProcessConfig 返回字段与默认值处理未在 digest 中展开。
+- 查询未附加额外租户/状态过滤，唯一条件为主键 shId，其数据初始化方式未在 digest 中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

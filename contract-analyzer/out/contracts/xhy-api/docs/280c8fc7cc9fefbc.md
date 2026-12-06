@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -152,7 +152,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端会员申请流程列表接口，GET /admin/user/memberProcessList，需管理端 Bearer 令牌认证，shId 由 @RequestShId 从登录态注入。接口只做只读查询：先对 shId/memberId 做空值与合法性短路，再归一化 page/size（page 最小 1、size 上限 50）并 PageHelper 分页，最后由 memberMapper.getMemberProcessList 联查 xhy_member_apply、xhy_process、xhy_user、xhy_change_apply、xhy_member_depart_apply，无写库、无 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 入口经管理端 Bearer 令牌与主体类型校验；memberProcessList(@RequestShId shId, @RequestParam Long memberId, page, size) 接收参数并调用 memberQueryService.getMemberProcessList(shId,memberId,page,size) | /admin/user/memberProcessList, AdminMemberController#memberProcessList | 取得当前租户 shId 与请求参数，进入业务查询 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L145-L153` |
+| 2 | 无条件（前置校验通过后执行） | shId、memberId 为空或 memberId<=0 时直接返回 PageRespVo.page(emptyList) 空分页，不再查库 | MemberQueryServiceImpl#getMemberProcessList | 参数非法时返回 HTTP 200、业务码 0，data 为空列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L469-L471` |
+| 3 | 无条件（前置校验通过后执行） | page 为空或小于 1 归一为 1，size 为空或小于 1 归一为 10 并取上限 50，随后 PageHelper.startPage(pageNum,pageSize) 开启分页 | PageHelper.startPage | 分页参数生效，供后续查询使用 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L472-L474` |
+| 4 | 无条件（前置校验通过后执行） | memberMapper.getMemberProcessList(shId,memberId) 执行联表 SELECT，读取 xhy_member_apply、xhy_process、xhy_user、xhy_change_apply、xhy_member_depart_apply 的流程记录 | xhy_member_apply, xhy_process, xhy_member_depart_apply | 得到该会员的申请流程列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L475` |
+| 5 | 无条件（前置校验通过后执行） | PageRespVo.page(list) 包装结果，控制器 ApiResult.ok 返回 HTTP 200、业务码 0 | PageRespVo.page, /admin/user/memberProcessList | 返回分页后的流程列表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L476`, `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L152` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 memberId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 统一处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- memberId/page/size 参数类型转换或绑定校验失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 登录态缺失导致 @RequestShId 上下文注入失败 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- shId/memberId 为空或 memberId<=0 → 返回 HTTP 200、业务码 0，data 为空分页列表且不查库（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L469-L471`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getMemberProcessList 的 XML 为多表动态 SQL，digest 仅给出 1843-1943 行区间，具体过滤条件未展开
+- 分页 total 由 PageHelper 拦截 SQL 统计，digest 未给出实际 SQL 与 total 计算细节
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

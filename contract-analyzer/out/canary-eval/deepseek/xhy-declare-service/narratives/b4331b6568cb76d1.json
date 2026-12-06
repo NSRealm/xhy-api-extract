@@ -1,0 +1,160 @@
+{
+  "summary": "分配专家接口：Bearer 令牌鉴权（开发环境内网直连可按 shId 免登），叠加 @Idempotent 幂等、请求签名与请求体缓存等横切规则。服务先按 shId/processIds 校验申报记录及其工作组归属，再经 ProcessClient 保存评审组、取流程节点，更新或补插 xhy_expert_review_round，最后同步流程操作人并按节点配置推送订阅消息。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "declareRecordDao.getByProcessIds(shId, processIds) 查询 xhy_project_declare_record（deleted=0），校验选中的申报记录存在",
+      "targets": ["xhy_project_declare_record"],
+      "outcome": "返回申报记录列表；为空时抛 BizException「请选择要分配的申报记录」（HTTP 200）",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L308", "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L309-L311"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "groupRecordDao.getByRecordIds(shId, recordIds) 查询 xhy_project_expert_group_record，逐条校验记录已分配工作组且与 dto.expertGroupId 一致",
+      "targets": ["xhy_project_expert_group_record"],
+      "outcome": "未分配工作组或工作组不一致时抛 BizException（HTTP 200），校验通过后进入分配流程",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L312-L315", "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L316-L323"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processClient.saveTeam(dto) 调用 ProcessClient.saveTeam 保存/创建评审工作组（type=0，groupId 为空时 temporary=true）",
+      "targets": ["ProcessClient.saveTeam (/server/process/saveTeam)"],
+      "outcome": "返回流程组 groupId，后续轮次统一绑定该 groupId",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L388-L390"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processClient.getNodeByNodeId(dto.getNodeId()) 调用 ProcessClient.getNodeByNodeId 获取流程节点配置",
+      "targets": ["ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)"],
+      "outcome": "返回节点信息（节点类型、绑定表单、sendMessage 开关）",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L392-L393"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "projectTypeService.getProcessFormByDeclareIdAndNode(shId, declarationId, nodeId) 查询 xhy_project_process_form（enable=1）构建项目类型到表单的映射",
+      "targets": ["xhy_project_process_form"],
+      "outcome": "得到 projectTypeFormMap，用于新增轮次时按项目类型选择评审表单",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L395-L397", "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectTypeServiceImpl.java#L188-L191"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getByProcessIdAndNodeId 查询 xhy_expert_review_round（shId+processIds+nodeId+deleted=false），fillSubmissions 再查 xhy_expert_review_submission 已提交记录",
+      "targets": ["xhy_expert_review_round", "xhy_expert_review_submission"],
+      "outcome": "得到已存在轮次列表（含已有提交）与 existProcessIds",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L400-L401", "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L638-L643"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L644 if (CollUtil.isNotEmpty(submissions)) 时触发",
+      "action": "userClient.getByIds(shId, userIds) 调用 UserClient.getByIds 补充评审专家用户名、单位、手机号",
+      "targets": ["UserClient.getByIds (/server/user/getByIds)"],
+      "outcome": "回填 submissions 的 operateUserName 与 operateFullInfo",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L644-L646"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L407 if (!expertReviewRoundBos.isEmpty()) 时触发",
+      "action": "reviewRoundDao.batchUpdate(expertReviewRoundBos) 批量更新 xhy_expert_review_round 的 groupId 为新工作组",
+      "targets": ["xhy_expert_review_round"],
+      "outcome": "已存在评审轮次重新绑定到本次分配的专家组",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L403-L408"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L430 if (CollUtil.isNotEmpty(addList)) 时触发",
+      "action": "reviewRoundDao.batchInsert(addList) 为不存在轮次的 processId 批量插入 xhy_expert_review_round（id 由 SequenceUtils.getLongSequence 生成）",
+      "targets": ["xhy_expert_review_round"],
+      "outcome": "缺失的评审轮次按节点类型/项目类型表单配置创建，assignedAt 置当前时间",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L411-L431"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "dto.setGroupId(groupId) 后 processClient.updateProcessOperateUser(dto) 调用 ProcessClient.updateProcessOperateUser 同步流程操作人",
+      "targets": ["ProcessClient.updateProcessOperateUser (/server/process/updateProcessOperateUser)"],
+      "outcome": "流程节点操作人更新为本次分配的专家组成员",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L433-L435"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L441 if (CollUtil.isNotEmpty(userIds)) 时触发",
+      "action": "messagePushClient.pushSubscribeTemplateBatch(shId, userIds, groupId, EXPERT_COMMENT, null) 调用 MessagePushClient.pushSubscribeTemplateBatch 推送评审通知",
+      "targets": ["MessagePushClient.pushSubscribeTemplateBatch (/server/message/pushSubscribeTemplateBatch)"],
+      "outcome": "节点 sendMessage 为 true 时向去重后的专家 userId 发送订阅消息",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L439-L442"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_expert_review_round",
+      "detail": "reviewRoundDao.batchUpdate(expertReviewRoundBos) 更新已有轮次 groupId；reviewRoundDao.batchInsert(addList) 批量新增评审轮次",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L407-L408", "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L430-L431"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.saveTeam (/server/process/saveTeam)",
+      "detail": "目标应用 xhy-api，保存/创建评审工作组并返回 groupId",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L390"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.getNodeByNodeId (/server/process/getNodeByNodeId)",
+      "detail": "目标应用 xhy-api，按 nodeId 获取流程节点配置（类型、表单、消息开关）",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L393"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.updateProcessOperateUser (/server/process/updateProcessOperateUser)",
+      "detail": "目标应用 xhy-api，更新流程节点操作人",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L435"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "MessagePushClient.pushSubscribeTemplateBatch (/server/message/pushSubscribeTemplateBatch)",
+      "detail": "目标应用 xhy-api，向专家批量推送 EXPERT_COMMENT 订阅消息",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L441-L442"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "UserClient.getByIds (/server/user/getByIds)",
+      "detail": "目标应用 xhy-api，按 userId 批量查询专家用户信息用于回填提交记录",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L646"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "申报记录列表为空（L309 if (recordBoList.isEmpty())）",
+      "result": "HTTP 200，抛 BizException「请选择要分配的申报记录」（digest 未给出该异常业务码）",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L309-L310"]
+    },
+    {
+      "condition": "存在申报记录未分配工作组（L317 if (!recordGroupMap.containsKey(e.getId()))）",
+      "result": "HTTP 200，抛 BizException「{}未分配工作组，无法分配专家！」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L316-L318"]
+    },
+    {
+      "condition": "记录所属工作组与 dto.expertGroupId 不一致（L320 if (!Objects.equals(...))）",
+      "result": "HTTP 200，抛 BizException「项目：{}，所属工作组与当前工作组不一致，无法分配专家！」",
+      "evidence": ["xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L319-L321"]
+    },
+    {
+      "condition": "系统时钟回拨（SequenceUtils.getLongSequence 中 L102 if (nowTime < lastStamp)）",
+      "result": "HTTP 200，抛 RuntimeException「Clock moved backwards. Refusing to generate id」，新增轮次失败",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103"]
+    }
+  ],
+  "uncertainties": [
+    "BizException 的具体业务码未在 digest 的 responses 中给出，仅确认返回 HTTP 200。",
+    "节点 sendMessage 为 true 时才推送消息，实际推送结果依赖 xhy-api 消息服务的配置与订阅关系。",
+    "@Idempotent 幂等键的生成规则依赖 IdempotentKeyUtil，digest 未展开。",
+    "项目类型未开启表单时回退节点表单的逻辑依赖运行期 xhy_project_process_form 数据，无法静态确认。",
+    "reviewRoundDao.batchUpdate/batchInsert 的批量 SQL 细节在 Mapper 中，digest 未展开。"
+  ]
+}

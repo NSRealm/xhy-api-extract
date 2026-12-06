@@ -53,8 +53,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `403` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（5 处） |
 
@@ -80,7 +80,45 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mms/skillExam/paper/pages 返回某考生考卷的全部大题页及其打分字段（已评字段只读）。需 Bearer 令牌（开发环境内网直连可免登）并通过请求签名校验；控制器先校验 isPaperExaminer，非本卷考评员返回业务码 403。服务层再校验考评员、考卷与打分表单，考生拓展记录缺失时在事务内写入 xhy_skill_exam_user；随后逐页读取表单字段与答案，读取 xhy_skill_exam_score 标记已评字段不可编辑，返回 ok(0)。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器权限门：isPaperExaminer 读 xhy_skill_exam_paper 与 xhy_skill_examiner 判定考评员，不通过直接 403。 | xhy_skill_exam_paper, xhy_skill_examiner | 非考卷考评员返回 HTTP 200、业务码 403「无考评权限」。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSkillExamController.java#L79-L82`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L759-L766` |
+| 2 | 无条件（前置校验通过后执行） | getPaperPagesForScore 先调 isExaminer，以 shId+userId+deleted=false+examId 非空条件读 xhy_skill_examiner（selectCountByExample）。 | xhy_skill_examiner | 无考评权限时抛 HTTP 200、业务码 447「无考评权限！」。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1391-L1392`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L736-L745` |
+| 3 | 无条件（前置校验通过后执行） | getPaperDetail 按 id+shId+deleted=false 读 xhy_skill_exam_paper，随后校验 paper.getFormId() 非空。 | xhy_skill_exam_paper | 考卷缺失抛 447「未找到考卷！」；未配置打分表单抛 447「考卷未配置打分表单！」。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1393-L1394`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L386-L392` |
+| 4 | 无条件（前置校验通过后执行） | getOrCreateExamUser 事务内重读考卷 xhy_skill_exam_paper，并 signUpUserMapper.selectByPrimaryKey 读 xhy_sign_up_user 校验报名记录归属。 | xhy_sign_up_user, xhy_skill_exam_paper | 报名记录为空或 shId 不符抛 HTTP 200、业务码 447「考生报名记录不存在！」。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1353-L1355`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L82-L84` |
+| 5 | 无条件（前置校验通过后执行） | createExamUserIfAbsent：读 xhy_skill_exam_user 判存在；缺失则 SequenceUtils 生成 ID、resolveAdmissionNo 读 xhy_sign_up_info，再 insertSelective 写入 xhy_skill_exam_user。 | xhy_skill_exam_user, xhy_sign_up_info | 已存在则复用；不存在则落库 scoreStatus=0 的考生拓展记录。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2529`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2545` |
+| 6 | 无条件（前置校验通过后执行） | formService.getPageList 以 shId+formId+deleted=0 调 pageMapper.selectByExample 读 xhy_form_page，按 sort_order 排序得到大题页列表。 | xhy_form_page | 得到按 sort_order 有序的页列表；为空时 pages 为空数组（业务异常在弃考接口触发，本接口仅判空跳过）。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1397`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L995` |
+| 7 | 仅在 L1399 if (CollUtil.isNotEmpty(pages)) 成立时触发 | 逐页调 loadPageFieldsWithLock→getFieldsWithAnswer：fieldMapper.selectByExample 读 xhy_form_field、formConfigMapper.selectByPrimaryKey 读 xhy_global_form_config、answerMapper.selectByExample 读 xhy_form_answer。 | xhy_form_field, xhy_global_form_config, xhy_form_answer | 按页汇总含答案的字段集合，供前端渲染打分页。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1399-L1408`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227` |
+| 8 | 仅在 L1399 if (CollUtil.isNotEmpty(pages)) 成立时触发 | 每页 skillExamScoreMapper.selectByExample 读 xhy_skill_exam_score（examUserId+paperId+pageId），命中 fieldId 的字段 setEditable(false)。 | xhy_skill_exam_score, xhy_form_field | 已评字段回显但标记只读，无评分字段保持可编辑。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1495-L1507` |
+| 9 | 无条件（前置校验通过后执行） | ResponseUtil.ok 返回 formId、paperId、paperTitle、passScore、fullScore、scoreStatus 与 pages 列表。 | 响应体 | 返回 HTTP 200、业务码 0 的考卷页与字段结构 JSON。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1413-L1421` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_skill_exam_user`：skillExamUserMapper.insertSelective(examUser) 幂等创建考生拓展记录（报名时通常已建，此处兜底）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L2545`）
+- **transaction** `getOrCreateExamUser`：@Transactional(rollbackFor=Exception.class) 包裹考生拓展记录查询与创建（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1350`）
+
+### 5.3 边界条件与异常分支
+
+- 当前用户不是该考卷所属批次的考评员 → 返回 HTTP 200、业务码 403「无考评权限」，不进入业务查询。（`xhy-api/src/main/java/com/shy/mms/controller/MmsSkillExamController.java#L79-L81`）
+- 缺少 shId/paperId/signUserId 等必填查询参数 → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 全局映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- 参数类型转换失败 → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 上下文用户注入缺失（@RequestUser 解析失败） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 考卷不存在、已删除或不属于当前租户 → 返回 HTTP 200、业务码 447「未找到考卷！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L391`）
+- 考卷未配置打分表单（formId 为空） → 返回 HTTP 200、业务码 447「考卷未配置打分表单！」。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1394`）
+- 当前用户无考评员资格或考生报名记录不存在/租户不符 → 返回 HTTP 200、业务码 447（「无考评权限！」/「考生报名记录不存在！」）。（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1392`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L1355`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- FormServiceImpl#getPageAnswers/ansToFieldList/getPageFieldStream 源码被预算截断，多份答案的合并与 idx 计算细节未完全证实。
+- resolveAdmissionNo(shId, formId, userId) 与准考证号生成规则源码截断，仅在创建考生拓展记录时影响 admissionNo。
+- 表单选项计数的 Redis 读取（FormFieldReadSupport#L49，开关 counterEnable 且 option 非空）是否在本路径实际命中未完全证实。
+- 开发环境内网免登与租户身份绑定依赖 InnerAccessAuthFilter 运行时行为，未逐行验证。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

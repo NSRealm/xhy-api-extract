@@ -1,0 +1,215 @@
+{
+  "summary": "管理端会员信息导出接口，按会员 id 生成会员信息 Word 文档并返回下载地址。需管理端 Bearer 登录（/admin 主体校验），shId 由 @RequestShId 注入、memberId 为必填查询参数，并受请求签名与防重放横切约束。核心流程为读取会员与代表用户、按会员类型装配从业/任职信息与表单页后走表单模板渲染导出；主要副作用为生成 Word 文档及读取 Redis 选项计数缓存，无数据库写入。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "GET /admin/user/exportMemberInfo：@RequestShId 注入租户 shId、@RequestParam 取必填 memberId，调用 memberService.exportMemberInfo(shId,memberId)，用 ResponseUtil.ok(url) 返回下载地址",
+      "targets": [
+        "AdminMemberController.exportMemberInfo"
+      ],
+      "outcome": "进入导出服务链；异常由全局异常处理返回统一 JSON 响应",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L616-L621"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberFormInfoService.buildMemberFormInfo 读会员（为空抛「会员不存在」），再调 userQueryService.getById → userMapper.selectByPrimaryKey(userId) 读 xhy_user（为空抛「未找到代表人/个人信息」）",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "会员或代表用户缺失时抛 ValidateException，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormInfoServiceImpl.java#L56-L61",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L70 if (member.getMemberType() == 2) 成立时触发",
+      "action": "单位会员分支：调 practitionerQueryService.getPractitionerInfoBySubjectId(shId,member.getCompanyId(),2) 读 xhy_practitioner 并联合 xhy_actor_type_ref、xhy_actor_type 取从业信息",
+      "targets": [
+        "xhy_practitioner",
+        "xhy_actor_type_ref",
+        "xhy_actor_type"
+      ],
+      "outcome": "填充 practitionerList 供表单渲染",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L63-L66"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L70 else !(member.getMemberType() == 2) 成立时触发",
+      "action": "个人会员分支：buildOfferInfos → memberQueryService.getMemberOffers(shId,memberId) 读 xhy_member_offer、xhy_user、zp_job 任职，getBranchMap 读 zp_chamber_branch、zp_chamber 填分会名",
+      "targets": [
+        "xhy_member_offer",
+        "zp_chamber_branch",
+        "zp_chamber"
+      ],
+      "outcome": "填充任职列表（offerInfos）与个人从业信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L246",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L358"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L79 if (composeHandler != null) 成立时触发",
+      "action": "通过 MemberFormInfoComposeHandler.resolveIdentities(member,user) 解析身份列表并写入 memberFormInfo.indentityList",
+      "targets": [
+        "MemberFormInfoComposeHandler.resolveIdentities"
+      ],
+      "outcome": "身份列表用于后续表单变量填充",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormInfoServiceImpl.java#L79-L81"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L83 if (memberFormInfo.getMcId() == null || memberFormInfo.getMcId() == 0) 成立时触发",
+      "action": "调 chamberConfigService.getGlobalConfig(shId) → globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，按会员类型填 defaultPersonalCert/defaultCompanyCert 为 certId",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "certId 填充为协会默认证书模板",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调 memberFormService.attachMemberBizFormPages 装配会员业务表单页（读取表单页、字段、答案等，具体实现已截断）",
+      "targets": [
+        "xhy_form",
+        "xhy_form_field",
+        "xhy_form_answer"
+      ],
+      "outcome": "memberFormInfo.formPages 装配就绪，供后续模板渲染",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormInfoServiceImpl.java#L90"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L298 if (memberInfo.getOfferId() > 0) 成立时触发",
+      "action": "任职表单分支：getGlobalFormConfig 读 xhy_global_form_config、tkChamberMapper.selectByPrimaryKey(shId) 读 zp_chamber、getForm 读 xhy_form，随后 exportFormDoc 生成文档",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form",
+        "zp_chamber"
+      ],
+      "outcome": "返回生成的 Word 文件地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExportServiceImpl.java#L298-L300",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L298 if (memberInfo.getOfferId() > 0) 不成立时触发（会员申请类型表单分支）",
+      "action": "getApplyType → memberApplyTypeMapper.selectByExampleLimitOne 读 xhy_member_apply_type 取 formId，getFields 读 xhy_form_field、getPageList 读 xhy_form_page，逐页 getSubFormAnswers 读 xhy_form_answer",
+      "targets": [
+        "xhy_member_apply_type",
+        "xhy_form_field",
+        "xhy_form_page"
+      ],
+      "outcome": "applyType 为空时直接返回空串（下载地址为空），否则装配完成后进入导出",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExportServiceImpl.java#L302-L311",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberExportServiceImpl.java#L438"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.exportFormDoc：getForm 读 xhy_form，form 为空抛「未找到该表单信息！」、docTemplate 为空抛「生成失败，无找到模板！」，fillDocPageBos 后 fillFieldVarAndGenDocx 渲染 docx 并返回文件 URL",
+      "targets": [
+        "xhy_form"
+      ],
+      "outcome": "成功返回 HTTP 200、业务码 0 与文档 URL；失败抛 ValidateException（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1792-L1804"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 表单选项计数缓存",
+      "detail": "组装表单字段答案时通过 redisUtil.get(Constants.FIELD_OPTION_COUNT + ...) 读取选项计数缓存（只读）；staticFacts.tablesWritten 为空，本接口无数据库写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 memberId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "memberId 参数类型转换失败（非数字）",
+      "result": "返回 HTTP 200、业务码 445（参数值不对）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（无访问权限）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "memberId 对应会员不存在",
+      "result": "返回 HTTP 200、业务码 447（会员不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormInfoServiceImpl.java#L59"
+      ]
+    },
+    {
+      "condition": "会员存在但代表用户/个人信息不存在",
+      "result": "返回 HTTP 200、业务码 447（未找到代表人/个人信息）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormInfoServiceImpl.java#L61"
+      ]
+    },
+    {
+      "condition": "offerId>0 分支未找到表单（form == null）",
+      "result": "返回 HTTP 200、业务码 447（未找到该表单信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1795"
+      ]
+    },
+    {
+      "condition": "表单未配置 docTemplate 模板",
+      "result": "返回 HTTP 200、业务码 447（生成失败，无找到模板！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1798"
+      ]
+    },
+    {
+      "condition": "文档渲染阶段子模板合并失败或图片字节读取失败",
+      "result": "返回 HTTP 200、业务码 447（合并子模板失败，请联系系统管理员！/获取图片字节数组失败！）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/poi/DocxMergeUtil.java#L112",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L572"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本路由固定以 overrideJobId=null 调用，overrideJobInFormPages 及其 zp_job 读取、「会员等级不存在」分支实际不可达。",
+    "attachMemberBizFormPages、mergeFieldAnswers、getApplyType 等下层实现被截断，表单页/字段装配细节无法静态确认。",
+    "生成文档的最终落盘与对象存储上传行为未在静态闭包中给出，返回 URL 的形态无法确认。",
+    "memberType==2 与 else 分支的选择取决于会员数据，静态无法判定。",
+    "表单答案中的 Redis 选项计数仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时读取，命中与否依赖字段配置。"
+  ]
+}

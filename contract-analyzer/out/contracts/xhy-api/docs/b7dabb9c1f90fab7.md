@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -334,7 +334,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端只读接口 GET /admin/user/getMemberUserByIds 根据 id 批量获取用户信息，要求管理员 Bearer 令牌认证并通过 @RequestShId 注入租户 shId。控制器调用 MemberUserService.getByIds，再经 UserQueryServiceImpl.getByIds 处理：userIds 为空直接返回空 Map，否则按 DEFAULT_BATCH_SIZE 分批以 id in batch、shId=shId 查询 xhy_user 并合并为 id→用户映射，最后 ResponseUtil.ok 输出。无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器通过 @RequestShId 注入租户 shId 并接收必填 @RequestParam userIds，调用 MemberUserService.getByIds(userIds, shId)，Service 直接转发至 UserQueryServiceImpl.getByIds | userIds, shId | 进入会员用户批量查询逻辑 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L683-L688`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L149-L152` |
+| 2 | 仅当 CollUtil.isEmpty(userIds) 成立时触发 | UserQueryServiceImpl.getByIds 判断 userIds 为空后直接返回空 HashMap，不执行任何数据库查询 | userIds | 返回空 Map，控制器输出空数组（HTTP 200、业务码 0） | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L71-L83` |
+| 3 | userIds 非空时触发 | 按 CallerStackUtil.DEFAULT_BATCH_SIZE 分批构造 ZPExample（id in batch 且 shId=shId），调用 userMapper.selectByExample 分批查询 xhy_user，并按 id 合并为 LinkedHashMap | xhy_user, userMapper.selectByExample | 得到 id→XhyUser 映射，同 id 保留先出现记录 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L71-L83` |
+| 4 | 无条件（查询返回后执行） | 控制器取 userMap.values() 调用 ResponseUtil.ok 包装为标准 JSON 响应 | userMap.values() | 返回 HTTP 200、业务码 0 的用户数组 JSON | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L683-L688`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 未传必填参数 userIds → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- userIds 无法转换为 List<Long> → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失 → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- userIds 为空列表 → HTTP 200、业务码 0，data 为空数组且不查库（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L71-L83`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- BatchExecutor 的 DEFAULT_BATCH_SIZE 具体数值未在切片中给出
+- shId 为 null 时 ZPExample 的 shId 条件生成与 SQL 行为未静态判定
+- xhy_user 查询索引命中与数据权限过滤未在切片中体现
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

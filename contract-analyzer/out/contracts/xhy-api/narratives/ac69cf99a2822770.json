@@ -1,0 +1,155 @@
+{
+  "summary": "管理端删除表决分组接口（POST /admin/vote/deleteGroup），要求管理端登录主体（Bearer 令牌 + 管理端主体类型校验），groupId 与 @RequestShId 注入的登录租户共同参与校验。服务层先用 requireGroup 按 id+租户校验分组存在且未删除，再按主键二次取分组；分组带 taskId 时先逻辑删除 xhy_task 及其 xhy_task_executor，最后 logicDeleteById 逻辑删除 xhy_vote_group。外层入口与任务删除均由 @Transactional 包裹。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireGroup(groupId, shId) 校验：groupId 为空抛 ValidateException(\"表决分组不存在！\")，否则按 shId 判空执行 groupMapper.selectByPrimaryKeyWithTenant(id,shId) 或 groupMapper.selectByPrimaryKey(id) 查询 xhy_vote_group，为空或已删除抛同一异常",
+      "targets": [
+        "xhy_vote_group"
+      ],
+      "outcome": "分组存在且未删除则继续；否则返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L147-L153",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L792-L794"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "deleteGroup(groupId) 再经 groupMapper.selectByPrimaryKey(groupId) 读取 xhy_vote_group，取不到分组直接 return",
+      "targets": [
+        "xhy_vote_group"
+      ],
+      "outcome": "分组不存在时提前结束，不产生写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L780-L783"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L784 if (group.getTaskId() != null) 时触发",
+      "action": "taskService.deleteTask(singletonList(taskId)) 经 taskMapper.updateByExampleSelective(record,example) 将 xhy_task 置 deleted=true、updateTime=当前时间",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "关联任务被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L795",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L785"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L784 if (group.getTaskId() != null) 时触发",
+      "action": "executionMapper.updateByExampleSelective(execUpd,ex) 将 taskId in ids 且 deleted=0 的 xhy_task_executor 置 deleted=true、updateTime=当前时间",
+      "targets": [
+        "xhy_task_executor"
+      ],
+      "outcome": "任务执行人被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L797-L802"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "groupMapper.logicDeleteById(groupId) 逻辑删除 xhy_vote_group",
+      "targets": [
+        "xhy_vote_group"
+      ],
+      "outcome": "分组置删除，控制器返回 ResponseUtil.ok()（HTTP 200、业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L787",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L87-L89"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "taskMapper.updateByExampleSelective(record,example) 按 id 逻辑删除任务（deleted=true）；仅在 branch L784 if (group.getTaskId() != null) 成立时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L795"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.updateByExampleSelective(execUpd,ex) 按 taskId 逻辑删除任务执行人；仅在 branch L784 if (group.getTaskId() != null) 成立时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L802"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_vote_group",
+      "detail": "groupMapper.logicDeleteById(groupId) 逻辑删除表决分组",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L787"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "VoteServiceImpl.deleteGroup / TaskServiceImpl.deleteTask",
+      "detail": "@Transactional(rollbackFor=Exception.class) 保证分组与任务/执行人逻辑删除同一事务提交或回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L791",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L785"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "groupId 为空（requireGroup 的 id == null 分支）",
+      "result": "返回 HTTP 200、业务码 447，提示“表决分组不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L147-L148"
+      ]
+    },
+    {
+      "condition": "分组不存在、已被逻辑删除或不属于当前登录租户",
+      "result": "返回 HTTP 200、业务码 447，提示“表决分组不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L152-L153"
+      ]
+    },
+    {
+      "condition": "校验通过后二次按主键取分组时分组已被并发删除",
+      "result": "deleteGroup(groupId) 直接 return，不写库，仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L780-L783"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 groupId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "groupId 类型转换失败（传入非数字）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文缺失（未登录或非管理端主体）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入异常映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "logicDeleteById 的 Mapper SQL 未给出，按方法名视为置 deleted 标记的逻辑删除。",
+    "删除分组是否需级联处理分组下的表决记录（zp_vote）未在闭包中体现。",
+    "shId 为空（内部旧调用）时校验退化为仅按主键取分组，跨租户风险由调用方保证。"
+  ]
+}

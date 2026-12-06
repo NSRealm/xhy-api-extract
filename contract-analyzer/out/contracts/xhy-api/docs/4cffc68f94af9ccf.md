@@ -51,8 +51,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -78,7 +78,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：MmsFormController 的 POST /mms/form/{id}/deleteAnswer 按路径 id（recordId）与 @RequestUser 注入的 formId 逻辑删除用户答案及子表单答案。接口需 Bearer 令牌（Redis 会话，开发环境内网直连可免登注入租户身份），并受 @Idempotent 防重与慢 SQL 监控约束；缺少必填参数映射 443、参数类型错误映射 445、上下文注入缺失映射 426。流程为读取表单与字段、查主/子表单答案、恢复选项计数，再把答案行置 deleted=true 并 answerMapper.batchUpdateSelective 写 xhy_form_answer，整体在 @Transactional(rollbackFor=Exception.class) 内完成。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | formMapper.selectByPrimaryKey(formId) 读取表单；form 为 null 直接 return，不删除任何数据 | xhy_form | 表单不存在时静默返回 HTTP 200、业务码 0 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1242`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1240` |
+| 2 | 无条件（前置校验通过后执行） | getFields(shId,formId,false) → fieldMapper.selectByExample(example) 读取字段，fillOptionCounter 从 Redis 回填选项计数，筛出 paramType=SUB_FORM 字段的 refForm | xhy_form_field | 得到字段列表与子表单 id 列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49` |
+| 3 | 无条件（前置校验通过后执行） | getAnswerByFormIds → answerMapper.selectByExample(example) 读取子表单答案（formIds 为空返回空列表，按 idx asc,id asc 排序） | xhy_form_answer | 得到待一并删除的子表单答案列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6704` |
+| 4 | 无条件（前置校验通过后执行） | getAnsByRecordId(formId,recordId) → answerMapper.selectByExample(example) 读取主答案；answerList 为空直接 return | xhy_form_answer | 无有效答案时静默返回 HTTP 200、业务码 0 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1271` |
+| 5 | 无条件（前置校验通过后执行） | recoverOptionCounter：getFieldMap 重读字段映射，dealOptionCounter 对计数字段先 redisUtil.get 校验、再 redisUtil.incr 回退选项计数 | xhy_form_field, Redis FIELD_OPTION_COUNT | 计数回退完成；名额不足返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305` |
+| 6 | 无条件（前置校验通过后执行） | 合并子表单答案后逐条 setDeleted(true)、setAnswers(null)、setUpdateTime(now)，执行 answerMapper.batchUpdateSelective(answerList) 逻辑删除 xhy_form_answer | xhy_form_answer | 答案行标记删除，返回 ResponseUtil.ok()（HTTP 200、业务码 0） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1264` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：answerMapper.batchUpdateSelective(answerList) 将主表单与子表单答案行置 deleted=true 物理表 xhy_form_answer（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1264`）
+- **transaction** `FormServiceImpl#deleteAnswer`：@Transactional(rollbackFor=Exception.class) 包裹删除流程，异常整体回滚（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1240`）
+- **redis** `Constants.FIELD_OPTION_COUNT`：恢复选项计数：redisUtil.get 校验名额并 redisUtil.incr 回退计数（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+
+### 5.3 边界条件与异常分支
+
+- formMapper.selectByPrimaryKey(formId) 返回 null → 直接 return，HTTP 200、业务码 0，不删除任何数据（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1242`）
+- recordId 查不到有效答案（answerList.isEmpty()） → 直接 return，HTTP 200、业务码 0（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1271`）
+- 选项计数字段 diff 小于 0 且 Redis 剩余计数不足 → 返回 HTTP 200、业务码 447，ValidateException「选项：xx，数量已满！」（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296`）
+- 缺少必填请求参数（如 formId 缺失） → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（如路径 id 非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- recoverOptionCounter/dealOptionCounter 依赖 Redis 运行时计数，静态无法判定具体数值与名额校验结果。
+- answerMapper.batchUpdateSelective 的 SQL 与批量上限由 Mapper/XML 提供，闭包未给出。
+- 删除为逻辑删除（deleted=true、answers 置空），下游读取过滤由各查询自行保证，闭包未覆盖。
+- 子表单 refForm 关联与 getFields 仅取未删除字段，历史脏数据行为无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

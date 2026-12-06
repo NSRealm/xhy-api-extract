@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -82,7 +82,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：按资源类型向通知对象发送通知（POST /admin/receiptMessage/noticeUsersSend）。需管理端登录与请求签名校验（/admin 主体校验，开发环境内网直连免登并按 shId 注入租户），subjectId、subjectType、messageId、sendType 均必填。控制器经 NoticeContext 按 subjectType 选择 AbstractNoticeHandler 并调用 sendUsersNotice(shId,subjectId,messageId,sendType)，成功时返回空数据的成功响应，静态事实未见本接口直接读写库或跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | POST 接收 @RequestShId 注入的 shId 与必填参数 subjectId(Long)、subjectType(int)、messageId(Long)、sendType(Integer)，进入控制器 noticeUsersSend | subjectId, subjectType, messageId | 参数绑定完成，进入策略分发 | `xhy-api/src/main/java/com/shy/admin/controller/AdminReceiptMessageController.java#L140-L150` |
+| 2 | 无条件（前置校验通过后执行） | 调用 noticeContext.getNoticeHandler(subjectType)，从处理器注册 Map 中按 subjectType 取出 AbstractNoticeHandler | NoticeContext.getNoticeHandler | 得到对应资源类型的通知处理器 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/abstracts/notice/context/NoticeContext.java#L28-L30` |
+| 3 | 无条件（前置校验通过后执行） | 调用 handler.sendUsersNotice(shId,subjectId,messageId,sendType)，由具体处理器完成资源分配/在线培训/会议排座的通知发送 | AbstractNoticeHandler.sendUsersNotice | 通知发送动作交由实现类执行 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/abstracts/notice/handler/AbstractNoticeHandler.java#L11` |
+| 4 | 无条件（前置校验通过后执行） | 处理器调用完成后用 ResponseUtil.ok() 返回无数据的成功响应 | ResponseUtil.ok | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminReceiptMessageController.java#L148-L149`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 subjectId、subjectType、messageId 或 sendType → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- 参数类型转换失败（如 subjectType/sendType 非整数） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- sendUsersNotice 的实际落库与消息推送副作用在实现类中，digest 未统计为 tablesWritten
+- subjectType 未注册处理器时 handler 为 null，后续行为无法静态确定
+- 请求体缓存与 JSON 参数合并过滤器对 POST 参数的合并规则未展开
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

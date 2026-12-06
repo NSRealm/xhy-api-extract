@@ -1,0 +1,257 @@
+{
+  "summary": "OA 表单提交接口（POST /mms/oa/apply/submit，@Idempotent，受 Bearer 令牌、开发环境内网免登与请求签名等横切规则约束）。读取 xhy_oa_template 校验后生成 ID 组装 xhy_oa_apply，反射回填固定字段并 formService.saveAnswers 写 xhy_form_answer；随后先 insert xhy_oa_apply 再 applicationService.start 启动流程（写 xhy_process、xhy_process_log、条件更新流程并发布事件），最后回填 processId 更新 xhy_oa_apply。校验或流程失败返回 HTTP 200、业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（入口先执行）",
+      "action": "按 shId 是否为空选择 templateMapper.selectByPrimaryKey 或 selectByPrimaryKeyWithTenant 读取 xhy_oa_template，并校验表单非空",
+      "targets": [
+        "xhy_oa_template"
+      ],
+      "outcome": "模板存在继续；不存在时返回 HTTP 200、业务码 447（表单）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L208-L212"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（模板校验通过后执行）",
+      "action": "SequenceUtils.getLongSequence 生成申请单 ID 并组装 xhy_oa_apply，读取 xhy_form_field 字段属性后用 ReflectUtils.setProps 回填固定字段",
+      "targets": [
+        "xhy_oa_apply",
+        "xhy_form_field"
+      ],
+      "outcome": "固定字段回填完成；反射赋值异常时抛出 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L215-L229",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1487"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "formService.saveAnswers 按页写 xhy_form_answer：answerMapper.batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective、updateByExampleSelective 新增或更新答案",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案落库，recordId 为本次申请单 ID",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L3260 if (updateUserInfo) 成立时触发",
+      "action": "updateUserInfoByAnswers 读取 xhy_user 同步用户字段，并 SpringUtil.publishEvent 发布 UserPersonInfoSyncEvent",
+      "targets": [
+        "xhy_user",
+        "UserPersonInfoSyncEvent"
+      ],
+      "outcome": "用户信息同步事件发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（表单答案保存后执行）",
+      "action": "applyMapper.insertSelective(processFormApply) 插入 xhy_oa_apply（先落申请记录再启动流程，applyBranchId 为空时 branchId 写 0）",
+      "targets": [
+        "xhy_oa_apply"
+      ],
+      "outcome": "申请记录插入成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L240-L242"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（申请记录落库后执行）",
+      "action": "applicationService.start 启动流程，processInstanceSupport.addProcess 通过 processMapper.insertSelective(process) 插入 xhy_process",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "流程实例创建并返回 XhyProcess",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L244-L250",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（流程实例创建后执行）",
+      "action": "genProcessLog 调用 processLogMapper.insertSelective(processLog) 写 xhy_process_log，随后 pipelineEngine.execute 推进审批管线",
+      "targets": [
+        "xhy_process_log",
+        "xhy_process"
+      ],
+      "outcome": "启动日志落库并执行首个审批动作",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L386-L417",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L73 if (expectedNodeId == null) 成立时触发（另一更新仅在 L64 if (result.isWait()) 成立时触发）",
+      "action": "processMapper.updateByPrimaryKeySelective(process) 与 processMapper.updateByExampleSelective(update,example) 按节点流转结果更新 xhy_process",
+      "targets": [
+        "xhy_process"
+      ],
+      "outcome": "流程当前节点/状态更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（流程启动完成后执行）",
+      "action": "回填 process.getId() 后 applyMapper.updateByPrimaryKeySelective(processFormApply) 更新 xhy_oa_apply 的 processId 关联",
+      "targets": [
+        "xhy_oa_apply"
+      ],
+      "outcome": "申请单与流程关联落库，接口返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L252-L254",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsOaApplyController.java#L51-L53"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_oa_apply",
+      "detail": "applyMapper.insertSelective(processFormApply) 插入申请单，applyMapper.updateByPrimaryKeySelective(processFormApply) 回填 processId",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L242",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L254"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 按页新增或更新答案（仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective(process) 创建流程实例；processMapper.updateByPrimaryKeySelective(process)（仅在 L73 if (expectedNodeId == null) 时）与 updateByExampleSelective(update,example)（仅在 L64 if (result.isWait()) 时）推进流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写入启动/审批日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "OaApplyServiceImpl.submit / FormServiceImpl.saveAnswers / ProcessApplicationService.start / ProcessPipelineEngine.execute",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L205",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L386",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L44"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher / SpringUtil.publishEvent",
+      "detail": "流程审批通过/驳回事件、节点进入/离开事件与 UserPersonInfoSyncEvent 发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L167-L171",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT 选项计数缓存",
+      "detail": "redisUtil.get/incr 读取并累加字段选项计数（仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 与 L1304 if (diff != 0) 分支触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295-L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "模板查询结果为空",
+      "result": "返回 HTTP 200、业务码 447，AssertUtils.notNull(processForm,\"表单\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L212"
+      ]
+    },
+    {
+      "condition": "ReflectUtils.setProps 反射赋值抛出异常",
+      "result": "返回 HTTP 200、业务码 447，抛出 ValidateException(\"参数保存错误\")",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L228"
+      ]
+    },
+    {
+      "condition": "生成申请单 ID 时系统时钟回拨（仅在 L102 if (nowTime < lastStamp) 成立时）",
+      "result": "返回 HTTP 200，抛出 RuntimeException（Clock moved backwards. Refusing to generate id）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "saveAnswers 必填参数校验失败（recordId/shId/formId/answers 为空）",
+      "result": "返回 HTTP 200、业务码 447，提示对应字段不能为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235"
+      ]
+    },
+    {
+      "condition": "仅在 L3238 if (formAnswers.getUserId() != null && formAnswers.getUserId() > 0) 成立且唯一性校验不通过",
+      "result": "返回 HTTP 200、业务码 447，提示您已提交，请勿重复提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240"
+      ]
+    },
+    {
+      "condition": "流程模板中未找到开始节点",
+      "result": "返回 HTTP 200、业务码 447，提示没有找到开始节点，请联系秘书处检查流程配置！",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L621"
+      ]
+    },
+    {
+      "condition": "流程节点图存在环形引用或下一个节点未找到",
+      "result": "返回 HTTP 200、业务码 447，提示可能存在环形引用或下一个节点未找到",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L54",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessPipelineEngine.java#L70"
+      ]
+    },
+    {
+      "condition": "并发审批导致流程节点已被他人处理",
+      "result": "返回 HTTP 200、业务码 447，提示流程已被他人处理，请刷新后重试！",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessNodeTransition.java#L72"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "prepareStart 与 pipelineEngine.execute 内部实现被截断，开始节点解析与后继节点流转细节无法静态确定。",
+    "doAddPageAns/doUpdatePageAns 被截断，xhy_form_answer 按页新增与更新的内部判据仅能依据 L3254 外层分支静态事实。",
+    "updateUserInfoByAnswers 内部同步的用户字段及 UserPersonInfoSyncEvent 消费方未在源码切片中展开。",
+    "xhy_process_node 的读取条件与 xhy_process 更新触发结果依赖流程模板配置，静态摘要未展开。"
+  ]
+}

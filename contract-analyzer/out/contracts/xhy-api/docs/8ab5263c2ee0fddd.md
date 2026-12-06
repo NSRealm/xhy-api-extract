@@ -314,7 +314,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端首页图标配置的「活动标题列表」接口，返回当前租户已发布活动的 id 与 title，无分页。位于 /admin 前缀下需管理端管理员鉴权（Bearer 令牌 + 主体类型校验，开发环境内网可免登直连），shId 由 @RequestShId 注入。数据流为构造 ZPExample 条件后单次只读查询 xhy_activity 并包装返回，无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（管理端鉴权通过且 @RequestShId 注入 shId 后执行） | 构造 ZPExample：shId 相等、deleted=0、publishStatus=1，按 activity_start_time desc 排序并只 selectProperties(id,title) | ZPExample | 得到活动标题查询条件 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L2016-L2020` |
+| 2 | 无条件（查询条件构造完成后执行） | 调用 activityMapper.selectByExample(example) 查询 xhy_activity 表，返回活动 id 与标题列表 | xhy_activity | 返回 List<XhyActivity>（仅含 id、title，无分页） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L2021`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L2014-L2022` |
+| 3 | 无条件（查询正常返回后执行） | 通过 ResponseUtil.ok(activityService.getTitles(shId)) 包装响应 | ResponseUtil | 返回 HTTP 200、业务码 0 的活动标题列表 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeIconController.java#L70-L74` |
+
+### 5.3 边界条件与异常分支
+
+- @RequestShId 上下文注入缺失（未登录或解析抛 NoAuthorityException） → 由 GlobeExceptionHandler 统一包装为 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 当前租户无已发布（publishStatus=1）且未删除的活动 → 返回空列表，HTTP 200、业务码 0（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L2016-L2021`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 接口无分页，活动数量多时返回全量列表，静态摘要未给出数量上限。
+- ZPExample 生成的具体 SQL 及实体字段映射由框架决定，摘要未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

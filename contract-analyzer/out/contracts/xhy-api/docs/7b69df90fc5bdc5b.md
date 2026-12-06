@@ -53,8 +53,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -80,7 +80,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：官网在线培训详情接口（GET /pcWeb/home/courseDetail），必填 query 参数 courseId，属 SecurityConfig 白名单公开路径，跳过认证但受全局 IP+URI 频控、请求签名、@DomainMapping 域名映射与非 String 参数空白转 null 解析器约束。控制器区分类渲染：trainingService.getPcCourseDetail 先按 courseId 读 zp_training_course，课程不存在/已删除返回 456；租户不符返回空对象；否则依次读 zp_activity_wxacode 补报名码、读 xhy_sign_up_info 补费用说明与证书名、读 xhy_sign_up_fee 补会员价、解析内容源课程并读 zp_online_classroom 汇总总学时。全链路只读，无写库与 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器通过 @DomainMapping 解析租户 shId，绑定必填 query 参数 courseId，调用 trainingService.getPcCourseDetail(shIdMapping, courseId) | PcHomeController#courseDetail, pcWeb.domainShId, courseId | 进入课程详情组装；courseId 缺失返回 443，类型错误返回 445 | `xhy-api/src/main/java/com/shy/pcWeb/controller/PcHomeController.java#L118-L130` |
+| 2 | 无条件（前置校验通过后执行） | 执行 courseMapper.selectByPrimaryKey(courseId) 读取 zp_training_course；课程为 null 或 deleted 为 true 时返回 null | zp_training_course, courseMapper.selectByPrimaryKey | 课程不存在/已删除时控制器返回 HTTP 200、业务码 456（未找到培训信息！），否则继续 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1071-L1075` |
+| 3 | 仅在 L1076 if (!Objects.equals(course.getShId(), shId)) 成立时触发 | 课程租户与域名映射 shId 不一致时直接返回 new ZpTrainingCourse() 空对象，不再查询报名码/费用/学时 | zp_training_course | 返回 HTTP 200、业务码 0 及空课程对象 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1076-L1078` |
+| 4 | 无条件（前置校验通过后执行） | 调用 wxacodeService.selectByTypeAndSubjectId(shId, WxCodeTypeEnum.WX_CODE_COURSE, courseId) 读 zp_activity_wxacode，命中时回填 course.setSignUpCode(registerCode) | zp_activity_wxacode, selectByTypeAndSubjectId | 有报名码则回填，无则跳过（详情只读，不补生成） | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1079-L1082`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L56-L64` |
+| 5 | 仅在 L1084 if (CollUtil.isNotEmpty(signUpInfos)) 成立时触发 | signUpInfoService.getListBySubjectIds(单元素 courseId, 2) 读 xhy_sign_up_info，取首条回填 feeDesc、feeRemark | xhy_sign_up_info, getListBySubjectIds | 有报名配置时回填费用说明；无则跳过 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1083-L1087`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L139-L148` |
+| 6 | 仅在 L1088 if (signUpInfo.getCertId() != null && signUpInfo.getCertId() > 0) 成立时触发 | certService.getCertById(signUpInfo.getCertId()) 执行 certMapper.selectByPrimaryKey 读 zp_cert（needContent=false，不查证书页面），命中时回填 course.setCertName(cert.getCertName()) | zp_cert, getCertById | 证书存在则回填证书名，不存在则跳过 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1088-L1093`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L247-L250` |
+| 7 | 无条件（前置校验通过后执行） | 调用 fillCourseFees 里的 signUpInfoService.getFeeBySubjectIds(课程 id 列表, 2) 读 xhy_sign_up_fee（并关联 xhy_sign_up_info），按 subjectId 回填 memberFee 与 noMemberFee | xhy_sign_up_fee, getFeeBySubjectIds | 命中费用配置时回填 fee/noMemberFee，未命中保持为空 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1096`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L404-L411` |
+| 8 | 无条件（前置校验通过后执行） | 解析内容源课程：CourseContentSourceSpiImpl.resolveContentCourseId 调 CourseContentResolver.getCourse 读 zp_training_course，内容源课程已删则回落自身 id，源课程再引用其他课程时抛被引用的课程不能再引用其他课程 | zp_training_course, resolveContentCourseId | 得到内容归属课程 id；命中非法二级引用返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/training/spi/CourseContentSourceSpiImpl.java#L19-L30`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L40-L64` |
+| 9 | 无条件（前置校验通过后执行） | onlineClassroomMapper.getTotalHoursByCourseId(shId, contentCourseId) 读 zp_online_classroom 汇总总学时并 course.setTotalHours；最后 ResponseUtil.ok(course) 返回 | zp_online_classroom, getTotalHoursByCourseId | HTTP 200、业务码 0，body 为含报名码、费用、证书名与总学时的课程对象 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L333-L339`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L113-L123` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 courseId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- courseId 参数类型转换失败（非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- courseId 对应课程不存在或 deleted 为 true → 返回 HTTP 200、业务码 456（未找到培训信息！）（`xhy-api/src/main/java/com/shy/pcWeb/controller/PcHomeController.java#L126-L128`）
+- 课程 shId 与域名映射租户不一致 → 返回 HTTP 200、业务码 0 及空课程对象（不泄露其他租户数据）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1076-L1078`）
+- 内容源被引用的课程自身又配置了 contentSourceId（二级引用） → 返回 HTTP 200、业务码 447，提示被引用的课程不能再引用其他课程（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L61-L62`）
+- 解析内容源时课程对象为 null（resolve 入参为空） → 返回 HTTP 200、业务码 447，提示未找到课程！（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L45`）
+- 域名映射上下文注入缺失（@DomainMapping 解析抛 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 被引用课程已删除时内容解析按自身课程 id 返回，总学时查询结果取决于 zp_online_classroom 数据。
+- fillCourseFees 依赖 getFeeBySubjectIds 的 XML 动态 SQL（foreach），未给出关联 xhy_sign_up_info 的完整 SQL。
+- 证书页面表 zp_cert_page/zp_cert_page_content 仅在 needContent=true 时读取，本接口传 false，不会触发。
+- 课程对象中 signUpCode/feeDesc 等字段的前端展示优先级未在 digest 中说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

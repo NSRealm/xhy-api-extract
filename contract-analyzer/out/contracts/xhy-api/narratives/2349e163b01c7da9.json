@@ -1,0 +1,120 @@
+{
+  "summary": "管理端首页阅读数据统计接口（GET /admin/home/statInteractiveData），管理端令牌认证、主体类型校验与签名校验后由 @RequestShId 注入 shId。分别统计本月与近 30 天文章阅读量：只读查询临时报表 zp_statistics_report_temporary 区间 SUM，若区间覆盖今天再叠加 Redis 中尚未落库的当天累计；随后生成近 30 天按日列表并组装 monthNum、lastNum、list、datas 返回。无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端鉴权与签名校验通过后 @RequestShId 注入 shId，计算 today 与近 30 天起点 last30Start",
+      "targets": [
+        "shId",
+        "today/last30Start"
+      ],
+      "outcome": "统计区间参数就绪",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L338-L353",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L89"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getArticleViewTotal 两次（本月、近 30 天）：statisticsReportTemporaryMapper.selectByExample(example) 按 shId+createTime 区间+type 查临时报表并累加 count",
+      "targets": [
+        "zp_statistics_report_temporary",
+        "statisticsReportTemporaryMapper.selectByExample"
+      ],
+      "outcome": "得到本月与近 30 天的库内阅读量合计",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L175-L183",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L141"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L179 if (isCoverToday(endDate)) 成立时触发",
+      "action": "调用 currentArticleView(shId)，即 redisUtil.hget(Constants.STATISTICS_REPORT + shId, ARTICLE_VIEW 类型)，读取尚未落库的当天累计并叠加到总量",
+      "targets": [
+        "Redis hash STATISTICS_REPORT+shId",
+        "monthNum/lastNum"
+      ],
+      "outcome": "总量补齐当天实时阅读数",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L245",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L227"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getArticleViewDailyList：statisticsReportTemporaryMapper.selectByExample(example) 查近 30 天记录，按 createTime 日期归并 count 到 TreeMap",
+      "targets": [
+        "zp_statistics_report_temporary",
+        "dailyMap"
+      ],
+      "outcome": "得到近 30 天逐日阅读量",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L185-L209"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L194 if (isCoverToday(endDate)) 成立时触发（区间覆盖今天）",
+      "action": "在该日列表中补当天一行：todayCount = currentArticleView(shId)，仅当 todayCount > 0 时按今天日期 merge 进 dailyMap",
+      "targets": [
+        "dailyMap",
+        "Redis 当天累计"
+      ],
+      "outcome": "输出列表包含今天的实时阅读量行",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L185-L209"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "把 monthNum、lastNum、按日 list 与固定表头 datas（统计日期、阅读量）put 进 HashMap，并 ResponseUtil.ok(map) 返回",
+      "targets": [
+        "map",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 含阅读量汇总与 30 天明细",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L338-L353",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis hash STATISTICS_REPORT+shId（ARTICLE_VIEW 字段）",
+      "detail": "读取当天尚未落库的文章阅读累计 hget，仅在 L179 if (isCoverToday(endDate)) 成立时叠加进统计结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L245",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L227"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "@RequestShId 上下文注入缺失（无有效登录态或解析失败）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 由 GlobeExceptionHandler 统一处理）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "临时报表中区间无记录且区间不覆盖今天",
+      "result": "合计为 0，按日列表为空数组，仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L219-L228"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "临时报表的 type 由 StatisticsReportTypeEnum.ARTICLE_VIEW 决定，其它统计类型的落库口径未展开。",
+    "Redis 当天累计的写入方（StatTask）未在切片中展开，哈希键组成仅从常量名推断。",
+    "区间边界使用 DateUtil.beginOfDay/endOfDay，时区与服务器时间行为依赖运行环境。"
+  ]
+}

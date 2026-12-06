@@ -1,0 +1,310 @@
+{
+  "summary": "POST /mms/expertApply/commit 提交专家申请：控制器以 @Validated 绑定 ZpExpertApply、@RequestUser 注入 myUserId 并受 @Idempotent 防重；commitApply 在 @Transactional 中校验登录用户、申请配置、个人信息页与手机号，按 exist 是否存在 insert 或 update zp_expert_apply，非草稿时重提或新起 xhy_process 审核流程并写 xhy_process_log，最后经 saveAnswer 写 xhy_form_answer。接口要求 Bearer 令牌，流程回调可能经 Feign 调用 xhy-declare 的 DeclareClient.getRecordById。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器即执行参数绑定；commitApply 内立即做基础校验）",
+      "action": "commit 绑定 @Validated @RequestBody ZpExpertApply 与 @RequestUser myUserId（@Idempotent 防重）；commitApply 断言 formPages 非空，登录用户存在、未删除且 shId 与申请协会一致",
+      "targets": [
+        "POST /mms/expertApply/commit",
+        "@RequestUser myUserId"
+      ],
+      "outcome": "formPages 为空抛 ValidateException 447；用户不存在/跨协会抛 BizException；通过后继续读取已有申请",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsExpertApplyController.java#L116-L122",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L314-L318"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（基础校验通过后执行）",
+      "action": "apply.id 非空时 selectByPrimaryKeyWithTenant 读 zp_expert_apply 并 checkApplyAccess 校验记录归属；随后校验申请未关闭（读 zp_expert_apply_describe）、会员推荐资格并归一专家类型",
+      "targets": [
+        "expertApplyMapper.selectByPrimaryKeyWithTenant",
+        "getApplyDescribeByShId",
+        "resolveActorTypeId"
+      ],
+      "outcome": "记录不存在/跨协会/他人记录抛 447 或 BizException；申请关闭抛 447；类型不可选时回落默认类型",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L319-L323",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L329-L337"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（读取已有申请后执行）",
+      "action": "getApplyPageFields 取个人信息页定义，校验仅提交一份、字段与定义一致、手机号一致并 checkByUniqueFlag 查重；getOneByMobileWithoutMemberInfo 读 xhy_user 按手机号查用户",
+      "targets": [
+        "getApplyPageFields",
+        "userService.checkByUniqueFlag",
+        "xhy_user"
+      ],
+      "outcome": "未找到个人信息页、字段缺失/变更、手机号不一致或唯一性冲突时抛 447 或 BizException；命中用户则继续查专家信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L343",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L372"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L373 if (user != null) 成立时触发",
+      "action": "expertService.getByUserId(user.getId()) 经 expertInfoMapper.selectByExampleLimitOne 读 zp_expert_info；命中则抛 447「当前手机号已经是专家，请不要重复申请！」",
+      "targets": [
+        "expertService.getByUserId",
+        "zp_expert_info"
+      ],
+      "outcome": "手机号已是专家时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L76",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L374-L375"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L378 if (!isDraft) 成立时触发",
+      "action": "getExistByMobile 后 expertApplyMapper.selectByExampleLimitOne(example) 读 zp_expert_apply，按 shId/mobile/deleted=0/applyStatus 0、3 判重（排除自身 id）",
+      "targets": [
+        "getExistByMobile",
+        "expertApplyMapper.selectByExampleLimitOne",
+        "zp_expert_apply"
+      ],
+      "outcome": "已提交过申请时返回 HTTP 200、业务码 447「当前手机号已提交过申请，请勿重复操作！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L379-L380",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L470-L481"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（判重通过后执行）",
+      "action": "设置 applyUser 与 applyStatus（草稿 -1、正式 0）；getProcessConfig 读 xhy_global_process_config 取 expertApply 模板 ID，getProcessStatus 取已有流程状态并断言草稿不能存于审核中",
+      "targets": [
+        "processTemplateService.getProcessConfig",
+        "processApplicationService.getProcessStatus"
+      ],
+      "outcome": "得到 processTemplateId 与 processAuditing；isDraft 且审核中时抛 ValidateException 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1041",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L394"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L397 if (exist == null) 成立时触发",
+      "action": "设置 createTime/updateTime 后 expertApplyMapper.insertSelective(apply) 插入 zp_expert_apply，生成申请 id 供答案保存与流程关联",
+      "targets": [
+        "expertApplyMapper.insertSelective",
+        "zp_expert_apply"
+      ],
+      "outcome": "新增申请记录成功，后续步骤使用回填的 apply.id",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L397-L400"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L397 else !(exist == null) 成立时触发",
+      "action": "设置 updateTime 后 expertApplyMapper.updateByPrimaryKeySelective(apply) 更新 zp_expert_apply 的申请内容与状态",
+      "targets": [
+        "expertApplyMapper.updateByPrimaryKeySelective",
+        "zp_expert_apply"
+      ],
+      "outcome": "更新已有申请记录（草稿/驳回重填）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L401-L404"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L407 if (exist != null && exist.getProcessId() != null && existProcessStatus != null) 成立时触发",
+      "action": "非审核中时 processApplicationService.reopenForResubmit(processId,myUserId) 重置 xhy_process；随后 audit(new ProcessAuditDto(processId,myUserId,1,\"修改内容，重新提交\")) 重提并写 xhy_process_log",
+      "targets": [
+        "processApplicationService.reopenForResubmit",
+        "processApplicationService.audit",
+        "xhy_process_log"
+      ],
+      "outcome": "已有流程回到审核中并追加审批日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L409-L412"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L407 else !(exist != null && exist.getProcessId() != null && existProcessStatus != null) 成立时触发",
+      "action": "startExpertApplyProcess 经 processMapper.insertSelective 新建 xhy_process 并流转节点写日志；processTemplateId 为空时 expertApplyMapper.updateByPrimaryKeySelective 回写 zp_expert_apply",
+      "targets": [
+        "startExpertApplyProcess",
+        "processMapper.insertSelective",
+        "zp_expert_apply"
+      ],
+      "outcome": "新建流程并推进到首节点，申请记录回写 processId",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L430"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发",
+      "action": "ProjectDeclareProcessCallback 调用 DeclareClient.getRecordById(recordId) 经 Feign 访问 xhy-declare 的 /admin/declaration/server/getRecordById",
+      "targets": [
+        "DeclareClient.getRecordById",
+        "/admin/declaration/server/getRecordById"
+      ],
+      "outcome": "跨服务返回申报记录用于流程回调；失败处理未在切片中展示",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L3094 if (exist.containsKey(pageBo.getId())) 成立时触发",
+      "action": "saveApplyRecord(apply) 调 formService.saveAnswer：按页是否存在既有答案执行 answerMapper.batchInsertSelectiveWithoutGeneratedKeys / updateByExampleSelective / batchUpdateSelective 写 xhy_form_answer",
+      "targets": [
+        "saveApplyRecord",
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案落库；控制器 ResponseUtil.ok(answers.getId()) 返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_expert_apply",
+      "detail": "expertApplyMapper.insertSelective（L397 if (exist == null)）与 updateByPrimaryKeySelective（L397 else 及 L407 else 分支）写入或更新专家申请记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L400",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L403"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.insertSelective 新建流程，processMapper.updateByPrimaryKeySelective / updateByExampleSelective 回写流程状态与节点（受 L407/L408/L73/L64 分支控制）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L45",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L59"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective 写入流程审批/流转日志（L407 if 已有流程分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys / updateByExampleSelective / batchUpdateSelective 保存申请表单答案（L3094 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "DeclareClient.getRecordById (/admin/declaration/server/getRecordById)",
+      "detail": "Feign 调用 xhy-declare 查询申报记录，仅 L53 if (CollUtil.isNotEmpty(nodes)) 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExpertApplyServiceImpl.commitApply 事务边界",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖申请写入、流程启动/审核与表单答案保存，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L312"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher.publishEvent",
+      "detail": "流程终止/节点流转时发布 toApprovedEvent / toRejectedEvent / toNodeEnteredEvent / toNodeLeftEvent 事件通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L47"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 表单选项计数键",
+      "detail": "redisUtil.incr(key,diff) 更新选项计数（L1304 if (diff != 0) 分支），并读取缓存计数校验上限",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "apply.formPages 为空",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：请升级小程序！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L314"
+      ]
+    },
+    {
+      "condition": "apply.id 非空但记录不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447（专家申请记录不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L212"
+      ]
+    },
+    {
+      "condition": "apply.id 非空且 applyStatus=1（审核中）",
+      "result": "返回 HTTP 200、业务码 447（记录暂不支持修改！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L323"
+      ]
+    },
+    {
+      "condition": "申请描述为空或 applyClose=true（专家申请已关闭）",
+      "result": "返回 HTTP 200、业务码 447（专家申请已关闭！请联系秘书处处理）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L331"
+      ]
+    },
+    {
+      "condition": "未找到个人信息页或提交的个人信息页超过一份",
+      "result": "返回 HTTP 200、业务码 447（未找到个人信息页/请提交完整的个人信息页！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L343"
+      ]
+    },
+    {
+      "condition": "个人信息页字段缺失、字段定义已变更或申请手机号与个人信息手机号不一致",
+      "result": "返回 HTTP 200、业务码 447（请提交完整的个人信息字段/申请字段已变更/手机号不一致）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L351"
+      ]
+    },
+    {
+      "condition": "非草稿提交且同手机号已有审核中/已通过（applyStatus 0/3）的申请",
+      "result": "返回 HTTP 200、业务码 447（当前手机号已提交过申请，请勿重复操作！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L380"
+      ]
+    },
+    {
+      "condition": "草稿保存但原流程处于审核中（isDraft 且 processAuditing）",
+      "result": "返回 HTTP 200、业务码 447（申请正在审核中，不能保存为草稿；如需修改请先撤回申请）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L394"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@RequestUser 注入失败时的 426 映射细节见全局处理器，切片未展开。",
+    "ProcessApplicationService 的 getProcessStatus/reopenForResubmit/audit 实现被截断，状态机细节未完全展示。",
+    "startExpertApplyProcess 内部各流程写库的具体先后顺序仅由静态 callSite 推断。",
+    "ProjectDeclareProcessCallback 的触发时机（哪个流程节点回调）未在切片中展示。",
+    "FormServiceImpl.saveAnswer 的页面/字段遍历与答案 id 生成策略被截断，未完整展示。",
+    "@Idempotent 的幂等键构成与并发冲突返回体未在切片中展示。"
+  ]
+}

@@ -1,0 +1,116 @@
+{
+  "summary": "GET /mms/pay/invoiceInfo：按支付单 pyId 查询该支付单关联的发票信息（含动态表单答案）。接口要求 Bearer 令牌并注入 @LoginInfo 主体；requireUserPayNotify 先读 zp_pay_notify 并校验归属，invoiceId 为空或 0 时直接返回空结果，否则 getByIdWithForm 读 zp_invoice_record 并装配 xhy_global_form_config、xhy_form_answer、xhy_form_field（含 Redis 选项计数回填），老数据兜底生成答案。静态闭包内无写库、无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "绑定 @RequestParam Integer pyId（必填）并注入 @LoginInfo principal。",
+      "targets": ["pyId", "XhyPrincipal"],
+      "outcome": "参数就绪；pyId 缺失返回 443、类型转换失败返回 445。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L230-L233", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireUserPayNotify：requirePrincipalShId 与 requirePrincipalUserId 校验主体，payNotifyService.getById(pyId) → payNotifyMapper.selectByPrimaryKey 读 zp_pay_notify，并校验 deleted/shId/userId 归属。",
+      "targets": ["zp_pay_notify"],
+      "outcome": "得到支付单；归属不符返回 447「未找到当前用户的支付单！」，无有效 userId 抛 NeedLoginException。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L316-L324", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L235 if (notify.getInvoiceId() == null || notify.getInvoiceId() == 0) 成立时触发",
+      "action": "返回 ResponseUtil.ok()，不再查询发票。",
+      "targets": ["TkPayNotify"],
+      "outcome": "HTTP 200 业务码 0，data 为空（该支付单未开票）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L235-L237"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "invoiceService.getByIdWithForm(invoiceId) → invoiceRecordMapper.selectByPrimaryKey(invoiceId) 读 zp_invoice_record。",
+      "targets": ["zp_invoice_record"],
+      "outcome": "得到发票记录（可能为 null）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L238", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L190-L194"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L195 if (record != null) 成立时触发",
+      "action": "formService.getGlobalFormConfig(record.shId) 读 xhy_global_form_config，按 getFormId 选表单；getAnsByRecordIdLimitOne 读 xhy_form_answer 与 xhy_form_field（含 shId=0 系统字段），回填选项计数 Redis。",
+      "targets": ["xhy_global_form_config", "xhy_form_answer", "xhy_form_field"],
+      "outcome": "发票记录填充抬头与接收人答案；Redis 读取异常被静默吞掉。",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L195-L199", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L33-L38"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L201 if (record.getInvoiceHeaderAnswer() == null && record.getInvoiceReceiverAnswer() == null) 成立时触发",
+      "action": "genInvoiceFormAnswer 兼容老数据：再读 xhy_global_form_config，按表单读 xhy_form_field，反射 zp_invoice_record 字段生成抬头/接收人答案。",
+      "targets": ["xhy_form_field", "ZpInvoiceRecord"],
+      "outcome": "填充兼容答案；无字段配置时答案保持 null。",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L201-L223", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L94"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok(invoiceRecord) 返回发票信息。",
+      "targets": ["ZpInvoiceRecord"],
+      "outcome": "HTTP 200 业务码 0，data 为发票记录（记录不存在时为 null）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L238", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT（表单选项计数）",
+      "detail": "读取 Redis 缓存回填表单选项计数（RedisUtil.get，异常静默吞掉；只读不写）。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L55", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 pyId",
+      "result": "返回 HTTP 200、业务码 443。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"]
+    },
+    {
+      "condition": "pyId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    },
+    {
+      "condition": "登录主体为空或缺少 shId",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到当前登录协会！」。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L360"]
+    },
+    {
+      "condition": "登录主体无有效 userId（为空或小于等于 0）",
+      "result": "抛出 NeedLoginException，经全局异常处理返回 HTTP 200（登录态失效）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L365-L366"]
+    },
+    {
+      "condition": "支付单不存在、已删除或 shId/userId 与当前主体不符",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到当前用户的支付单！」。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L320-L323"]
+    },
+    {
+      "condition": "支付单 invoiceId 为空或 0",
+      "result": "返回 HTTP 200、业务码 0，data 为空（不开票）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L235-L237"]
+    },
+    {
+      "condition": "invoiceId 对应发票记录不存在",
+      "result": "getByIdWithForm 返回 null，最终 HTTP 200、业务码 0，data 为 null。",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L192-L205", "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L238"]
+    },
+    {
+      "condition": "Redis 读取选项计数异常",
+      "result": "异常被静默捕获，选项计数保持 null，不影响发票信息返回。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L55"]
+    }
+  ],
+  "uncertainties": [
+    "getFormId 依赖 invoicingTo/specialTicket 与全局表单配置；xhy_global_form_config 缺失时直接解引用可能空指针，闭包未给出兜底。",
+    "formConfig.subjectPoolForm(formId) 的池表单映射规则未在切片展开，答案记录定位细节无法完全确认。",
+    "Redis 选项计数键由其它写接口维护，本接口只读，缓存内容与刷新时机不在闭包内。"
+  ]
+}

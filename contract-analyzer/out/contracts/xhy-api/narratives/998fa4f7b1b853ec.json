@@ -1,0 +1,122 @@
+{
+  "summary": "POST /server/process/addTemplate 创建流程模板及其开始/结束节点。路由命中安全链白名单（跳过认证），仅受请求体缓存与慢 SQL 日志影响；服务方法带 @Transactional(rollbackFor=Exception.class)。流程为 insertSelective 写入 xhy_process_template，再用 SequenceUtils.getLongSequence() 生成并插入开始/结束两个 xhy_process_node（start.passId 指向 end.id），最后返回模板 id；缺参返回 443、类型不符返回 445。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制层时执行）",
+      "action": "控制器以 @RequestParam 接收 shId(Integer) 与 title(String)，随后调用 processTemplateService.addTemplate(shId,title)",
+      "targets": [
+        "shId",
+        "title"
+      ],
+      "outcome": "缺参或类型不符在进入服务前即返回 443/445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/ProcessServer.java#L163-L166"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定通过后执行）",
+      "action": "构造 XhyProcessTemplate（name=title、shId=shId、listShow=false），processTemplateMapper.insertSelective(template) 写入 xhy_process_template 并回填 template.id",
+      "targets": [
+        "xhy_process_template"
+      ],
+      "outcome": "模板记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L974"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（模板写入成功后执行）",
+      "action": "initNode 用 SequenceUtils.getLongSequence() 生成开始节点（start、sortOrder=1）与结束节点（end、sortOrder=4），并回填 startNode.passId=endNode.id",
+      "targets": [
+        "xhy_process_node"
+      ],
+      "outcome": "得到已串联的开始/结束节点对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L222-L238"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（节点对象初始化完成后执行）",
+      "action": "processNodeMapper.insertSelective(startNode) 写入 xhy_process_node 开始节点",
+      "targets": [
+        "xhy_process_node"
+      ],
+      "outcome": "开始节点落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L982"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（开始节点插入后执行）",
+      "action": "processNodeMapper.insertSelective(endNode) 写入 xhy_process_node 结束节点，随后返回 template.getId()",
+      "targets": [
+        "xhy_process_node"
+      ],
+      "outcome": "HTTP 200 返回新模板 id；事务内异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L983"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_process_template",
+      "detail": "processTemplateMapper.insertSelective(template) 插入流程模板",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L974"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process_node",
+      "detail": "processNodeMapper.insertSelective(startNode)、processNodeMapper.insertSelective(endNode) 插入开始与结束节点",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L982",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L983"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProcessTemplateServiceImpl.addTemplate",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹模板与节点写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L968"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 shId 或 title",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "shId 参数类型不是整数，参数转换失败",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 生成节点 id 时系统时钟回拨",
+      "result": "HTTP 200、抛出 RuntimeException（Clock moved backwards. Refusing to generate id）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "title 仅作必填约束，重名与长度等业务校验未在 digest 中出现。",
+    "shId 未校验机构存在性，仅作为字段写入模板与节点。",
+    "insertSelective 是否回填自增主键取决于 Mapper 配置，未静态证实。",
+    "startNode.passId 引用尚未落库的 endNode.id，外键约束情况未在 digest 中体现。"
+  ]
+}

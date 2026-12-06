@@ -1,0 +1,128 @@
+{
+  "summary": "管理端保存特殊文件：shId 由 @RequestShId 注入为登录租户后进入 SpecialFileServiceImpl.save 事务，按 id 空否分流为新增与更新两种写库路径，写库表 zp_special_file、阅读权限另查 xhy_tag 与 zp_role。接口走 /admin Bearer 令牌认证与管理端主体校验，受请求签名等横切约束，业务校验失败返回 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "将 @RequestShId 注入的登录租户 shId 写入请求体 ZpSpecialFile，再调用 specialFileService.save(specialFile)。",
+      "targets": ["ZpSpecialFile 请求体", "登录租户 shId"],
+      "outcome": "进入 SpecialFileServiceImpl.save 保存事务",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSpecialFileController.java#L72-L78"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（方法入口校验）",
+      "action": "校验 specialFile 非空且 shId 非空、大于 0，否则抛 ValidateException(\"协会参数错误\")；通过后设置 updateTime。",
+      "targets": ["ZpSpecialFile"],
+      "outcome": "协会参数非法返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L178-L181"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L182 if (specialFile.getId() == null) 成立时触发",
+      "action": "调用 preparePermission(specialFile, null) 补齐阅读权限，publishStatus 为 true 时设置 publishTime，并设置 createTime。",
+      "targets": ["ZpSpecialFile 权限字段"],
+      "outcome": "权限字段补齐，准备插入新文件",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L182-L188"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L217 if (permissionType == ZpSpecialFile.PERMISSION_BY_MEMBER_TAG) 成立时触发",
+      "action": "标签权限：tagMapper.selectByExample(example) 校验标签属于本协会且未删除，否则抛 ValidateException(\"请选择本协会有效的会员标签\")。",
+      "targets": ["xhy_tag"],
+      "outcome": "标签无效返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L326"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L229 if (permissionType == ZpSpecialFile.PERMISSION_BY_ROLE) 成立时触发",
+      "action": "等级权限：roleMapper.selectLimitOne(record,null,null) 查本协会会员等级，无效时抛 ValidateException(\"请选择有效的会员等级\")。",
+      "targets": ["zp_role"],
+      "outcome": "等级无效返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L97"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L182 if (specialFile.getId() == null) 成立时触发",
+      "action": "调用 specialFileMapper.increaseSortOrder(specialFile.getShId(),1) 将已有文件排序后移，并把新文件 sortOrder 置 1。",
+      "targets": ["zp_special_file"],
+      "outcome": "同协会已有文件排序整体后移",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L189"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L182 if (specialFile.getId() == null) 成立时触发",
+      "action": "调用 specialFileMapper.insertSelective(specialFile) 插入新文件记录（含 createTime、publishTime 与权限字段）。",
+      "targets": ["zp_special_file"],
+      "outcome": "新文件落库",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L191"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L182 else !(specialFile.getId() == null) 成立时触发",
+      "action": "更新分支：specialFileMapper.selectByPrimaryKey(specialFile.getId()) 读原记录，不存在、已删除或 shId 不一致抛 ValidateException(\"文件不存在或无权操作\")。",
+      "targets": ["zp_special_file"],
+      "outcome": "校验不通过返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L193-L196"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L182 else !(specialFile.getId() == null) 成立时触发",
+      "action": "preparePermission 校验权限并按需补 publishTime，再 specialFileMapper.updateByPrimaryKeySelective(specialFile) 更新；事务提交后返回 ResponseUtil.ok()。",
+      "targets": ["zp_special_file", "HTTP 响应"],
+      "outcome": "文件选择性更新落库，返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L198-L202", "xhy-api/src/main/java/com/shy/admin/controller/AdminSpecialFileController.java#L77"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_special_file",
+      "detail": "新增：specialFileMapper.increaseSortOrder(specialFile.getShId(),1)（L189）后 specialFileMapper.insertSelective(specialFile)（L191）；更新：specialFileMapper.updateByPrimaryKeySelective(specialFile)（L202）。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L189", "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L191", "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L202"]
+    },
+    {
+      "kind": "transaction",
+      "target": "SpecialFileServiceImpl.save",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖排序后移、插入、更新与权限校验。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L176"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "specialFile 为空或 shId 为空/<=0（L178）",
+      "result": "返回 HTTP 200、业务码 447，提示“协会参数错误”",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L179"]
+    },
+    {
+      "condition": "更新分支原记录不存在、已删除或 shId 不一致（L194）",
+      "result": "返回 HTTP 200、业务码 447，提示“文件不存在或无权操作”",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L196"]
+    },
+    {
+      "condition": "标签权限下标签为空/<=0 或不属于本协会（L222）",
+      "result": "返回 HTTP 200、业务码 447，提示“请选择本协会有效的会员标签”",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L224"]
+    },
+    {
+      "condition": "等级权限下 roleCode 为空或不是本协会有效等级（L234）",
+      "result": "返回 HTTP 200、业务码 447，提示“请选择有效的会员等级”",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L237"]
+    },
+    {
+      "condition": "permissionType 既非会员标签也非会员等级（L229 else 分支）",
+      "result": "返回 HTTP 200、业务码 447，提示“阅读权限方式错误”",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L242"]
+    },
+    {
+      "condition": "@RequestShId 等上下文注入缺失抛出 NoAuthorityException",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    }
+  ],
+  "uncertainties": [
+    "increaseSortOrder 的 SQL 仅给出 XML L66-L72 片段，批量排序更新范围未完全展开。",
+    "RoleLevelEnum 具体取值未在切片中展示，等级边界判断细节无法确认。",
+    "慢 SQL 监控等横切规则仅记录日志，不影响接口返回。"
+  ]
+}

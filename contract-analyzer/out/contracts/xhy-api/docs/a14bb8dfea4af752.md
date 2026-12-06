@@ -57,6 +57,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -80,7 +81,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端更新申请所属/机构可选范围配置：POST /admin/chamberConfig/updateOfferApplyBranchConfig，属管理员接口（/admin 主体类型校验 + Bearer 令牌，开发环境内网直连可按 shId 注入租户）。服务在 @Transactional 中按会员/任职申请模式写 xhy_global_config 的申请成员类型，再查询 zp_chamber_branch 在线机构并按个人/企业勾选批量更新其成员类型，最后返回 HTTP 200、业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（方法入口先做参数归一化） | 解析 UpdateOfferApplyBranchConfigDto：取 shId，isMemberApplyMode(dto.getMode()) 判定会员申请模式，toIdSet 归一化 personalBranchIds/companyBranchIds，OfferApplyMemberTypeUtil.mergeType 计算 chamber 级成员类型。 | UpdateOfferApplyBranchConfigDto | 得到 memberMode、personalIds、companyIds 与 chamberType，供后续写库使用。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L745-L751`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（参数归一化通过后执行） | 写 xhy_global_config：按 memberMode 选择性设置 memberApplyChamberMemberType 或 offerApplyChamberMemberType，调用 globalConfigMapper.updateByPrimaryKeySelective(globalConfig)。 | xhy_global_config | 租户级申请成员类型配置落库，同时刷新 updateTime。 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L225-L229`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L752-L759` |
+| 3 | 无条件（全局配置写库后执行） | 查询 zp_chamber_branch：getChamberBranchesOnline(shId,null,null)，按 shId、deleted=0、branchType!=3 与在线条件构造 example，调用 chamberBranchMapper.selectByExample(example)。 | zp_chamber_branch | 得到租户在线机构列表，按 branch_type,sort_order 排序；列表为空则跳过后续机构更新。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L151-L169`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L761-L764` |
+| 4 | 仅在 L762 branches.isEmpty() 为 false（在线机构列表非空）时触发 | 逐条构造 TkChamberBranch 更新对象：按 personalIds/companyIds 判断勾选，mergeType 计算成员类型写入 memberApplyMemberType 或 offerApplyMemberType，并设置 updateTime 与 id。 | zp_chamber_branch, TkChamberBranch | 得到待批量更新的机构列表 updates；列表为空时不产生任何机构写入。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L765-L779` |
+| 5 | 仅在 L762 branches.isEmpty() 为 false（在线机构列表非空）时触发 | 写 zp_chamber_branch：调用 chamberBranchMapper.batchUpdateSelective(branches)，批量更新在线机构的成员类型与 updateTime。 | zp_chamber_branch | 机构级申请成员类型批量落库，方法随 @Transactional 提交。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L614-L617`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L780-L780` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_global_config`：globalConfigMapper.updateByPrimaryKeySelective(globalConfig) 选择性更新租户全局配置的申请成员类型及 updateTime。（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L225-L229`）
+- **db_write** `zp_chamber_branch`：chamberBranchMapper.batchUpdateSelective(branches) 批量更新在线机构的申请成员类型与 updateTime。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L614-L617`）
+- **transaction** `ChamberBranchServiceImpl.updateOfferApplyBranchConfig`：@Transactional(rollbackFor=Exception.class)：xhy_global_config 与 zp_chamber_branch 两次写入处于同一事务，异常整体回滚。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L742-L743`）
+
+### 5.3 边界条件与异常分支
+
+- getChamberBranchesOnline 返回空列表（租户无在线机构） → L762-L764 直接 return，不执行机构批量更新；接口仍返回 HTTP 200、业务码 0。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L761-L764`）
+- personalBranchIds/companyBranchIds 为 null、空集合或含 null 元素 → toIdSet 归一化为空集合，对应机构 mergeType 计算为未勾选类型（NONE），不报错。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L820-L825`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- UpdateOfferApplyBranchConfigDto 的字段校验注解与 APPLY_BRANCH_MODE_MEMBER 常量取值未在摘要中展开。
+- queryChamberBranches 使用的在线条件常量 UPLINE_ONLINE_CONDITION 的 SQL 片段未展开。
+- chamberBranchMapper.batchUpdateSelective 的 XML SQL 与分批策略未在摘要中给出。
+- @Validated 请求体校验失败的 HTTP/业务码映射未列入 responses，需运行时确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

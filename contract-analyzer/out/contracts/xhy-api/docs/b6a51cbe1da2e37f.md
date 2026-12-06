@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -80,7 +80,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改费用排序接口，POST /admin/signUp/updateFeeSort。需管理端 Bearer 令牌与租户上下文，shId 由 @RequestShId 注入，feeId 与 sortOrder 为必填 @RequestParam，签名校验等横切规则按全局配置生效。先按 id+sh_id 读取 xhy_sign_up_fee 确认存在（否则抛 BizException），再按 suId 与 feeType 查询同类型未删除票种列表并重排排序值，最后 batchUpdateSelective 批量写 xhy_sign_up_fee，成功返回业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AdminSignUpController 接收 shId、feeId、sortOrder，调用 signUpFeeService.updateFeeSort(shId, feeId, sortOrder)。 | signUpFeeService.updateFeeSort | 进入费用排序服务方法。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L98-L104` |
+| 2 | 无条件（前置校验通过后执行） | shId 非空时执行 feeMapper.selectByPrimaryKeyWithTenant(feeId,shId) 读 xhy_sign_up_fee；signUpFee 为空抛 BizException。 | xhy_sign_up_fee, feeMapper.selectByPrimaryKeyWithTenant | 费用不存在时返回错误响应，消息「未找到费用信息！」；存在则继续。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2153-L2158` |
+| 3 | 无条件（前置校验通过后执行） | getFeeListByType 用 feeMapper.selectByExample(example) 查同 suId、deleted=0 且 feeType 同类（0 或 >0）的 xhy_sign_up_fee，按 sort_order、create_time desc 排序。 | xhy_sign_up_fee, feeMapper.selectByExample | 得到待重排的同类型费用列表（票种或非票种费用组）。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2141-L2151` |
+| 4 | 无条件（前置校验通过后执行） | 调用 arrangeSort(feeList, sortOrder, feeId) 依据目标位置重排列表中各费用的 sortOrder 值。 | arrangeSort, XhySignUpFee.sortOrder | 内存中完成排序值重排，尚未落库。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2159-L2160` |
+| 5 | 无条件（前置校验通过后执行） | 执行 feeMapper.batchUpdateSelective(feeList) 批量写 xhy_sign_up_fee，持久化重排后的 sort_order。 | xhy_sign_up_fee, feeMapper.batchUpdateSelective | 批量更新列表中各费用记录的排序字段。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2161` |
+| 6 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok()。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 的成功 JSON。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L102-L103`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_up_fee`：SignUpFeeServiceImpl#updateFeeSort 重排列表后调用 feeMapper.batchUpdateSelective(feeList) 批量更新 xhy_sign_up_fee 的 sort_order。（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2161`）
+
+### 5.3 边界条件与异常分支
+
+- shId 为空（未注入租户）或按 id+sh_id 查询 xhy_sign_up_fee 无记录（signUpFee == null） → 抛出 BizException「未找到费用信息！」，由全局异常处理器返回 HTTP 200 错误响应（业务码未在 digest 中静态证实）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2156-L2157`）
+- 缺少必填请求参数 feeId 或 sortOrder → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- feeId 或 sortOrder 类型转换/绑定失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @RequestShId 上下文注入缺失（如未携带有效管理端登录态） → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- arrangeSort 的重排算法（整体平移、交换或重算等差序列）未在 digest 中提供源码切片。
+- BizException 的全局异常映射业务码未在 digest 的 responses 中列出（已知码为 0/426/443/445），无法静态确认。
+- batchUpdateSelective 对应的 SQL/XML 未在 digest 中展开，批量更新语句形态无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

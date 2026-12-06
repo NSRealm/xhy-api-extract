@@ -1,0 +1,203 @@
+{
+  "summary": "GET /minaAdmin/signUp/exportRequestList 供管理端导出报名审核列表：管理端 Bearer 会话与 /minaAdmin 主体校验、请求签名、全局 IP+URI 频控生效，shId 为必填查询参数。服务先按 keyword 与 keyType 反查报名人或报名申请 id（无匹配抛 447「暂无数据！」），再执行 requestMapper.getActivityAuditing 多表联查审核行，补齐票种名称与费用、报名人姓名、审核人展示名，最后用 ExcelUtils.writeExcel 生成《活动审核列表》并由 cosClientUtils.uploadFile 上传 COS。接口无写库与跨服务 Feign，副作用仅为生成并上传 xlsx 文件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端鉴权与横切校验：/minaAdmin 主体类型、Bearer 会话、请求签名、IP+URI 频控，并校验必填查询参数 shId",
+      "targets": [
+        "/minaAdmin/signUp/exportRequestList"
+      ],
+      "outcome": "校验通过进入控制器；缺失 shId 或参数类型错误由 GlobeExceptionHandler 转 443/445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L140-L142"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L288 if (keyType == 2) 成立时触发",
+      "action": "调用 payNotifyService.getUserIdsByCondition(keyword,shId,null)，经 UserPoolSpi 反查用户 id；结果为空抛 ValidateException(暂无数据！)",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "得到 userIds 过滤集；为空返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L287-L292",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L435-L443"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L293 if (keyType == 1) 成立时触发",
+      "action": "调用 signUpUserQuerySupport.getRequestIdByCondition(keyword,shId,suId)，即 signUpUserMapper.getRequestIdByCondition(keyword,shId,suId)；为空抛 ValidateException(暂无数据！)",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "得到 requestIds 过滤集；为空返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L293-L297",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L86-L87"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 requestMapper.getActivityAuditing(shId,suId,userIds,auditStatus,type,requestIds,feeId)，动态 SQL 联查 xhy_sign_up_request、xhy_sign_up_info、xhy_user、xhy_member、xhy_sign_request_fee、zp_pay_notify",
+      "targets": [
+        "xhy_sign_up_request",
+        "xhy_sign_up_info",
+        "xhy_sign_request_fee"
+      ],
+      "outcome": "得到 List<ActivityFeeAuditingExportBo> 审核导出行（可能为空列表）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L300",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpRequestMapper.xml#L53-152"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L311 if (!requestIds.isEmpty()) 成立时触发",
+      "action": "setFeeName 调用 requestFeeMapper.getFeeListByRequestIds(requestIds) 查 xhy_sign_request_fee、xhy_sign_up_fee，按 requestId 分组回填票种名称与合计费用",
+      "targets": [
+        "xhy_sign_request_fee",
+        "xhy_sign_up_fee"
+      ],
+      "outcome": "导出行 feeName/totalFee 被补齐；未匹配票种时费用置 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L309-L330",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignRequestFeeMapper.xml#L42-58"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "setSignUpUsername 调用 signUpUserQuerySupport.getByRequestIds(requestIds)，内部 signUpUserMapper.selectByExample 查未删除报名人（xhy_sign_up_user）并逗号拼接姓名",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "导出行 signUpUsername 回填；无报名人时保持空",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L201-L211",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L58-L79"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "fillAuditUserNames 收集 auditUserId，经 MemberUserService.getByIds(auditIds) 查 xhy_user 生成「用户名(手机号)」审核人展示名",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "导出行 auditUserName 回填；查不到用户时填 -",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L213-L246",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L144-L147"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 ExcelUtils.writeExcel(activityAuditing,活动审核列表,null,ActivityFeeAuditingExportBo.class) 生成 xlsx 字节数组",
+      "targets": [
+        "活动审核列表.xlsx"
+      ],
+      "outcome": "得到 byte[] Excel 内容；表头与实体类同时缺失时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L304",
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L111-L148"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 cosClientUtils.uploadFile(bytes,shId,CosFilePathEnum.EXCEL,FileSuffixEnum.XLSX) 将 xlsx 上传 COS 并生成访问地址",
+      "targets": [
+        "COS Excel 导出文件"
+      ],
+      "outcome": "返回文件 url；COS putObject 异常时记录日志并返回空串",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L306",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器用 ResponseUtil.ok(url) 包装导出文件地址返回",
+      "targets": [
+        "HTTP 响应体"
+      ],
+      "outcome": "HTTP 200、业务码 0、data 为导出文件 url",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L141-L142",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS xlsx 导出文件（活动审核列表）",
+      "detail": "ExcelUtils.writeExcel 生成 xlsx 字节后由 cosClientUtils.uploadFile 上传，对象名形如 shy/{shId}/<EXCEL>/<uuid>.xlsx",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L304-L306",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "keyType==2 且按关键字查不到任何用户（userIds 为空集合）",
+      "result": "HTTP 200、业务码 447、提示「暂无数据！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L290-L291"
+      ]
+    },
+    {
+      "condition": "keyType==1 且按关键字查不到报名申请（requestIds 为空集合）",
+      "result": "HTTP 200、业务码 447、提示「暂无数据！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L295-L296"
+      ]
+    },
+    {
+      "condition": "ExcelUtils.writeExcel 的 headers 与实体类 clazz 同时为 null",
+      "result": "HTTP 200、业务码 447、提示「excel表头数据不能为空！」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 shId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "suId/feeId/keyType/auditStatus 等参数类型转换或绑定失败",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "COS putObject 抛 CosClientException",
+      "result": "后端记录日志并返回空 url，接口仍为 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L291-L295"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getActivityAuditing 为 foreach/if/trim 动态 SQL，具体联表与过滤条件未在 digest 中展开。",
+    "keyType 非 1/2 时 keyword 不参与过滤，其分页与结果上限规则未静态展开。",
+    "getUserIdsByCondition 依赖 UserPoolSpi 各域实现，用户搜索匹配规则未展开。",
+    "Excel 列头由 ActivityFeeAuditingExportBo 注解决定，字段清单未展开。",
+    "COS 地址生成规则（genKey/域名/有效期）源码被截断，最终 url 形态无法确认。",
+    "zp_pay_notify 出现在 tablesRead，但 digest 未给出对应 dbOp 来源。"
+  ]
+}

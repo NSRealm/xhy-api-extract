@@ -1,0 +1,271 @@
+{
+  "summary": "会员端签署活动专家劳务合同（POST /mina/wx/signUp/signActivityExpertContract）：/mina/** 匿名准入叠加 Bearer/内网免登与请求签名校验，@RequestUser 注入当前用户。方法带 @Transactional：先用 selectByIdForUpdate 行锁读 xhy_sign_up_expert 并校验专家归属/报名配置/租户，已签署则幂等返回；否则校验签名文件、读启用模板渲染合同、生成 PDF 上传 COS，最后 updateContractInfo 写 xhy_sign_up_expert 并返回签署上下文。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（HTTP 请求进入控制器即执行）",
+      "action": "解析必填参数 xh_id、注入 @RequestUser userId，校验 @RequestBody @Validated signDto，调用 activityExpertContractService.sign",
+      "targets": [
+        "WxActivityExpertContractController",
+        "ActivityExpertContractServiceImpl.sign"
+      ],
+      "outcome": "进入事务化业务方法，最终由 ResponseUtil.ok 包装返回",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxActivityExpertContractController.java#L33-L39"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L142 if (shId == null || userId == null || signUpExpertId == null) 成立时触发",
+      "action": "loadAndAssertAccess 校验 xh_id、当前用户、signDto.id 三个参数，任一为空即抛 BizException（参数错误）",
+      "targets": [
+        "ActivityExpertContractServiceImpl.loadAndAssertAccess"
+      ],
+      "outcome": "返回 HTTP 200，抛 BizException「参数错误」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L141-L144"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（参数非空后执行）",
+      "action": "调用 signUpExpertMapper.selectByIdForUpdate(signUpExpertId) 加行锁读 xhy_sign_up_expert，校验未删除且 shId 与 xh_id 一致",
+      "targets": [
+        "xhy_sign_up_expert",
+        "signUpExpertMapper.selectByIdForUpdate"
+      ],
+      "outcome": "记录不存在或已删除抛「未找到活动专家记录」，shId 不一致抛「无权限访问该活动专家记录」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L145-L153",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpExpertMapper.xml#L54-78"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（活动专家记录加锁校验通过后执行）",
+      "action": "调用 expertService.getExpertById 经 expertInfoMapper.selectByPrimaryKey(id) 读 zp_expert_info，校验其 userId 等于当前用户",
+      "targets": [
+        "zp_expert_info",
+        "expertInfoMapper.selectByPrimaryKey"
+      ],
+      "outcome": "专家信息不存在或归属不符抛 BizException「无权限访问该活动专家记录」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L155-L158",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L109-L112"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（专家归属校验通过后执行）",
+      "action": "调用 signUpInfoService.getSignUpInfoById 经 signUpInfoMapper.selectByPrimaryKey(id) 读 xhy_sign_up_info 校验 shId，再校验 signStatus 为 TRUE",
+      "targets": [
+        "xhy_sign_up_info",
+        "xhy_sign_up_expert",
+        "signUpInfoMapper.selectByPrimaryKey"
+      ],
+      "outcome": "报名配置异常抛「未找到活动报名配置」，未提交表单抛「请先提交专家表单」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L159-L165",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L62"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（表单提交校验通过后执行）",
+      "action": "调用 userService.getById 经 userMapper.selectByPrimaryKey(userId) 读 xhy_user，校验其 shId 与 xh_id 一致",
+      "targets": [
+        "xhy_user",
+        "userMapper.selectByPrimaryKey"
+      ],
+      "outcome": "用户不存在或 shId 不一致抛 BizException「未找到专家用户信息」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L166-L169",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L94 if (StringUtils.isNotBlank(access.signUpExpert.getSignedContractUrl())) 成立时触发",
+      "action": "检测到已签署合同 URL 时直接 buildContext 返回，不再重复生成/上传/写库",
+      "targets": [
+        "ActivityExpertContractServiceImpl.buildContext"
+      ],
+      "outcome": "HTTP 200，业务码 0，返回已签署的合同上下文（幂等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L94-L96"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（未签署且通过全部访问校验后执行）",
+      "action": "assertContractRequired 校验活动开启专家合同，再校验 signatureUrl 为本人活动签名文件（isOwnedActivitySignatureUrl），不通过抛异常",
+      "targets": [
+        "ActivityExpertContractServiceImpl.assertContractRequired",
+        "XhyStorageUrlUtils.isOwnedActivitySignatureUrl"
+      ],
+      "outcome": "活动未开启抛「当前活动无需签署劳务合同」，签名无效抛「专家签名文件无效」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L97-L102",
+        "xhy-common/src/main/java/com/shy/common/util/XhyStorageUrlUtils.java#L52-L66"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（合同开启且签名文件校验通过后执行）",
+      "action": "getEnabledTemplate 调 laborContractTemplateMapper.selectByExampleLimitOne(example) 读 xhy_labor_contract_template，resolveTemplateContent 替换 #{...}，fillSignature 嵌入签名图",
+      "targets": [
+        "xhy_labor_contract_template",
+        "laborContractTemplateMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "生成带签名的合同 HTML；模板不可用抛「协会尚未配置可用的劳务合同模板」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L104-L106",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/LaborContractTemplateServiceImpl.java#L47-L49"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（合同 HTML 生成后执行）",
+      "action": "buildPdfDocument/resolvePdfPageHeight/applyPdfStyle 后经 HtmlPdfUtils.render 渲染 pdfBytes，再 cosClientUtils.uploadFile(pdfBytes,...) 上传 COS 得 contractUrl",
+      "targets": [
+        "HtmlPdfUtils.render",
+        "cosClientUtils.uploadFile"
+      ],
+      "outcome": "PDF 为空抛「劳务合同PDF生成失败」，上传结果为空抛「劳务合同文件上传失败」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L107-L117"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（PDF 已生成并上传成功后执行）",
+      "action": "构造 update（签名地址、背景、合同 URL、sha256 摘要、合同内容、签署时间），调用 signUpExpertMapper.updateContractInfo(update) 写 xhy_sign_up_expert",
+      "targets": [
+        "xhy_sign_up_expert",
+        "signUpExpertMapper.updateContractInfo"
+      ],
+      "outcome": "更新影响行数不为 1 抛 BizException「劳务合同签署状态已变更，请重新进入」，成功则回填内存对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L119-L130",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpExpertMapper.xml#L80-92"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（写库成功后执行）",
+      "action": "把 update 字段回填 access.signUpExpert，调用 buildContext 组装签署结果，由 ResponseUtil.ok 返回",
+      "targets": [
+        "ActivityExpertContractContextVo",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200，业务码 0，返回签约后的合同上下文 JSON",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L132-L138",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_expert",
+      "detail": "signUpExpertMapper.updateContractInfo(update) 写入专家签名地址、合同背景、已签合同 URL/摘要/内容与签署时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L119-L130",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpExpertMapper.xml#L80-92"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ActivityExpertContractServiceImpl.sign",
+      "detail": "@Transactional(rollbackFor=Exception.class)：PDF 生成、COS 上传与 updateContractInfo 在同一事务方法内，异常时数据库写回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L91"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS PDF 合同文件",
+      "detail": "cosClientUtils.uploadFile(pdfBytes, shId, CosFilePathEnum.PDF, FileSuffixEnum.PDF) 上传生成的劳务合同 PDF，contractUrl 写入签署记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L113-L117"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 xh_id，或请求体 signDto 缺失",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "signDto 请求体参数绑定",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException → GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（如 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "记录 signedContractUrl 已非空（重复签署）",
+      "result": "幂等返回 HTTP 200、业务码 0 的已有合同上下文，不重复生成 PDF 与写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L94-L96"
+      ]
+    },
+    {
+      "condition": "signatureUrl 非本人活动签名图或不在可信存储前缀内",
+      "result": "返回 HTTP 200、业务码 447，抛 BizException「专家签名文件无效」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L100-L101",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "PDF 渲染结果为空或上传 COS 返回空地址",
+      "result": "返回 HTTP 200、业务码 447，抛 BizException「劳务合同PDF生成失败」或「劳务合同文件上传失败」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L111-L116"
+      ]
+    },
+    {
+      "condition": "并发送达导致 updateContractInfo 更新行数不为 1",
+      "result": "返回 HTTP 200、业务码 447，抛 BizException「劳务合同签署状态已变更，请重新进入」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L128-L130"
+      ]
+    },
+    {
+      "condition": "模板不可用、合同签名区域数量不为 1 或内容过长无法排版",
+      "result": "返回 HTTP 200、业务码 447，抛「协会尚未配置可用的劳务合同模板」/「劳务合同模板签名区域无效」/「劳务合同内容过长，无法生成PDF」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L214-L215",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityExpertContractServiceImpl.java#L259-L260"
+      ]
+    },
+    {
+      "condition": "@Valid/@Validated 请求体或表单参数绑定校验失败（BindException/MethodArgumentNotValidException）",
+      "result": "返回 HTTP 200、业务码 443（GlobeExceptionHandler#L62-L66 调用 ResponseUtil.badArgument()）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "buildPdfDocument、HtmlPdfUtils.render、COSClientUtils.uploadFile 的源码切片被截断，PDF 排版与上传实现细节未能完整核实。",
+    "COS 上传发生在数据库写之前，事务回滚不会删除已上传对象，残留文件清理机制未在切片中体现。",
+    "签名文件白名单前缀校验依赖的存储域名配置未在切片中给出，具体可信域范围无法静态确认。"
+  ]
+}

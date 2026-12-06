@@ -1,0 +1,269 @@
+{
+  "summary": "COS 压缩回调接口（ANY /superAdmin/compressUrl/callback），命中安全链 ignore-path 白名单，完全跳过认证与主体校验，仅受全局 IP+URI 频控、请求体缓存与 MyBatis 慢 SQL 监控等横切规则影响。接口解析 COS TaskFinish 回调体，遍历 JobsDetail 中 Code=Success 的成功任务，按 JobId 查询 xhy_compress_url，回写 status=2 与 newUrl 后调用 modifySourceUrl 更新 zp_online_classroom 视频地址与压缩记录状态，随后调用 deleteCompress 推进删除状态；这两次服务调用的异常被 controller 内 try/catch 捕获仅记录日志，接口最终统一返回 ResponseUtil.ok()（HTTP 200、业务码 0）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入 Spring MVC 业务方法前的安全过滤器链执行）",
+      "action": "安全链白名单放行：/superAdmin/compressUrl/callback 命中 SecurityConfig 的 ignore-path 配置，完全跳过认证与主体校验，不解析 Bearer 会话。",
+      "targets": ["安全过滤器链", "public_ignore_path 白名单"],
+      "outcome": "authLevel=public_ignore_path，无需登录态即可进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L291"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 controller 前的过滤器链执行）",
+      "action": "全局横切规则生效：全局 IP+URI 频控与官网关闭开关过滤器对请求计数/限流，RequestBodyFilter 缓存请求体并合并 JSON 参数，MyBatis 慢 SQL 监控记录耗时超过 1000ms 的 SQL。",
+      "targets": ["RateLimitConfig 频控过滤器", "RequestBodyFilter", "SlowSqlInterceptor"],
+      "outcome": "频控或官网关闭开关命中时由过滤器直接处理；正常请求继续进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48",
+        "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L20-L21",
+        "xhy-common/src/main/java/com/shy/common/mybatis/config/MybatisConfig.java#L29-L36",
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/SlowSqlInterceptor.java#L31-L118"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（接口被调用后首先执行）",
+      "action": "controller callback 以 @RequestBody String body 接收回调体，记录日志 log.info(\"=============cos压缩回调：{}\", body)，并用 CommonUtil.isNotBlank(body) 判断请求体是否为空。",
+      "targets": ["SuperCompressUrlController#callback", "body"],
+      "outcome": "body 为空时跳过全部解析与写库，直接返回 ResponseUtil.ok()；body 非空则继续 JSON 解析。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperCompressUrlController.java#L57-L91"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 body 非空时触发",
+      "action": "JSONObject.parseObject(body) 解析回调 JSON 并读取 EventName；仅当 EventName 等于 \"TaskFinish\" 时取 JobsDetail 数组并按下标循环。",
+      "targets": ["EventName", "JobsDetail"],
+      "outcome": "EventName 非 TaskFinish 时循环不执行，直接返回 ResponseUtil.ok()。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperCompressUrlController.java#L57-L91"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L69 if (\"Success\".equals(item.getString(\"Code\"))) 成立时触发",
+      "action": "对每个 JobsDetail 子项判断 Code；Code 为 \"Success\" 时读取 JobId，并从 Operation.Output.Object 取出压缩后的 COS 对象名 newUrl。",
+      "targets": ["JobsDetail", "JobId", "Operation.Output.Object"],
+      "outcome": "仅成功任务进入后续查询；Code 非 Success 的子项被跳过。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperCompressUrlController.java#L57-L91"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L69 if (\"Success\".equals(item.getString(\"Code\"))) 成立时触发",
+      "action": "调用 adminCompressUrlService.findByJobId(jobId)：构造 ZPExample 条件 jobId，并执行 compressUrlMapper.selectByExampleLimitOne(example) 查询 xhy_compress_url。",
+      "targets": ["xhy_compress_url", "compressUrlMapper.selectByExampleLimitOne(example)"],
+      "outcome": "返回匹配 jobId 的压缩记录；无匹配时返回 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L196-L201",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L200"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L73 if (compressUrl != null) 成立时触发",
+      "action": "查询结果非空时回填压缩结果：compressUrl.setStatus(2)、compressUrl.setNewUrl(sourceUrl 按 \"shy/\" 截断后拼接 newUrl)、compressUrl.setUpdateTime(new Date())。",
+      "targets": ["XhyCompressUrl", "status=2", "newUrl"],
+      "outcome": "内存对象准备完成，等待 update 落库。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperCompressUrlController.java#L57-L91"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L73 if (compressUrl != null) 成立时触发",
+      "action": "调用 adminCompressUrlService.update(compressUrl)，内部执行 compressUrlMapper.updateByPrimaryKeySelective(compressUrl) 更新 xhy_compress_url 的 status/new_url/update_time。",
+      "targets": ["xhy_compress_url", "compressUrlMapper.updateByPrimaryKeySelective(compressUrl)"],
+      "outcome": "压缩记录 status=2 落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L203-L206",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L205"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L73 if (compressUrl != null) 成立时触发（update 之后调用 modifySourceUrl）",
+      "action": "调用 adminCompressUrlService.modifySourceUrl(id)：先执行 compressUrlMapper.selectByPrimaryKey(id) 读取 xhy_compress_url，记录为 null 抛 ValidateException(\"参数错误！\")，status != 2 抛 ValidateException(\"状态不对！\")。",
+      "targets": ["xhy_compress_url", "compressUrlMapper.selectByPrimaryKey(id)"],
+      "outcome": "参数/状态校验失败抛 ValidateException（异常类型映射业务码 447），否则进入 tableName 分支。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L146-L175",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L148",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L150",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L153"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L155 if (\"zp_online_classroom\".equals(compressUrl.getTableName())) 成立时触发",
+      "action": "当压缩记录 tableName 为 zp_online_classroom 时，执行 onlineClassroomMapper.selectByPrimaryKey(compressUrl.getTableId()) 读取 zp_online_classroom；课程为 null 或 deleted 抛 ValidateException(\"课程不存在！\")，compressUrl.sourceUrl 与课程 videoUrl 不一致抛 ValidateException(\"课程链接已经发生变化！\")。",
+      "targets": ["zp_online_classroom", "onlineClassroomMapper.selectByPrimaryKey(compressUrl.getTableId())"],
+      "outcome": "课程校验通过才继续更新；否则抛 ValidateException（被 controller try/catch 捕获并记录日志）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L146-L175",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L156",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L158",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L161"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L163 if (CommonUtil.isNotBlank(compressUrl.getNewUrl())) 成立时触发",
+      "action": "newUrl 非空时构造 ZpOnlineClassroom updateItem（id、videoUrl=newUrl），执行 onlineClassroomMapper.updateByPrimaryKeySelective(updateItem) 更新 zp_online_classroom。",
+      "targets": ["zp_online_classroom", "onlineClassroomMapper.updateByPrimaryKeySelective(updateItem)"],
+      "outcome": "课程视频地址被更新为压缩后的新地址。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L146-L175",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L167"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L163 if (CommonUtil.isNotBlank(compressUrl.getNewUrl())) 成立时触发",
+      "action": "更新课程后同步设置 compressUrl.setStatus(3)、setUpdateTime(new Date())，并执行 compressUrlMapper.updateByPrimaryKeySelective(compressUrl) 更新 xhy_compress_url。",
+      "targets": ["xhy_compress_url", "compressUrlMapper.updateByPrimaryKeySelective(compressUrl)"],
+      "outcome": "压缩记录 status=3 落库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L146-L175",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L172"
+      ]
+    },
+    {
+      "order": 13,
+      "condition": "仅在 L73 if (compressUrl != null) 成立时触发（modifySourceUrl 未抛异常后调用 deleteCompress）",
+      "action": "调用 adminCompressUrlService.deleteCompress(id)：执行 compressUrlMapper.selectByPrimaryKey(id) 读取 xhy_compress_url，记录为 null 抛 ValidateException(\"参数错误！\")，status != 3 抛 ValidateException(\"状态不对！\")；sourceUrl 非空时调用 cosClientUtils.logicDeleteFile(compressUrl.getSourceUrl())。",
+      "targets": ["xhy_compress_url", "cosClientUtils.logicDeleteFile"],
+      "outcome": "校验失败抛 ValidateException；sourceUrl 为空的记录跳过文件处理，不写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L177-L194",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L179",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L181",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L184",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L192-L202"
+      ]
+    },
+    {
+      "order": 14,
+      "condition": "仅在 L186 if (CommonUtil.isNotBlank(compressUrl.getSourceUrl())) 成立时触发",
+      "action": "调用 logicDeleteFile 后设置 compressUrl.setStatus(4)、setUpdateTime(new Date())，执行 compressUrlMapper.updateByPrimaryKeySelective(compressUrl) 更新 xhy_compress_url。",
+      "targets": ["xhy_compress_url", "compressUrlMapper.updateByPrimaryKeySelective(compressUrl)"],
+      "outcome": "压缩记录 status=4 落库；sourceUrl 为空则不更新。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L177-L194",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L192"
+      ]
+    },
+    {
+      "order": 15,
+      "condition": "无条件（modifySourceUrl/deleteCompress 的异常均被 try/catch 捕获，处理结束后执行）",
+      "action": "controller 执行 return ResponseUtil.ok() 返回统一成功响应。",
+      "targets": ["ResponseUtil.ok()", "HTTP 200"],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 响应。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperCompressUrlController.java#L57-L91"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_compress_url",
+      "detail": "回调成功分支调用 compressUrlMapper.updateByPrimaryKeySelective(compressUrl) 回写 status=2、new_url、update_time（仅在 L73 if (compressUrl != null) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L203-L206",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L205"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_online_classroom",
+      "detail": "modifySourceUrl 中 onlineClassroomMapper.updateByPrimaryKeySelective(updateItem) 更新课程 videoUrl（仅在 L163 if (CommonUtil.isNotBlank(compressUrl.getNewUrl())) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L167"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_compress_url",
+      "detail": "modifySourceUrl 中 compressUrlMapper.updateByPrimaryKeySelective(compressUrl) 将 status 置 3（仅在 L163 if (CommonUtil.isNotBlank(compressUrl.getNewUrl())) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L172"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_compress_url",
+      "detail": "deleteCompress 中 compressUrlMapper.updateByPrimaryKeySelective(compressUrl) 将 status 置 4（仅在 L186 if (CommonUtil.isNotBlank(compressUrl.getSourceUrl())) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L192"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 源文件逻辑删除（cosClientUtils.logicDeleteFile）",
+      "detail": "deleteCompress 在 sourceUrl 非空时调用 COSClientUtils.logicDeleteFile 逻辑删除源文件；源码切片显示该方法实现体被整体注释，当前不会实际执行 COS 复制/删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L177-L194",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L192-L202"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "body 为空、EventName 非 TaskFinish，或 JobsDetail 中没有 Code=Success 的子项",
+      "result": "不触发任何数据库读写，直接返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperCompressUrlController.java#L57-L91"
+      ]
+    },
+    {
+      "condition": "findByJobId 未查到 compressUrl（compressUrl == null）",
+      "result": "跳过状态回填、update 与后续 modifySourceUrl/deleteCompress 调用，返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperCompressUrlController.java#L57-L91",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L200"
+      ]
+    },
+    {
+      "condition": "modifySourceUrl 中记录不存在或状态不为 2",
+      "result": "抛出 cn.hutool.core.exceptions.ValidateException(\"参数错误！\"/\"状态不对！\")，异常类型映射 HTTP 200、业务码 447；但该异常被 controller 的 try/catch 捕获仅记录日志，接口仍返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L150",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L153",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "modifySourceUrl 中课程不存在/已删除，或压缩记录 sourceUrl 与课程 videoUrl 不一致",
+      "result": "抛出 ValidateException(\"课程不存在！\"/\"课程链接已经发生变化！\")，按全局映射为 HTTP 200、业务码 447；实际被 controller try/catch 捕获记录日志，接口返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L158",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L161",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "deleteCompress 中记录不存在或状态不为 3",
+      "result": "抛出 ValidateException(\"参数错误！\"/\"状态不对！\")，异常类型映射 HTTP 200、业务码 447；实际被 controller try/catch 捕获记录日志，接口返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L181",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdminCompressUrlServiceImpl.java#L184",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "回调体 JSON 解析失败（JSONObject.parseObject 抛出的 JSONException）或 EventName/JobsDetail/Operation 等字段缺失、类型不符时的处理未在 digest 的业务异常闭包中列出，其异常映射与响应无法静态确认。",
+    "modifySourceUrl 与 deleteCompress 抛出的 ValidateException 在 controller 内被 try/catch 捕获并仅记录日志，因此业务码 447 的全局映射通常不会对该接口生效；仅当异常逃逸时才按 GlobeExceptionHandler 映射。",
+    "COSClientUtils.logicDeleteFile 的实现体在源码切片中全部被注释，COS 侧源文件是否真正被逻辑删除无法静态确认。",
+    "updateByPrimaryKeySelective 只更新非 null 字段，xhy_compress_url 与 zp_online_classroom 的字段级更新范围取决于 MyBatis 生成 SQL，digest 未展开。"
+  ]
+}

@@ -1,0 +1,254 @@
+{
+  "summary": "管理端取消报名接口（POST /minaAdmin/signUp/cancelRequest），属 /minaAdmin 管理端路由，需管理员 Bearer 令牌并通过请求签名与全局 IP+URI 频控。控制器以 -1L 代表秘书处调用 cancelRegistrationAll：事务外先对已支付的微信报名发起退款（命中则直接返回），事务内锁定支付单与报名请求并复核状态后，按是否需要审核走完整取消（回写 xhy_sign_up_user、xhy_sign_up_code、xhy_voucher、xhy_voucher_record、xhy_user_attend、xhy_pay_log、zp_invoice_record、xhy_form_answer 等表）或仅更新 xhy_sign_up_request 取消状态，并清理 Redis 缓存、发布取消事件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（管理端鉴权、签名与频控通过后进入控制器）",
+      "action": "接收必填 @RequestParam Long requestId 并调用 signUpUserService.cancelRegistrationAll(requestId, -1L)（userId=-1 表示秘书处操作）",
+      "targets": ["requestId", "cancelRegistrationAll"],
+      "outcome": "进入取消报名流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L187-L197",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在报名 pyId>0 且支付单 payStatus=1、payType=1（微信）、userId=-1 时触发退款调用",
+      "action": "getRequestWithCode 读取报名申请，payNotifyMapper.selectByPrimaryKey 取支付单；命中已支付微信单则 signUpPaySpi.initiateOrderRefund(pyId) 发起退款（退款链路写 xhy_pay_log），随后直接返回、不写报名状态",
+      "targets": ["xhy_sign_up_request", "zp_pay_notify", "xhy_pay_log"],
+      "outcome": "退款发起成功则返回 HTTP 200、业务码 0（复刻原退款分支直接 return 语义）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4109-L4132",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/spi/order/SignUpPaySpiImpl.java#L77-L85"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（事务外退款前置返回 false 后进入 transactionTemplate）",
+      "action": "读取报名快照 getRequestWithCode 并校验未删除，payNotifyService.getByIdForUpdate 加锁读支付单，再 signUpRequestMapper.selectByIdForUpdate(requestId) 加行锁",
+      "targets": ["xhy_sign_up_request", "zp_pay_notify"],
+      "outcome": "快照/加锁记录不存在或已删除时抛 ValidateException(未找到报名记录！)（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4137-L4157",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L515-L519"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（报名请求行锁获取之后执行）",
+      "action": "复核 userId 权限、cancelStatus 幂等（=1 直接返回）、取消审核中（=0 且 userId!=-1 拦截）与加锁前后 pyId 是否变化",
+      "targets": ["xhy_sign_up_request"],
+      "outcome": "无权限/审核中/支付状态已变化时抛 ValidateException，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4159-L4172"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L4182 if (payNotify.getPayStatus() == 1) 成立时触发",
+      "action": "signUpPaySpi.markWaitRefund(pyId) 调用 updateById，payNotifyMapper.updateByPrimaryKeySelective(payNotify) 将 zp_pay_notify 退款状态置为等待退款并置 needAudit=true",
+      "targets": ["zp_pay_notify"],
+      "outcome": "支付单 refundStatus=WAIT_REFUND、refundTime/updateTime 刷新",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4181-L4186",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L4182 else !(payNotify.getPayStatus() == 1) 成立时触发（有费用未支付）",
+      "action": "signUpPaySpi.deletePayNotify(pyId) 调用 payNotifyService.delete，最终 payNotifyMapper.logicDeleteById(id) 逻辑删除 zp_pay_notify 支付单",
+      "targets": ["zp_pay_notify"],
+      "outcome": "支付单被逻辑删除，needAudit 保持 false",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4187-L4190",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L175-L178"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L4193 if (!needAudit) 成立时触发",
+      "action": "signUpCancel(request,-1) 将报名人置取消（xhy_sign_up_user updateByExampleSelective）、回收企业码（xhy_sign_up_code updateByPrimaryKeySelective，另受 L2340 条件控制）、恢复代金券数量与记录（xhy_voucher、xhy_voucher_record）",
+      "targets": ["xhy_sign_up_user", "xhy_sign_up_code", "xhy_voucher", "xhy_voucher_record"],
+      "outcome": "报名取消相关主表与代金券次数在同一事务内回写",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2275-L2284",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L587-L594"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L4193 if (!needAudit) 成立时触发，且 xhy_user_attend 受 L257 if (subjectType != null)/L230 if (registerStatus == RegistrationStatusEnum.SUCCESS.getStatus()) 控制、zp_invoice_record 受 L377 if (!isPart) 控制、xhy_form_answer 受 L3254 if (exist.containsKey(entry.getKey())) 控制",
+      "action": "取消连带回写 xhy_user_attend 签到记录、zp_invoice_record 发票记录、xhy_form_answer 表单答案",
+      "targets": ["xhy_user_attend", "zp_invoice_record", "xhy_form_answer"],
+      "outcome": "各表按各自分支条件更新或批量新增",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L381-L405",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L269-L269",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456-L3456"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L4193 if (!needAudit) 成立时触发",
+      "action": "redisUtil.del(Constants.SIGN_REQUEST + requestId) 删除报名缓存，并发布 SignUpSceneEvent(SignUpSceneOperateEnum.CANCELED, shId, ...) 取消场景事件",
+      "targets": ["Redis SIGN_REQUEST", "SignUpSceneEvent"],
+      "outcome": "缓存失效并通知订阅方处理取消场景",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2282-L2283",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1720-L1721"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L4193 else !(!needAudit) 成立时触发（需审核）",
+      "action": "request.setCancelStatus(userId==-1?1:0)（本接口为 1）并设置 auditTime/updateTime，signUpRequestService.updateRequest 执行 requestMapper.updateByPrimaryKeySelective(request) 写 xhy_sign_up_request",
+      "targets": ["xhy_sign_up_request"],
+      "outcome": "报名请求置为取消成功/待审核状态，返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4196-L4203",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L966-L970"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective 回写表单答案；仅在 L3254 分支成立时执行",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_pay_log",
+      "detail": "payLogMapper.insertSelective/updateByPrimaryKeySelective 记录支付/退款日志",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2037"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_code",
+      "detail": "codeMapper.updateByPrimaryKeySelective 回收企业码可用量；仅在 L2340 条件成立时执行",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L942"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request",
+      "detail": "requestMapper.updateByPrimaryKeySelective 更新取消/审核状态；仅在 L4193 else !(!needAudit) 成立时执行",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L969"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByExampleSelective 将报名人置取消；仅在 L4193 if (!needAudit) 成立时执行",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L228"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.updateByExampleSelective/batchInsertSelectiveWithoutGeneratedKeys 更新或新增签到记录",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L381"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_voucher",
+      "detail": "voucherMapper.recoverVoucherQuantity 恢复代金券数量；仅在 L4193 if (!needAudit) 成立时执行",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L594"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_voucher_record",
+      "detail": "voucherRecordMapper.updateByExampleSelective 恢复代金券记录；仅在 L4193 if (!needAudit) 成立时执行",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L587"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.updateByPrimaryKeySelective 更新发票记录；仅在 L377 if (!isPart) 成立时执行",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L269"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.updateByPrimaryKeySelective 标记等待退款 / logicDeleteById 删除支付单",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L459"]
+    },
+    {
+      "kind": "transaction",
+      "target": "取消报名事务边界",
+      "detail": "cancelRegistrationAll 用 transactionTemplate.executeWithoutResult 包裹 doCancelRegistrationAll；signUpCancel 等子流程另行 @Transactional(rollbackFor=Exception.class)",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4106",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2276"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "SIGN_REQUEST / ACTIVITY_DRAW / REFUND_KEY",
+      "detail": "redisUtil.del 删除报名缓存、setRemove 移除抽签号，退款链路写 REFUND_KEY 幂等标记",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2283",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2023"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "SignUpSceneEvent",
+      "detail": "发布 SignUpSceneEvent(CANCELED) 取消场景事件；培训类报名另发布 TrainingStudentChangedEvent",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1721"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "报名快照或加锁后记录不存在/已删除",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：未找到报名记录！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4139-L4141",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "cancelStatus == 1（重复/并发取消已成功）",
+      "result": "幂等直接返回 HTTP 200、业务码 0，不再重复写库或恢复次数",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4146-L4148"
+      ]
+    },
+    {
+      "condition": "cancelStatus == 0 且 userId != -1（用户发起的取消正在审核中；本接口固定 userId=-1 不触发）",
+      "result": "返回 HTTP 200、业务码 447（取消申请正在审核中，请勿重复提交！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4167-L4168"
+      ]
+    },
+    {
+      "condition": "加锁前后报名请求 pyId 被其它流程改写",
+      "result": "返回 HTTP 200、业务码 447（报名支付状态已变化，请重试！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4170-L4172"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 requestId 或 requestId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 443（缺参）或 445（类型转换/绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "事务外退款校验或发起失败（未配置支付信息、证书缺失、微信交易号缺失、重复退款等）",
+      "result": "返回 HTTP 200、业务码 447（ValidateException），取消流程不继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L585-L586",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2017-L2018"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "退款链路（支付处理器分流、REFUND_KEY 幂等、xhy_pay_log 写入次序）多在被截断方法内，执行顺序无法逐行静态确认。",
+    "assertUserCancelable 用户自助取消校验仅在 userId != -1 时执行，本接口固定传 -1，其全部 447 分支不触发。",
+    "xhy_user_attend/xhy_form_answer/zp_invoice_record 回写的下层触发方法被截断，条件依赖仅据 dbOps 的 branch 推断。",
+    "取消/退款后的最终状态依赖退款回调更新，回调逻辑不在本接口闭包内。"
+  ]
+}

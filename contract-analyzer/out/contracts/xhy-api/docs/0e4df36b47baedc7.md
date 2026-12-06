@@ -124,7 +124,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /server/process/getGroupUsersByGroupIds 以请求体 ProcessIdsQueryDto（shId+groupIds）批量查询多个流程分组成员，返回 ProcessGroupUserDto 数组。路径位于安全链白名单内跳过认证，请求体经 RequestBodyFilter 缓存后绑定；只读查询 xhy_process_group、xhy_process_group_user 并补充用户信息，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 请求命中安全链白名单完全跳过认证，RequestBodyFilter 缓存并合并 JSON 请求体，避免请求体被重复读取 | /server/process/getGroupUsersByGroupIds, RequestBodyFilter | 请求体可被后续 @RequestBody 绑定 | `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200`, `xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L19-L80` |
+| 2 | 无条件（前置校验通过后执行） | @RequestBody 将请求体绑定为 ProcessIdsQueryDto，取 getShId()/getGroupIds() 调用 processTemplateService.getGroupUsersByGroupIds | ProcessIdsQueryDto, processTemplateService.getGroupUsersByGroupIds | 解析出 shId 与 groupIds 后进入成员查询 | `xhy-api/src/main/java/com/shy/server/ProcessServer.java#L153-L156` |
+| 3 | 仅在 L1057 if (CollUtil.isEmpty(groupIds)) 成立时触发 | groupIds 为空时直接返回 Collections.emptyList()，不执行后续查询 | Collections.emptyList | HTTP 200 返回空成员数组 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1056-L1059` |
+| 4 | 无条件（前置校验通过后执行） | 通过 getGroupByIds 构造 id IN groupIds 且 deleted=false 条件，执行 groupMapper.selectByExample(example) 读取 xhy_process_group | xhy_process_group, groupMapper.selectByExample | 得到分组实体列表并转为 groupId→分组 映射 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L332-L337` |
+| 5 | 无条件（前置校验通过后执行） | 构造 shId 相等、groupId IN groupIds、deleted=0 条件，执行 groupUserMapper.selectByExample(example) 读取 xhy_process_group_user | xhy_process_group_user, groupUserMapper.selectByExample | 返回多个分组的成员关系列表 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1063-L1066` |
+| 6 | 无条件（前置校验通过后执行） | 提取成员 subjectId 去重后调用 userService.getByIds 批量补充用户信息（BatchExecutor 分批执行 userMapper.selectByExample） | userService.getByIds, xhy_user | 得到 userId→用户信息映射 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L123-L126`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L57-L69` |
+| 7 | 无条件（前置校验通过后执行） | 逐条组装 ProcessGroupUserDto（isChecker、isLeader、userId、username、companyName、mobile、groupId、groupName、temporary） | ProcessGroupUserDto | HTTP 200 返回分组成员数组 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1070-L1084` |
+
+### 5.3 边界条件与异常分支
+
+- 请求体中 groupIds 为 null 或空数组 → HTTP 200 返回空成员数组，不执行任何库查询（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1056-L1059`）
+- 请求体 groupIds 中无有效成员（分组不存在、已删除或 shId 不匹配） → HTTP 200 返回空成员数组（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1063-L1066`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1070-L1084`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- responses 仅声明 return 分支（HTTP 200），请求体缺失、非法 JSON 或 shId 为 null 时的错误映射未在切片中体现。
+- 用户表读取未列入 staticFacts.tablesRead，但源码切片显示会分批读取 XhyUser 补充用户信息。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

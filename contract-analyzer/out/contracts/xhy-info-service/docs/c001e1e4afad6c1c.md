@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
@@ -360,7 +360,7 @@
 ### 5.3 边界条件与异常分支
 
 - 缺少必填请求参数 shId 或 categorySn（MissingServletRequestParameterException） → 由 GlobeExceptionHandler 拦截返回 HTTP 200、业务码 443（`xhy-info-service/src/main/java/com/info/controller/wx/WxNewsEventsController.java#L88-89`）
-- 参数类型转换或校验失败（TypeMismatch/BindException） → 由 GlobeExceptionHandler 拦截返回 HTTP 200、业务码 445；非 String 类型 @RequestParam 空白串会被解析为 null（`xhy-info-service/src/main/java/com/info/controller/wx/WxNewsEventsController.java#L88-89`）
+- 参数类型转换或校验失败（MethodArgumentTypeMismatchException） → 由 GlobeExceptionHandler 拦截返回 HTTP 200、业务码 445；非 String 类型 @RequestParam 空白串会被解析为 null（`xhy-info-service/src/main/java/com/info/controller/wx/WxNewsEventsController.java#L88-89`）
 - 未找到栏目（category == null） → 抛出 ValidateException("未找到新闻栏目！")（HTTP 200、业务码 447）（`xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L865-867`）
 - 栏目非单篇文章类型（category.getIsList() != 0） → 抛出 ValidateException("新闻栏目类型错误！")（HTTP 200、业务码 447）（`xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L868-870`）
 - 栏目下尚未关联文章（CollUtil.isEmpty(articleIds)） → 返回 null，控制器经 ResponseUtil.ok(null) 返回 HTTP 200、业务码 0（`xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L872-874`, `xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L839-841`）

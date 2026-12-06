@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -84,7 +84,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除活动议程接口，需管理端登录（Bearer 会话 + /admin 主体校验）并受请求签名与 @RequestShId 租户注入约束。流程为按 id+租户读取议程并校验未删除，逻辑删除后校验影响行数，再在 sortShId 非空时回收同活动后续议程排序；整体在同一事务内，只写 zp_activity_agenda。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestParam Long id 与 @RequestShId Integer shId，调用 activityAgendaService.delete(id,shId) | tenant.shId, activityAgendaService.delete | 进入删除服务；id 缺失时在参数绑定阶段即失败 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityAgendaController.java#L61-L64` |
+| 2 | 无条件（前置校验通过后执行） | 调用 getDetail(id,shId) 读取 zp_activity_agenda；记录为空或 deleted=1 时抛 ValidateException("删除失败，数据不存在！") | zp_activity_agenda | 记录存在时取出 sortOrder 供后续排序回收；否则返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L101-L104` |
+| 3 | 仅在 L120 if (shId == null) 成立时触发 | getDetail 内 shId 为空时执行 activityAgendaMapper.selectByPrimaryKey(id) 直查，否则由 selectByPrimaryKeyWithTenant(id,shId) 按租户查询 | zp_activity_agenda | 返回待删除议程实体或 null（null 由上层转为业务码 447） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L120-L123` |
+| 4 | 无条件（记录校验通过后执行） | 调用 activityAgendaMapper.logicDeleteById(id) 逻辑删除议程 | zp_activity_agenda | 返回删除影响行数 result | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L106` |
+| 5 | 无条件（逻辑删除后执行） | 判断 result<1 时抛 ValidateException("删除失败，数据不存在！") | result | 删除未命中时返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L107-L108` |
+| 6 | 仅在 L112 if (sortShId != null) 成立时触发 | sortShId 取 shId，为空时回退 record.getShId()；调用 activityAgendaMapper.updateSort(sortShId,record.getActivityId(),sort,-1) 回收后续议程排序 | zp_activity_agenda | 同活动后续议程 sort_order 前移一位 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L111-L113`, `xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/TkActivityAgendaMapper.xml#L37-44` |
+| 7 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok(result) | ResponseUtil.ok | 返回 HTTP 200、业务码 0，body 为删除影响行数 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityAgendaController.java#L63-L64`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L115` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_activity_agenda`：activityAgendaMapper.logicDeleteById(id) 逻辑删除，并在 sortShId 非空时 activityAgendaMapper.updateSort(sortShId,record.getActivityId(),sort,-1) 回收同活动排序（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L106`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L113`）
+- **transaction** `ActivityAgendaServiceImpl.delete`：@Transactional(rollbackFor=Exception.class)，读取、逻辑删除与排序回收在同一事务内提交或回滚（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L98`）
+
+### 5.3 边界条件与异常分支
+
+- 记录不存在或已逻辑删除（record 为 null 或 deleted=1） → 返回 HTTP 200、业务码 447，提示“删除失败，数据不存在！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L102-L103`）
+- logicDeleteById 影响行数小于 1 → 返回 HTTP 200、业务码 447，提示“删除失败，数据不存在！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L107-L108`）
+- 缺少必填参数 id → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（id 非 Long） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 租户上下文注入缺失 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 事务内 logicDeleteById 或 updateSort 抛异常 → 删除与排序回收一起回滚（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L98-L116`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- logicDeleteById 是否为仅置 deleted 标志、是否更新时间字段，未在切片中展开，只能按方法名判定为逻辑删除。
+- TkActivityAgendaMapper.xml#L37-44 的 updateSort 具体 SQL 未在切片展开，sort=-1 的排序偏移语义无法完全确认。
+- sortShId 为空时会跳过排序回收，属静态分支，其实际触发依赖 shId 注入与记录 shId 的取值。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

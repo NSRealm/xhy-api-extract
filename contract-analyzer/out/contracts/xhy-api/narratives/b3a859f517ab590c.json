@@ -1,0 +1,132 @@
+{
+  "summary": "会员端 GET /mina/wx/user/adminTicket 获取管理小程序跳转 ticket。接口依赖会员端登录态，由 @RequestUser 注入 userId 并绑定必填 query 参数 shId，参数缺失、类型错误、上下文缺失分别映射 443/445/426。流程先按 userId 读取 xhy_admin 与 xhy_user，仅管理员且开通管理端时生成 36 进制 ticket 并写入 Redis（24 小时），否则返回空 Map，最终统一 code 0 包装。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "完成 /mina 匿名准入与 Bearer 会话解析，@RequestUser 注入登录 userId；绑定必填参数 shId 后调用 loginService.getAdminTicket(shId, userId)",
+      "targets": ["WxUserController.adminTicket", "loginService.getAdminTicket"],
+      "outcome": "参数缺失 443、类型错误 445、上下文注入缺失 426",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L180-L184"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAdminTicket 先判 userId 是否为空或 <=0，命中则直接返回空 Map，不查库也不生成 ticket",
+      "targets": ["LoginServiceImpl.getAdminTicket"],
+      "outcome": "返回空对象，最终业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L256-L260"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminService.getByUserId 以 userId、deleted=false 构造条件，调用 adminMapper.selectByExampleLimitOne(example) 读取 xhy_admin，未命中返回 null",
+      "targets": ["xhy_admin", "adminMapper.selectByExampleLimitOne"],
+      "outcome": "得到管理员行或 null，查询异常由外层 try 捕获",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L70"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理员非空时 userService.getById 经 userMapper.selectByPrimaryKey(userId) 读取 xhy_user，applyUserInfo 回填 username/mobile",
+      "targets": ["xhy_user", "userMapper.selectByPrimaryKey"],
+      "outcome": "用户信息装配到管理员对象",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L46",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L110-L118"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L263 if (admin != null && admin.getCanMinaConsole()) 成立时触发",
+      "action": "SequenceUtils.getLongSequence() 生成序列并转 36 进制 ticket，调用 redisUtil.set(Constants.WX_ADMIN_TICKET + ticket, admin.getId(), 24 * 3600) 写入 Redis",
+      "targets": ["Constants.WX_ADMIN_TICKET", "redisUtil.set"],
+      "outcome": "管理端 ticket 以 24 小时 TTL 缓存，value 为管理员 id",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L263-L267"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L263 if (admin != null && admin.getCanMinaConsole()) 成立时触发",
+      "action": "向结果 Map 写入三件套：ticketExpireTime（当前时间 + 24 小时毫秒）、minaAdminAppId、minaAdminPagePath + \"?ticket=\" + ticket",
+      "targets": ["ticketExpireTime", "minaAdminAppId", "minaAdminPagePath"],
+      "outcome": "返回可直接跳转管理小程序的 ticket 三件套",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L268-L271"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 try 块内任一异常被捕获时触发",
+      "action": "catch (Exception e) 中执行 logger.error 记录异常信息，不向上抛出，继续返回已组装的结果 Map",
+      "targets": ["LoginServiceImpl.getAdminTicket"],
+      "outcome": "接口不报错，可能返回空或已填充结果（业务码 0）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L272-L275"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Controller 用 ResponseUtil.ok(result) 统一包装返回",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L184",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.WX_ADMIN_TICKET + ticket",
+      "detail": "redisUtil.set 写入管理端 ticket，value 为 admin.getId()，TTL 24*3600 秒，与返回的 ticketExpireTime 对应",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L263-L267"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 shId",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 非整数或参数绑定失败",
+      "result": "HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（如 @RequestShId / @LoginInfo 抛 NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "userId 解析结果为空或 <=0",
+      "result": "HTTP 200、业务码 0，返回空 Map（无 ticket）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L258-L260"]
+    },
+    {
+      "condition": "用户不是管理员或未开通管理端（admin 为 null 或 canMinaConsole 为 false）",
+      "result": "HTTP 200、业务码 0，返回空 Map",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L263-L271"]
+    },
+    {
+      "condition": "SequenceUtils 检测到时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException，被 getAdminTicket 的 catch 捕获并记录日志，接口仍返回 200、业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L272-L274"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "未携带或无效 Bearer 令牌时 @RequestUser 解析的具体拒绝码摘要未给出（控制器注释称无 token 抛 401）。",
+    "minaAdminAppId 与 minaAdminPagePath 为外部配置注入字段，配置来源与格式摘要未展开。",
+    "管理端 ticket 后续由管理小程序消费/校验的链路不在本接口摘要内。"
+  ]
+}

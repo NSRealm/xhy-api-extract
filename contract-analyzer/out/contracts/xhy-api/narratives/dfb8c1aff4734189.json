@@ -1,0 +1,210 @@
+{
+  "summary": "管理端发送表决消息：POST /admin/vote/{id}/sendVote 需 admin 主体 Bearer 令牌认证，@RequestShId 注入登录租户并带 @Idempotent 并发防重。流程先按 id+租户取表决分组、校验发送对象与商会短信余额，再查/建回执消息，在短事务内写 zp_receipt_message 与 xhy_user_message，事务提交后异步推送通知。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（参数绑定后执行）",
+      "action": "校验表决分组：requireGroup(id, shId) 先校验 id 非空，再按 shId 是否为空调用 groupMapper.selectByPrimaryKey(id) 或 groupMapper.selectByPrimaryKeyWithTenant(id, shId)",
+      "targets": [
+        "xhy_vote_group"
+      ],
+      "outcome": "得到未删除的表决分组；id 为空或分组不存在/已删除时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L143-L156",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L150-L151"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验发送对象 userIds 非空：userIds == null || userIds.isEmpty() 时抛出 ValidateException(\"发送对象不能为空！\")",
+      "targets": [
+        "userIds"
+      ],
+      "outcome": "userIds 非空继续；为空返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1445-L1448"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 chamberService.findById(voteGroup.getShId())（底层 chamberMapper.selectByPrimaryKey）取商会，再校验 userIds.size() > chamber.getSmsNumber() 时抛出短信余额不足异常",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "短信条数足够则继续；余额不足返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1450-L1452"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 receiptMessageService.findByLinkId(shId, 分组id, 表决消息类型)（底层 receiptMessageMapper.selectByExampleLimitOne）查询既有回执消息；为空则新建 ZpReceiptMessage 并设置标题、shId、linkId、type",
+      "targets": [
+        "zp_receipt_message"
+      ],
+      "outcome": "得到待发送的回执消息对象（新建或已存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L788-L794",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1456-L1465"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L526 if (message.getId() == null) 成立时触发",
+      "action": "事务内新增回执消息：调用 insert(message) 设置 id、时间与 branchId 后执行 receiptMessageMapper.insertSelective(message)",
+      "targets": [
+        "zp_receipt_message"
+      ],
+      "outcome": "zp_receipt_message 新增一条回执消息记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L166-L180"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L526 else !(message.getId() == null) 成立时触发",
+      "action": "事务内更新回执消息：调用 update(message) 设置 updateTime 后执行 receiptMessageMapper.updateByPrimaryKeySelective(message)",
+      "targets": [
+        "zp_receipt_message"
+      ],
+      "outcome": "按主键选择性更新已存在的回执消息",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L189-L203"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "事务内调用 messageService.saveReceiptMessages 组装收件人行，并执行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 批量写入 xhy_user_message",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "为 userIds 去重后的每个用户落一条收件人消息，返回落库行集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L269-L295",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L293"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L282 if (messages.get(0).getId() != null) 成立时执行 batchUpdateSelective，仅在 L282 else !(messages.get(0).getId() != null) 成立时执行批量插入",
+      "action": "事务提交后调用 messageService.pushReceiptMessages -> subscribeTemplateService.batchPush 异步推送，按其内部 userMessageMapper.batchUpdateSelective(messages) 或 batchInsertSelectiveWithoutGeneratedKeys(messages) 更新或新增 xhy_user_message",
+      "targets": [
+        "xhy_user_message",
+        "subscribeTemplateService.batchPush"
+      ],
+      "outcome": "事务已提交，推送失败仅记录日志，不影响接口返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L247-L262",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L197-L289"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_receipt_message",
+      "detail": "receiptMessageMapper.insertSelective(message)（branch=L526 if (message.getId() == null)）或 receiptMessageMapper.updateByPrimaryKeySelective(message)（L526 else）写入回执消息",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L166-L180",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L189-L203"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 批量插入收件人消息；推送阶段按 L282 if/else 执行 batchUpdateSelective 或 batchInsertSelectiveWithoutGeneratedKeys",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L293",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "zp_receipt_message / xhy_user_message",
+      "detail": "TransactionTemplate 短事务内完成回执写入与收件人消息落库，提交后再投递通知",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L519-L536"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "subscribeTemplateService.batchPush",
+      "detail": "@Async(\"noticeTaskExecutor\") 异步推送回执通知（短信/微信订阅消息），失败仅记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L198"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userIds 为 null 或空列表",
+      "result": "返回 HTTP 200、业务码 447，提示发送对象不能为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1447"
+      ]
+    },
+    {
+      "condition": "路径参数 id 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示表决分组不存在",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L148"
+      ]
+    },
+    {
+      "condition": "表决分组不存在或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447，提示表决分组不存在",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L153"
+      ]
+    },
+    {
+      "condition": "发送人数超过商会短信余额 chamber.getSmsNumber()",
+      "result": "返回 HTTP 200、业务码 447，提示短信余额不足，无法发送",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1452"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 userIds",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 或 userIds 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录上下文缺失导致 @RequestShId 注入抛 NoAuthorityException",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "事务提交后异步推送通知抛出异常",
+      "result": "异常被捕获仅记录日志，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L252-L261"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "batchPush 内部按订阅模板渠道（微信/短信）分发与外部调用细节未在切片中展开。",
+    "短信余额校验只比较 userIds 数量与 chamber.getSmsNumber()，是否扣减余额不可见。",
+    "异步推送最终送达结果无法静态判定，失败仅记录日志。",
+    "闭包中出现 RedisUtil/RedisTemplate 使用，但本接口是否实际读写特定缓存键未确认。"
+  ]
+}

@@ -81,7 +81,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -116,7 +117,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端创建产品接口：POST /mina/product/create，凭 Bearer 或内网免登准入，叠加 @Idempotent 幂等锁与 PRODUCT/WRITE 权限校验。单位归属缺失时先解析所属单位，随后生成雪花 ID 插入 xhy_product，并按供应标签批量写入 zp_supply_demand_tag。成功返回产品 ID（业务码 0），校验失败返回 447/445/426。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 productService.checkProductWriteAuthority()，经 @RoleLimit(resourceType=PRODUCT, operation=WRITE) 校验产品写权限 | ProductServiceImpl.checkProductWriteAuthority | 有权限则进入创建流程；无权限由权限切面拦截 | `xhy-api/src/main/java/com/shy/wx/controller/WxProductController.java#L63-L70`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L411-L414` |
+| 2 | 仅在 L118 if (product.getCompanyId() == null \|\| product.getCompanyId() == 0) 成立时触发 | 调用 memberUserSpi.findCompanyIdByUser(shId,userId,memberId) 解析当前用户所属单位并回填 product.companyId | memberUserSpi.findCompanyIdByUser | 取得单位 ID；返回列表为空则抛 ValidateException（业务码 447） | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L115-L129`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L130-L133` |
+| 3 | 仅在 L296 if (companyIds.isEmpty()) 成立时触发 | companyMapper.selectByExample(example) 按 shId+adminId+deleted=0 查询所属单位 xhy_company | xhy_company | 返回用户名下单位列表，用于确定 companyId | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L281`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L277-L282` |
+| 4 | 无条件（前置校验通过后执行） | 调用 SequenceUtils.getLongSequence() 生成雪花 ID 并写入 product.id | SequenceUtils.getLongSequence | 得到产品主键；系统时钟回拨时抛 RuntimeException | `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L115-L129` |
+| 5 | 无条件（前置校验通过后执行） | productMapper.insertSelective(product) 插入 xhy_product 产品记录 | xhy_product | 产品主记录落库 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L126` |
+| 6 | 仅在 L81 if (!tagList.isEmpty()) 成立时触发 | sdTagService.addSdTags 内 demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写入 zp_supply_demand_tag | zp_supply_demand_tag | 产品与供应标签关联批量落库；无标签则不写 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L69-L84` |
+| 7 | 无条件（前置校验通过后执行） | ResponseUtil.ok(product.getId()) 返回新生成的产品 ID | 响应体 | HTTP 200、业务码 0，data 为产品 ID | `xhy-api/src/main/java/com/shy/wx/controller/WxProductController.java#L63-L70` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_product`：productMapper.insertSelective(product) 插入产品主记录（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L126`）
+- **db_write** `zp_supply_demand_tag`：demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写入供应标签关联（仅在 L81 if (!tagList.isEmpty()) 成立时执行）（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82`）
+
+### 5.3 边界条件与异常分支
+
+- product.companyId 为空且 findCompanyIdByUser 返回空列表（非单位会员） → 返回 HTTP 200、业务码 447，提示“提交失败，仅支持单位会员添加产品！”（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L121`）
+- myMemberId 大于 0 但按 ID 查不到会员 → 返回 HTTP 200、业务码 447，提示“参数错误！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L290`）
+- 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- SequenceUtils 检测到系统时钟回拨（nowTime < lastStamp） → 抛 RuntimeException（Clock moved backwards. Refusing to generate id），返回 HTTP 200、业务码 447（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- @Valid/@Validated 请求体或表单参数绑定校验失败（BindException/MethodArgumentNotValidException） → 返回 HTTP 200、业务码 443（GlobeExceptionHandler#L62-L66 调用 ResponseUtil.badArgument()）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @RoleLimit 权限切面的拒绝方式与返回业务码未在 digest 中展开，无法静态判定。
+- 雪花 ID 的 appId/机器标识来源及 SequenceUtils 常量配置未展开。
+- batchInsertSelectiveWithoutGeneratedKeys 的 XML 插入列与批量方式未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

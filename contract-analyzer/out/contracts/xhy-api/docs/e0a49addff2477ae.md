@@ -57,8 +57,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -88,7 +88,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端培训课程列表查询（GET /mina/training/courseList），经 /mina/** 匿名准入、Bearer 令牌/内网直连免登、请求签名校验与全局 IP+URI 频控。必填 shId/page/size，按 shId、上线状态、截止时间、标题与分类标签过滤 zp_training_course 并分页排序；userId!=0 时额外读取报名记录回填 payed/expireTime，接口无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器绑定必填 shId/page/size、可选 tagId/title 与 @RequestUser(false) userId，调用 trainingService.getCourseListByUser | shId, page, size | 进入课程列表查询流程 | `xhy-api/src/main/java/com/shy/wx/controller/WxTrainingCourseController.java#L39-L46` |
+| 2 | 仅在 L206 if (tagId != null && tagId > 0) 成立时触发 | resolveTagIdsForFilter → classificationService.getTagByIds → classificationMapper.selectByExample 读取 xhy_classification 解析筛选标签 id | xhy_classification, tagId | 得到用于 FIND_IN_SET 匹配的 tagId 集合 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L368`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L207` |
+| 3 | 仅在 L1190 if (tag.getParentId() != null && tag.getParentId() == 0) 成立时触发 | classificationService.getListByType → classificationMapper.selectByExample 读取该 shId 培训类型全部分类，展开一级分类下的二级 tagId | xhy_classification | 一级分类时把自身与全部子级 tagId 一起参与过滤 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L59` |
+| 4 | 无条件（前置校验通过后执行） | PageHelper.startPage(page,size) 后 courseMapper.selectByExample(example) 查询 zp_training_course（shId、isPackage=0、deleted=0、上线且未截止、title 模糊、sort_order 排序），列表置空 description | zp_training_course | 得到当前页课程列表（可能为空） | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L958-L959`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L217` |
+| 5 | 无条件（前置校验通过后执行） | 课程列表为空时直接 return new HashMap<>(0)，不查询报名记录也不组装 total/list | getCourseListByUser | HTTP 200、业务码 0，data 为空对象（无 total/list 键） | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L960-L962` |
+| 6 | 仅在 L963 if (userId != 0) 成立时触发 | trainingSignUserService.getRecordsByUserIdAndSubjectIds(userId,courseIds,2) → trainingSignUpMapper 的 XML 查询读取 xhy_sign_up_user、xhy_sign_up_info，回填 payed/expireTime | xhy_sign_up_user, xhy_sign_up_info | 登录用户课程列表带上报名状态与到期时间 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingSignUserServiceImpl.java#L40` |
+| 7 | 无条件（前置校验通过后执行） | 组装 total=PageInfo.of(courses).getTotal()、list=courses 的 Map，由控制器 ResponseUtil.ok 返回 | PageInfo, ResponseUtil.ok | HTTP 200、业务码 0，data 含 total 与 list | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L973-L976`, `xhy-api/src/main/java/com/shy/wx/controller/WxTrainingCourseController.java#L43-L45` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId/page/size → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/page/size/tagId 参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 过滤后课程列表为空 → 返回 HTTP 200、业务码 0，data 为空 HashMap（不含 total/list 键）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L960-L962`）
+- userId 为 0 或未登录 → 跳过报名记录查询，返回的课程不带 payed/expireTime 值（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L963-L971`）
+- tagId 等于 -1 → 仅匹配无分类课程（条件 tag_id is null or tag_id = 0），返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L203-L205`）
+- tagId>0 但在 xhy_classification 中查不到该标签 → 退化为按原始 tagId 单值做过滤，不抛异常（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L1185-L1187`）
+- @RequestUser 上下文注入缺失（未携带有效登录态） → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- TrainingSignUpMapper.xml#L88-104 的 foreach 动态条件、租户与状态过滤细节未在切片展示。
+- PageHelper 分页对 total 的统计口径依赖 PageInfo，切片未展示空列表以外场景。
+- isWxApp=true 时 endTime 为空或大于等于当前时间的过滤与上线判断的交互细节未展示。
+- title 模糊查询与 tagId FIND_IN_SET 条件的 SQL 拼接结果未展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

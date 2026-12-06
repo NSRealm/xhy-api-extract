@@ -1,0 +1,216 @@
+{
+  "summary": "批量赠送企业码（管理端 POST /minaAdmin/signUp/batchGivenTicket）：/minaAdmin 路由需管理员 Bearer 令牌并通过请求签名与全局 IP+URI 频控，dto.shId 受 TenantBodyShIdAdvice 覆盖。先校验每条 codeNum≥1，读取报名配置与会员联系人/负责人后在 @Transactional 内批量写 xhy_sign_up_request、xhy_sign_up_code、xhy_sign_request_fee，最后发布 SignUpCompanyCodeEvent 异步生成企业码并返回成功。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（管理端鉴权、签名与频控通过后执行）",
+      "action": "构造 MultiFeeDto（feeId、buyNum=1）并调用 signUpUserService.batchGivenTicket(suId, fees, ticketGivenBos, remark) 进入批量赠送流程",
+      "targets": [
+        "GivenTicketDto",
+        "MultiFeeDto"
+      ],
+      "outcome": "进入服务层批量赠送流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L260-L267"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（方法入口先执行批量参数校验）",
+      "action": "遍历 bos 校验 codeNum，若 codeNum < 1 则抛 ValidateException「请输入合法的赠送数量！」",
+      "targets": [
+        "ActivityTicketGivenBo"
+      ],
+      "outcome": "校验通过继续；否则返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2630-L2636"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（赠送数量校验通过后执行）",
+      "action": "signUpInfoService.getSignUpInfoById(suId)（signUpInfoMapper.selectByPrimaryKey 查 xhy_sign_up_info）并汇总 bos 的 jobIds",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "得到报名配置 signUpInfo 与 jobId 列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L62",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2637-L2641"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（读取报名配置后执行）",
+      "action": "memberService.getUsersByJobIds 按 shId+jobIds 用 memberMapper.selectByExample 查 xhy_member 并按 jobId 分组，汇总 memberIds 供后续取联系人/负责人",
+      "targets": [
+        "xhy_member",
+        "MemberServiceImpl.getUsersByJobIds"
+      ],
+      "outcome": "得到按 jobId 分组的用户清单；memberIds 为空时返回空映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L224-L234",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L222-L254"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L869 if (userType == null) 成立时触发",
+      "action": "getByMemberIds(memberIds,null)：memberUserMapper.getContactUsersByMemberIds 与 getDelegateUserByMemberIds 读取并合并联系人/负责人用户",
+      "targets": [
+        "xhy_member_user",
+        "xhy_user",
+        "xhy_member"
+      ],
+      "outcome": "得到按 userType 排序的用户清单，供上层组装 userId→memberId 映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L870",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L871"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L875 if (userType == 1) 成立时触发",
+      "action": "getByMemberIds(memberIds,1)：memberUserMapper.getDelegateUserByMemberIds(memberIds,null,1,null,null,null) 读取负责人用户",
+      "targets": [
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "返回 userType=1 的负责人用户清单",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L876"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L2646 if (!umMap.isEmpty()) 成立时触发",
+      "action": "构建 XhySignUpRequest 后 requestMapper.batchInsertSelectiveWithoutGeneratedKeys(requestList) 写入 xhy_sign_up_request",
+      "targets": [
+        "xhy_sign_up_request"
+      ],
+      "outcome": "批量插入报名请求行，随 givenCode 事务提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1009"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L2646 if (!umMap.isEmpty()) 成立时触发",
+      "action": "codeMapper.batchInsertSelectiveWithoutGeneratedKeys(codes) 写入 xhy_sign_up_code（availableNum/initNum 取 buyNum）",
+      "targets": [
+        "xhy_sign_up_code"
+      ],
+      "outcome": "生成企业码记录并返回 codeIds 列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1010"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L2646 if (!umMap.isEmpty()) 成立时触发",
+      "action": "requestFeeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 写入 xhy_sign_request_fee（票种费用明细）",
+      "targets": [
+        "xhy_sign_request_fee"
+      ],
+      "outcome": "插入费用明细，随同一事务提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1011"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（批量赠送服务返回 codeIds 后执行）",
+      "action": "控制器 SpringUtil.publishEvent(new SignUpCompanyCodeEvent(shId,suId,codeIds,false)) 发布异步生成企业码事件，随后 ResponseUtil.ok() 返回",
+      "targets": [
+        "SignUpCompanyCodeEvent",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L267-L270",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request",
+      "detail": "requestMapper.batchInsertSelectiveWithoutGeneratedKeys(requestList) 批量插入报名请求；仅在 L2646 if (!umMap.isEmpty()) 分支执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1009"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_code",
+      "detail": "codeMapper.batchInsertSelectiveWithoutGeneratedKeys(codes) 批量插入企业码；仅在 L2646 if (!umMap.isEmpty()) 分支执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1010"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_request_fee",
+      "detail": "requestFeeMapper.batchInsertSelectiveWithoutGeneratedKeys(feeList) 批量插入费用明细；仅在 L2646 if (!umMap.isEmpty()) 分支执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L1011"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "givenCode 事务",
+      "detail": "signUpRequestService.givenCode 标注 @Transactional(rollbackFor=Exception.class)，三张表批量写在同一事务内",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L983"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "SignUpCompanyCodeEvent",
+      "detail": "SpringUtil.publishEvent(new SignUpCompanyCodeEvent(dto.getShId(), dto.getSuId(), codeIds, false)) 触发异步生成企业码",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminSignUpController.java#L269"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "任一 ActivityTicketGivenBo 的赠送数量 codeNum < 1",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：请输入合法的赠送数量！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2633-L2634",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨（getLongSequence 中 nowTime < lastStamp）",
+      "result": "抛 RuntimeException(\"Clock moved backwards.  Refusing to generate id\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "某 jobId 下无联系人/负责人（umMap 为空）",
+      "result": "该分组不调用 givenCode、不写库并返回空 codeIds；整体仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2646-L2650"
+      ]
+    },
+    {
+      "condition": "givenCode 批量写库过程中抛异常",
+      "result": "三张表写入随 @Transactional(rollbackFor=Exception.class) 整体回滚，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L983-L1011",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "suId 无对应报名配置时 signUpInfo 可能为 null，其后 getShId() 的异常映射未在静态闭包中给出。",
+    "SignUpCompanyCodeEvent 监听方异步生成企业码的实现不在本接口闭包内，最终落库细节无法静态确认。",
+    "xhy_member_user 查询 XML 含 foreach/if 动态条件，实际 SQL 需按 memberIds 动态生成。",
+    "GivenTicketDto 是否实现 TenantShIdBody、shId 是否被覆盖取决于该 DTO 定义，闭包未给出。"
+  ]
+}

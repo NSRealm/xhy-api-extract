@@ -1,0 +1,153 @@
+{
+  "summary": "管理端表单配置接口，把入会申请（单位/个人）页字段同步到目标表单页。要求管理端登录（/admin 主体校验 + Bearer 会话），并有 @Idempotent 并发防重与 @RequestShId 租户注入；服务端先校验来源/目标表单与页面归属，读取全局表单配置与字段池，过滤子表单/统计/自动计算字段后为缺失字段生成副本批量写入 xhy_form_field，对已存在字段仅补 fixed 标记，返回新增字段数。服务方法运行在 @Transactional(rollbackFor=Exception.class) 内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端入口：@RequestShId 注入登录租户 shId，@Idempotent 加并发防重锁，随后调用 formService.syncApplyInfoFields(shId, sourceFormId, sourcePageFlag, targetFormId, targetPageId)。",
+      "targets": ["/admin/form/syncApplyInfoFields", "formService.syncApplyInfoFields"],
+      "outcome": "进入服务层校验；成功返回 ResponseUtil.ok(added)（HTTP 200、业务码 0，data 为新增字段数）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L484-L492"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 sourcePageFlag 必须为单位/个人页标志且 sourceFormId、targetFormId 非空（targetPageId 为 null 置 0L），再以 formMapper.selectByPrimaryKey(formId) 读取源/目标 xhy_form 并校验存在、未删除、shId 归属。",
+      "targets": ["xhy_form", "sourceFormId/targetFormId"],
+      "outcome": "不满足时抛 ValidateException：HTTP 200、业务码 447（仅支持同步个人信息或单位信息字段！/表单不能为空！/未找到入会申请表单！/未找到目标表单！）。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3807-L3820", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L324-L327"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getPageList → pageMapper.selectByExample(example) 读取源表单未删除分页，按 flag 等于 sourcePageFlag 过滤，并按页名优先、sortOrder 升序取第一条作为源页。",
+      "targets": ["xhy_form_page", "sourcePage"],
+      "outcome": "源页为空时抛 HTTP 200、业务码 447（入会申请未配置...页！）；否则继续。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3822-L3828", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L996"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L3830 if (targetPageId != 0L) 成立时触发",
+      "action": "调用 getPageById → pageMapper.selectByPrimaryKey(pageId) 读取目标 xhy_form_page，校验存在、未删除、formId 匹配与 shId 归属；目标页 flag 非 null 且非 -1 时须与 sourcePageFlag 一致。",
+      "targets": ["xhy_form_page", "targetPageId"],
+      "outcome": "异常时抛 447（未找到目标页！/当前页不能同步...字段！）；targetPageId 为 0 时跳过该校验。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3830-L3840", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2804-L2807"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getGlobalFormConfig → formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config，按公司页/个人页分别取字段池表单 ID poolFormId（companyPool/userPool）。",
+      "targets": ["xhy_global_form_config", "poolFormId"],
+      "outcome": "得到字段池表单 ID（可为 null），继续字段同步准备。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3842-L3843", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3846 if (poolFormId != null) 成立时触发",
+      "action": "通过 getFields → fieldMapper.selectByExample(example) 读取字段池表单的 xhy_form_field，按字段 id 与 fieldProperty 建立 poolById、poolRefByProperty 映射。",
+      "targets": ["xhy_form_field", "poolRefByProperty"],
+      "outcome": "poolFormId 为 null 时不建映射，后续引用字段解析仅按 refId 兜底。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3846-L3853", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 getPageFields → fieldMapper.selectByExample(example) 读取目标页已有 xhy_form_field，收集 answerMapKey/fieldProperty/refId 到 existKeys，并调用 fieldMapper.getMaxSortOrder(shId,formId,pageId) 取最大排序。",
+      "targets": ["xhy_form_field", "existKeys"],
+      "outcome": "得到已存在字段标识集合与起始 sortOrder（maxSort 为空按 0）。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3855-L3859", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6509-L6514"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历源页字段：跳过子表单/统计/自动计算类型，解析字段池引用 refId 并过滤非申请信息字段，用 buildSyncedField 生成副本（新 id、目标 formId/pageId、sortOrder 递增），已存在跳过、否则加入 toInsert。",
+      "targets": ["toInsert", "buildSyncedField"],
+      "outcome": "得到待插入字段列表；已存在字段进入补 fixed 分支。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3862-L3880", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3968-L3992"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L3872 if (fieldAlreadyExists(existKeys,copy)) 成立时触发",
+      "action": "对已存在目标字段调用 keepPoolFixed：字段池字段 fixed=true 且目标字段非 fixed 时，用 fieldMapper.updateByPrimaryKeySelective(update) 写 xhy_form_field 补 fixed 标记，并跳过插入、sortOrder 回退。",
+      "targets": ["xhy_form_field", "fieldMapper.updateByPrimaryKeySelective"],
+      "outcome": "已存在字段的 fixed 与字段池保持一致，不产生新记录。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3938-L3952", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3872-L3877"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 成立时触发",
+      "action": "batchInsertField 调用 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量插入待同步字段到 xhy_form_field，并把 toInsert.size() 作为新增数量返回。",
+      "targets": ["xhy_form_field", "toInsert"],
+      "outcome": "成功写入时返回 HTTP 200、业务码 0，data 为新增字段数；列表为空时跳过写入并返回 0。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L210", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3881-L3882"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "fieldMapper.updateByPrimaryKeySelective(update) 在字段已存在分支补齐 fixed 标记（L3950）；fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量插入同步字段（L208，受 L207 空列表判断控制）。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3950", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl.syncApplyInfoFields",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界：表单/页面读取、字段补 fixed 与批量插入在同一事务内，任一异常整体回滚。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3805"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + 字段id:选项id",
+      "detail": "读取字段选项计数缓存（redisUtil.get），受 L47 if (e.getCounterEnable() && e.getOption() != null) 控制。",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "sourcePageFlag 既不是单位信息页也不是个人信息页标志",
+      "result": "返回 HTTP 200、业务码 447（仅支持同步个人信息或单位信息字段！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3809"]
+    },
+    {
+      "condition": "sourceFormId 或 targetFormId 为空",
+      "result": "返回 HTTP 200、业务码 447（表单不能为空！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3810"]
+    },
+    {
+      "condition": "源表单不存在、已删除或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447（未找到入会申请表单！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3817-L3818"]
+    },
+    {
+      "condition": "目标表单不存在、已删除或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447（未找到目标表单！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3819-L3820"]
+    },
+    {
+      "condition": "源表单未配置对应 flag 的分页",
+      "result": "返回 HTTP 200、业务码 447（入会申请未配置...页！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3828"]
+    },
+    {
+      "condition": "targetPageId 非 0 且目标页不存在/已删除/不属于该表单或协会",
+      "result": "返回 HTTP 200、业务码 447（未找到目标页！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3832-L3834"]
+    },
+    {
+      "condition": "目标页 flag 非 null 且非 -1，与来源页 sourcePageFlag 不一致",
+      "result": "返回 HTTP 200、业务码 447（当前页不能同步...字段！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3837-L3838"]
+    },
+    {
+      "condition": "缺少必填 @RequestParam、参数类型错误，或登录租户上下文注入缺失",
+      "result": "分别返回 HTTP 200、业务码 443（缺参）/445（类型错误）/426（上下文缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    }
+  ],
+  "uncertainties": [
+    "FormQueryServiceImpl.getGlobalFormConfig/getFields 源码切片被截断，字段池字段读取 SQL 细节按静态事实推断。",
+    "companyPool/userPool 字段池配置由 xhy_global_form_config 运行期数据决定，静态无法判定取到哪张表单。",
+    "copyOptionsWithoutJump、findSameField 实现切片被截断，选项复制（去除跳题配置）与同字段匹配规则未完全展开。",
+    "SequenceUtils.getLongSequence 时钟回拨时抛 RuntimeException（无业务码），是否被全局处理器兜底需运行期确认。"
+  ]
+}

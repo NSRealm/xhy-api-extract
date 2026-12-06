@@ -1,0 +1,184 @@
+{
+  "summary": "管理端创建扫码签名码接口，需 admin 主体 Bearer 认证并通过 @LoginInfo 注入 shId/userId。流程依次校验用户归属协会、用户维度每分钟限流、小程序发布版本（生产环境需达最低版本）、协会小程序 appid/secret 配置，再生成 ticket 写入 Redis hash 并设置 TTL，调用微信接口生成小程序码并上传 COS，返回 ticket/qrUrl/expireSeconds。主要副作用为 Redis 读写与 COS 文件上传，无写库、无事务、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 assertUserTenant，经 userService.getById → userMapper.selectByPrimaryKey(userId) 读取 xhy_user，校验用户存在且 user.shId 与登录 shId 一致",
+      "targets": ["xhy_user"],
+      "outcome": "校验通过继续；shId/userId 为空抛 BizException（参数错误），用户为空或跨协会抛 BizException（协会信息不匹配）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L178-L186",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 checkCreateRate，以 redisUtil.incr 对用户维度限流键自增，首次（count==1）时 redisUtil.expire(key,60)",
+      "targets": ["Redis 限流键 RATE_KEY_PREFIX+userId"],
+      "outcome": "未超 CREATE_LIMIT_PER_MINUTE 继续；超限抛 BizException（签名码生成过于频繁，请稍后再试）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L188-L198"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 assertMinaVersion，读 Redis 小程序发布版本快照并以 MinaReleaseVersionUtil.isVersionAtLeast 判断是否达到 MIN_MINA_VERSION；非生产环境（Constants.isProd() 为 false）版本不足也放行",
+      "targets": ["Redis 版本快照", "小程序版本"],
+      "outcome": "生产环境且版本不足时抛 BizException（当前小程序版本过低…），否则继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L202-L211"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L204 if (StringUtils.isBlank(releaseVersion)) 成立时触发",
+      "action": "调用 chamberService.getVersion，以 chamberVersionMapper.selectByExampleLimitOne(example) 按 shId+deleted=false 回源查询 zp_chamber_version 取发布版本号",
+      "targets": ["zp_chamber_version"],
+      "outcome": "快照缺失时以版本表结果补足 releaseVersion；仍为空则按版本不足处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L353-L358"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 chamberService.findById，以 chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber 并取出 appid/secret",
+      "targets": ["zp_chamber"],
+      "outcome": "配置存在则继续；chamber 为空或 appid/secret 为空时抛 BizException（协会小程序信息未配置，暂不能使用扫码签名）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L55-L58"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 nextTicket：循环生成 16 位随机 UUID 片段并用 redisUtil.hasKey 检查 ticket 是否已存在，最多尝试 10 次",
+      "targets": ["Redis ticket 键"],
+      "outcome": "得到未被占用的 ticket；10 次均冲突抛 BizException（签名码生成失败，请重试）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L249-L257"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 redisUtil.hset 写入 ticket hash 的 shId/userId/status/createAt，dto 非空时补充 bizType/bizId/fieldId/recordId（字段值为 null 则跳过），并 redisUtil.expire 设置 TICKET_TTL_SECONDS",
+      "targets": ["Redis ticket hash"],
+      "outcome": "ticket 状态置为待扫（STATUS_WAIT）并带过期时间",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L62-L78"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 wxQrCodeUtil.getWxaCodeUnLimitChecked 生成小程序码：获取/缓存微信 access_token、调用微信生成码接口、校验图片字节后 cosClientUtils.uploadFile 上传 COS；异常时 redisUtil.del(ticket) 并抛出 BizException",
+      "targets": ["微信小程序码接口", "COS 图片"],
+      "outcome": "成功返回图片 URL；失败清理 ticket 并抛（获取小程序令牌失败/微信未返回二维码/二维码生成失败，请重试）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L83-L90",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L221-L229"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 qrUrl 非空（为空则 redisUtil.del 清理 ticket 并抛错），组装 ticket/qrUrl/expireSeconds 返回，控制器 ResponseUtil.ok 输出",
+      "targets": ["HTTP 响应体"],
+      "outcome": "返回 HTTP 200、业务码 0，data 含 ticket、qrUrl、expireSeconds",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L92-L101",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignQrController.java#L30"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis：签名码 ticket hash（TICKET_KEY_PREFIX+ticket）、限流键（RATE_KEY_PREFIX+userId）、微信 MINA_TOKEN 缓存",
+      "detail": "hset 写入 shId/userId/status/createAt/bizType/bizId/fieldId/recordId 并 expire TTL；失败时 del ticket；incr+expire 限流计数；微信 access_token 以 set(…,7000) 缓存",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L62-L78",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52-L78"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 小程序码图片（CosFilePathEnum.QR_CODE，JPG）",
+      "detail": "getWxaCodeUnLimitChecked 生成小程序码图片字节后经 cosClientUtils.uploadFile 上传对象存储并返回图片 URL",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L227-L229"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 或 userId 为空（assertUserTenant 前置判断）",
+      "result": "返回 HTTP 200，抛 BizException（参数错误）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L179-L180"
+      ]
+    },
+    {
+      "condition": "用户不存在或用户 shId 与登录 shId 不一致",
+      "result": "返回 HTTP 200，抛 BizException（协会信息不匹配）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L183-L184"
+      ]
+    },
+    {
+      "condition": "同一 userId 每分钟创建次数超过 CREATE_LIMIT_PER_MINUTE",
+      "result": "返回 HTTP 200，抛 BizException（签名码生成过于频繁，请稍后再试）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L195-L196"
+      ]
+    },
+    {
+      "condition": "协会小程序 appid 或 secret 未配置",
+      "result": "返回 HTTP 200，抛 BizException（协会小程序信息未配置，暂不能使用扫码签名）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L56-L58"
+      ]
+    },
+    {
+      "condition": "生产环境且小程序发布版本低于 MIN_MINA_VERSION",
+      "result": "返回 HTTP 200，抛 BizException（当前小程序版本过低，请升级后再使用扫码签名）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L209-L211"
+      ]
+    },
+    {
+      "condition": "微信 access_token 获取失败，或微信返回内容不是有效二维码图片",
+      "result": "返回 HTTP 200，抛 BizException（获取小程序令牌失败 / 微信未返回二维码）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L223-L225",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L275-L276"
+      ]
+    },
+    {
+      "condition": "微信接口调用抛异常或返回的 qrUrl 为空",
+      "result": "返回 HTTP 200，删除 Redis ticket 并抛 BizException（二维码生成失败，请重试）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L85-L94"
+      ]
+    },
+    {
+      "condition": "登录主体上下文缺失（@LoginInfo 解析不到 XhyPrincipal）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/config/WebConfig.java#L14-L25"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "微信接口 getQrCodeUnLimit、checkWxImageBytes 与 COSClientUtils.uploadFile 的源码被预算截断，其异常/错误码细节未静态展开。",
+    "BizException 在全局异常处理器中的响应业务码未在 digest 的 responses 中给出，仅知 HTTP 状态为 200。",
+    "TICKET_TTL_SECONDS、CREATE_LIMIT_PER_MINUTE、MIN_MINA_VERSION 等常量值未在 digest 中展开。",
+    "Redis 不可用时 RedisUtil 捕获异常返回 false/null，限流与 ticket 写入的降级行为未静态判定。"
+  ]
+}

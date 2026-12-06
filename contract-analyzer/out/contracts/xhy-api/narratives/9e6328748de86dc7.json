@@ -1,0 +1,142 @@
+{
+  "summary": "会员端从业人员动态条件查询接口（POST /${minaCp.name}/practitioner/searchByCondition，@Idempotent 幂等）。/mina/** 匿名准入并支持 Bearer 令牌或开发环境内网免登身份。先按 practitionerType 读取从业类型配置（xhy_actor_type、xhy_practitioner_type_config、zp_cert）并校验搜索条件（xhy_field_search_condition、xhy_form_field），再按登记/用户条件反查 xhy_form_answer、xhy_practitioner_registration、xhy_practitioner、xhy_actor_type_ref，PageHelper 分页后组装表单数据返回；全程只读，仅在选项计数启用时读取 Redis。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 @RequestBody List<SearchFieldVo>、@RequestParam practitionerType/page/size/xh_id，经 /mina/** 匿名准入及 @Idempotent 横切后转调 searchPractitionerByCondition",
+      "targets": ["WxPractitionerController#searchByCondition", "SearchFieldVo"],
+      "outcome": "完成参数绑定、鉴权与幂等横切，进入查询流程",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L263-L268", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（类型查询前置执行）",
+      "action": "practitionerTypeService.getTypeInfo(practitionerType) 经 configMapper.getTypeInfo 读取 xhy_actor_type、xhy_practitioner_type_config、zp_cert，得到 ActorTypeVo 与 formSubject",
+      "targets": ["PractitionerDirectoryServiceImpl#searchPractitionerByCondition", "xhy_actor_type"],
+      "outcome": "type 为空抛 ValidateException 447（未找到从业类型！）",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L132-L134", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L98"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（从业类型校验通过后执行）",
+      "action": "fieldSearchService.checkKeyWord：getConditions 经 searchConditionMapper.getConditionsWithFieldName 读 xhy_field_search_condition、xhy_form_field，校验条件存在/必填/至少一项有效并移除无值条件",
+      "targets": ["FieldSearchServiceImpl#checkKeyWord", "xhy_field_search_condition"],
+      "outcome": "校验失败抛 ValidateException 447；通过后返回过滤后的 conditions",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L114-L153", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L41"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L140 if (CollUtil.isNotEmpty(conditions)) 成立时触发",
+      "action": "searchPractitionerIdsByConditions：formService.getFieldByIds 读 xhy_form_field，按 isRegistrationCondition 将条件拆为登记条件与用户条件（regCondition/userCondition）",
+      "targets": ["searchPractitionerIdsByConditions", "xhy_form_field"],
+      "outcome": "得到 fieldMap 与两组条件；conditions 为空时跳过条件筛选",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L140-L145", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1486-L1487"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L245 if (!regCondition.isEmpty()) 成立时触发",
+      "action": "formService.getByConditions 经 answerMapper.getByConditions 读 xhy_form_answer，再 getRegistrationByIds 经 registrationMapper.selectByExample 读 xhy_practitioner_registration 得 practitionerIds；无结果直接 return null",
+      "targets": ["xhy_form_answer", "xhy_practitioner_registration"],
+      "outcome": "无匹配答案或登记记录时提前返回 HTTP 200、业务码 0、data=null",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L245-L255", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L504-L508"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L257 if (practitionerIds != null) 成立时触发",
+      "action": "practitionerFormService.getPractitionerInfoByIds 经 practitionerMapper.selectByExample 读 xhy_practitioner，再 getActorTypeRefMap 读 xhy_actor_type_ref 取 subjectIds",
+      "targets": ["xhy_practitioner", "xhy_actor_type_ref"],
+      "outcome": "得到 subjectIds；practitionerIds 或 subjectIds 为空时返回 null",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L257-L273", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L727-L729"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L274 if (!userCondition.isEmpty()) 成立时触发",
+      "action": "formService.getGlobalFormConfig 读 xhy_global_form_config 取 userPool/companyPool，getByConditionsWithRecordIds 读 xhy_form_answer，getPractitionerInfoBySubjectIds 读 xhy_practitioner 得 practitionerIds",
+      "targets": ["xhy_global_form_config", "xhy_form_answer", "xhy_practitioner"],
+      "outcome": "按用户/单位表单条件筛选得到 practitionerIds；无命中返回 null",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L274-L285", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（条件筛选完成后执行）",
+      "action": "PageHelper.startPage(page,size) 后 getPractitionerFormInfos 经 practitionerMapper.selectPractitionerWithRegistration(type.getId(),practitionerIds,null) 读 xhy_practitioner、xhy_actor_type_ref、xhy_practitioner_registration",
+      "targets": ["PageHelper.startPage", "selectPractitionerWithRegistration"],
+      "outcome": "得到分页后的 XhyPractitioner 列表与 PageInfo total",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L147-L149", "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L486-L489"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（分页查询完成后执行）",
+      "action": "buildPractitionerFormData 组装从业表单数据：读 xhy_form_field、xhy_form_answer、xhy_dynamic_field_show、xhy_static_list_column_config、zp_cert，合并登记信息并在 counterEnable 时读选项计数 Redis",
+      "targets": ["buildPractitionerFormData", "xhy_form_field", "xhy_form_answer"],
+      "outcome": "得到 PractitionerFormDto 结果列表；字段/答案组装细节依赖运行时配置",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L150", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2936"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（结果组装完成后执行）",
+      "action": "控制器 ResponseUtil.ok 返回 map（total + list），业务码 0",
+      "targets": ["ResponseUtil.ok", "total/list"],
+      "outcome": "返回 HTTP 200、业务码 0 与分页数据",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L268", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT",
+      "detail": "表单字段选项计数读取：redisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + \":\" + answerId)，仅字段 counterEnable 且 option 非空时执行；本接口无写库、无 Feign",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "conditions 为空且 canAllEmpty=false",
+      "result": "返回 HTTP 200、业务码 447（请输入查询条件！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L116-L117"]
+    },
+    {
+      "condition": "conditions 中 fieldId 不在搜索条件配置内",
+      "result": "返回 HTTP 200、业务码 447（不存在的搜索条件！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L124-L125"]
+    },
+    {
+      "condition": "必填搜索条件未提供查询值",
+      "result": "返回 HTTP 200、业务码 447（<字段名>为必填项！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L127-L129"]
+    },
+    {
+      "condition": "所有条件均为非必填且没有任何有效搜索值",
+      "result": "返回 HTTP 200、业务码 447（必须存在一项有效的搜索条件！）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FieldSearchServiceImpl.java#L147-L148"]
+    },
+    {
+      "condition": "从业类型不存在（type==null）",
+      "result": "返回 HTTP 200、业务码 447（未找到从业类型！）",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L133-L134"]
+    },
+    {
+      "condition": "缺少必填请求参数（practitionerType/page/size/xh_id）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（如 page 非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "条件反查无匹配（登记条件无答案、从业机构或主体为空）",
+      "result": "提前返回 HTTP 200、业务码 0、data=null",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L142-L144"]
+    }
+  ],
+  "uncertainties": [
+    "buildPractitionerFormData 源码切片被截断，字段/答案与动态展示字段的组装细节未完整静态确认。",
+    "PageHelper 分页与 total 计算依赖 MyBatis 分页插件运行时行为。",
+    "条件是否登记表单条件依赖 xhy_form_field.formId 与实际配置数据（isRegistrationCondition）。",
+    "选项计数 Redis 读取仅在字段 counterEnable 且 option 非空时发生。",
+    "搜索条件按主体类型分发的处理器上下文（SearchFieldGetHandlerContext）实现未在切片中展示。"
+  ]
+}

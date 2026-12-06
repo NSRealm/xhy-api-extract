@@ -1,0 +1,221 @@
+{
+  "summary": "该接口 GET /mms/voucher/getAvailableVouchers 分页查询当前登录用户可用代金券。需 Bearer 令牌（Redis 会话）并经请求签名等横切规则，登录主体由 @LoginInfo 注入。控制器校验协会、ownerType/ownerId 仅限本人、报名人员与报名单位归属（失败返回 447），再分页查询 xhy_voucher 并按 holdSignUserId 补回已占用券；全程只读，无写库、Feign 与事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requirePrincipalShId(principal) 校验 principal 及其 shId 非空，并用 AssertUtils.error 校验请求 shId 与登录协会一致",
+      "targets": [
+        "shId",
+        "principal",
+        "XhyPrincipal"
+      ],
+      "outcome": "得到 principalShId；principal 或 shId 缺失返回业务码 447“未找到当前登录协会！”，跨协会返回 447“无权查询其它协会的代金券！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L52-L53",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L64-L67"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requirePrincipalUserId(principal) 取 currentUserId，并校验 ownerType != null && ownerType != 1 与 ownerId 非本人",
+      "targets": [
+        "ownerType",
+        "ownerId",
+        "currentUserId"
+      ],
+      "outcome": "ownerType 非 1 返回 447“当前仅支持查询本人代金券！”，ownerId 非本人返回 447“无权查询他人的代金券！”；userId 无效抛 NeedLoginException",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L54-L56",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L69-L74"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 holdSignUserId 非空时执行（为 null 直接返回）",
+      "action": "signUpUserService.getById 经 signUpUserMapper.selectByPrimaryKey(id) 读取报名人员，并校验 deleted、shId 归属",
+      "targets": [
+        "xhy_sign_up_user",
+        "holdSignUserId"
+      ],
+      "outcome": "记录不存在、已删除或非本协会返回 447“报名人员不属于当前用户！”；通过则进入 owned 判定",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L80-L84",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L84"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L87 if (!owned && signUpUser.getRequestId() == null && signUpUser.getCompanyId() != null && signUpUser.getCo... 成立时触发",
+      "action": "memberCompanyService.getAdminIds(shId, companyId) 内部执行 memberUserMapper.getUsersByCompanyId 与 companyMapper.selectByPrimaryKey(companyId) 读取单位管理员",
+      "targets": [
+        "xhy_member",
+        "xhy_company",
+        "adminIds"
+      ],
+      "outcome": "得到管理员集合，结合 principalType==5 与 companyId 判定 owned；仍不通过返回 447“报名人员不属于当前用户！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L459-L460",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L90-L95"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 registerCompanyId 非空时执行（为 null 直接返回）",
+      "action": "memberUserSpi.belongsToCompany(shId, userId, registerCompanyId)：getByIdWithMemberInfo 内 userMapper.selectByPrimaryKey(userId)、memberUserMapper.getMemberInfoByUserId(userId) 读取用户与成员信息",
+      "targets": [
+        "xhy_user",
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "用户或其成员单位不匹配该单位时返回 447“无权使用该单位的代金券！”；否则继续查询",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L98-L103",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L296 if (companyIds.isEmpty()) 成立时触发",
+      "action": "findCompanyIdByUser 兜底：companyMapper.selectByExample(example) 与 memberMapper.selectByExample(example) 查询单位与成员关系",
+      "targets": [
+        "xhy_company",
+        "xhy_member"
+      ],
+      "outcome": "返回用户可管理的单位 ID 集合，供 belongsToCompany 最终判定",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L281",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L131"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在单位归属兜底链路执行到对应查询时触发",
+      "action": "chamberBranchMapper.selectByExample(example)、jobMapper.selectByExample(example) 读取分会与岗位数据参与单位归属判定",
+      "targets": [
+        "zp_chamber_branch",
+        "zp_job"
+      ],
+      "outcome": "辅助判定用户可管理单位；无匹配时 belongsToCompany 返回 false，控制器返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L332",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L848"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "resolveAvailableCompanyIds 解析 companyIds，PageHelper.startPage(page, size) 后执行 voucherMapper.getAvailableVoucherList(shId,type,subjectId,ownerType,ownerId,companyIds) 分页查询",
+      "targets": [
+        "xhy_voucher",
+        "companyIds",
+        "page/size"
+      ],
+      "outcome": "得到当前页可用代金券列表与 PageInfo baseTotal，用于组装 ApiPageInfo",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L291-L294",
+        "xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyVoucherMapper.xml#L103-L144"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 holdSignUserId 非空时触发（内部再判已占用记录非空）",
+      "action": "appendHeldVouchers 调 listUsedRecords 执行 voucherRecordMapper.selectByExample(example) 查询已占用券记录并计算缺失的 missingIds",
+      "targets": [
+        "xhy_voucher_record",
+        "missingIds"
+      ],
+      "outcome": "无记录或无需补齐时直接返回原列表；否则进入 getByIds 补查",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L305-L320",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L434"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 missingIds 非空时触发",
+      "action": "getByIds(missingIds) 经 BatchExecutor 分批执行 voucherMapper.selectByExample(example)，过滤已删除/非本协会券后追加，并 ResponseUtil.ok 返回",
+      "targets": [
+        "xhy_voucher",
+        "ApiPageInfo",
+        "XhyVoucher"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 的分页券列表，total=baseTotal+added",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L321-L329",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L72-L78"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "principal 为 null 或 principal.shId 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到当前登录协会！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L65",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "请求 shId 非空且与登录协会不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“无权查询其它协会的代金券！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L53"
+      ]
+    },
+    {
+      "condition": "ownerType 非空且不为 1，或 ownerId 非空且不为 currentUserId",
+      "result": "返回 HTTP 200、业务码 447，提示“当前仅支持查询本人代金券！”或“无权查询他人的代金券！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L54",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L56"
+      ]
+    },
+    {
+      "condition": "principal.userId 为 null 或 <= 0",
+      "result": "返回 HTTP 200，抛出 NeedLoginException（登录主体缺失）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L70-L71"
+      ]
+    },
+    {
+      "condition": "holdSignUserId 对应报名人员不存在、已删除、非本协会或不属于当前用户",
+      "result": "返回 HTTP 200、业务码 447，提示“报名人员不属于当前用户！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L81-L83",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L95"
+      ]
+    },
+    {
+      "condition": "registerCompanyId 非空且当前用户不属于该单位",
+      "result": "返回 HTTP 200、业务码 447，提示“无权使用该单位的代金券！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsVoucherController.java#L102-L103"
+      ]
+    },
+    {
+      "condition": "query 参数类型转换或绑定失败（如 page/size 非整数）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "单位归属兜底查询中 member 记录为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“参数错误！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L289-L290"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "listUsedRecords、findCompanyIdByUser、setMemberInfos 等下层方法切片被截断，具体查询条件无法静态确认。",
+    "xhy_member_offer 的读取（MemberOfferQuerySupport.getByUserId）归属的装配链路未在切片中展示。",
+    "NeedLoginException 的业务码未在 digest 已知业务码（0/426/445/447）中给出。",
+    "请求签名、慢 SQL 监控等横切规则是否对本路由生效依赖运行时配置。",
+    "getAvailableVoucherList 的 XML 动态条件（foreach/if）与券有效期、剩余张数过滤细节未展开。"
+  ]
+}

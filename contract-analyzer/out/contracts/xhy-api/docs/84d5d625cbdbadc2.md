@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -83,7 +83,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端设置或取消精选问答（POST /admin/member/service/setQuality），要求 admin_required：Bearer 令牌认证、/admin 主体类型校验，@RequestShId 注入租户 shId。按 shId 是否为 null 选择带租户或不带租户的主键查询读取咨询，校验存在且未删除；设为精选时要求已有回复内容，随后用 updateByPrimaryKeySelective 更新 zp_member_consult 的 isQuality 与 updateTime，无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | Controller 接收必填 id、isQuality 与注入的 shId，调用 memberServiceService.setQuality。 | zp_member_consult | 进入精选问答设置流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L226-L232` |
+| 2 | 无条件（前置校验通过后执行） | 根据 shId 是否为 null 调用 memberConsultMapper.selectByPrimaryKey(consultId) 或 selectByPrimaryKeyWithTenant(consultId,shId) 读取 zp_member_consult。 | zp_member_consult | 取得咨询记录 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1191`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1192` |
+| 3 | 无条件（前置校验通过后执行） | AssertUtils.error 校验咨询记录存在且未删除，否则抛出业务异常中断更新。 | zp_member_consult | 不存在或已删除返回 HTTP 200、业务码 447（咨询记录不存在！） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1193` |
+| 4 | 仅在 L1194 if (Boolean.TRUE.equals(isQuality)) 成立时触发 | 校验 lastReply 为空且 answer 为空白时抛业务异常，禁止无回复内容设为精选。 | zp_member_consult | 无回复内容返回 HTTP 200、业务码 447（暂无回复内容，不能设为精选问答！） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1195` |
+| 5 | 无条件（前置校验通过后执行） | 组装 ZpMemberConsult（id、isQuality、updateTime）并调用 memberConsultMapper.updateByPrimaryKeySelective(consult) 更新 zp_member_consult，最后 ApiResult.ok 返回。 | zp_member_consult | HTTP 200、业务码 0，精选标记更新完成 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1202`, `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L226-L232` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_consult`：memberConsultMapper.updateByPrimaryKeySelective(consult) 按主键更新咨询记录的 is_quality 与 update_time（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1202`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 id 或 isQuality → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 或 isQuality 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 咨询记录不存在或已删除 → 返回 HTTP 200、业务码 447，提示咨询记录不存在！（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1193`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- isQuality=true 且咨询无任何回复内容（lastReply 为空且 answer 空白） → 返回 HTTP 200、业务码 447，提示暂无回复内容，不能设为精选问答！且不更新记录（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L1195`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 取消精选（isQuality=false）不做回复内容校验，直接更新 isQuality=false，是否允许对已删除/无回复记录取消无法静态确认。
+- updateByPrimaryKeySelective 是否校验受影响行数未在切片中展示，记录并发删除时的返回行为不确定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

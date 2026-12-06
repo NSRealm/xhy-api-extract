@@ -47,8 +47,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `443` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -72,7 +72,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：取消活动接口 /minaAdmin/activity/{id}/cancel，管理端 admin_required 鉴权（Bearer 会话、shId 主体类型校验、请求签名与限流过滤）。校验 path id 与 shId 非空后，服务层构造仅含 id、publishStatus=-1、onHot=false 的实体，直接按主键 selective 更新 xhy_activity，返回影响行数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 校验路径 id 与 shId 非空，任一为 null 直接返回 ResponseUtil.badArgument()；否则调用 activityService.cancel(id, shId) | /minaAdmin/activity/{id}/cancel, MinaActivityController#cancel | id 或 shId 为空返回 HTTP 200 业务码 443，不再进入服务层 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityController.java#L99-L105` |
+| 2 | 无条件（前置校验通过后执行） | 构造 XhyActivity 仅设置 id、publishStatus=-1、onHot=false，不读取数据库也不校验活动是否存在 | xhy_activity, ActivityServiceImpl#cancel | 生成仅含待更新字段的实体对象 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1170-L1174` |
+| 3 | 无条件（前置校验通过后执行） | 调用 activityMapper.updateByPrimaryKeySelective(activity) 按主键更新 xhy_activity，返回影响行数并由 ResponseUtil.ok(num) 返回 | xhy_activity | 成功返回 HTTP 200、业务码 0，data 为影响行数（活动不存在时为 0） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1175`, `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityController.java#L104-L105` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_activity`：activityMapper.updateByPrimaryKeySelective 按主键将 publishStatus 置 -1、onHot 置 false（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1175`）
+
+### 5.3 边界条件与异常分支
+
+- 路径 id 或 shId 为空 → 返回 HTTP 200、业务码 443（`xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityController.java#L100-L102`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 缺少必填请求参数（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 参数类型转换或绑定失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- shId 未参与 update 条件，跨租户 id 是否会被误改无法静态确认
+- 未校验活动当前状态与存在性，重复取消或取消不存在活动时影响行数不可静态判定
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

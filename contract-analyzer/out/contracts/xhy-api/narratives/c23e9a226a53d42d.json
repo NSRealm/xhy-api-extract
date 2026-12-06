@@ -1,0 +1,176 @@
+{
+  "summary": "接口 POST /server/election/project/archive 由 ProjectElectionServer 接收 shId、electionId 两个必填请求参数，位于安全链白名单（SecurityConfig L197-L200 跳过认证），参数与业务异常由 GlobeExceptionHandler 映射为 443/445/447。archiveProjectElection 在 @Transactional(rollbackFor=Exception.class) 中先校验项目差额选举与 ELECTION_NOTICE 通知任务，随后 invalidateProjectTask 读出 xhy_task、更新其结束/更新时间，并使 xhy_task_executor 中未完成执行人失效；无关联任务时直接返回 false。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（接口入口，安全链白名单放行）",
+      "action": "接收 POST /archive 的 @RequestParam shId(Integer)、electionId(Long)，调用 electionService.archiveProjectElection(shId,electionId)，方法外层标注 @Transactional(rollbackFor=Exception.class)",
+      "targets": [
+        "ProjectElectionServer#archive",
+        "ElectionServiceImpl#archiveProjectElection"
+      ],
+      "outcome": "进入事务方法；缺参返回 HTTP 200/业务码 443，类型转换失败返回 445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/ProjectElectionServer.java#L69-L72",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L955"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getProjectElection 调用 electionMapper.selectByPrimaryKey(electionId) 读取 xhy_election，并用 AssertUtils.error 校验非空、shId 归属、未逻辑删除、sourceBizType=SOURCE_BIZ_PROJECT_DIFFERENCE_ELECTION",
+      "targets": [
+        "xhy_election"
+      ],
+      "outcome": "任一条件不满足抛 ValidateException（HTTP 200、业务码 447，文案“项目选举不存在”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L1002",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L1003"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（选举校验通过后执行）",
+      "action": "taskService.findTaskByLink 通过 taskMapper.selectByExampleLimitOne 按 shId、linkType=ELECTION_NOTICE、linkId=electionId、sourceBizType、deleted=false 查询 xhy_task",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "得到唯一关联任务或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L888"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 task == null 成立时触发",
+      "action": "archiveProjectElection 判断任务为空时直接 return false，不再删除或失效任务",
+      "targets": [
+        "archiveProjectElection 返回值"
+      ],
+      "outcome": "HTTP 200、data=false，事务内无写库动作",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L960-L962"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（任务存在时执行）",
+      "action": "taskService.invalidateProjectTask 先 taskMapper.selectByPrimaryKey(taskId) 读取 xhy_task，再用 AssertUtils.error 校验 shId、linkType=ELECTION_NOTICE、sourceBizType=SOURCE_BIZ_PROJECT_DIFFERENCE_ELECTION",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "校验失败抛 ValidateException（HTTP 200、业务码 447，文案“项目差额选举任务不存在”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L900",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L901"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（任务校验通过后执行）",
+      "action": "invalidateTask 设置 task.endTime 与 updateTime 为当前时间，再调用 taskMapper.updateByPrimaryKeySelective(task) 更新 xhy_task",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "任务结束时间与更新时间被改写，任务视为到期失效",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L922"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（任务记录更新后执行）",
+      "action": "executionMapper.invalidatePendingExecutors(task.getShId(), task.getId()) 失效 xhy_task_executor 中该任务尚未处理的执行人",
+      "targets": [
+        "xhy_task_executor"
+      ],
+      "outcome": "执行人 XML 更新语句执行，具体失效范围由 XML 条件决定",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L923",
+        "xhy-biz/xhy-biz-task/src/main/resources/com/shy/db/dao/XhyTaskExecutorMapper.xml#L363-371"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（任务失效成功后执行）",
+      "action": "invalidateProjectTask 返回后 archiveProjectElection 返回 true，控制器将 Boolean 结果原样返回",
+      "targets": [
+        "ProjectElectionServer#archive"
+      ],
+      "outcome": "HTTP 200、body=true",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L963-L964"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "taskMapper.updateByPrimaryKeySelective(task)：更新 xhy_task 的 end_time、update_time 字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L922"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.invalidatePendingExecutors(task.getShId(),task.getId())：批量失效 xhy_task_executor 中该任务的待处理执行人",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L923",
+        "xhy-biz/xhy-biz-task/src/main/resources/com/shy/db/dao/XhyTaskExecutorMapper.xml#L363-371"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ElectionServiceImpl.archiveProjectElection / TaskServiceImpl.invalidateProjectTask",
+      "detail": "两段 @Transactional(rollbackFor=Exception.class) 事务：归档校验与任务失效在同一事务链内，异常回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L955",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L898"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 electionId",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数，MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（如 electionId 非数字）",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "选举不存在、不属于该协会、已逻辑删除或来源不是项目差额选举",
+      "result": "HTTP 200、业务码 447，文案“项目选举不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L1003"
+      ]
+    },
+    {
+      "condition": "按 shId/linkType/linkId/sourceBizType 未找到未删除的通知任务",
+      "result": "HTTP 200、data=false（直接返回 false，不执行任何任务失效写库）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L960-L962"
+      ]
+    },
+    {
+      "condition": "任务存在但 shId、linkType 或 sourceBizType 与项目差额选举任务不符",
+      "result": "HTTP 200、业务码 447，文案“项目差额选举任务不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L901"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "invalidatePendingExecutors 的 XML 未展开，具体失效条件（如执行状态过滤）无法静态确认。",
+    "任务缺失时接口返回 false 且不写库，调用方需据此判断归档是否生效。",
+    "接口在安全链白名单内，未校验调用方身份与协会数据权限。"
+  ]
+}

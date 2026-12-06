@@ -1,0 +1,228 @@
+{
+  "summary": "管理端「用户导入」接口：POST /admin/user/manage/user/import，impKey 为必填查询参数，shId 由 @RequestShId 注入，需 Bearer 管理员会话与管理端主体类型校验。从 Redis 读取 importPreview 写入的预检缓存，比对 xhy_company 与已存在用户后拆分新增/更新两批，批量写 xhy_user、xhy_form_answer；更新批处理完成后发布 MemberModifyEvent 并删除缓存键，整体由 @Transactional 包裹。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（接口入口首先读取预检缓存）",
+      "action": "redisUtil.get(impKey) 读取预检数据；cache 为 null 抛 ValidateException，JSON.parseArray 异常时抛「导入预检数据已损坏」",
+      "targets": [
+        "impKey 预检缓存"
+      ],
+      "outcome": "得到 UserFormDto 列表；缓存失效或损坏时返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L380-L391"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（缓存解析成功后执行）",
+      "action": "收集去重后的 companyName 与 mobile，getIdMapByCompanyNames 经 companyPoolMapper.selectByExample 查 xhy_company，getByMobiles 经 userMapper.selectByExample 查已存在用户",
+      "targets": [
+        "xhy_company",
+        "xhy_user"
+      ],
+      "outcome": "得到公司名到 companyId 映射与手机号到用户映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L392-L404",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L595"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（映射查询完成后执行）",
+      "action": "按手机号是否已存在拆分 addList/updateList：新增行分配 userId 并按身份证解析生日，更新行回填 userId、companyId，公司变更时 authStatus 置 false",
+      "targets": [
+        "addList",
+        "updateList"
+      ],
+      "outcome": "形成待新增与待更新两组用户数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L405-L421"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L423 if (!addList.isEmpty()) 成立时触发",
+      "action": "userService.batchInsert → userWriteService.batchInsert：fillDefaultUserPassword 后 userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) 批量插入 xhy_user",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "新增用户批量落库（初始密码按协会配置填充）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L424"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L423 if (!addList.isEmpty()) 成立时触发",
+      "action": "userPoolFormSupport.batchInsertUserFormAnswers：读 xhy_global_form_config 取 userPool 表单，formService.batchUpsertAnswer 经 answerMapper.batchInsertSelectiveWithoutGeneratedKeys 批量写 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_global_form_config"
+      ],
+      "outcome": "新增用户的用户池表单答案落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L130-L141",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L427 if (!updateList.isEmpty()) 成立时触发",
+      "action": "userWriteService.batchUpdate：e.fillPropertyValues() 后 userMapper.batchUpdateSelective(updateUsers) 批量更新 xhy_user（authStatus 置 true、刷新 updateTime）",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "已存在用户信息被批量覆盖更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L126",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L428"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L427 if (!updateList.isEmpty()) 成立时触发",
+      "action": "batchUpdateUserFormAnswers 走 formService.batchUpsertAnswer：answerMapper.batchUpdateSelective / updateByExampleSelective 更新 xhy_form_answer 用户池答案",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "已存在用户的表单答案被批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L427 if (!updateList.isEmpty()) 成立时触发",
+      "action": "SpringUtil.publishEvent(MemberModifyEvent.builder().shId(shId).userIds(userIds).build()) 发布会员变更事件",
+      "targets": [
+        "MemberModifyEvent"
+      ],
+      "outcome": "下游监听方收到会员信息变更事件做后续同步",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L430"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（批量写入完成后执行）",
+      "action": "组装 resultMap（importCount=data.size()），redisUtil.del(impKey) 清理预检缓存，ResponseUtil.ok(map) 返回导入结果",
+      "targets": [
+        "impKey 预检缓存",
+        "importCount"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 与 importCount；预检缓存被删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L433-L438"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) / batchUpdateSelective(updateUsers) 批量写入 xhy_user",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L126"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "formService.batchUpsertAnswer 中 answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective 写入 xhy_form_answer",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "impKey 导入预检缓存",
+      "detail": "redisUtil.get(impKey) 读取、redisUtil.del(impKey) 删除预检缓存；批次内还会 get/incr 表单选项计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L380",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L436",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberModifyEvent",
+      "detail": "SpringUtil.publishEvent 发布会员变更事件（仅在 L427 if (!updateList.isEmpty()) 时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L430"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserServiceImpl#importUser",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖 importUser 与内层 batchInsert / batchUpsertAnswer",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L378",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3582"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "预检缓存可读到但 JSON 解析失败（如残留 $ref 标记）",
+      "result": "返回 HTTP 200、业务码 447，提示「导入预检数据已损坏，请重新上传文件后再导入！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L387"
+      ]
+    },
+    {
+      "condition": "impKey 对应的预检缓存不存在或已过期",
+      "result": "返回 HTTP 200、业务码 447，提示「导入预检数据已失效，请重新点击上传！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L390"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 impKey",
+      "result": "返回 HTTP 200、业务码 443，提示缺少必填请求参数",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 上下文注入缺失（@RequestShId 解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426，提示无权限",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "批量更新时用户字段值填充失败（fillPropertyValues 内 FunctionUtils 断言不通过）",
+      "result": "返回 HTTP 200、业务码 447，事务回滚本次导入",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/FunctionUtils.java#L20"
+      ]
+    },
+    {
+      "condition": "表单选项计数已满（L1294 diff < 0 且累计后小于 0）",
+      "result": "返回 HTTP 200、业务码 447，提示「选项：xx，数量已满！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "condition": "SequenceUtils 检测到系统时钟回拨",
+      "result": "返回 HTTP 200（无专项业务码），抛 RuntimeException: Clock moved backwards",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getByMobiles 通过 BatchExecutor 分批查询（DEFAULT_BATCH_SIZE），具体批次大小未在切片中给出。",
+    "fillDefaultUserPassword 与 batchInsertUserFormAnswers/batchUpdateUserFormAnswers 切片被截断，字段填充规则不可见。",
+    "batchUpsertAnswer 内部判断答案已存在后更新还是插入的细节未展示。",
+    "importUser 返回 map 仅含 importCount，是否还有其它统计字段无法从切片确认。"
+  ]
+}

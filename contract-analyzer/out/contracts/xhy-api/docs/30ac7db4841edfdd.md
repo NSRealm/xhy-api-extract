@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -80,7 +80,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端接口：删除批次考评员（逻辑删除 xhy_skill_examiner）。需管理端登录（Bearer 会话 + /admin 主体校验，开发环境内网直连免登），id 为必填参数，租户 shId 由 @RequestShId 注入。流程为按 id+shId+deleted=false 读取考评员记录并校验存在性，随后在 @Transactional(rollbackFor=Exception.class) 内 skillExaminerMapper.logicDeleteById(id) 逻辑删除；无 Feign 与其它副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 读取考评员记录：skillExaminerMapper.selectByExampleLimitOne(example) 查 xhy_skill_examiner（id+shId+deleted=false） | xhy_skill_examiner | 得到待删除考评员记录或 null | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L608`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L603-L611` |
+| 2 | 无条件（读取后校验） | 校验记录非空，为空抛「考评员不存在！」 | xhy_skill_examiner | 存在则继续；不存在返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L609` |
+| 3 | 无条件（前置校验通过后执行） | skillExaminerMapper.logicDeleteById(id) 逻辑删除 xhy_skill_examiner | xhy_skill_examiner | 考评员记录 deleted=true，接口返回 HTTP 200、业务码 0 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L610`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L603-L611` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_skill_examiner`：skillExaminerMapper.logicDeleteById(id) 逻辑删除考评员（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L610`）
+- **transaction** `deleteExaminer`：deleteExaminer 标注 @Transactional(rollbackFor=Exception.class)（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L604`）
+
+### 5.3 边界条件与异常分支
+
+- 考评员不存在（id+shId 下无未删除记录） → 返回 HTTP 200、业务码 447（考评员不存在！）（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L609`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 缺少必填 query/form 参数 id → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数 id 类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 上下文注入缺失（@RequestShId 无法取到租户） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- logicDeleteById 为通用 Mapper 逻辑删除方法，具体 SQL 与更新字段在切片外。
+- 删除后是否重排 sort_order 或清理关联数据，静态闭包中无相关写库操作。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

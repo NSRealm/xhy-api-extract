@@ -1,0 +1,158 @@
+{
+  "summary": "管理端批量加入或退出公约：按登录租户 shId 查出所有未结束评审记录（finished=false），partake=true 时累加各记录的参与人数与未评审人数；partake=false 时先按 userIds+recordIds 查已评结果并逻辑删除，再回退计数，最后批量更新 zp_honesty_assess_record 与 zp_honesty_assess_result。服务方法标注 @Transactional(rollbackFor=Exception.class)，接口受管理端令牌+主体类型校验、签名校验与 @RequestShId 租户注入约束，userIds 为必填查询参数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求到达控制器后执行）",
+      "action": "校验 userIds.length==0 时返回 ResponseUtil.badArgument()（业务码 443）；否则以 partake（默认 true）调用 honestyAssessService.userPartake(shId, Arrays.asList(userIds), partake)",
+      "targets": [
+        "AdminHonestyController#userPartake",
+        "Long[] userIds"
+      ],
+      "outcome": "userIds 为空数组时返回 HTTP 200、业务码 443；否则进入服务层",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminHonestyController.java#L74-L83",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getUnfinishedRecord(shId)：assessRecordMapper.select(record) 按 shId+finished=false 查未结束的 zp_honesty_assess_record 记录列表",
+      "targets": [
+        "zp_honesty_assess_record"
+      ],
+      "outcome": "得到未结束评审记录集合，可能为空（为空则后续不写库）",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L531-L536"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L271 if (!unfinishedRecord.isEmpty()) 成立时触发",
+      "action": "partake 为 true 时遍历未结束记录，执行 partakeNum += userIds.size()、noAssessNum += userIds.size()（内存累计，尚未落库）",
+      "targets": [
+        "zp_honesty_assess_record"
+      ],
+      "outcome": "各记录的参与人数与未评人数在内存中被累加",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L270-L277"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L272 else !(partake) 成立时触发",
+      "action": "调用 getResultByRecordIdsAndUserIds(userIds, recordIds) 执行 resultMapper.selectByExample(example) 按 userId、recordId IN 且 deleted=0 查 zp_honesty_assess_result",
+      "targets": [
+        "zp_honesty_assess_result"
+      ],
+      "outcome": "得到该批会员在这些评审中的有效评审结果列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L280-L283",
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L525-L529"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L282 if (!resultList.isEmpty()) 成立时触发",
+      "action": "遍历 resultList 将 result.setDeleted(true) 后执行 resultMapper.batchUpdateSelective(resultList) 批量逻辑删除 zp_honesty_assess_result",
+      "targets": [
+        "zp_honesty_assess_result"
+      ],
+      "outcome": "退出公约会员的进行中评审结果被置为已删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L282-L287"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L272 else !(partake) 成立时触发",
+      "action": "对每条未结束记录执行 partakeNum -= userIds.size()、noAssessNum -= (userIds.size() - resultList.size()) 完成计数回退（内存计算）",
+      "targets": [
+        "zp_honesty_assess_record"
+      ],
+      "outcome": "各记录计数按实际删除的结果数回退，尚未落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L288-L292"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L271 if (!unfinishedRecord.isEmpty()) 成立时触发",
+      "action": "执行 assessRecordMapper.batchUpdateSelective(unfinishedRecord) 将参与人数/未评人数批量写回 zp_honesty_assess_record",
+      "targets": [
+        "zp_honesty_assess_record"
+      ],
+      "outcome": "未结束评审记录计数更新落库；无未结束记录时不写库，控制器返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L293-L294",
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L267-L269"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_honesty_assess_result",
+      "detail": "partake=false 且存在有效结果时 resultMapper.batchUpdateSelective(resultList) 批量将 deleted 置 1（逻辑删除）",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L286"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_honesty_assess_record",
+      "detail": "assessRecordMapper.batchUpdateSelective(unfinishedRecord) 批量更新 partakeNum/noAssessNum",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L293"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "HonestyAssessServiceImpl#userPartake",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖结果逻辑删除与记录计数批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-honesty/src/main/java/com/shy/db/service/impl/HonestyAssessServiceImpl.java#L268"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userIds 传入空数组（length==0）",
+      "result": "返回 HTTP 200、业务码 443（ResponseUtil.badArgument）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminHonestyController.java#L78-L80",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "缺少必填查询参数 userIds",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "userIds 参数类型转换失败（非 Long 数组）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "无法注入登录租户 shId（@RequestShId 上下文缺失）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "回退计数时 noAssessNum 可能出现负值，digest 未展示差值下限保护。",
+    "getUnfinishedRecord 仅按 shId+finished=false 查询，实际 SQL 是否过滤 deleted 未展开。",
+    "partake=false 时结果逻辑删除与记录计数回退的对应关系依赖 recordId，跨记录计数是否精确无法逐条确认。"
+  ]
+}

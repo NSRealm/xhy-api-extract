@@ -1,0 +1,308 @@
+{
+  "summary": "管理端批量代报名接口（POST /admin/signUp/batchSignUpByAdmin），带 @Idempotent 并发防重，/admin 需管理端主体认证，@RequestShId 注入的租户 shId 覆盖请求体。在 @Transactional 事务内校验报名事项归属与费用、拦截重复或已支付人员，按 mergeOrder 合并订单或逐人 upsert，批量写入报名请求/人员/费用/表单答案/考勤/用户/支付/发票等 9 张表并发布报名事件，最终返回成功体。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "经 @Idempotent 幂等锁与 @RequestShId 注入 shId 覆盖 vo.shId 后调用 signUpTenantGuard.requireSignUpInfo，经 signUpInfoMapper.selectByPrimaryKeyWithTenant 校验 xhy_sign_up_info",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "报名配置不存在或不属于当前租户时抛 ValidateException（HTTP 200、业务码 447，报名信息不存在！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L551-L558",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L64-L71"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@Transactional 的 batchSignUpByAdmin 校验 signUpUserList 非空并回填 adminNote，signUpInfoMapper.selectByPrimaryKey 读 xhy_sign_up_info，断言配置 shId 与登录租户一致",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "依次抛 447：请传入报名人员信息！/请先选择需要代报名的事项！/报名配置不属于当前协会！",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1317-L1334"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L836 if (user == null) 成立时触发",
+      "action": "linkRegistrationUsers 关联人员档案：查 xhy_user，新用户 userMapper.insertSelective(user)，已有用户 updateByPrimaryKeySelective/batchUpdateSelective 更新",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "得到 userId→XhyUser 映射 userMap，报名资料补写进用户档案",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L445-L453",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L801-L803"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L1340 if (signUpInfo.getType() == 1) 成立时触发",
+      "action": "activitySignUpReadSpi.getSignUpInfo 调 activityMapper.selectByPrimaryKey(activityId) 读 xhy_activity，取 activityType 与 branchId",
+      "targets": [
+        "xhy_activity"
+      ],
+      "outcome": "活动类型用于后续考级/棋类赛事证书等级回填；活动数据缺失时取值可能为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L35-L39"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpFeeService.getUserFee（@DataSource WRITE）读 xhy_sign_up_fee、xhy_fee_type 算每人费用与总价，mergeOrder 时均摊改价；再按需读 xhy_global_config 校验支付凭证开关",
+      "targets": [
+        "xhy_sign_up_fee",
+        "xhy_fee_type",
+        "xhy_global_config"
+      ],
+      "outcome": "cost 与总价就绪；已付款且金额>0 未传凭证且 adminPayTicketMust 时抛 447（请先上传支付凭证）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1346-L1364",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L290-L293"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1380 if (finalActivityType != null && signUpInfo.getCertId() != null && (finalActivityType == 2 || finalActiv...) 成立时触发",
+      "action": "memberCertService.getCertLevelInfo 读 zp_cert、zp_member_cert、xhy_form_field、xhy_cert_audit，按身份证回填 certLevel",
+      "targets": [
+        "zp_cert",
+        "zp_member_cert",
+        "xhy_cert_audit"
+      ],
+      "outcome": "考级/棋类赛事人员写入证书等级，无匹配证书记录时为「无等级」",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L967-L992"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1393 if (signUpByAdminVo.getMergeOrder() && impList.size() > 1) 成立时触发",
+      "action": "getEffectiveUser 读 xhy_sign_up_user、xhy_sign_up_request 与 zp_pay_notify，校验重复报名与已支付；合并订单时先拦截已有报名人员",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_sign_up_request",
+        "zp_pay_notify"
+      ],
+      "outcome": "命中任一拦截即抛 447（已有报名信息/多人订单/已支付报名费用）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1386-L1417"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1393 if (signUpByAdminVo.getMergeOrder() && impList.size() > 1) 成立时触发",
+      "action": "doMergeOrder 合并订单：批量写 xhy_sign_request_fee、xhy_sign_up_request、xhy_sign_user_fee、zp_pay_notify，invoiceRecord 非空时写 zp_invoice_record",
+      "targets": [
+        "xhy_sign_up_request",
+        "zp_pay_notify",
+        "zp_invoice_record"
+      ],
+      "outcome": "合并订单创建完成（含支付单与可选开票记录），随后直接 return 不再走逐人报名",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1397-L1398",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1590-L1591"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L477 if (!addRequest.isEmpty()) 成立时触发",
+      "action": "upsertRequestAndUser 批量插入/更新 xhy_sign_up_request、xhy_sign_up_user，并写 xhy_sign_request_fee、xhy_sign_user_fee、按需更新 zp_pay_notify",
+      "targets": [
+        "xhy_sign_up_request",
+        "xhy_sign_up_user",
+        "xhy_sign_request_fee"
+      ],
+      "outcome": "报名请求、人员与费用落库，existIds/existReqIds/existPayIds 供后续过滤与删费",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L477-L478",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L219-L228"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3738 if (exist == null) 成立时触发",
+      "action": "saveRegisterAnswer 经 answerMapper 批量插入/更新 xhy_form_answer，refreshRegistrationProfiles 更新 xhy_user_attend，并发布报名推送/扫码事件",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_user_attend"
+      ],
+      "outcome": "表单答案与考勤档案落库、事件发布完成；控制器返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3738-L3749",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1424-L1435"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request",
+      "detail": "requestMapper.batchInsertSelectiveWithoutGeneratedKeys(addRequest)/batchUpdateSelective(requestList) 写入或更新报名请求",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L477-L478"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.batchInsertSelectiveWithoutGeneratedKeys(userList)/batchUpdateSelective(needUpdates) 写报名人员",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L219-L228"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_request_fee",
+      "detail": "requestFeeMapper.batchInsertSelectiveWithoutGeneratedKeys(requestFees)/updateByExampleSelective 写报名费用明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L680-L681"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_user_fee",
+      "detail": "signUserFeeMapper.batchInsertSelectiveWithoutGeneratedKeys(userFeeList)/updateByExampleSelective 写人员费用",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1590-L1591"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.insertSelective/updateByPrimaryKeySelective/batchUpdateSelective 维护用户档案",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L453"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchInsertSelectiveWithoutGeneratedKeys(attends)/batchUpdateSelective(updates) 写考勤报名",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L91-L92"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper 批量插入、批量更新、insertSelective、updateByPrimaryKeySelective、updateByExampleSelective 保存表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.batchInsertSelectiveWithReturnId/insertSelective/updateByPrimaryKeySelective/updateByExampleSelective 生成与更新支付单",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1231-L1232"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.insertSelective(record) 保存开票记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L89"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpRegistrationServiceImpl.batchSignUpByAdmin",
+      "detail": "@Transactional(rollbackFor = Exception.class) 包裹代报名主流程（内含表单/用户/发票等嵌套事务），异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1318"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "SignUpAdminBatchPushEvent/SignUpSceneEvent/ActivityUserScanCodeBatchEvent/TrainingStudentChangedEvent",
+      "detail": "applicationContext.publishEvent 发布后台批量推送、报名场景、扫码、培训学员变更事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1514",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1683"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.SIGN_CERT_AWARD / Constants.FIELD_OPTION_COUNT",
+      "detail": "redisUtil.sSet 记录证书奖励 signUpUserId；表单选项计数使用 redisUtil.get/incr",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "signUpByAdminVo.signUpUserList 为空",
+      "result": "返回 HTTP 200、业务码 447（请传入报名人员信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1322-L1323"
+      ]
+    },
+    {
+      "condition": "suId 为空或对应报名事项不存在（selectByPrimaryKey 查不到）",
+      "result": "返回 HTTP 200、业务码 447（请先选择需要代报名的事项！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1330-L1332"
+      ]
+    },
+    {
+      "condition": "请求体 shId 与报名事项的 shId 不一致",
+      "result": "返回 HTTP 200、业务码 447（报名配置不属于当前协会！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1334"
+      ]
+    },
+    {
+      "condition": "勾选已付款、订单金额大于 0 且未传支付凭证，同时协会配置 adminPayTicketMust=true",
+      "result": "返回 HTTP 200、业务码 447（请先上传支付凭证）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1361-L1363"
+      ]
+    },
+    {
+      "condition": "mergeOrder=true 且提交人员中已有报名记录",
+      "result": "返回 HTTP 200、业务码 447（提交人员中{}已有报名信息，无法合并订单！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1394-L1395"
+      ]
+    },
+    {
+      "condition": "提交人员已属于另外一条多人报名订单（request.buyNum>1）",
+      "result": "返回 HTTP 200、业务码 447（导入失败，提交人员中{}已属于另外一条多人报名订单！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1408-L1409"
+      ]
+    },
+    {
+      "condition": "recoverExist=true 且已有支付记录 payStatus=1",
+      "result": "返回 HTTP 200、业务码 447（提交失败，提交人员中{}已支付报名费用！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1413-L1414"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（无有效登录态或租户为空）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "doMergeOrder、upsertRequestAndUser、getEffectiveUser、saveRegisterAnswer、refreshRegistrationProfiles 源码切片被截断，内部写库顺序与分支条件仅按静态 dbOps 归纳。",
+    "@Idempotent 的锁 key 生成与锁超时细节未在切片中展开（IdempotentKeyUtil 未展示）。",
+    "各事件由监听器异步消费，推送/扫码/培训学员变更的消费端行为不在静态闭包内。",
+    "表单选项计数与证书奖励 Redis key 的具体读写时机未在切片中完整展开。",
+    "zp_pay_notify 与 zp_invoice_record 的写入触发点（合并订单、invoiceRecord 非空）未完全展开。"
+  ]
+}

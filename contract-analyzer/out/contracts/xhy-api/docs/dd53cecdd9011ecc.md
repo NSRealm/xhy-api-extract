@@ -120,7 +120,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：创建工具栏接口：POST /admin/homeIcon/create，需管理端 Bearer 登录与 admin 主体类型校验（admin_required），请求体 HomeIconDto 复制为 XhyHomeIcon。服务层在 @Transactional(rollbackFor=Exception.class) 内先 checkHomeIcon 校验主体 id 与活动模板容器类型，再按 sortOrder 是否为空分支执行 getMaxSort 读最大排序或 updateSortByAdd 后移排序，最后 insertSelective 写入 xhy_home_icon；无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestBody HomeIconDto，BeanUtils.copyProperties 复制为 XhyHomeIcon 并设置 createTime/updateTime；/admin 前缀需 Bearer 令牌且主体类型为 admin。 | HomeIconDto, XhyHomeIcon | 得到带创建/更新时间的待插入工具栏实体 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeIconController.java#L76-L81`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L90-L99` |
+| 2 | 无条件（前置校验通过后执行） | 调用 checkHomeIcon(icon.getLocation(), icon.getSubjectId(), icon.getTypeName())：location 为 3/8 且 subjectId 为空抛 ValidateException；location 为 8 且类型为收纳盒/小程序盒子容器抛 ValidateException。 | xhy_home_icon | 校验通过继续写入，命中任一分支则返回业务码 447 且事务回滚 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L110-L130` |
+| 3 | 仅在 L100 if (homeIcon.getSortOrder() == null) 成立时触发 | 调用 homeIconMapper.getMaxSort(shId, location, subjectId) 读取同位置最大排序值并回填 homeIcon.sortOrder。 | xhy_home_icon | sortOrder 取当前最大排序（追加到末尾），不调整既有记录排序 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L375-L377` |
+| 4 | 仅在 L100 else !(homeIcon.getSortOrder() == null) 成立时触发 | 调用 homeIconMapper.updateSortByAdd(homeIcon.getShId(), homeIcon.getSortOrder(), homeIcon.getLocation(), homeIcon.getSubjectId()) 将同位置排序值自增腾位。 | xhy_home_icon | 同 location/subjectId 下 sort_order >= 目标值的记录整体后移 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L103`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyHomeIconMapper.xml#L28-38` |
+| 5 | 无条件（前置校验通过后执行） | 调用 homeIconMapper.insertSelective(icon) 插入新的工具栏记录。 | xhy_home_icon | 新工具栏记录写入 xhy_home_icon | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L106` |
+| 6 | 无条件（前置校验通过后执行） | @Transactional(rollbackFor=Exception.class) 事务提交，控制器返回 ResponseUtil.ok()。 | xhy_home_icon, ResponseUtil.ok | 返回 HTTP 200、业务码 0；任一步抛异常则排序调整与插入整体回滚 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L91`, `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeIconController.java#L76-L81` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_home_icon`：homeIconMapper.updateSortByAdd(...) 调整同位置排序（仅在 L100 else 分支）+ homeIconMapper.insertSelective(icon) 插入新工具栏记录，均写 xhy_home_icon（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L103`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L106`）
+- **transaction** `HomeIconServiceImpl#create`：@Transactional(rollbackFor=Exception.class) 将排序后移与插入放在同一事务，异常时整体回滚（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L91`）
+
+### 5.3 边界条件与异常分支
+
+- location 为活动工具栏(3)/活动模板工具栏(8) 且 subjectId 为空（L121 if 分支） → 返回 HTTP 200、业务码 447，提示“主体id不能为空！”，事务回滚（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L122`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- location 为活动模板工具栏(8) 且 typeName 为收纳盒(utilBox)/小程序盒子(minaBox) 容器类型（L126 if 分支） → 返回 HTTP 200、业务码 447，提示“活动模板工具栏不支持收纳盒/小程序盒子！”，事务回滚（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/HomeIconServiceImpl.java#L128`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- sortOrder 为空时 getMaxSort 的空表返回值与 SQL 细节仅见 XML 片段，摘要未展开
+- BeanUtils.copyProperties 的字段映射与 HomeIconDto 默认值未在摘要中体现
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

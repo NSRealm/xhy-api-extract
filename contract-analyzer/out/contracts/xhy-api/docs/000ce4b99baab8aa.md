@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -76,7 +76,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端表单分页接口，GET /minaAdmin/form/listWithPage。需通过 /minaAdmin 管理端 Bearer 鉴权、请求签名校验与全局 IP+URI 频控，shId 与 formId 必填。以 onlyShow=false 查询 xhy_form_field（deleted=0，按 page_id、sort_order 排序），回填 Redis 选项计数后按 pageId 分组为 Map 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | MinaAdminFormController#listWithPage 接收 @RequestParam shId 与 formId，经管理端鉴权、签名校验与频控后调用 formService.getFields(shId, formId, false) | MinaAdminFormController#listWithPage | 进入题目查询逻辑，固定 onlyShow=false | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminFormController.java#L39-L42` |
+| 2 | 无条件（前置校验通过后执行） | FormServiceImpl#getFields 将请求转发到 formQueryService.getFields，后者再转发到 4 参重载（hiddenSign 传 null） | FormQueryServiceImpl#getFields | 查询实现下沉至 FormQueryServiceImpl 4 参重载 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L226-L230`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L75-L79` |
+| 3 | 无条件（前置校验通过后执行） | 构造 ZPExample(XhyFormField)，追加 formId、shId、deleted=0；onlyShow=false 不追加 onShow 条件；setOrderByClause("page_id,sort_order") | xhy_form_field | 得到带表单、租户、删除标记与排序的查询条件 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L84-L93` |
+| 4 | 无条件（前置校验通过后执行） | fieldMapper.selectByExample(example) 按条件读取 xhy_form_field | xhy_form_field | 得到按 page_id、sort_order 排序的题目列表 questions | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94` |
+| 5 | 仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发 | formFieldReadSupport.fillOptionCounter 逐选项调用 redisUtil.get(Constants.FIELD_OPTION_COUNT + 字段ID + ":" + 选项ID) 读取计数并回填 c 字段，异常静默吞掉 | redis FIELD_OPTION_COUNT, xhy_form_field | 选项计数回填到返回对象；Redis 异常时忽略并保持 c 为 null | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L51`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L145` |
+| 6 | 无条件（前置校验通过后执行） | 以 Collectors.groupingBy(XhyFormField::getPageId) 将题目按 pageId 分组，控制器通过 ResponseUtil.ok(map) 返回 | xhy_form_field | 返回 HTTP 200、业务码 0，body 为 pageId → 题目数组的 Map | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminFormController.java#L43-L44` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.FIELD_OPTION_COUNT + 字段ID + ":" + 选项ID`：fillOptionCounter 对每个启用计数的选项执行 redisUtil.get 读取选项计数并回填，异常被静默捕获（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 shId 或 formId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 或 formId 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 分组依赖字段 pageId 非空，digest 未体现对 pageId 为空的兜底处理。
+- fillOptionCounter 捕获所有异常并忽略，Redis 不可用时选项计数静默缺失。
+- hiddenSign 由 4 参重载传入且固定 null，不按 paramType 过滤手写签名类字段。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

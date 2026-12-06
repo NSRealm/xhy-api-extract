@@ -48,8 +48,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -301,7 +301,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：微信小程序考试列表接口，GET /mina/wx/examination/list，返回 ZpExamination 数组。会员端 /mina/** 匿名准入配合 Bearer 会话与请求签名校验，shId/page/size 为必填查询参数，categoryId 可选。服务层用 PageHelper 分页并执行 XML 动态 SQL 查询 zp_examination（关联 zp_activity_wxacode），再批量查询报名费用把会员价/非会员价回填到列表项；接口只读无写库。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求到达控制器后执行） | WxExaminationController.list 接收 shId、page、size、categoryId，调用 examinationService.getWxList(shId,page,size,categoryId)。 | WxExaminationController#list, ExaminationService.getWxList | 进入小程序考试列表查询流程。 | `xhy-api/src/main/java/com/shy/wx/controller/WxExaminationController.java#L48-L52` |
+| 2 | 无条件（前置校验通过后执行） | PageHelper.startPage(page,size) 后调用 examinationMapper.selectExaminationList(shId,title,publishStatus=1,isWxApp=true,type=1,categoryId) 读取 zp_examination。 | zp_examination, examinationMapper.selectExaminationList, zp_activity_wxacode | 返回已发布小程序考试的分页列表。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L214-L219`, `xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationMapper.xml#L82-121` |
+| 3 | 仅在 L220 if (!isWxApp) 成立时触发 | 补充 examDelete 标记：getResultedExam 读取 zp_examination_result，getReportedExam 经 trainingSignUpMapper.getPartakeSubjectIds 读取 xhy_sign_up_user 与 xhy_sign_up_info。 | zp_examination_result, xhy_sign_up_user, xhy_sign_up_info | 为列表项标记是否已产生成绩或已有报名（本路由 isWxApp=true，该分支不执行）。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L220-L224`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingSignUserServiceImpl.java#L99-L102` |
+| 4 | 无条件（考试分页查询完成后执行） | getFeeBySubjectIds 调用 signUpInfoMapper.getFeeBySubjectIds(subjectIds,3)，以 foreach 动态 SQL 读取 xhy_sign_up_info 与 xhy_sign_up_fee。 | xhy_sign_up_info, xhy_sign_up_fee, signUpInfoMapper.getFeeBySubjectIds | 构建 subjectId 到 XhySignUpFee 的映射；subjectIds 为空时直接返回空 Map。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L404-L411`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpInfoMapper.xml#L85-104` |
+| 5 | 无条件（费用映射构建完成后执行） | 遍历考试列表，将费用映射中的 memberFee、noMemberFee 回填到 ZpExamination 后返回列表。 | ZpExamination.memberFee, ZpExamination.noMemberFee | 返回 HTTP 200、业务码 0 的考试列表。 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L1145-L1158` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId、page 或 size → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId、page、size 或 categoryId 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectExaminationList 为 XML 动态 SQL（choose/if/otherwise/when），关联 zp_activity_wxacode 的具体条件未完整展开。
+- 本路由以 isWxApp=true 调用，因此 !isWxApp 分支的 examDelete 标记不会执行。
+- page/size 未做范围校验，异常分页值的行为依赖 PageHelper 实现。
+- 费用仅在报名配置记录存在时回填，缺失时保持实体默认值。
+- categoryId 为空时动态 SQL 是否按分类过滤取决于 XML 条件，静态切片未完整展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

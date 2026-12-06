@@ -1,0 +1,221 @@
+{
+  "summary": "管理端获取服务窗口小程序码（缺失时生成并保存）：入口先校验管理端主体、租户 shId 与平台账号协管权限，不通过返回业务码 456；通过后调用 MemberServiceServiceImpl.getWxCode，在 Redis 分布式锁内读取 zp_member_service，已有 qr_code 直接返回，否则生成微信小程序码、上传 COS 并 updateByExampleSelective 回写 zp_member_service 后返回地址。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入方法即执行）",
+      "action": "校验管理端主体：principal 为空、类型非 ADMIN、shId 为空/小于 0，或 shId 大于 0 且与入参 shId 不一致时返回业务码 456",
+      "targets": [
+        "XhyPrincipal（@LoginInfo 登录主体）"
+      ],
+      "outcome": "通过则继续；否则返回 HTTP 200、业务码 456「无操作权限」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L64-L83"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L73 if (principal.getShId() == 0) 时触发",
+      "action": "平台账号分支：adminMapper.selectByExampleLimitOne(example) 读 xhy_admin、chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，checkAdmin 内再读 xhy_tech_support_chamber 与 xhy_user 校验协管权限",
+      "targets": [
+        "xhy_admin",
+        "zp_chamber",
+        "xhy_tech_support_chamber"
+      ],
+      "outcome": "admin 为空/非平台账号/协会不存在或已删除/checkAdmin 不通过返回 456；checkAdmin 内 admin.shId!=0 抛 447「无访问权限！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L73-L81",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L359-L372"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error 校验 shId/serviceId 均大于 0；redisUtil.getLock 获取 MEMBER_SERVICE_WX_CODE:{shId}:{serviceId} 锁并 lock.tryLock(3,TimeUnit.SECONDS)",
+      "targets": [
+        "Redis 分布式锁 MEMBER_SERVICE_WX_CODE"
+      ],
+      "outcome": "参数不合法返回 447「服务窗口参数不正确！」；3 秒内未获锁返回 447「二维码正在生成，请稍后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L165-L171",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L645-L652"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberServiceMapper.selectByPrimaryKey(serviceId) 读取 zp_member_service 服务窗口记录",
+      "targets": [
+        "zp_member_service"
+      ],
+      "outcome": "记录为空或已删除返回 447「服务窗口不存在！」；service.shId 与入参不一致返回 447「服务窗口不属于当前协会！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L172-L174"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 service.getQrCode() 非空时触发",
+      "action": "直接返回已保存的二维码地址 service.getQrCode()，不再调用微信生成",
+      "targets": [
+        "zp_member_service.qr_code"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为已存小程序码地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L175-L177",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 service.getQrCode() 为空时触发",
+      "action": "chamberService.findById(shId) 经 chamberMapper.selectByPrimaryKey 读取 zp_chamber，取 appid/secret 用于出码",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "协会为空或已删除返回 447「协会不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L179-L180",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 service.getQrCode() 为空时触发",
+      "action": "wxQrCodeUtil.getWxaCodeUnLimitChecked：getAccessToken 读/写 Redis 缓存 MINA_TOKEN+appId，调微信 getwxacodeunlimit，checkWxImageBytes 校验后 uploadFile 上传 COS",
+      "targets": [
+        "微信 getwxacodeunlimit 接口",
+        "COS 二维码文件"
+      ],
+      "outcome": "令牌为空抛 BizException「获取小程序令牌失败」；微信返回 JSON/空字节抛 BizException；否则返回 COS 文件地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L218-L230",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L81"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 service.getQrCode() 为空时触发",
+      "action": "设置 qr_code/updateTime 后调用 memberServiceMapper.updateByExampleSelective(update,example) 回写 zp_member_service（条件 id、shId、deleted=false）",
+      "targets": [
+        "zp_member_service"
+      ],
+      "outcome": "影响行数≠1 返回 447「服务窗口已变更，请刷新后重试！」；成功返回新二维码地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L185-L192"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（finally 块执行）",
+      "action": "finally 中曾成功加锁且 lock.isHeldByCurrentThread() 时 lock.unlock() 释放 Redis 锁；InterruptedException 时恢复中断标志并抛 447",
+      "targets": [
+        "Redis 分布式锁"
+      ],
+      "outcome": "锁被释放；线程中断场景返回 HTTP 200、业务码 447「二维码生成已中断，请稍后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L193-L200"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_service",
+      "detail": "memberServiceMapper.updateByExampleSelective(update,example) 回写小程序码 qr_code 与 update_time（条件 id=serviceId、shId、deleted=false），影响行数≠1 抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L190",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L185-L192"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "MEMBER_SERVICE_WX_CODE:{shId}:{serviceId} 与 MINA_TOKEN+appId",
+      "detail": "Redisson 分布式锁 getLock/tryLock(3s)/unlock；微信 access_token 缓存 redisUtil.get 与 redisUtil.set(key,7000s)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L167",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L651",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 小程序码文件 shy/{shId}/.../{uuid}.jpg",
+      "detail": "cosClientUtils.uploadFile(bytes, shId, CosFilePathEnum.QR_CODE, FileSuffixEnum.JPG) 上传二维码图片并返回可访问地址，作为 qr_code 保存值",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L229"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 shId 或 serviceId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/serviceId 非整数导致参数类型转换或绑定失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "管理端主体或租户上下文注入缺失（@LoginInfo 解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "principal 为空、非 ADMIN 类型、shId 非法，或平台账号协会校验不通过",
+      "result": "返回 HTTP 200、业务码 456「无操作权限」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L68-L80"
+      ]
+    },
+    {
+      "condition": "shId 或 serviceId 为 null 或 <= 0",
+      "result": "返回 HTTP 200、业务码 447「服务窗口参数不正确！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L165"
+      ]
+    },
+    {
+      "condition": "3 秒内未获取到 MEMBER_SERVICE_WX_CODE 分布式锁",
+      "result": "返回 HTTP 200、业务码 447「二维码正在生成，请稍后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L170-L171"
+      ]
+    },
+    {
+      "condition": "zp_member_service 记录不存在/已删除，或记录不属于当前 shId",
+      "result": "返回 HTTP 200、业务码 447「服务窗口不存在！」/「服务窗口不属于当前协会！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L173-L174"
+      ]
+    },
+    {
+      "condition": "二维码生成为空、回写影响行数≠1 或线程被中断",
+      "result": "返回 HTTP 200、业务码 447「二维码生成失败，请稍后重试！」/「服务窗口已变更，请刷新后重试！」/「二维码生成已中断，请稍后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L183",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L190",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L195"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "微信 access_token 与小程序码依赖外部微信接口，失败原因仅由微信返回体表达，静态无法覆盖全部错误分支。",
+    "COS 上传实现 uploadFile(byte[],String) 在 digest 中被截断，最终文件 URL 生成细节未完全静态确认。",
+    "checkAdmin 依赖运行期 xhy_tech_support_chamber 协管配置，具体协管员名单无法静态判定。",
+    "getWxCode 仅标注 @DataSource(WRITE) 未使用 @Transactional，外部出码期间不持有数据库事务。",
+    "除锁超时 3 秒与中断处理外，是否还存在重试或降级策略未在切片中出现。"
+  ]
+}

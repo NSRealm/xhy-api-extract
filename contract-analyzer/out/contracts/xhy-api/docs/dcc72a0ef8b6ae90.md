@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.wx.controller.WxQuestionExerciseController#recordInfo(java.lang.Long,java.lang.Long,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/wx/controller/WxQuestionExerciseController.java#L44-L49` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：16） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：17） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 ## 2. 安全与横切策略链
@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（9 处） |
 
@@ -82,7 +82,46 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：刷题记录详情接口，会员端 /mina/** 匿名准入兼容 Bearer 令牌与开发环境内网免登；服务方法标注 @DataSource(WRITE) 走写库数据源。流程为读取练习并校验、按试卷或题库来源解析题目 ID、查询本人未结束记录（缺失时新建 xhy_exercise_record）、查询已答对/答错/未答题目 ID 后组装返回。仅 xhy_exercise_record 一处插入写库，无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入后执行） | 接收 GET 请求，调用 exerciseMapper.selectByPrimaryKey(exerciseId) 读取练习配置 | xhy_exercise | 练习不存在时抛 447“未找到练习！”，存在则继续 | `xhy-api/src/main/java/com/shy/wx/controller/WxQuestionExerciseController.java#L44-L49`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 仅在 L368 if (isPaperSource(exercise)) 成立时触发 | 试卷来源 resolveExercisePaperId：未传 paperId 且配置多张卷时报错，再经 examPaperService.getById → examPaperMapper.selectByPrimaryKey(paperId) 校验试卷存在且属本协会 | zp_exam_paper | 校验通过返回 selected paperId，否则抛对应 447 业务异常 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L336-L348`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L88-L98` |
+| 3 | 仅在 L368 if (isPaperSource(exercise)) 成立时触发 | 按卷取题：examPaperMapper.selectByExample(example) 过滤有效试卷（getByIds），examPaperQuestionMapper.selectByExample(example) 按 sortOrder/id 排序后按卷顺序取题目 ID | zp_exam_paper, zp_exam_paper_question | 返回选中试卷的题目 ID 列表，为空时 resolveQuestionIds 返回 null | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L424-L452`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExamPaperServiceImpl.java#L100-L114` |
+| 4 | 仅在 L368 if (isPaperSource(exercise)) 不成立（题库来源）时触发 | 题库来源：questionsMapper.selectByExample(example) 按 questionnaireIds+deleted=false 查询题目并按 id 排序，返回题目 ID | zp_questionnaire_questions | questionnaireIds 为空返回 null，否则返回题目 ID 列表 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L373-L379`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2114-L2122` |
+| 5 | 无条件（前置校验通过后执行） | 查询未结束记录：recordMapper.selectByExampleLimitOne(example)（userId+exerciseId+deleted=0+finishTime is null，create_time desc） | xhy_exercise_record | 返回最新一条未结束记录，可能为 null | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L125-L132` |
+| 6 | 仅在 L142 if (record == null) 成立时触发 | startExercise 再次 exerciseMapper.selectByPrimaryKey(exerciseId) 读取练习，校验 openOn 及试卷/题库是否已配置 | xhy_exercise | 未开放或未配置试卷/题库时抛 447（暂不支持练习/请先配置练习试卷/未配置刷题题库） | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L186-L199` |
+| 7 | 仅在 L142 if (record == null) 成立时触发 | SequenceUtils.getLongSequence() 生成主键并 recordMapper.insertSelective(record) 写入 xhy_exercise_record（exerciseId/userId/shId/createTime） | xhy_exercise_record | 新增一条未结束的刷题记录并返回 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L201-L208` |
+| 8 | 无条件（前置校验通过后执行） | getMyExerciseQuestionIds 三次调用 questionExerciseMapper.selectByExample(example) 分别取 correct=true/false/null 的题目 ID | xhy_question_exercise | 得到已答对/答错/未答题目 ID 列表（空集合返回 null） | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L147-L149`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L275-L289` |
+| 9 | 无条件（前置校验通过后执行） | 组装 allQuestionIds、trueQuestionIds、falseQuestionIds、unKnowQuestIds、record 后 ResponseUtil.ok 返回 | 响应 Map | HTTP 200、业务码 0，返回题目 ID 集合与记录对象 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L151-L158`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_exercise_record`：recordMapper.insertSelective(record) 新增一条未结束刷题记录（主键 SequenceUtils.getLongSequence()），仅在 L142 if (record == null) 分支执行（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L207`）
+- **transaction** `@DataSource(DataSourceType.WRITE)`：recordInfo 方法标注 @DataSource(DataSourceType.WRITE)，整个读写过程路由到写库数据源（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L135`）
+
+### 5.3 边界条件与异常分支
+
+- exerciseId 查不到练习（exercise == null） → 返回 HTTP 200、业务码 447，message“未找到练习！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L137-L138`）
+- L142 if (record == null) 进入 startExercise 后再次查到未结束记录 → 返回 HTTP 200、业务码 447，message“有未结束的记录，请先结束后开启新的练习！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L188-L189`）
+- L191 if (!exercise.getOpenOn()) 成立 → 返回 HTTP 200、业务码 447，message“暂不支持练习！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L191-L192`）
+- 试卷来源且 L195 if (StringUtils.isBlank(exercise.getPaperIds())) 成立 → 返回 HTTP 200、业务码 447，message“请先配置练习试卷！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L194-L196`）
+- 题库来源且 L198 if (StringUtils.isBlank(exercise.getQuestionnaireIds())) 成立 → 返回 HTTP 200、业务码 447，message“未配置刷题题库！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L198-L199`）
+- L341 if (selected == null || selected <= 0) 成立且去重后配置试卷数 != 1 → 返回 HTTP 200、业务码 447，message“请选择练习试卷！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L341-L343`）
+- 传入 paperId 不在练习配置的 paperIds 中 → 返回 HTTP 200、业务码 447，message“所选试卷不属于本次练习！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L345`）
+- 所选 paperId 对应试卷不存在、已删除或不属于该 shId → 返回 HTTP 200、业务码 447，message“试卷不存在或已删除，请联系秘书处！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L346`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @DataSource(WRITE) 的具体数据源路由实现与库实例未在 digest 中展开。
+- SequenceUtils 依赖系统时钟生成主键，L102 时钟回拨时抛 RuntimeException。
+- getByIds 的 IN 查询分片大小取 CallerStackUtil.DEFAULT_BATCH_SIZE，未展开具体数值。
+- 已答题目 ID 依赖历史 xhy_question_exercise 数据，未校验 shId 与登录用户归属一致性。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -122,6 +161,7 @@
 - `[L2 service]` `com.shy.db.service.impl.ExerciseServiceImpl#resolveQuestionIds(com.shy.db.entity.XhyExercise,java.lang.Long)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L364-L379`
 - `[L2 service]` `com.shy.db.service.impl.ExerciseServiceImpl#unfinishRecord(java.lang.Long,java.lang.Long)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L125-L132`
 - `[L2 service]` `com.shy.db.service.impl.ExerciseServiceImpl#startExercise(java.lang.Long,java.lang.Long)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L186-L209`（条件：`L142 if (record == null)`）
+- `[L2 service]` `com.shy.db.service.impl.ExerciseServiceImpl#getMyExerciseQuestionIds(java.lang.Integer,java.lang.Long,java.lang.Boolean)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L275-L289`
 - `[L2 service]` `com.shy.db.service.impl.ExerciseServiceImpl#getMyExerciseQuestionIds(java.lang.Integer,java.lang.Long,java.lang.Boolean)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L275-L289`
 - `[L3 service]` `com.shy.db.service.impl.ExerciseServiceImpl#isPaperSource(com.shy.db.entity.XhyExercise)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L332-L334`
 - `[L3 service]` `com.shy.db.service.impl.ExerciseServiceImpl#resolveExercisePaperId(com.shy.db.entity.XhyExercise,java.lang.Long)` → `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L336-L348`（条件：`L368 if (isPaperSource(exercise))`）

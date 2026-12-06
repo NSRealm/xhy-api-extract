@@ -111,6 +111,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -135,7 +136,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /admin/memberFollow/type/create 创建会员跟进类型及其关联表单。管理端 Bearer 令牌与请求签名校验，请求体 shId 由登录租户覆盖（tenant.body-sh-id-rewrite）；方法带 @Transactional 事务。核心流程：initForm 新建 xhy_form→按 xhy_static_form_field 模板批量写入 xhy_form_field→回填 formId 与雪花 id 后插入 xhy_member_follow_type。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 typeCreate(@RequestBody @Validated(Valid.Create.class) XhyMemberFollowType) 校验请求体后调用 memberFollowService.typeCreate(followType)，成功返回 ResponseUtil.ok() | AdminMemberFollowController#typeCreate, memberFollowService.typeCreate | 进入创建流程；成功返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberFollowController.java#L108-L113` |
+| 2 | 无条件（前置校验通过后执行） | AssertUtils.error(followType.getShId() == null, 协会ID不能为空) 校验租户 id；随后调用 formService.initForm(shId, SubjectEnum.FOLLOW_FORM, 1) 初始化表单 | XhyMemberFollowType.shId, formService.initForm | shId 为空抛 447；否则进入表单初始化 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L613-L616` |
+| 3 | 无条件（前置校验通过后执行） | initForm 内 createForm 构建 XhyForm 并调用 formMapper.insertSelective(form) 写入 xhy_form，返回新 formId | xhy_form, formMapper.insertSelective | 新建一条表单记录并得到 formId | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L246-L254` |
+| 4 | 无条件（前置校验通过后执行） | getStaticField 调用 staticFormFieldMapper.selectByExample 按 SubjectEnum.FOLLOW_FORM 查询 xhy_static_form_field，转成 XhyFormField 列表 | xhy_static_form_field, staticFormFieldMapper.selectByExample | 得到待落库的表单字段模板列表 fieldList | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L305-L310`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L262-L265` |
+| 5 | 仅在 L207 if (!fieldList.isEmpty()) 成立时触发 | batchInsertField 调用 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入表单字段 | xhy_form_field, fieldMapper.batchInsertSelectiveWithoutGeneratedKeys | 模板字段批量落库到 xhy_form_field | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L210` |
+| 6 | 无条件（前置校验通过后执行） | 回填 followType.setFormId(formId)，用 SequenceUtils.getLongSequence() 生成雪花 id 后调用 memberFollowTypeMapper.insertSelective(followType) 写入 xhy_member_follow_type | xhy_member_follow_type, memberFollowTypeMapper.insertSelective | 跟进类型落库，事务提交后接口返回成功（任一步异常整体回滚） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L618-L620` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form`：formMapper.insertSelective(form) 新建跟进类型关联表单（createForm 内）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L163-L168`）
+- **db_write** `xhy_form_field`：fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 按静态模板批量写入表单字段（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L210`）
+- **db_write** `xhy_member_follow_type`：memberFollowTypeMapper.insertSelective(followType) 写入新建的跟进类型（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L620`）
+- **transaction** `MemberFollowServiceImpl.typeCreate`：@Transactional(rollbackFor = Exception.class) 事务包裹表单与跟进类型的全部写库操作（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L611`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 followType.getShId() 为空 → HTTP 200、业务码 447，提示协会ID不能为空（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L614`）
+- 请求体不满足 @Validated(Valid.Create.class) 校验约束 → HTTP 200、业务码 447（参数校验异常由 GlobeExceptionHandler 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- SequenceUtils 生成 id 时检测到系统时钟回拨（nowTime < lastStamp） → HTTP 200、业务码 447（RuntimeException 经 GlobeExceptionHandler 映射），事务回滚（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyMemberFollowType 是否实现 TenantShIdBody、请求体 shId 是否确被登录租户覆盖未能静态确认。
+- xhy_static_form_field 中 FOLLOW_FORM 模板字段的内容与数量未在 digest 中给出。
+- Valid.Create 分组的具体校验约束未在 digest 中列出。
+- 创建是否触发其他事件/缓存副作用无法判定，digest 未发现相关静态事实。
+- 请求签名或防重放校验失败时的具体响应未在 digest 的 responses 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

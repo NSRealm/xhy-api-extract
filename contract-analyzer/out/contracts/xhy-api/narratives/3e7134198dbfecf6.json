@@ -1,0 +1,244 @@
+{
+  "summary": "获取小程序首页数据：会员端 /mina 接口，匿名可入并可注入可选 userId，受 Bearer/legacy 令牌、请求签名等横切规则影响。按 shId 读取新相册提醒、首页图标（location=1）与小程序样式配置，按条件装配会员图标权限与各图标红点，再通过 InfoClient 拉取商会指引和首页轮播并解析首页视频专辑。以只读为主，无写库与事务，跨服务 Feign 调用 2 次。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器由 @RequestUser(false) 注入可选 userId，解析必填 shId 与可选 subjectId，调用 homeService.getHomeV6(shId, userId, subjectId)",
+      "targets": [
+        "WxHomeController#getHomeV6",
+        "shId",
+        "subjectId"
+      ],
+      "outcome": "进入首页聚合逻辑，参数缺失/类型错误由 GlobeExceptionHandler 统一映射",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxHomeController.java#L83-L88"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 albumMapper.selectAlbumIsNewByType(shId, 1) 读取 zp_album 计算新相册提醒，写入 WxHome.albumIsNew",
+      "targets": [
+        "zp_album",
+        "albumMapper.selectAlbumIsNewByType"
+      ],
+      "outcome": "albumIsNew 取动态 SQL 计算结果，可空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L74-L78",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/TkAlbumMapper.xml#L43-L52"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 shId、deleted=false、location=1、online=1（subjectId 非空时追加）与 sort_order 排序调用 homeIconMapper.selectByExample(example) 读取 xhy_home_icon，作为首页图标列表",
+      "targets": [
+        "xhy_home_icon",
+        "homeIconMapper.selectByExample"
+      ],
+      "outcome": "得到有序图标列表；filterActivityIcons 因 location=1 直接返回，不查报名相关表",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L106-L117"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L119 if (userId != null && userId > 0 && homeIcons.stream().anyMatch(icon -> HomeIconEnum.MEMBERSHIP.getTypeName().equals(icon.getTypeName()))) 成立时触发",
+      "action": "装配 xhy_user 及会员任职信息（xhy_member_user、xhy_member、xhy_member_offer、zp_chamber_branch、zp_job），读取 Redis 令牌主体并补查 zp_login、zp_expert_info、xhy_company_employee_permission，命中时移除 MEMBERSHIP 图标",
+      "targets": [
+        "MEMBERSHIP 图标",
+        "xhy_user 等会员表",
+        "tokenUtils.getPrincipal"
+      ],
+      "outcome": "按 userIdentity/缴费入口资格决定是否保留会员图标；令牌缺失会抛 AuthorityExpiredException",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L119-L155",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberEligibilityServiceImpl.java#L66-L88"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L160 if (e.getTypeName().equals(HomeIconEnum.ALBUM_ICON.getTypeName())) 成立时触发",
+      "action": "调用 albumMapper.selectAlbumIsNewByType(shId, e.getOtherSet().getAlbumType()) 读取 zp_album，并将结果写入该图标的 isNew",
+      "targets": [
+        "zp_album",
+        "ALBUM_ICON 图标红点"
+      ],
+      "outcome": "相册类图标 isNew 取该相册类型的新提醒值",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L158-L163",
+        "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/TkAlbumMapper.xml#L43-L52"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L164 if (e.getTypeName().equals(HomeIconEnum.SUPPLY_DEMAND.getTypeName())) 成立时触发",
+      "action": "调用 getLess7DayRecord(shId) -> supplyDemandMapper.selectByExampleLimitOne(example) 读取 zp_supply_demand，条件为 shId、online=1、audit=1、deleted=0、publishTime 近 7 天",
+      "targets": [
+        "zp_supply_demand",
+        "SUPPLY_DEMAND 图标红点"
+      ],
+      "outcome": "存在近 7 天供需记录则 isNew=1，否则 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L222-L228"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L168 if (e.getTypeName().equals(HomeIconEnum.MY_MESSAGE.getTypeName())) 成立时触发",
+      "action": "调用 messageService.getUnReadMessageCountForWx(shId, userId) -> userMessageMapper.selectCountByExample 统计 xhy_user_message 未读消息数，isNew=未读数>0?1:0",
+      "targets": [
+        "xhy_user_message",
+        "MY_MESSAGE 图标红点"
+      ],
+      "outcome": "userId 为空/0 时未读数为 0；否则按未读条数置红点",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L320-L331"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 chamberConfigService.getMinaStyleConfig(shId) -> minaStyleConfigMapper.selectByPrimaryKey(shId) 读取 xhy_mina_style_config，回填 WxHome.welcomeImg 并保留 homeSlideNum 供轮播使用",
+      "targets": [
+        "xhy_mina_style_config",
+        "welcomeImg"
+      ],
+      "outcome": "样式配置为空时后续取 welcomeImg 可能抛 NPE（切片未见判空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L61-L64",
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L83-L84"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L97 if (s != null) 成立时触发（homeModules 含 \"9\"）",
+      "action": "调用 albumService.getMinaHome(minaStyleConfig.getId()) -> albumMapper.selectByExampleLimitOne 读取 zp_album；album 非空时再调用 getVideoByAlbumId -> albumPhotoMapper.selectByExampleLimitOne 读取 zp_album_photo，作为 WxHome.homeVideo",
+      "targets": [
+        "zp_album",
+        "zp_album_photo",
+        "WxHome.homeVideo"
+      ],
+      "outcome": "首页视频取相册视频记录；无相关配置时 homeVideo 为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L442-L448",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L455-L460"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 infoClient.getForwardToMina(shId) 远程读取商会指引文章，写入 WxHome.chamberGuide",
+      "targets": [
+        "InfoClient.getForwardToMina",
+        "/info/server/article/getForwardToMina"
+      ],
+      "outcome": "远程返回 ArticleBo 或 null，不落库",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L87"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 infoClient.getWxList(shId, minaStyleConfig.getHomeSlideNum()) 远程读取首页轮播列表，写入 WxHome.homeSlide",
+      "targets": [
+        "InfoClient.getWxList",
+        "/info/server/homeSlide/getWxList"
+      ],
+      "outcome": "远程返回 HomeSlideBo 列表或 null，不落库",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L89"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将聚合结果 WxHome 交给 ResponseUtil.ok 包装返回",
+      "targets": [
+        "WxHome",
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 含 albumIsNew、homeIconList、welcomeImg、homeVideo、chamberGuide、homeSlide",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxHomeController.java#L87",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.getForwardToMina (/info/server/article/getForwardToMina)",
+      "detail": "调用 xhy-info-service 获取商会指引文章，结果写入 WxHome.chamberGuide，不落库",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L87"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.getWxList (/info/server/homeSlide/getWxList)",
+      "detail": "调用 xhy-info-service 按 shId 与 homeSlideNum 获取首页轮播列表，结果写入 WxHome.homeSlide，不落库",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxHomeService.java#L89"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 shId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/subjectId 非整数导致参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "命中会员图标分支但 Redis 中不存在对应认证信息（authentication == null）",
+      "result": "返回 HTTP 200、业务码 426（AuthorityExpiredException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L43-L45",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "命中会员图标分支但请求上下文缺失（request == null）",
+      "result": "返回 HTTP 200、业务码 447（BizException：系统异常，未获取到请求）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L35-L38",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "mustExist 场景下令牌为空（StringUtils.isBlank(token)）",
+      "result": "返回 HTTP 200、业务码 426（AuthorityExpiredException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L135",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "若活动图标过滤分支（location=3）执行且按 subjectId 查不到报名配置",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：未找到报名配置！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L453",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "filterActivityIcons 仅当 location=3、subjectId 非空且存在活动权限图标时执行；首页固定 location=1，故报名/签到相关表本次不查询。",
+    "getMemberById、companyQueryService.getAdminExist 等下层查询未在切片中展开，会员图标隐藏的最终判定细节不完整。",
+    "selectAlbumIsNewByType 为含 if 标签的动态 SQL，新相册的判定口径未在包内展开。",
+    "diagnostics 显示源码切片被截断（保留 24/40 个方法），部分下层实现未逐行核对。"
+  ]
+}

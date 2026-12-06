@@ -1,0 +1,230 @@
+{
+  "summary": "管理端复制选举。请求经 Bearer 令牌/管理端主体校验、签名防重放，@RequestParam electionId 必填、@RequestShId 注入登录租户 shId；先按租户+ID 读 xhy_election 校验原选举存在（逻辑删除视为不存在），事务外生成小程序码（读 zp_chamber、微信接口、Redis token 缓存、COS 上传，失败仅留空码），再在 transactionTemplate 短事务内插入新选举 xhy_election 并复制 xhy_election_options / xhy_election_subject / xhy_election_user。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求通过鉴权与签名校验后执行）",
+      "action": "控制器 copy(@RequestShId Integer shId, @RequestParam Long electionId) 接收必填选举 ID 与登录租户 shId，调用 electionService.copy(electionId, shId)。",
+      "targets": [
+        "electionId",
+        "shId",
+        "ElectionService.copy"
+      ],
+      "outcome": "进入复制流程；electionId 缺失/类型错误由全局处理器转 443/445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L52-L56"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验原选举：getElectionByIdAndShId 调用 electionMapper.selectByPrimaryKeyWithTenant(electionId, shId) 读 xhy_election，为空或 deleted=true 时 AssertUtils.error(election == null, \"选举不存在！\")。",
+      "targets": [
+        "xhy_election",
+        "selectByPrimaryKeyWithTenant"
+      ],
+      "outcome": "不存在或已逻辑删除抛 447“选举不存在！”，否则继续复制。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L401-L402",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L183-L187"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 SequenceUtils.getLongSequence() 生成新选举主键，设置 election.setId(newElectionId)、createTime/updateTime，并保留原租户 shId。",
+      "targets": [
+        "SequenceUtils.getLongSequence",
+        "XhyElection.id"
+      ],
+      "outcome": "得到被复制选举的新主键与统一时间戳。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L403-L410"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（事务外、写库前执行）",
+      "action": "genQrCodeQuietly 事务外生成小程序码：chamberService.findById 经 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，再经微信 getwxacode 接口、Redis token 缓存与 COS 上传取回二维码地址。",
+      "targets": [
+        "zp_chamber",
+        "WxQrCodeUtil.getWxaCode",
+        "COSClientUtils.uploadFile"
+      ],
+      "outcome": "成功写入新选举 qrCode；失败仅记日志并返回空串，不阻断复制。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L407-L408",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L142-L153"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行，位于 transactionTemplate 短事务内）",
+      "action": "插入复制出的选举主体：electionMapper.insertSelective(election) 写 xhy_election。",
+      "targets": [
+        "xhy_election",
+        "electionMapper.insertSelective"
+      ],
+      "outcome": "新选举记录落库，后续选项/对象/评审人复用同一新 electionId。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L413-L414"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L423 if (CollUtil.isNotEmpty(options)) 成立时触发",
+      "action": "findOptions 先以 selectByExample 读 xhy_election_options（shId+electionId+deleted=false，按 sort_order 升序），为每条改 ID/electionId/时间后执行 electionOptionsMapper.batchInsertSelectiveWithoutGeneratedKeys(options) 复制写 xhy_election_options。",
+      "targets": [
+        "xhy_election_options",
+        "batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "原选举选项复制到新选举；无数据该分支不写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L416-L425",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L212-L216"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L434 if (CollUtil.isNotEmpty(subjects)) 成立时触发",
+      "action": "findSubjects 先以 selectByExample 读 xhy_election_subject（shId+electionId+deleted=false），改主键与 electionId/时间后执行 electionSubjectMapper.batchInsertSelectiveWithoutGeneratedKeys(subjects) 复制写 xhy_election_subject。",
+      "targets": [
+        "xhy_election_subject",
+        "batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "原评审对象复制到新选举；无数据该分支不写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L427-L436",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L225-L228"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L445 if (CollUtil.isNotEmpty(users)) 成立时触发",
+      "action": "findUsers 经 electionUserMapper.findUsers(shId, electionId) 读 xhy_election_user，改主键与 electionId/时间后执行 electionUserMapper.batchInsertSelectiveWithoutGeneratedKeys(users) 复制写 xhy_election_user。",
+      "targets": [
+        "xhy_election_user",
+        "electionUserMapper.findUsers"
+      ],
+      "outcome": "原评审人复制到新选举；无数据该分支不写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L438-L447",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L231-L232"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()，短事务正常结束后提交。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，响应体不含新 electionId。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L55-L56"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_election",
+      "detail": "electionMapper.insertSelective(election) 插入复制出的新选举记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L414"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_options",
+      "detail": "electionOptionsMapper.batchInsertSelectiveWithoutGeneratedKeys(options) 批量复制选项；仅在 L423 if (CollUtil.isNotEmpty(options)) 成立时触发。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L423-L424"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_subject",
+      "detail": "electionSubjectMapper.batchInsertSelectiveWithoutGeneratedKeys(subjects) 批量复制评审对象；仅在 L434 if (CollUtil.isNotEmpty(subjects)) 成立时触发。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L434-L435"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_user",
+      "detail": "electionUserMapper.batchInsertSelectiveWithoutGeneratedKeys(users) 批量复制评审人；仅在 L445 if (CollUtil.isNotEmpty(users)) 成立时触发。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L445-L446"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "redis 键 Constants.MINA_TOKEN + appId",
+      "detail": "生成小程序码前 redisUtil.get 查缓存 access_token，取不到时调微信 stable_token 并 redisUtil.set(key, token, 7000) 写缓存。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 小程序码文件 shy/{shId}/二维码路径",
+      "detail": "cosClientUtils.uploadFile(bytes, shId, CosFilePathEnum.QR_CODE, FileSuffixEnum.JPG) 上传二维码图片并返回 CDN 地址。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L197-L199",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 electionId（@RequestParam 未传）",
+      "result": "返回 HTTP 200、业务码 443。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "electionId 参数类型转换失败（非数字）",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestShId 解析抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "原选举不存在、不属于当前租户或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447，提示“选举不存在！”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L402"
+      ]
+    },
+    {
+      "condition": "协会信息缺失或微信/上传接口异常导致小程序码生成失败",
+      "result": "复制继续执行，仅 qrCode 写入空串并记录错误日志，返回 200/code 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L145-L153"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨导致 SequenceUtils.getLongSequence 拒绝生成 ID",
+      "result": "抛 RuntimeException“Clock moved backwards. Refusing to generate id”，由全局异常处理器兜底返回 HTTP 200。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "transactionTemplate 所用事务管理器的传播与回滚配置未在 digest 中给出。",
+    "electionUserMapper.findUsers 的 XML 条件（L23-L30）之外字段复制口径未展开。",
+    "复制后新选举的 status、创建人等字段是否重置在切片中不可见。",
+    "微信 stable_token 与 getwxacode 失败细节仅能按已给切片归纳。"
+  ]
+}

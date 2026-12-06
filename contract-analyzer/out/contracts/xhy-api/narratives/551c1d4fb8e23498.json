@@ -1,0 +1,189 @@
+{
+  "summary": "管理端重新执行微信支付对账接口。请求需 Bearer 令牌认证与管理端主体类型校验，开发环境内网直连可按 shId 免登注入租户身份。在 @Transactional 方法内按主键校验对账记录归属后，拉取 xhy_pay_log/zp_pay_notify 平台流水与微信明细重新匹配，更新 xhy_wx_pay_reconcile_detail 匹配结果、软删旧平台单、补插平台单边流水，并重算 xhy_wx_pay_reconcile 汇总与状态；无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Controller 接收 POST /admin/pay_notify/wxReconcile/rerun，注入 @RequestShId shId 与必填 @RequestParam Long reconcileId 后调用 rerun；业务方法标注 @Transactional(rollbackFor = Exception.class)",
+      "targets": [
+        "AdminPayNotifyController#wxReconcileRerun",
+        "WxPayReconcileServiceImpl#rerun"
+      ],
+      "outcome": "进入 rerun(shId, reconcileId)，全部写库处于同一事务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L162-L167",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L178-L179"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getReconcile 读取表 xhy_wx_pay_reconcile：reconcileMapper.selectByPrimaryKey(reconcileId)，并校验记录未删除且 shId 与登录租户一致",
+      "targets": [
+        "xhy_wx_pay_reconcile",
+        "reconcileMapper.selectByPrimaryKey"
+      ],
+      "outcome": "命中则返回对账主记录，否则返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L232-L241"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "当 getReconcile 返回 null（reconcileId 为空、记录不存在、已删除或租户不符）时触发",
+      "action": "执行 AssertUtils.error(reconcile == null, “对账记录不存在或已清空”) 抛出 ValidateException",
+      "targets": [
+        "AssertUtils"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，重跑被拒绝",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L181"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 reconcile 读取表 xhy_pay_log 与 zp_pay_notify 平台流水：payLogMapper.selectWxPlatformPayFlows；并读取表 xhy_wx_pay_reconcile_detail 待匹配微信明细 detailMapper.selectByExample",
+      "targets": [
+        "xhy_pay_log",
+        "zp_pay_notify",
+        "detailMapper.selectByExample"
+      ],
+      "outcome": "得到账单日期范围内的平台流水列表与未删除微信明细列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L673",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L273"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "逐条匹配平台流水并回填匹配结果后，detailMapper.updateByPrimaryKey(wxDetail) 更新表 xhy_wx_pay_reconcile_detail",
+      "targets": [
+        "xhy_wx_pay_reconcile_detail",
+        "detailMapper.updateByPrimaryKey"
+      ],
+      "outcome": "微信明细匹配结果更新为一致/金额不一致/平台缺失",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L682",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L768-L785"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将已存在的平台单边明细置 deleted=true 后，detailMapper.updateByPrimaryKeySelective(detail) 更新表 xhy_wx_pay_reconcile_detail",
+      "targets": [
+        "xhy_wx_pay_reconcile_detail",
+        "detailMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "旧平台单边明细被逻辑删除，随后按最新平台流水重建",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L689"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L700 if (!addPlatformOnly.isEmpty()) 成立时触发",
+      "action": "detailMapper.batchInsertSelective(addPlatformOnly) 批量写入表 xhy_wx_pay_reconcile_detail，平台单边流水 matchResult 置为平台单边并标记微信缺失",
+      "targets": [
+        "xhy_wx_pay_reconcile_detail",
+        "detailMapper.batchInsertSelective"
+      ],
+      "outcome": "未被微信明细匹配的平台流水重新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L701"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 refreshSummary 统计明细与平台流水金额后，reconcileMapper.updateByPrimaryKeySelective(update) 更新表 xhy_wx_pay_reconcile 的汇总字段与状态",
+      "targets": [
+        "xhy_wx_pay_reconcile",
+        "reconcileMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "对账汇总金额、异常数与 status 按重跑结果刷新（差异数为 0 时为匹配状态）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L863",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L840"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Controller 侧 ResponseUtil.ok() 返回空成功响应",
+      "targets": [
+        "ResponseUtil"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，无业务数据体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L165-L167"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_wx_pay_reconcile_detail",
+      "detail": "detailMapper.updateByPrimaryKey 更新匹配结果、updateByPrimaryKeySelective 软删旧平台单、batchInsertSelective 补插平台单边，写入表 xhy_wx_pay_reconcile_detail",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L682",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L689",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L701"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_wx_pay_reconcile",
+      "detail": "refreshSummary 末尾 reconcileMapper.updateByPrimaryKeySelective(update) 更新汇总字段与状态，写入表 xhy_wx_pay_reconcile",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L863"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "WxPayReconcileServiceImpl#rerun",
+      "detail": "@Transactional(rollbackFor = Exception.class) 方法级事务，重跑过程任一异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L178"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未携带必填参数 reconcileId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "reconcileId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "对账记录不存在、已删除或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示对账记录不存在或已清空",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/WxPayReconcileServiceImpl.java#L181"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "findMatchedPlatformFlow 的匹配优先级（先金额相等的精确匹配、再忽略金额回退）仅从切片推断",
+    "STATUS_MATCHED/STATUS_DIFF、SOURCE_WX/SOURCE_PLATFORM、WX_ONLY 等常量字面值未在 digest 中给出",
+    "clearPlatformFields/fillPlatformFields/moneyEquals 源码被截断，金额比较精度规则未完全确认",
+    "refreshSummary 依赖的 getActiveDetails 源码被截断，明细统计筛选口径仅由调用点推断"
+  ]
+}

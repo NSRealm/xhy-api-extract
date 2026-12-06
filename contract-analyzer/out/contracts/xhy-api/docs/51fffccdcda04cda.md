@@ -42,8 +42,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -78,7 +78,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：公开白名单接口（SecurityConfig 忽略路径，免认证），GET /server/member/getMemberGuideRoleList 按 shId、branchId 返回会员风采可用角色列表 List<RoleBo>。经 memberGuideMapper.getDataRoles 联表读取 zp_role、zp_job、xhy_member、zp_member_guide，再把 ZpRole 转为 RoleBo（id/roleName/roleCode）；结果为空时返回空列表。只读查询，无写库、无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | MemberServer#getMemberGuideRoleList 接收 @RequestParam shId、branchId，调用 memberGuideService.getDataRoles(shId, branchId) | MemberServer#getMemberGuideRoleList | 取得 ZpRole 列表，准备转换为 RoleBo | `xhy-api/src/main/java/com/shy/server/MemberServer.java#L67-L82`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200` |
+| 2 | 无条件（前置校验通过后执行） | memberGuideMapper.getDataRoles(shId, branchId) 执行联表 SELECT，读取 zp_role、zp_job、xhy_member、zp_member_guide | zp_role, zp_job, zp_member_guide | 得到会员风采可用角色列表，可能为 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L543`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/TkMemberGuideMapper.xml#L258-281` |
+| 3 | 仅在 L71 if (roleList == null) 成立时触发 | roleList 为 null 时直接 return 空的 roleBoList，不再遍历转换 | RoleBo | 返回 HTTP 200 与空数组 | `xhy-api/src/main/java/com/shy/server/MemberServer.java#L71-L73` |
+| 4 | 无条件（前置校验通过后执行） | 遍历 ZpRole 组装 RoleBo（setId/setRoleName/setRoleCode）并返回 roleBoList | RoleBo | 返回 HTTP 200 的 List<RoleBo> | `xhy-api/src/main/java/com/shy/server/MemberServer.java#L74-L81` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId 或 branchId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/branchId 传入非整型等类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- getDataRoles 返回 null → 返回 HTTP 200 与空角色数组，不抛业务异常（`xhy-api/src/main/java/com/shy/server/MemberServer.java#L71-L73`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- TkMemberGuideMapper.xml#L258-281 的联表条件（branchId 过滤、deleted、租户）未展开
+- 角色列表的分页、去重与排序顺序由 SQL 决定，包内未展示
+- RoleBo 仅回填 id/roleName/roleCode，其余字段在响应中为 null
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

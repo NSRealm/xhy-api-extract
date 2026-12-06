@@ -1,0 +1,212 @@
+{
+  "summary": "管理端初始化或更新会议排座布局。需管理端登录令牌并通过 /admin 主体校验，另有 @Idempotent 幂等防重，shId 由 @RequestShId 注入并覆盖请求体内的 shId。流程为校验活动与行列、按租户+活动查询既有布局：存在则更新布局并在锚点越界时清除锚点、按新行列扩容或缩容座位；不存在则新建布局并批量初始化座位，整体在事务内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "服务内先 layout.setShId(shId) 以登录租户覆盖请求体，再调用 activityMapper.selectByPrimaryKeyWithTenant(activityId,shId) 校验活动存在且未删除",
+      "targets": [
+        "xhy_activity"
+      ],
+      "outcome": "活动不存在或已删除时抛 ValidateException，返回 HTTP 200、业务码 447（活动不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L144",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L145"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 AssertUtils.error 校验 rowNum、colNum 均大于 0，并计算 totalSeats = rowNum * colNum 写入布局对象",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "行数或列数非法时抛 ValidateException，返回 HTTP 200、业务码 447（行数/列数必须大于0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L76",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L77"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 layoutMapper.selectByActivity(shId,activityId) 查询该活动是否已存在排座布局",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "existLayout 非空走更新分支，为空走新建分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L128",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatLayoutMapper.xml#L20-28"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L87 if (existLayout != null) 成立时触发",
+      "action": "归一化 colOrderType 后更新既有布局的 rowNum/colNum/totalSeats/guideArticleId/updateTime，并调用 layoutMapper.updateByPrimaryKeySelective(existLayout) 写回",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "既有布局记录被更新为新行列配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L99"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L101 if (isAnchorSet(existLayout) && isAnchorOutOfLayout(existLayout.getAnchorRowNum(),existLayout.getAnchorC...) 成立时触发",
+      "action": "已设置锚点且锚点超出新行列范围时，调用 layoutMapper.clearCheckInAnchorById(existLayout.getId()) 清空该布局锚点",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "布局的 anchorRowNum/anchorColNum 被清空",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L104",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatLayoutMapper.xml#L41-47"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L87 if (existLayout != null) 成立时触发",
+      "action": "调用 seatMapper.cleanOutRangeSeat(shId,activityId,newRowNum,newColNum) 清理超出新行列范围的座位",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "范围外的座位记录被清空，为新布局收缩让位",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L187",
+        "xhy-biz/xhy-biz-activity/src/main/resources/com/shy/db/dao/XhyMeetingSeatMapper.xml#L29-32"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L87 if (existLayout != null) 成立时触发",
+      "action": "调用 seatMapper.selectByExample(example) 查询该活动现有全部座位并建立 row_col 键集合，用于判断哪些新座位需要补插",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "得到已存在座位的键集合 seatSet",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L223"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L213 if (CollUtil.isNotEmpty(addSeats)) 成立时触发",
+      "action": "遍历新行列范围内缺失的坐标并经 genMeetingSeat 生成实体后，调用 seatMapper.batchInsertSelectiveWithoutGeneratedKeys(addSeats) 批量补插",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "扩容产生的新座位被批量插入，已有座位不重复插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L214"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L87 else !(existLayout != null) 成立时触发",
+      "action": "新建布局分支：归一化 colOrderType（默认左到右）、用 SequenceUtils.getLongSequence() 生成 id 并置 createTime/updateTime/deleted，调用 layoutMapper.insertSelective(layout)",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "新增一条布局记录，后续返回其 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L119"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L172 if (CollUtil.isNotEmpty(seats)) 成立时触发",
+      "action": "新建布局后按 rowNum*colNum 生成全部座位实体，调用 seatMapper.batchInsertSelectiveWithoutGeneratedKeys(seats) 批量初始化座位",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "该活动的全部座位记录被批量插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L173"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "两个分支结束时分别返回既有布局 id 或新生成布局 id，控制器用 ResponseUtil.ok(layoutId) 返回",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务码 0，data 为布局 id（Long）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L109",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L123"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat_layout",
+      "detail": "既有布局时 layoutMapper.updateByPrimaryKeySelective(existLayout) 更新、layoutMapper.clearCheckInAnchorById(...) 清锚点；新建时 layoutMapper.insertSelective(layout) 插入（表 xhy_meeting_seat_layout）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L99",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L119"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat",
+      "detail": "seatMapper.cleanOutRangeSeat(...) 清理范围外座位、seatMapper.batchInsertSelectiveWithoutGeneratedKeys(...) 批量补插或初始化座位（表 xhy_meeting_seat）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L187",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L214"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MeetingSeatServiceImpl.initLayout",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖 initLayout(XhyMeetingSeatLayout,Integer) 与内层 initLayout(XhyMeetingSeatLayout) 的布局与座位写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L132",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L74"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（无访问权限！）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "activityId 对应活动不存在、已删除或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447（活动不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L145"
+      ]
+    },
+    {
+      "condition": "rowNum 为 null 或 <= 0",
+      "result": "返回 HTTP 200、业务码 447（行数必须大于0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L76"
+      ]
+    },
+    {
+      "condition": "colNum 为 null 或 <= 0",
+      "result": "返回 HTTP 200、业务码 447（列数必须大于0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L77"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨（新建布局分支调用 SequenceUtils.getLongSequence）",
+      "result": "返回 HTTP 200、RuntimeException（Clock moved backwards. Refusing to generate id）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@Validated(Valid.Create) 的 NotNull 校验失败最终业务码未在 responses 中声明，需结合全局校验异常映射确认。",
+    "扩容/缩容分支中既有座位的 deleted 标记处理与锚点残留说明未在闭包完全展开。",
+    "SequenceUtils 的 appId/START_STAMP 等单机序列配置未在闭包展开。"
+  ]
+}

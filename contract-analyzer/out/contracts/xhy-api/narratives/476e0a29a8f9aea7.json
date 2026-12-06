@@ -1,0 +1,224 @@
+{
+  "summary": "管理端宴会排座/取消排座接口（POST /admin/banquet/seat），要求管理端管理员令牌、请求签名、租户 shId 注入与 @Idempotent 幂等。校验资源组、资源与活动归属后进入事务方法 seat：排座时校验容量并批量写入 zp_activity_resource_user，取消排座时删除记录并重排序号。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入后执行）",
+      "action": "校验 actUserIds 非空且 groupId、seated 非空，否则 ResponseUtil.badArgumentValue() 返回业务码 445",
+      "targets": [
+        "AdminActivityBanquetController"
+      ],
+      "outcome": "参数不全时 HTTP 200、业务码 445，不进入业务逻辑",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L154-L169",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireGroup/requireResource 以 selectByPrimaryKeyWithTenant 分别校验 zp_activity_resource_group 与 zp_activity_resource 租户归属，为空抛 447",
+      "targets": [
+        "zp_activity_resource_group",
+        "zp_activity_resource"
+      ],
+      "outcome": "资源组、资源均属于当前租户，否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L625",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L617"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L163 if (user.getActivityId() != null) 成立时触发",
+      "action": "requireActivity → activityMapper.selectByPrimaryKeyWithTenant(activityId,shId) 查 xhy_activity，为空抛 447 活动不存在！",
+      "targets": [
+        "xhy_activity"
+      ],
+      "outcome": "活动归属校验通过，否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L892",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L283"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L221 if (user.getSeated()) 成立时触发",
+      "action": "resourceUserMapper.selectCount(record) 统计组内人数，resourceGroupMapper.selectByPrimaryKey(user.getGroupId()) 取容量，超员抛 447 已排满",
+      "targets": [
+        "zp_activity_resource_user",
+        "zp_activity_resource_group"
+      ],
+      "outcome": "组容量足够才继续排座，否则 HTTP 200、业务码 447 分配失败,当前组已排满!",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L441",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L225"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getBanquetUserByActUserIds 以 resourceUserMapper.selectByExample(example) 查 zp_activity_resource_user，按 actUserId 建立已分配映射",
+      "targets": [
+        "zp_activity_resource_user"
+      ],
+      "outcome": "得到该资源下 actUserId 与分配记录的映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L280"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L230 if (user.getSeated()) 成立时触发",
+      "action": "resourceUserMapper.selectMaxSort(groupId) 取最大序号，过滤已分配用户后用 SequenceUtils.getLongSequence 生成主键构造记录",
+      "targets": [
+        "zp_activity_resource_user"
+      ],
+      "outcome": "生成带递增 sortOrder 的待新增分配记录集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L1075",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L248 if (!resourceUserList.isEmpty()) 成立时触发",
+      "action": "resourceUserMapper.batchInsertSelectiveWithoutGeneratedKeys(resourceUserList) 批量新增 zp_activity_resource_user 排座记录",
+      "targets": [
+        "zp_activity_resource_user"
+      ],
+      "outcome": "排座记录落库，接口返回 user.getId()（业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L249"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L253 if (!ids.isEmpty()) 成立时触发",
+      "action": "deleteResourceUsers → resourceUserMapper.deleteByExample(example) 删除 zp_activity_resource_user 中需取消排座的记录",
+      "targets": [
+        "zp_activity_resource_user"
+      ],
+      "outcome": "取消排座的分配记录被物理删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L434"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L253 if (!ids.isEmpty()) 成立时触发",
+      "action": "resortGroup 以 resourceUserMapper.selectByExample(example) 按 sort_order 读取该组未删除记录并重排 sortOrder",
+      "targets": [
+        "zp_activity_resource_user"
+      ],
+      "outcome": "得到重排序号后的组内记录列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L265"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L269 if (!list.isEmpty()) 成立时触发",
+      "action": "resourceUserMapper.batchUpdateSelective(list) 按主键排序回写 zp_activity_resource_user 的新序号",
+      "targets": [
+        "zp_activity_resource_user"
+      ],
+      "outcome": "组内排序序号持久化，事务提交后接口返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L272"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_activity_resource_user",
+      "detail": "resourceUserMapper.batchInsertSelectiveWithoutGeneratedKeys(resourceUserList) 批量写入 zp_activity_resource_user 排座记录；仅在 L248 if (!resourceUserList.isEmpty()) 成立时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L249"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_resource_user",
+      "detail": "resourceUserMapper.deleteByExample(example) 删除 zp_activity_resource_user 中取消排座的记录；仅在 L253 if (!ids.isEmpty()) 成立时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L434"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_resource_user",
+      "detail": "resourceUserMapper.batchUpdateSelective(list) 回写 zp_activity_resource_user 组内排序序号；仅在 L269 if (!list.isEmpty()) 成立时执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L272"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ActivityResourceServiceImpl.seat",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务包裹 seat 内的容量校验、批量插入、删除与重排序号操作",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L219"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "actUserIds 为空或 groupId、seated 为 null",
+      "result": "返回 HTTP 200、业务码 445，直接返回坏参数结果",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L154-L169",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "groupId 对应资源组不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示资源组不存在！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L268"
+      ]
+    },
+    {
+      "condition": "resourceId 对应资源不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示资源不存在！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L260"
+      ]
+    },
+    {
+      "condition": "activityId 非空但活动不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示活动不存在！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityBanquetController.java#L283"
+      ]
+    },
+    {
+      "condition": "排座时组内已排人数加本次人数超过组容量 seatNum",
+      "result": "返回 HTTP 200、业务码 447，提示分配失败,当前组已排满!",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityResourceServiceImpl.java#L225"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文缺失（未登录或租户注入失败）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "生成排座记录主键时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException（Clock moved backwards. Refusing to generate id），未映射业务码",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@Idempotent 幂等键的构造与冲突响应未在 digest 中给出，重复提交的实际表现无法静态确认。",
+    "请求体 user 缺失或 JSON 非法时的异常映射未在 responses 中列出，实际业务码无法确认。",
+    "getUserCountByGroupId 仅按 groupId+deleted=false 统计，未含 resourceId 或租户过滤，统计口径待确认。"
+  ]
+}

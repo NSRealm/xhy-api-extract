@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -80,7 +80,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除选票类型。请求经 Bearer 令牌+管理端主体校验、签名防重放，@RequestParam id 必填、@RequestShId 注入登录租户 shId；先以 electionOptionsMapper.selectByPrimaryKeyWithTenant(id, shId) 读 xhy_election_options 校验该选票类型属于当前租户（为空抛 447“选票类型不存在！”），再 electionOptionsMapper.logicDeleteById(id) 逻辑删除该表记录，最后返回 200/code 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求通过鉴权与签名校验后执行） | 控制器 deleteElectionOptions(@RequestShId Integer shId, @RequestParam Long id) 接收必填选票类型 ID 与登录租户 shId，调用 electionService.deleteElectionOptions(id, shId)。 | id, shId, ElectionService.deleteElectionOptions | 进入删除流程；参数问题由全局处理器转 443/445。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L105-L109` |
+| 2 | 无条件（前置校验通过后执行） | 校验选票类型存在且属于当前租户：electionOptionsMapper.selectByPrimaryKeyWithTenant(id, shId) 读 xhy_election_options，为空时 AssertUtils.error(..., "选票类型不存在！")。 | xhy_election_options, selectByPrimaryKeyWithTenant | 不存在或跨租户抛 447“选票类型不存在！”，不执行删除。 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L275` |
+| 3 | 无条件（前置校验通过后执行） | 逻辑删除选票类型：electionOptionsMapper.logicDeleteById(id) 写 xhy_election_options。 | xhy_election_options, electionOptionsMapper.logicDeleteById | 该选票类型被标记逻辑删除，后续查询/复制不再返回。 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L276` |
+| 4 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok()。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L108-L109` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_election_options`：electionOptionsMapper.logicDeleteById(id) 对选票类型做逻辑删除。（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L276`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id → 返回 HTTP 200、业务码 443。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- id 参数类型转换失败 → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 上下文注入缺失（@RequestShId 抛 NoAuthorityException） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 选票类型不存在或不属于当前租户 → 返回 HTTP 200、业务码 447，提示“选票类型不存在！”。（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L275`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- logicDeleteById 的具体 SQL（逻辑删除字段与条件）未在 digest 中展开。
+- 删除选票类型是否联动其它选举子表数据，digest 未体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

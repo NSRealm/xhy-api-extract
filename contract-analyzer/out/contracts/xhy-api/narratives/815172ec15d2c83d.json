@@ -1,0 +1,222 @@
+{
+  "summary": "管理端直播现场数据查询：GET /admin/activityLive/getDataByType 按 type 分流——1 返回上次 checkTime 之后的签到增量列表，2 返回 Redis 弹幕队列数据，3 返回表决结果统计，4 返回表决状态；需 /admin 管理员 Bearer 令牌与 @RequestShId 租户注入。接口只读数据库并操作 Redis、在首次弹幕请求时发布 CommentAdviseEvent 初始化事件，不写库、无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "@RequestShId 注入 shId，@RequestParam 接收 activityId、type，可选接收 voteId、checkTime，调用 activityLiveService.getDataByType(shId,activityId,type,voteId,checkTime)",
+      "targets": [
+        "tenant.shId",
+        "activityId",
+        "type"
+      ],
+      "outcome": "进入服务层类型分发",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityLiveController.java#L29-L35"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（服务层入口执行）",
+      "action": "按 type 分发：type==1 调 getCheckInList、type==2 调 getBulletChatList、type==3 调 getVoteResult、type==4 调 getVoteStatus，其余返回 null",
+      "targets": [
+        "ActivityLiveServiceImpl.getDataByType"
+      ],
+      "outcome": "命中对应分支，结果由控制器 ResponseUtil.ok(data) 返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L128-L143"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L130 if (type == 1) 时触发",
+      "action": "getCheckInList 调用 signUpUserService.getCheckUserList；先按 activityId 读 xhy_sign_up_info 报名配置，再查 xhy_sign_up_user/xhy_user/xhy_member 增量签到用户",
+      "targets": [
+        "xhy_sign_up_info",
+        "xhy_sign_up_user",
+        "xhy_user"
+      ],
+      "outcome": "未找到活动信息或报名配置时抛 ValidateException（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L42-L43",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L832-L838",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L447-L454"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L130 if (type == 1) 时触发",
+      "action": "对签到记录副本调用 MemberUserService.disposeJobName 补全职务/会员信息，回填 jobName、memberName，并返回 checkTime（当前时间）与 checkUserList",
+      "targets": [
+        "xhy_member",
+        "xhy_member_offer",
+        "zp_job"
+      ],
+      "outcome": "返回 Map{checkTime,checkUserList}",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L45-L59",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1444-L1447"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L133 if (type == 2) 时触发",
+      "action": "getBulletChatList 读取 Redis 初始化标记键，为 null 时 redis.set(needInitKey,标记,86400) 并调用 commentService.initAdvise 发布 CommentAdviseEvent(shId,activityId,INIT)",
+      "targets": [
+        "Redis 弹幕初始化键",
+        "CommentAdviseEvent"
+      ],
+      "outcome": "首次请求完成弹幕缓存初始化标记与事件发布",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L65-L72",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L252-L255"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L133 if (type == 2) 时触发",
+      "action": "循环 ONCE 次：insert 队列非空时 redis.lGetRightPop，否则对 output 队列 lGetPopToPoP；命中 Long 型 commentId 后 commentService.getById 读 zp_comment，transferToAdvise 过滤已删除/非展示并从 xhy_user 补头像昵称",
+      "targets": [
+        "zp_comment",
+        "xhy_user",
+        "Redis 弹幕队列"
+      ],
+      "outcome": "返回 List<ZpActivityAdvise>；类型转换异常时记录日志并返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L74-L105",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L247-L250",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L145-L161"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L136 if (type == 3) 时触发",
+      "action": "getVoteResult 先 voteService.findById(voteId) 读 zp_vote，再 statVote(shId,voteId) 经 requireVote 复核表决、voteUserMapper.statVote 统计投票、groupMapper.selectByPrimaryKey 读 xhy_vote_group 计算应表决人数",
+      "targets": [
+        "zp_vote",
+        "zp_vote_user",
+        "xhy_vote_group"
+      ],
+      "outcome": "vote 或 statVoteVo 为 null 时返回 null；否则组装 VotePushMessage(id,status,pass/reject/drop 票数)",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L108-L120",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1024-L1043",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1087-L1089"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L139 if (type == 4) 时触发",
+      "action": "getVoteStatus 调用 voteService.findById(voteId) 读 zp_vote，并用 new VotePushMessage(voteId,vote) 直接返回表决状态",
+      "targets": [
+        "zp_vote"
+      ],
+      "outcome": "返回包含表决对象的 VotePushMessage",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L122-L126",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1087-L1089"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "当 type 不属于 1/2/3/4 时",
+      "action": "getDataByType 返回 null，控制器 ResponseUtil.ok(null) 组装成功响应",
+      "targets": [
+        "HTTP 响应体"
+      ],
+      "outcome": "HTTP 200、业务码 0、data=null",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L142",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminActivityLiveController.java#L33-L34",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "REDIS_KEY + shId:ACTIVITY_ADVISE_NEED_INIT / ACTIVITY_ADVISE:insert|output",
+      "detail": "type=2 时 redis.get 初始化标记、redis.set(标记,86400)、lGetListSize 判空、lGetRightPop/lGetPopToPoP 弹出弹幕队列，均作用于活动弹幕缓存键",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L65-L80",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityLiveServiceImpl.java#L88-L89"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "CommentAdviseEvent(shId,activityId,Operate.INIT)",
+      "detail": "type=2 且初始化标记为 null 时 commentService.initAdvise 通过 applicationContext.publishEvent 发布弹幕初始化事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L252-L255"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 activityId 或 type（MissingServletRequestParameterException）",
+      "result": "HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "activityId/type 等参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "L834 if (signUpInfo == null) 命中（type=1 报名配置缺失）",
+      "result": "HTTP 200、业务码 447，提示“未找到活动信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L834-L837"
+      ]
+    },
+    {
+      "condition": "AssertUtils.error(signUpInfo == null,...) 命中（type=1 未查到报名配置）",
+      "result": "HTTP 200、业务码 447，提示“未找到报名配置！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L454"
+      ]
+    },
+    {
+      "condition": "L132 if (id == null) 命中（type=3 且 voteId 为空）",
+      "result": "HTTP 200、业务码 447，提示“表决不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L133"
+      ]
+    },
+    {
+      "condition": "L137 if (vote == null || Boolean.TRUE.equals(vote.getDeleted())) 命中",
+      "result": "HTTP 200、业务码 447，提示“表决不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "condition": "L1981 组织架构校验分支命中（group.orgId>0 但组织不存在或跨协会）",
+      "result": "HTTP 200、业务码 447，提示“组织架构不存在！请检查提交数据”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1984"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ONCE、REDIS_KEY 常量具体取值未在切片中给出，弹幕单次返回条数与键前缀无法确定",
+    "disposeJobName 深层实现（L1449-L1512）源码被截断，职务/会员补全的具体查询无法确认",
+    "requireVote（VoteServiceImpl#L128-L141）源码被截断，仅能按静态事实推断其做表决存在性校验",
+    "type=2 时弹幕队列的生产端写入不在本接口范围内，Redis 数据来源未知",
+    "签到增量 SQL 由 XhySignUpUserMapper.xml 动态 if 条件生成，checkTime 为空时的边界行为未展开"
+  ]
+}

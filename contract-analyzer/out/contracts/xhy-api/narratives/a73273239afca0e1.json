@@ -1,0 +1,226 @@
+{
+  "summary": "管理端 Excel 导入用户组用户接口（通知场景），POST /admin/group/importUser；需 Bearer 令牌、管理端主体类型校验、@RequestShId 租户注入，并带 @Idempotent(ttlSeconds=600) 并发防重锁。服务层在事务内先校验 zp_group 归属，再解析 Excel 手机号列表、批量查询装配会员信息，随后批量新增或更新 xhy_user 并写入/更新 xhy_form_answer，最后返回导入用户视图；无跨服务 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 groupMapper.selectByPrimaryKeyWithTenant(groupId,shId) 读取 zp_group 校验分组属于当前租户",
+      "targets": [
+        "zp_group"
+      ],
+      "outcome": "返回分组实体或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L98-L99"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅当 L100 if (group == null || Boolean.TRUE.equals(group.getDeleted())) 成立时触发",
+      "action": "throw new ValidateException(\"分组不存在！\")",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L100-L101"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 formService.getUserFields 读取 xhy_global_form_config 与 xhy_form_field，得到 Excel 列头所需用户字段定义",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_field"
+      ],
+      "outcome": "得到表单字段定义供 EasyExcel 解析",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（字段定义就绪后执行）",
+      "action": "readExcel 用 EasyExcel 解析上传文件，剔除空手机号行；全部为空时抛 ValidateException(\"excel未解析到数据!\")",
+      "targets": [],
+      "outcome": "得到非空用户行列表，或抛出校验异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MessageGroupUserSpiImpl.java#L67-L72"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅当 L75 if (!existMobile.add(data.getMobile())) 成立时触发",
+      "action": "throw new ValidateException(\"手机号码:\" + data.getMobile() + \"重复\")",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MessageGroupUserSpiImpl.java#L73-L78"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L174 if (!users.isEmpty()) 成立时触发",
+      "action": "装配既有用户会员信息：memberUserMapper.getMemberInfoByUserIds(userIds) 及 member/memberOffer/chamberBranch/job 的 selectByExample 批量查询",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member",
+        "xhy_member_offer"
+      ],
+      "outcome": "得到会员、任职、分支机构与岗位信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L138"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L84 if (!newUser.isEmpty()) 成立时触发",
+      "action": "新增用户走 userService.batchInsert：userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) 写 xhy_user，并批量写入 xhy_form_answer",
+      "targets": [
+        "xhy_user",
+        "xhy_form_answer"
+      ],
+      "outcome": "新用户及其表单答案落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（新增用户处理后执行）",
+      "action": "userService.batchUpdate 调用 userMapper.batchUpdateSelective(updateUsers) 更新 xhy_user",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "既有用户资料被批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L126"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（数据写入完成后执行）",
+      "action": "组装 ReceiptSendUserVO 列表回填 userId/memberId/jobName，经 memberGroup 合并后返回 ResponseUtil.ok(vos)",
+      "targets": [],
+      "outcome": "HTTP 200、业务码 0，data 为导入用户视图列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MessageGroupUserSpiImpl.java#L95-L114",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminGroupController.java#L84-L85"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) 批量新增 xhy_user；userMapper.batchUpdateSelective(updateUsers) 批量更新 xhy_user",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L126"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) / answerMapper.batchUpdateSelective(updateList) 写入或更新 xhy_form_answer",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "GroupServiceImpl.importUser",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖 importUser 及下层 batchInsert/batchUpsertAnswer，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L233"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT",
+      "detail": "表单字段选项计数 redisUtil.get/incr，涉及 RedisTemplate 读写",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "AdminGroupController.importUser",
+      "detail": "@Idempotent(ttlSeconds=600) 并发防重幂等锁，同一请求在 TTL 内被拦截",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminGroupController.java#L82"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "分组不存在、已删除或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，message=分组不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L100-L101",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "Excel 解析后无有效手机号行",
+      "result": "返回 HTTP 200、业务码 447，message=excel未解析到数据!",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MessageGroupUserSpiImpl.java#L70-L71"
+      ]
+    },
+    {
+      "condition": "Excel 内手机号重复",
+      "result": "返回 HTTP 200、业务码 447，message=手机号码:<mobile>重复",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MessageGroupUserSpiImpl.java#L75-L76"
+      ]
+    },
+    {
+      "condition": "表单选项数量已满（缓存计数加 diff 后小于 0）",
+      "result": "返回 HTTP 200、业务码 447，message=选项：<选项>，数量已满！",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "condition": "缺少 file 或 groupId 参数",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（如 groupId 非 Long）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨（生成雪花 ID 时 nowTime < lastStamp）",
+      "result": "返回 HTTP 200 的异常响应，RuntimeException「Clock moved backwards. Refusing to generate id」（业务码未在 responses 中列明）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "digest 仅保留 24/52 个源码切片，batchUpsertAnswer 等表单答案写入细节未完全展开。",
+    "Excel 列头与表单字段映射由 GuestDataImportListener 完成，其解析规则未在切片中展示。",
+    "按手机号查询既有用户的 SQL 未出现在 dbOps（可能被截断），既有用户更新范围无法静态确认。",
+    "幂等锁 key 生成与并发冲突时的返回体由 IdempotentAspect 决定，细节未展开。"
+  ]
+}

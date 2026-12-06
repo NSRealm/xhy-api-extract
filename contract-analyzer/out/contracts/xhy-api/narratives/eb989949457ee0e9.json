@@ -1,0 +1,327 @@
+{
+  "summary": "管理端后台补录会员会费记录：@RequestShId 注入租户并用 @Idempotent 防重、@AdminOperateLog 审计，控制器以令牌租户覆盖 payment.shId 后调用 addByAdmin（@Transactional）。服务先校验 V2 套餐、会员/支付人/职务/协会配置与缴费资格，再写入 zp_pay_notify 与 xhy_membership_payment；随后更新 xhy_member 缴费到期时间、会员证与表单答案，并异步写统计临时表与积分。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器从 @RequestShId 取 shId 覆盖 payment.shId，经 @Idempotent 并发防重与 @AdminOperateLog(EDIT_MEMBER_FEE) 审计后调用 membershipPaymentService.addByAdmin(payment)",
+      "targets": [
+        "shId（@RequestShId 租户）"
+      ],
+      "outcome": "成功返回 HTTP 200、业务码 0；上下文注入缺失返回 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberShipController.java#L132-L142"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 memberFeePricingVersion 必须为 V2；memberService.getMemberById 读 xhy_member，getContactUsers/getDelegateUser 读 xhy_member_user 与 xhy_user 校验支付人",
+      "targets": [
+        "xhy_member",
+        "xhy_member_user",
+        "xhy_user"
+      ],
+      "outcome": "会员不存在/已删除/跨租户返回 447「未找到会员信息！」；支付人不属于会员返回 447「支付人不属于当前会员！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L660-L663",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L906-L922"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "jobMapper.selectByPrimaryKey 读 zp_job，globalConfigMapper.selectByPrimaryKey 读 xhy_global_config，再执行 validateAdminPaymentEligibility 校验缴费资格",
+      "targets": [
+        "zp_job",
+        "xhy_global_config",
+        "xhy_membership_payment"
+      ],
+      "outcome": "职务为空/跨租户返回 447「未找到会员当前职务！」；终身缴费、未配置V2套餐、职务禁用、自定义会费、角色缺失或本年度已缴返回对应 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L665-L670",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L924-L949"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "resolveMemberFeePaymentPlan 解析套餐金额/起止/年限，validateAdminPayType 校验支付方式白名单，并校验可选起止日期必须同时填写且与套餐期限同日",
+      "targets": [
+        "会费套餐 plan",
+        "支付方式枚举"
+      ],
+      "outcome": "套餐参数不完整、缴费年数<=0、支付方式非法或日期不一致返回 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L671-L690",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L951-L958"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L183 if (payNotify.getId() == null) 时触发（id 非空时走 L183 else !(payNotify.getId() == null) 更新分支）",
+      "action": "组装 TkPayNotify（payStatus=1、orderType=1、orderSn=jobId）调用 payNotifyService.saveOrUpdate：id 为空时 payNotifyMapper.insertSelective(payNotify)，否则 updateByPrimaryKeySelective(payNotify)",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "支付通知落库并回填主键，作为缴费记录的 payId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L694-L707",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L181-L188"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 XhyMembershipPayment（金额、startTime/endTime、memberFeeOptionKey 等）调用 add，先 membershipPaymentMapper.insertSelective(payment) 写 xhy_membership_payment",
+      "targets": [
+        "xhy_membership_payment"
+      ],
+      "outcome": "缴费记录插入成功并取得 payment.id 供积分补发使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L709-L727",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L514-L517"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L523 if (payment.getMemberId() != null) 时触发",
+      "action": "updateMemberPayedToAndExpireTime：memberMapper.selectByIdForUpdate(memberId) 加锁读 xhy_member，再 memberMapper.updateByPrimaryKeySelective(member) 更新 xhy_member",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "会员 payed_to/expire_time 更新；异常回滚 addByAdmin 事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L890",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L919"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L912 if (Constants.isForever(member.getPayedTo())) 时触发",
+      "action": "memberMapper.clearTime(memberId,member.getJoinTime(),null) 按 XML 动态 SQL 清空终身缴费会员的到期时间字段",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "终身会员到期时间被清空，避免过期判断误伤",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L912-L913",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L47-L59"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L528 if (member.getMcId() > 0) 时触发",
+      "action": "memberCertMapper.selectByPrimaryKey 读 zp_member_cert 后 updateByPrimaryKeySelective(memberCert) 写 zp_member_cert，并 upsertSingleFieldAnswer 写 xhy_form_answer、autoGenRecordMapper.insertSelective 写 xhy_cert_auto_gen_record",
+      "targets": [
+        "zp_member_cert",
+        "xhy_form_answer",
+        "xhy_cert_auto_gen_record"
+      ],
+      "outcome": "会员证有效期、表单答案与证书自动生成记录同步更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2148-L2154",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addStatisticsReportTemporaryByShIdAndCount（@Async）：redisUtil.hIncr 统计 hash 后，updateCountByShIdAndCount 更新或 insertSelective(record) 写 zp_statistics_report_temporary",
+      "targets": [
+        "zp_statistics_report_temporary",
+        "Redis STATISTICS_REPORT"
+      ],
+      "outcome": "首页统计临时表计数 +1；异步执行失败不影响主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L48",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L104 if (score != 0) 时触发",
+      "action": "addMemberFeePoint（@Async）：读 xhy_global_score_config 与 xhy_point_rule_new 计算会费积分，pointMapper.insertSelective(record) 写 xhy_point",
+      "targets": [
+        "xhy_point",
+        "xhy_global_score_config",
+        "xhy_point_rule_new"
+      ],
+      "outcome": "会员会费积分入账；规则不存在或添加失败抛 447（异步线程内）",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L104-L110",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L136"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L3738 if (exist == null) 时触发（否则走 L3738 else !(exist == null) 分支更新）",
+      "action": "表单回填：answerMapper.insertSelective(formAnswer) 新增或 answerMapper.updateByPrimaryKeySelective(exist) 更新 xhy_form_answer，并读取 xhy_form_field 与既有答案",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "缴费关联的表单答案被新增或更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3738-L3749"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_membership_payment",
+      "detail": "membershipPaymentMapper.insertSelective(payment) 新增补录的会费缴费记录（payId、startTime/endTime、memberFeeOptionKey 等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L517",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L709-L727"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyService.saveOrUpdate：payNotifyMapper.insertSelective(payNotify) 或 updateByPrimaryKeySelective(payNotify)（按 id 是否为空分派）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.updateByPrimaryKeySelective(member) 更新 payed_to/expire_time；终身缴费时 memberMapper.clearTime(memberId,member.getJoinTime(),null)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L919",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L913"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_statistics_report_temporary",
+      "detail": "statisticsReportTemporaryMapper.updateCountByShIdAndCount(shId,type,count,day) 或 insertSelective(record) 记录首页缴费统计",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L64"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.insertSelective(formAnswer)、updateByPrimaryKeySelective(exist) 或 upsertSingleFieldAnswer(shId,formId,recordId,fieldId,json) 写表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.updateByPrimaryKeySelective(memberCert) 更新会员证有效期与图片信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L853"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_cert_auto_gen_record",
+      "detail": "autoGenRecordMapper.insertSelective(record) 写入证书自动生成记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAutoGenServiceImpl.java#L59"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 写入会费赠送积分流水",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "STATISTICS_REPORT + shId 统计哈希",
+      "detail": "redisUtil.hIncr(Constants.STATISTICS_REPORT + shId, String.valueOf(type), count) 对当日统计计数自增",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L48"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "addByAdmin",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹后台补录主流程；统计写入与积分补发通过 @Async 异步执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L658",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L136"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "dto.memberFeePricingVersion 不是 V2（MemberFeePriceConfig.PRICING_VERSION_V2）",
+      "result": "返回 HTTP 200、业务码 447「后台补录仅支持V2会费套餐！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L660-L662"
+      ]
+    },
+    {
+      "condition": "会员不存在/已删除/不属于当前 shId，或会员当前职务为空/不属于该协会",
+      "result": "返回 HTTP 200、业务码 447「未找到会员信息！」或「未找到会员当前职务！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L906-L913",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L666-L668"
+      ]
+    },
+    {
+      "condition": "dto.userId 不属于该会员的联系人或代表用户",
+      "result": "返回 HTTP 200、业务码 447「支付人不属于当前会员！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L915-L922"
+      ]
+    },
+    {
+      "condition": "会员已终身缴费、职务未配置 V2 会费套餐、职务被禁用、自定义会费会员、角色缺失或本年度已缴费",
+      "result": "返回 HTTP 200、业务码 447（对应具体提示语）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L924-L949"
+      ]
+    },
+    {
+      "condition": "缴费起始/续至日期只填一个、续至早于起始，或与所选套餐期限不一致",
+      "result": "返回 HTTP 200、业务码 447（日期校验提示语）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L677-L690"
+      ]
+    },
+    {
+      "condition": "payType 不在 MINA/ALI/OFFLINE/OTHER/WECHAT/FREE 支付方式白名单内",
+      "result": "返回 HTTP 200、业务码 447「支付方式不正确！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MembershipPaymentServiceImpl.java#L951-L958"
+      ]
+    },
+    {
+      "condition": "@RequestShId 等上下文注入缺失（未登录或令牌无租户，抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "会费套餐参数不完整或缴费年数<=0",
+      "result": "返回 HTTP 200、业务码 447「会费套餐参数不完整，请重新选择！」或「缴费年数必须大于0！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L326-L328",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L369-L370"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "会员证更新、表单回填与积分补发位于被截断的下层方法，执行条件仅依据静态 dbOps 推断，未逐行核对。",
+    "xhy_form_answer 存在 insert/update/upsert 三种写入路径，运行期实际命中哪种取决于表单配置与答案是否已存在。",
+    "统计写入与积分补发方法标注 @Async，异步线程内异常处理与事务传播细节未在切片中展开。",
+    "checkPaymentYear（本年度重复缴费判定）方法体被截断，仅知会统计 xhy_membership_payment 记录数。",
+    "requestParams 中 payment 为 modelAttribute 绑定，字段级校验注解未在 digest 中逐条列出。",
+    "Redis 统计哈希与临时表写入的先后顺序依赖异步执行时序，静态无法确定绝对顺序。"
+  ]
+}

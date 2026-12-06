@@ -1,0 +1,152 @@
+{
+  "summary": "公共白名单接口 POST /server/process/batchFinish，按 userId 对同一模板同一节点的多个流程实例批量手动终止，安全链跳过认证。ProcessAuditServiceImpl.batchFinish 在 @Transactional 内校验 id 集合与节点一致性后逐条调用 adminTerminate：补写特殊节点日志、生成 END 节点日志、更新 xhy_process 终态并发布通过/驳回事件。写库涉及 xhy_process_log 与 xhy_process。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 processIds 非空、去重为 LinkedHashSet 并拒绝含 null 元素，否则抛 ValidateException",
+      "targets": ["processIds", "idSet"],
+      "outcome": "空集合或含 null 时返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L157-L163"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "processInstanceService.findByIds(shId,idSet) 查未删除、同协会的 xhy_process，并校验结果数量等于去重后 id 数",
+      "targets": ["xhy_process"],
+      "outcome": "包含无效或未查询到的实例时返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L164-L168"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "循环校验每条流程：ProcessStatusGuard.requireAuditing、shId 与 nodeId 等于基准节点、processTemplateId 与 processType 与首条一致",
+      "targets": ["xhy_process"],
+      "outcome": "已结束、不在指定节点或跨模板/类型时抛 447，整批不执行",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L171-L183"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（循环内对每个流程实例执行）",
+      "action": "adminTerminate 断言 processId 非空，processInstanceSupport.findProcessById 读 xhy_process 并校验存在性、shId、审核中状态与操作人",
+      "targets": ["xhy_process"],
+      "outcome": "流程不存在/已结束/操作人缺失时返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L194-L205"]
+    },
+    {
+      "order": 5,
+      "condition": "在 dealSpecialStop 内审批通过且流程类型为入会/任职申请并存在 OFFER_AUDIT 节点时触发",
+      "action": "dealSpecialStop 查 OFFER_AUDIT 节点并 processLogSupport.addAuditLog，经 processLogMapper.insertSelective 补写 xhy_process_log",
+      "targets": ["xhy_process_log"],
+      "outcome": "特殊流程补一条自动通过的任职审核日志后继续终止",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L224-L241"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（adminTerminate 校验通过后执行）",
+      "action": "processTemplateService.findNodesByTemplateIdAndNodeType 查 END 节点 xhy_process_node",
+      "targets": ["xhy_process_node"],
+      "outcome": "取得结束节点用于生成终审日志；节点为空时按空值继续",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L209-L210"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（END 节点日志构造完成后执行）",
+      "action": "genProcessLog 构造 END 节点日志并 processLogMapper.insertSelective(processLog) 写 xhy_process_log",
+      "targets": ["xhy_process_log"],
+      "outcome": "每个实例落一条终审审核日志",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L346-L363"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L73 if (expectedNodeId == null) 成立时触发",
+      "action": "processMapper.updateByPrimaryKeySelective(process) 按主键更新 xhy_process 状态为 APPROVE/CANCEL 与结束节点",
+      "targets": ["xhy_process"],
+      "outcome": "无期望节点时按主键写入流程终态",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L73-L75"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（expectedNodeId 非空时按节点条件更新）",
+      "action": "processMapper.updateByExampleSelective(update,example) 以 shId/节点等条件并发保护更新 xhy_process",
+      "targets": ["xhy_process"],
+      "outcome": "仅当流程仍处于期望节点时更新成功，否则抛「流程已被他人处理」",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_process_log",
+      "detail": "processLogMapper.insertSelective(processLog) 写 END 节点终审日志及 dealSpecialStop 补写的任职审核日志到 xhy_process_log",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L36-L41"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_process",
+      "detail": "processMapper.updateByPrimaryKeySelective(process) / updateByExampleSelective(update,example) 更新 xhy_process 终态与结束节点",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L73-L75",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ProcessAuditServiceImpl.batchFinish / ProcessApplicationService.adminTerminate",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹整批终止与单条终止，异常时回滚",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L155"]
+    },
+    {
+      "kind": "event",
+      "target": "ApplicationEventPublisher.publishEvent",
+      "detail": "按 auditStatus 发布审批通过或驳回事件，触发业务回调与通知",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L68-L70"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "processIds 为空集合",
+      "result": "返回 HTTP 200、业务码 447（批量结束缺少流程实例 id）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L158"]
+    },
+    {
+      "condition": "processIds 中存在 null 元素",
+      "result": "返回 HTTP 200、业务码 447（批量结束 processId 不能为 null）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L162"]
+    },
+    {
+      "condition": "包含无效或未查询到的流程实例",
+      "result": "返回 HTTP 200、业务码 447（批量结束包含无效的流程实例）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L167"]
+    },
+    {
+      "condition": "批次中存在已结束（非审核中）的流程",
+      "result": "返回 HTTP 200、业务码 447（批量结束的流程中存在已结束的流程/流程已结束不能重复终止）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessStatusGuard.java#L31-L34"]
+    },
+    {
+      "condition": "流程 shId 或当前节点与指定节点不一致",
+      "result": "返回 HTTP 200、业务码 447（批量结束的流程已不在指定节点）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L178"]
+    },
+    {
+      "condition": "跨流程模板或跨流程类型",
+      "result": "返回 HTTP 200、业务码 447（批量结束必须为同一流程模板且处于同一审批节点）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessAuditServiceImpl.java#L182"]
+    },
+    {
+      "condition": "并发终止导致期望节点已被他人处理",
+      "result": "返回 HTTP 200、业务码 447（流程已被他人处理，请刷新后重试）",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessTerminationService.java#L83-L84"]
+    },
+    {
+      "condition": "缺少 @RequestParam userId 或请求体参数绑定失败",
+      "result": "返回 HTTP 200、业务码 443（缺少必填参数）或 445（参数类型/校验失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    }
+  ],
+  "uncertainties": [
+    "finishManually/applyState 内层实现被截断，事件订阅方（业务回调、通知）副作用范围未完全展开",
+    "batchFinish 整体处于 @Transactional 内，单条 adminTerminate 失败导致整批回滚的外部可见表现未实测"
+  ]
+}

@@ -1,0 +1,204 @@
+{
+  "summary": "管理端移动会议座位：POST /admin/meetingSeat/moveSeat，@Idempotent 幂等锁、管理端 Bearer 令牌与 /admin 主体校验，@RequestShId 注入租户 shId。事务内先按租户校验两个座位并确认同属一个活动，再把源座位人员搬到目标空位并清空源座位，写 xhy_meeting_seat，无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 POST /admin/meetingSeat/moveSeat，绑定必填 fromSeatId、toSeatId 与 @RequestShId 租户 shId，@Idempotent 加并发防重锁",
+      "targets": [
+        "fromSeatId",
+        "toSeatId",
+        "shId"
+      ],
+      "outcome": "参数绑定与幂等锁完成；缺参 443、类型错误 445、上下文缺失 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMeetingSeatController.java#L91-L101",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireSeat 先后对 fromSeatId、toSeatId 调用 seatMapper.selectByPrimaryKeyWithTenant(id,shId) 读取 xhy_meeting_seat 并按租户校验",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "两个座位均存在且未删除；任一为空或 deleted=true 返回 200、业务码 447 座位不存在",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L149-L156"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（两个座位校验通过后执行）",
+      "action": "校验 fromSeat.getActivityId() 与 toSeat.getActivityId() 相等，不等时抛 447 座位不属于同一活动",
+      "targets": [
+        "activityId"
+      ],
+      "outcome": "两座位同属一个活动则继续；否则返回 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L342-L349"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（同活动校验通过后执行）",
+      "action": "getSeatById(fromSeatId) 调用 seatMapper.selectByPrimaryKey(fromSeatId) 读取源座位，断言存在且 actUserId 非空",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "源座位存在且已排人员；否则 447 源座位不存在或 447 源座位为空，无法移动",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L321-L326",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L351-L353"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（源座位校验通过后执行）",
+      "action": "getSeatById(toSeatId) 经同一 seatMapper.selectByPrimaryKey(fromSeatId) 方法读取目标座位，断言存在、actUserId 为空且未禁用",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "目标座位为可用空位；否则 447 目标座位不存在/目标座位已被占用/目标座位已禁止排座",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L328-L331",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L351-L353"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（全部校验通过后执行）",
+      "action": "toSeat 继承 fromSeat.actUserId 并刷新 updateTime，seatMapper.updateByPrimaryKeySelective(toSeat) 写 xhy_meeting_seat",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "目标座位记录被更新为承载源座位人员",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L334-L336"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（更新目标座位之后执行）",
+      "action": "clearSeat(fromSeat.getId()) 调用 seatMapper.selectByPrimaryKey(id) 读取源座位实体",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "取出源座位记录；为 null 时跳过后续清空",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L388-L392"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L392 if (seat != null) 时触发",
+      "action": "seatMapper.updateByPrimaryKey(seat) 将源座位 actUserId 置空并刷新 updateTime，写 xhy_meeting_seat",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "源座位被清空；seat 为 null 时不执行该更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L392-L395"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（服务方法成功执行后）",
+      "action": "控制器 ResponseUtil.ok() 输出统一成功响应体",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，body 中 data 为空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMeetingSeatController.java#L99-L100",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat",
+      "detail": "moveSeat 先 seatMapper.updateByPrimaryKeySelective(toSeat)（L336）更新目标座位，后 clearSeat 内 seatMapper.updateByPrimaryKey(seat)（L395，仅 L392 if (seat != null) 时）清空源座位",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L334-L336",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L392-L395"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional(rollbackFor=Exception.class)",
+      "detail": "外层 moveSeat(fromSeatId,toSeatId,shId)、内层 moveSeat(fromSeatId,toSeatId) 与 clearSeat(id) 均在事务中执行，异常回滚 xhy_meeting_seat 更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L343",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L322"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少 fromSeatId 或 toSeatId 参数",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "fromSeatId/toSeatId 传入非 Long 值，参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录上下文缺失，@RequestShId 无法解析出租户 ID",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "任一座位不存在、已删除或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447（座位不存在）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L149-L156"
+      ]
+    },
+    {
+      "condition": "两个座位不属于同一活动",
+      "result": "返回 HTTP 200、业务码 447（座位不属于同一活动）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L347"
+      ]
+    },
+    {
+      "condition": "源座位二次读取不存在或源座位无人员（actUserId 为 null）",
+      "result": "返回 HTTP 200、业务码 447（源座位不存在 / 源座位为空，无法移动）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L325-L326"
+      ]
+    },
+    {
+      "condition": "目标座位已被占用（actUserId 非空）",
+      "result": "返回 HTTP 200、业务码 447（目标座位已被占用）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L330"
+      ]
+    },
+    {
+      "condition": "目标座位已禁止排座（disabled=true）",
+      "result": "返回 HTTP 200、业务码 447（目标座位已禁止排座）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L331"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "@Idempotent 幂等锁的 key 与过期时间由 IdempotentKeyUtil 运行时生成，重复提交时的具体响应未在 digest 中给出",
+    "嵌套 moveSeat(Long,Long) 与 clearSeat 属于同类自调用，实际事务代理与回滚范围依赖 Spring 配置",
+    "签名拦截器 SignValidInterceptor 是否强制对本接口验签取决于 RequestSignProperties 配置"
+  ]
+}

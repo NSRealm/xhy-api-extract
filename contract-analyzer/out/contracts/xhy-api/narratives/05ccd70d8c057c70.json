@@ -1,0 +1,180 @@
+{
+  "summary": "管理端导出短信发送记录接口，POST /admin/sms/exportRecords，需管理端登录态并叠加 @RequestShId 租户注入与请求体 shId 覆盖（忽略请求体值）。控制器把 shId 写入 SmsRecordReqVo、exportTitle 为空时用默认标题，把 reqVo 序列化为 req_params 后以 TaskTypeEnum.SMS_RECORD_EXPORT 提交导出任务；任务服务取登录主体 userId 后按个人导出上限校验（Redis 锁 + 同参未完成/未完成数统计），通过后 insertTask 写 xhy_export_task，非调度类任务再触发 taskHandler.beginDealTask 即时处理。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "管理端鉴权后 @RequestShId 注入 shId，@RequestBody 反序列化 SmsRecordReqVo；以 reqVo.setShId(shId) 覆盖请求体 shId，exportTitle 为空则填 DEFAULT_EXPORT_TITLE",
+      "targets": [
+        "SmsRecordReqVo.shId",
+        "exportTitle"
+      ],
+      "outcome": "导出条件统一按登录租户落库，标题保证非空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSmsController.java#L118-L123"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addTask 经 tokenUtils.getPrincipal(request) 从 Authorization 取 Bearer token 并读 Redis 会话 Authentication，得到 XhyPrincipal 的 userId",
+      "targets": [
+        "XhyPrincipal.userId",
+        "Authorization Bearer token"
+      ],
+      "outcome": "无 token 或会话失效抛 AuthorityExpiredException，返回登录过期错误（会话失效码 401）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L104-L107",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "计算个人导出上限：exportTaskLimitSpi.getLimitByUserId(userId) 内 adminService.getByUserId 调 adminMapper.selectByExampleLimitOne 读 xhy_admin，再经 userService.getById 读 xhy_user；admin 为空返回 null，limit<1 归一为 1",
+      "targets": [
+        "xhy_admin",
+        "xhy_user"
+      ],
+      "outcome": "得到 limit（null 表示不限名额，直接 insertTask）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L153",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L70"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L154 else !(limit == null) 成立时触发",
+      "action": "加 Redis 锁 EXPORT_TASK_SUBMIT:userId（tryLock 5000ms），再用 taskMapper.selectCountByExample 统计 xhy_export_task 中同参数未完成任务与个人未完成数（排除定时调度类），校验超限后释放锁",
+      "targets": [
+        "xhy_export_task",
+        "Redis 锁 EXPORT_TASK_SUBMIT"
+      ],
+      "outcome": "锁被占用/相同任务处理中/未完成数≥limit 均抛 447，校验通过才继续",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L157-L168",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L179-L207"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L112 if (TaskTypeEnum.ALL_DATA_BACKUP.getType().equals(taskType)) 成立时触发",
+      "action": "insertTask 组装 XhyExportTask（id 由 SequenceUtils 生成、taskStatus=WAIT_DEAL、含 shId/userId/type/reqParams/exportTitle）后 taskMapper.insertSelective(task) 写 xhy_export_task；本接口 taskType=SMS_RECORD_EXPORT，实际由 L155 或 L165 的 insertTask 调用",
+      "targets": [
+        "xhy_export_task"
+      ],
+      "outcome": "导出任务行落库，taskStatus=WAIT_DEAL 等待处理",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L209-L218",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L153-L155"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "TaskTypeEnum.getByType 判定任务非定时调度类时调用 taskHandler.beginDealTask() 触发导出处理器即时处理",
+      "targets": [
+        "taskHandler.beginDealTask"
+      ],
+      "outcome": "任务提交后进入异步导出处理流程",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L171-L176"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 调用 ResponseUtil.ok() 返回空成功体，不返回任务 id",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为空（任务已提交）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSmsController.java#L124-L126",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_export_task",
+      "detail": "taskMapper.insertSelective(task) 插入导出任务，taskStatus=WAIT_DEAL；静态标注 enclosing branch=L112 if (TaskTypeEnum.ALL_DATA_BACKUP.getType().equals(taskType))，本接口 taskType=SMS_RECORD_EXPORT 走 L154 分支的 insertTask 落库",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L218",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L154-L155"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 导出任务提交锁 EXPORT_TASK_SUBMIT:{userId}",
+      "detail": "redisUtil.tryLock(lockKey,5000) 加锁并在 finally 中 redisUtil.del(lockKey) 释放，使「统计未完成数 + 插入」串行（branch=L154 else !(limit == null)）",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L158-L159",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L167"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "taskHandler.beginDealTask()",
+      "detail": "非定时调度类导出任务入库后立即触发处理器开始处理",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L173-L176"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带 token 或 Redis 会话已失效（getPrincipal 取不到 Authentication / token 为空）",
+      "result": "抛 AuthorityExpiredException，返回登录过期错误（errno 401「登录过期！」），客户端重登后重放",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L59",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L132-L135"
+      ]
+    },
+    {
+      "condition": "limit 非空分支下 Redis 提交锁已被占用（tryLock 失败或 Redis 异常返回 false）",
+      "result": "返回 HTTP 200、业务码 447「您有导出任务正在处理中，请耐心等待」",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L157-L159",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L641"
+      ]
+    },
+    {
+      "condition": "相同 userId+shId+taskType+reqParams 已有未完成任务（hasSameUnfinishedTask 统计 > 0）",
+      "result": "返回 HTTP 200、业务码 447「相同导出任务正在处理中，请耐心等待」",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L161-L163",
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L194-L206"
+      ]
+    },
+    {
+      "condition": "个人未完成导出任务数已达到上限 limit",
+      "result": "返回 HTTP 200、业务码 447「您有导出任务正在处理中，请耐心等待」",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L164"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法取到当前租户（登录上下文缺失，抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426，由 GlobeExceptionHandler 统一包装",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "导出任务写入时 SequenceUtils 检测到系统时钟回拨",
+      "result": "抛 RuntimeException「Clock moved backwards. Refusing to generate id」，任务不落库；具体 HTTP 映射未在 digest 中给出",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "taskHandler.beginDealTask() 的内部实现、线程池与任务领取补偿逻辑未在 digest 中展开。",
+    "hasSameUnfinishedTask 对 json 列 req_params 的精确去重实际不生效（源码注释已说明历史存量问题），真正护栏是个人上限与定时类任务限一条。",
+    "TaskTypeEnum.SMS_RECORD_EXPORT 是否属于调度类（isScheduled）未在 digest 中给出，beginDealTask 是否触发取决于该判定。",
+    "exportTaskLimitSpi 是否有其它实现、导出任务上限字段默认值来源未在 digest 中体现。"
+  ]
+}

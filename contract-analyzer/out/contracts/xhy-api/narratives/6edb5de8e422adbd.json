@@ -1,0 +1,143 @@
+{
+  "summary": "管理端把发票记录标记为无需开票。需管理端 Bearer 令牌与管理端主体校验（/admin），shId 由 @RequestShId 注入，接口带 @AdminOperateLog 审计。notifyId 可选：非空时先 validatePayNotify 校验支付订单（不存在抛 456），随后查询 zp_invoice_record，校验存在且未开出后置 status=NO_NEED 并 updateByPrimaryKeySelective 落库。无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L277 if (notifyId != null) 成立时触发",
+      "action": "payNotifyService.validatePayNotify(notifyId, shId) → getByIdAndShId → payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId, shId) 查询 zp_pay_notify，为空抛 BizException(456, \"未找到支付订单！\")。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "订单存在则继续；不存在 HTTP 200、业务码 456。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L277-L279",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L503-L504"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（可选订单校验通过后执行）",
+      "action": "invoiceService.markNotRequire(invoiceId, shId)：shId 为空时执行 invoiceRecordMapper.selectByPrimaryKey(invoiceId)，否则执行 selectByPrimaryKeyWithTenant(invoiceId, shId) 查询 zp_invoice_record。",
+      "targets": [
+        "zp_invoice_record"
+      ],
+      "outcome": "返回 ZpInvoiceRecord 或 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L354-L356"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅当 L357 invoiceRecord == null 时触发",
+      "action": "AssertUtils.error(invoiceRecord == null, \"未找到发票信息！\") 抛出 ValidateException。",
+      "targets": [
+        "AssertUtils.error"
+      ],
+      "outcome": "HTTP 200，业务码 447，msg=未找到发票信息！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L357"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅当 L358 invoiceRecord.getStatus() >= 1 时触发",
+      "action": "AssertUtils.error(...) 抛出 ValidateException(\"提交失败，发票已开出！\")，阻止已开出发票被改状态。",
+      "targets": [
+        "AssertUtils.error"
+      ],
+      "outcome": "HTTP 200，业务码 447，msg=提交失败，发票已开出！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L358"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（两项校验通过后执行）",
+      "action": "invoiceRecord.setStatus(InvoiceStatusEnum.NO_NEED)、setUpdateTime(new Date())，执行 invoiceRecordMapper.updateByPrimaryKeySelective(invoiceRecord) 更新 zp_invoice_record。",
+      "targets": [
+        "zp_invoice_record"
+      ],
+      "outcome": "发票状态落库为无需开票。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L359-L361"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（更新完成后执行）",
+      "action": "返回 ResponseUtil.ok()，无 data。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200，业务码 0。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L280-L281",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.updateByPrimaryKeySelective(invoiceRecord) 将 status 置为 InvoiceStatusEnum.NO_NEED 并更新 updateTime。",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L359-L361"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "notifyId 非空但对应支付订单不存在（L503 getByIdAndShId == null）",
+      "result": "HTTP 200，业务码 456，msg=未找到支付订单！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L503-L504"
+      ]
+    },
+    {
+      "condition": "发票记录不存在（L357 invoiceRecord == null）",
+      "result": "HTTP 200，业务码 447，msg=未找到发票信息！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L357"
+      ]
+    },
+    {
+      "condition": "发票已开出（L358 invoiceRecord.getStatus() >= 1）",
+      "result": "HTTP 200，业务码 447，msg=提交失败，发票已开出！",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L358"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 invoiceId",
+      "result": "HTTP 200，业务码 443（MissingServletRequestParameterException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "invoiceId/notifyId 参数类型转换失败",
+      "result": "HTTP 200，业务码 445（MethodArgumentTypeMismatchException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（无登录租户）",
+      "result": "HTTP 200，业务码 426（NoAuthorityException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "InvoiceStatusEnum.NO_NEED 的具体状态数值未在切片中给出。",
+    "@AdminOperateLog 审计日志的记录内容与落库表不在本接口静态事实中。",
+    "shId 为 null 时走 selectByPrimaryKey 读取任意租户记录的分支行为（@RequestShId 正常注入时应不出现）。",
+    "@OperateLogParam notifyId 参与审计日志参数采集的细节未展开。",
+    "AssertUtils.error 抛出的 ValidateException 由全局异常映射为业务码 447 的分支细节未展开。"
+  ]
+}

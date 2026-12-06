@@ -1,0 +1,131 @@
+{
+  "summary": "管理端按协会查询 CDN 流量明细：需管理端 Bearer 令牌、管理端主体类型与请求签名校验，租户由 @RequestShId 注入。未传 startTime/endTime 时默认取本月初到本月末，再以 PageHelper 分页读取 xhy_flow_detail 并按 used_flow 倒序，用 24 小时过期的静态流量差值率修正流量、补全 CDN 地址前缀，最终返回 total 与 list。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器以 @RequestShId 注入 shId，接收 startTime、endTime（String，可空）与 page 默认 1、size 默认 10，调用 getShFlowsByShId 并 ResponseUtil.ok 返回。",
+      "targets": [
+        "shId",
+        "startTime",
+        "endTime"
+      ],
+      "outcome": "进入服务层查询，返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminFlowStatisController.java#L25-L27"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "服务层补默认时间：startTime 空白取 DateUtils.getFirstDayMonth()，endTime 空白取当月最后一天（yyyy-MM-dd），随后 PageHelper.startPage(page,size) 开启分页。",
+      "targets": [
+        "startTime",
+        "endTime",
+        "page",
+        "size"
+      ],
+      "outcome": "得到完整统计区间与分页参数",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/CdnFlowStatServiceImpl.java#L214-L216"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "flowDetailMapper.selectByExample(example) 按 shId、statTime 在 startTime 与 endTime 之间查询 xhy_flow_detail，并按 used_flow desc 排序。",
+      "targets": [
+        "xhy_flow_detail"
+      ],
+      "outcome": "得到当前页流量明细 flowDetails",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/CdnFlowStatServiceImpl.java#L217-L222"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L199 if ((nowTime - flowDifferenceRatioStartTime >= flowDifferenceRatioExpireTime)) 成立时触发",
+      "action": "getFlowDifferenceRatio 执行 shFlowStatisMapper.getFlowDifferenceRatio(startTime) 读 zp_sh_flow_statis 刷新静态比例，返回值空则记为 0.0F。",
+      "targets": [
+        "zp_sh_flow_statis"
+      ],
+      "outcome": "静态缓存 flowDifferenceRatio 被刷新（24 小时内复用）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/CdnFlowStatServiceImpl.java#L200",
+        "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/ZpShFlowStatisMapper.xml#L25-37"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "逐条回填 flowDetails：usedFlow 乘以比例并按两位四舍五入，url 以 / 开头时拼接 cosConfig.getUnlimitedAddress() 的域名前缀。",
+      "targets": [
+        "flowDetails"
+      ],
+      "outcome": "明细流量按比例修正、地址变为完整 CDN 地址",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/CdnFlowStatServiceImpl.java#L224-L229"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装返回 Map：total 取 PageInfo.of(flowDetails).getTotal()（int），list 为修正后的 flowDetails。",
+      "targets": [
+        "resultMap"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0（total+list）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/CdnFlowStatServiceImpl.java#L230-L233"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "cache",
+      "target": "CdnFlowStatServiceImpl.flowDifferenceRatio 静态字段",
+      "detail": "流量差值率缓存在 JVM 静态字段，超过 86400000ms 才重新查询 zp_sh_flow_statis 并更新比例与计时起点",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/CdnFlowStatServiceImpl.java#L199-L207"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "查询区间内无 xhy_flow_detail 数据",
+      "result": "返回 HTTP 200、业务码 0，total 为 0、list 为空数组",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/CdnFlowStatServiceImpl.java#L230-L233"
+      ]
+    },
+    {
+      "condition": "比例缓存过期且 getFlowDifferenceRatio 返回 null",
+      "result": "静态比例置为 0.0F，明细 usedFlow 修正后为 0，接口仍返回业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/CdnFlowStatServiceImpl.java#L200-L205"
+      ]
+    },
+    {
+      "condition": "page 或 size 传非整数值",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法注入当前登录租户（未登录或上下文缺失）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "startTime/endTime 以字符串直接进入 SQL 比较，格式非法时的数据库行为未静态确认",
+    "flowDifferenceRatio 为 JVM 静态字段缓存，多实例部署时各实例独立计算且不共享",
+    "usedFlow 为 null 时 L225 的拆箱相乘可能抛空指针异常，digest 未覆盖该分支",
+    "cosConfig.getUnlimitedAddress() 的实际 CDN 域名依赖外部配置"
+  ]
+}

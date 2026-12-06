@@ -77,6 +77,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -102,7 +103,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端编辑报名票种费用接口，POST /admin/signUp/updateFee，请求体 XhySignUpFee 以 @Validated(Valid.Update) 绑定，shId 由 @RequestShId 注入后覆盖。需管理端令牌与租户上下文，签名校验、请求体缓存等横切规则按全局配置生效。先按 id+sh_id 查询 xhy_sign_up_fee 校验归属（未找到抛 447），再归一化团购价并读取 xhy_sign_up_info 校验团购配置，最后 updateByPrimaryKeySelective 写 xhy_sign_up_fee 且强制清空上线状态。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AdminSignUpController 绑定 @Validated(Valid.Update) XhySignUpFee，执行 fee.setShId(shId) 覆盖登录租户，再调用 signUpInfoService.updateFee(fee)。 | XhySignUpFee, signUpInfoService.updateFee | 请求体中的 shId 被强制替换为当前登录租户。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L140-L145` |
+| 2 | 无条件（前置校验通过后执行） | AssertUtils.error 校验 id/shId 非空且 feeMapper.selectByPrimaryKeyWithTenant(fee.getId(),fee.getShId()) 能读到 xhy_sign_up_fee，否则抛异常。 | xhy_sign_up_fee, feeMapper.selectByPrimaryKeyWithTenant | 未找到费用时返回 HTTP 200、业务码 447「未找到费用信息！」；存在则继续。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L61-L64` |
+| 3 | 无条件（前置校验通过后执行） | normalizeTicketGroupFee：feeType 非 0 时清空 groupFee；feeType=0 且 groupFee 非空时校验不得小于 0，否则抛 447「票种团购价不能小于0」。 | XhySignUpFee.groupFee, normalizeTicketGroupFee | 非票种费用（feeType 非 0）的团购价被清空；负值团购价返回业务码 447。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L93-L101` |
+| 4 | 无条件（fee.getSuId() 非空时执行，否则校验后直接返回） | 读取 xhy_sign_up_info：signUpInfoMapper.selectByPrimaryKey(id) 查活动配置，若开启团购价且 groupPreferType=2 而 groupFee 为空，抛 447。 | xhy_sign_up_info, signUpInfoMapper.selectByPrimaryKey | 团购配置开启但票种团购价为空时返回 HTTP 200、业务码 447「开启团购价格后，票种团购价不能为空」。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L103-L110`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpInfoQuerySupport.java#L24-L29` |
+| 5 | 无条件（前置校验通过后执行） | 设置 fee.updateTime=new Date()、fee.setOnline(null)（上下线改由 updateFeeOnline 处理），执行 feeMapper.updateByPrimaryKeySelective(fee) 写 xhy_sign_up_fee。 | xhy_sign_up_fee, feeMapper.updateByPrimaryKeySelective | 仅更新提交的非空字段，本次请求不会改变费用上线状态。 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L65-L69` |
+| 6 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok()。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 的成功 JSON。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L144-L145`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_up_fee`：SignUpFeeWriteSupport#updateFee 归一化团购价并置空 online 后，调用 feeMapper.updateByPrimaryKeySelective(fee) 选择性更新 xhy_sign_up_fee。（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L65-L69`）
+
+### 5.3 边界条件与异常分支
+
+- fee.id 或 fee.shId 为空，或按 id+sh_id 查询 xhy_sign_up_fee 无记录 → 返回 HTTP 200、业务码 447，消息「未找到费用信息！」（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L63-L64`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 票种（feeType=0）且 groupFee 非空，但 groupFee 小于 0 → 返回 HTTP 200、业务码 447，消息「票种团购价不能小于0」（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L100-L101`）
+- 活动开启团购价（groupDiscountEnable=true 且 groupPreferType=2）但 fee.groupFee 为空 → 返回 HTTP 200、业务码 447，消息「开启团购价格后，票种团购价不能为空」（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeWriteSupport.java#L108-L110`）
+- @RequestShId 上下文注入缺失（如未携带有效管理端登录态） → 返回 HTTP 200、业务码 426（NoAuthorityException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @Validated(Valid.Update) 对 XhySignUpFee 的具体字段约束与校验提示语未在 digest 中给出。
+- feeType 与 groupPreferType 的业务取值枚举未在 digest 中给出，仅可见与 0、2 的直接比较。
+- signUpInfoMapper.selectByPrimaryKey 的 SQL 与 XML 未在 digest 中展开，读取列范围无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

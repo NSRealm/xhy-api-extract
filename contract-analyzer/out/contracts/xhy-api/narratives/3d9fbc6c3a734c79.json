@@ -1,0 +1,194 @@
+{
+  "summary": "POST /mms/pay/saveInvoiceInfo 供 C 端为已支付支付单新增或修改发票申请资料（ZpInvoiceRecord）。需 Bearer 令牌登录与 @LoginInfo 主体，另有 @Idempotent 防重、请求体缓存、签名校验等横切，归属/状态不满足返回业务码 447 或 426。流程：校验支付单归属 → 分修改/新增分支校验 → 清洗入参 → 事务外读开票配置 → 事务内加锁复核后写 zp_invoice_record、保存 xhy_form_answer、回写 xhy_chamber_order 并更新 zp_pay_notify，返回 HTTP 200/业务码 0。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 notifyId 非空，并由 requireUserPayNotify 内 requirePrincipalShId、requirePrincipalUserId 取登录协会 shId 与 userId",
+      "targets": ["MmsPayController.saveInvoiceInfo", "登录主体 shId/userId"],
+      "outcome": "通过后继续；notifyId 为空抛业务码 447，缺少 userId 抛 NeedLoginException",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L247", "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L316-L325"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 payNotifyService.getById(notifyId) 经 payNotifyMapper.selectByPrimaryKey(notifyId) 查询 zp_pay_notify，并校验未删除、shId 与 userId 归属",
+      "targets": ["zp_pay_notify", "TkPayNotify"],
+      "outcome": "返回归属正确的支付单；不存在/已删除/跨协会/非本人抛业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491", "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L316-L325"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L250 if (invoiceId != null && invoiceId > 0) 成立时触发",
+      "action": "校验支付状态可改（1/0/-3/-4）、发票记录属于该支付单，并 getById(invoiceId) 经 selectByPrimaryKey 读 zp_invoice_record 校验协会与 TODO/FAIL 状态",
+      "targets": ["zp_invoice_record", "InvoiceServiceImpl.getById"],
+      "outcome": "全部通过继续；否则抛业务码 447（如「当前支付状态不可修改发票信息！」「发票记录不属于当前协会！」）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L250-L263", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L177-L183"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L250 else !(invoiceId != null && invoiceId > 0) 成立时触发",
+      "action": "要求支付单 payStatus=1 且 notify.invoiceId 为空，否则 AssertUtils.error 抛 447",
+      "targets": ["TkPayNotify.payStatus", "TkPayNotify.invoiceId"],
+      "outcome": "满足后进入新建流程；未到账抛「支付单未完成支付，无法申请发票！」，已存在发票抛「当前支付单已存在发票记录！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L264-L269"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "sanitizeInvoiceRecord 重置服务端字段：shId 取支付单、清空票号/时间/关联订单，新建时置 TODO 状态与发票金额",
+      "targets": ["ZpInvoiceRecord"],
+      "outcome": "仅保留业务可改字段，状态与金额由服务端维护",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L398-L428"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1303 if (notify != null) 成立时触发",
+      "action": "saveInvoiceRecord 内先 getById(notifyId) 读 zp_pay_notify，按 getInvoiceSettingOrderType 映射类型后查 zp_pay_invoice_setting，并由 applyInvoiceNameToRecord 落开票项目名称",
+      "targets": ["zp_pay_invoice_setting", "ZpInvoiceRecord.goodsName"],
+      "outcome": "配置存在则写入 goodsName；多选项且用户选择不在列表抛 447「开票项目名称不正确」",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1297-L1311", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayInvoiceSettingServiceImpl.java#L44-L51"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1314 if (record.getId() == null && notifyId != null) 成立时触发",
+      "action": "事务内调用 getByIdForUpdate(notifyId)（@DataSource WRITE，selectByIdForUpdate 行锁）复核支付单，并断言未重复开票",
+      "targets": ["zp_pay_notify", "PayNotifyServiceImpl.getByIdForUpdate"],
+      "outcome": "加锁成功继续；支付单不存在或已挂发票 ID 抛业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1312-L1318", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L508-L519"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "dealFormAnswer 读写 xhy_form_answer/xhy_form_field/xhy_user，新增/更新分别用 batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective、updateByExampleSelective 写 xhy_form_answer",
+      "targets": ["xhy_form_answer", "xhy_form_field", "xhy_user"],
+      "outcome": "发票抬头表单答案落库；更新用户信息分支可能发布 UserPersonInfoSyncEvent",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L148 if (isAdd) 成立时触发",
+      "action": "isAdd 时 SequenceUtils.getLongSequence 生成主键，随后 invoiceRecordMapper.insertSelective(record) 写入 zp_invoice_record",
+      "targets": ["zp_invoice_record"],
+      "outcome": "新增发票记录成功并生成记录 ID",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L139-L154"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L156 if (record.getOrderId() != null) 成立时触发",
+      "action": "record.orderId 非空时 orderWriteSupport.updateOrder 经 orderMapper.updateByPrimaryKeySelective 更新 xhy_chamber_order 的 invoiceRecordId",
+      "targets": ["xhy_chamber_order"],
+      "outcome": "订单回填发票记录 ID",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L155-L161", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L26-L36"]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L148 else !(isAdd) 成立时触发",
+      "action": "isAdd 不成立时 invoiceRecordMapper.updateByPrimaryKeySelective(record) 更新 zp_invoice_record",
+      "targets": ["zp_invoice_record"],
+      "outcome": "已有发票记录被选择性更新",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L162-L164"]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L1320 if (notifyId != null) 成立时触发",
+      "action": "updatePayTicket(notifyId, record.getId(), record.getPayTicket) 经 payNotifyMapper.updateByPrimaryKeySelective 更新 zp_pay_notify 的 invoiceId/payTicket/updateTime",
+      "targets": ["zp_pay_notify"],
+      "outcome": "支付单关联发票记录 ID 与票据号，事务提交后接口返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1242-L1250", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1297-L1324"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "invoiceRecordMapper.insertSelective(record)（L148 if (isAdd) 分支）或 invoiceRecordMapper.updateByPrimaryKeySelective(record)（else 分支）",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L154", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L164"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "payNotifyMapper.updateByPrimaryKeySelective(payNotify) 回写 invoiceId/payTicket/updateTime（L1320 if (notifyId != null)）",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1249"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_chamber_order",
+      "detail": "orderMapper.updateByPrimaryKeySelective(order) 回填 invoiceRecordId（L156 if (record.getOrderId() != null)）",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L35"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 写表单答案（L3254 if (exist.containsKey(entry.getKey()))）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate / @Transactional",
+      "detail": "saveInvoiceRecord 用 TransactionTemplate 显式开启原子写（含 SELECT ... FOR UPDATE），invoiceService.saveRecord 与表单答案保存分别为 @Transactional",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1297-L1324", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L139", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent (SpringUtil.publishEvent)",
+      "detail": "用户信息更新分支发布用户个人信息同步事件（L3260 if (updateUserInfo)）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"]
+    },
+    {
+      "kind": "redis",
+      "target": "RedisUtil.incr / FIELD_OPTION_COUNT",
+      "detail": "表单选项计数变更时 redisUtil.incr(key,diff) 并回读计数（L1304 if (diff != 0)）",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体 notifyId 为空",
+      "result": "返回 HTTP 200、业务码 447「支付单ID不能为空！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L247", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "支付单不存在、已删除、不属于当前协会或当前用户",
+      "result": "返回 HTTP 200、业务码 447「未找到当前用户的支付单！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L320", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    },
+    {
+      "condition": "修改分支支付状态不属于 1/0/-3/-4（如已退款等终态）",
+      "result": "返回 HTTP 200、业务码 447「当前支付状态不可修改发票信息！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L252", "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L309-L314"]
+    },
+    {
+      "condition": "修改分支发票记录不属于当前支付单/协会，或状态不是 TODO/FAIL",
+      "result": "返回 HTTP 200、业务码 447（如「发票记录不属于当前协会！」「当前发票状态不可修改！」）",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L254-L263"]
+    },
+    {
+      "condition": "新增分支支付单 payStatus 不等于 1（未完成支付）",
+      "result": "返回 HTTP 200、业务码 447「支付单未完成支付，无法申请发票！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L266", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "新增分支支付单已存在发票记录（含事务内加锁复核）",
+      "result": "返回 HTTP 200、业务码 447「当前支付单已存在发票记录！」",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L267", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1317"]
+    },
+    {
+      "condition": "配置了多个开票项目名称且用户选择不在其中",
+      "result": "返回 HTTP 200、业务码 447「开票项目名称不正确」",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/util/InvoiceNameUtils.java#L93", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "登录主体缺少 userId（requirePrincipalUserId 不满足）",
+      "result": "抛 NeedLoginException，返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L366", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    }
+  ],
+  "uncertainties": [
+    "dealFormAnswer 与 FormServiceImpl.saveAnswers 的实现被截断，xhy_form_answer 各写入分支细节无法完全静态确认。",
+    "getPaySettingSubjectId 对 orderType 非 1/7 时以 orderSn 解析 Long，orderSn 非数字的异常处理未展示。",
+    "InvoiceNameUtils.extractGoodsName/removeGoodsNameAnswer 源码被截断，抬头答案字段改写细节未完全确认。",
+    "@Idempotent 幂等锁的 key 生成与失效策略由 IdempotentKeyUtil 决定，digest 未展开。",
+    "事务内 getByIdForUpdate 与主事务是否复用同一数据库连接，digest 未明确。"
+  ]
+}

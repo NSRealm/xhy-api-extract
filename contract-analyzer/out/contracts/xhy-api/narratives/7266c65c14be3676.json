@@ -1,0 +1,156 @@
+{
+  "summary": "管理后台修改报名人员排序号：先按 signUserId+shId 校验报名人员存在，再读取库中人员与身份标签，解析其活动标签并计算该标签下排序区间，重排同标签人员后批量写回 xhy_sign_up_user。接口为 admin_required（Bearer 令牌、管理端主体类型校验、请求签名与租户上下文注入），无事务、无跨服务调用，仅写 xhy_sign_up_user。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpTenantGuard.requireSignUser(signUserId,shId) 调 getByIdAndShId -> signUpUserMapper.selectByPrimaryKeyWithTenant 读取 xhy_sign_up_user，为空抛 ValidateException",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "报名人员存在则继续，否则返回 HTTP 200、业务码 447“报名人员不存在！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L538-L540",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L49-L53"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "SignUpTagServiceImpl.updateSort 用 signUpUserMapper.selectByPrimaryKey(signUserId) 再次读取 xhy_sign_up_user；为空或 sortOrder 为空抛 ValidateException，排序号与库中相同则直接返回",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "人员不存在 447“未找到报名人员！”、排序号为空 447“请输入排序号！”；排序号相同则不落库直接返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L75-L85"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L89 if (tagId == null || tagId == 0) 成立时触发",
+      "action": "signUpUserMapper.getFirstTagIdBySignUserId(signUserId) 从 xhy_sign_user_tag/zp_activity_tag 取该人员首个活动标签 id；仍为空抛 ValidateException",
+      "targets": [
+        "xhy_sign_user_tag",
+        "zp_activity_tag"
+      ],
+      "outcome": "解析到标签 id 则继续，否则返回 HTTP 200、业务码 447“报名人员无活动标签，暂不支持排序！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L88-L94",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L833-L841"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExistTags(shId,suId) -> signUpUserMapper.getExistTags 读取 xhy_sign_up_user/xhy_sign_user_tag/xhy_user/zp_activity_tag，setTagSortRange 经 activityTagReadSpi.getByIds -> tagMapper.selectByExample 读 zp_activity_tag 计算各标签排序区间；标签不存在或排序号越界抛 ValidateException",
+      "targets": [
+        "xhy_sign_up_user",
+        "zp_activity_tag",
+        "xhy_sign_user_tag"
+      ],
+      "outcome": "标签数据缺失返回 447“未找到对应活动标签数据！”，排序号超出区间返回 447“输入排序号不合法！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L97-L105",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L312-L314"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L129 if (!list.isEmpty()) 成立时触发",
+      "action": "signUpUserMapper.getBySuIdAndTagIdWithSort(suId,currentTagId) 读取同标签全部 xhy_sign_up_user 排序，按目标排序号重排后 signUpUserMapper.batchUpdateSelective(list) 批量更新 xhy_sign_up_user",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "同标签人员 sort_order 从 minSort 起连续重排并批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L107-L130",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L821-L832"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L540-L541"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.batchUpdateSelective(list)：批量更新同一活动标签下报名人员的 sort_order（无事务包裹）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L130"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "signUserId 对应当前租户报名人员不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“报名人员不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L51-L52"
+      ]
+    },
+    {
+      "condition": "服务层按主键再次读取报名人员为空",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到报名人员！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L76-L77"
+      ]
+    },
+    {
+      "condition": "sortOrder 为 null",
+      "result": "返回 HTTP 200、业务码 447，提示“请输入排序号！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L80-L81"
+      ]
+    },
+    {
+      "condition": "报名人员 tagId 为空且无法解析到首个活动标签",
+      "result": "返回 HTTP 200、业务码 447，提示“报名人员无活动标签，暂不支持排序！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L92-L93"
+      ]
+    },
+    {
+      "condition": "当前标签不在该报名单的标签集合中",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到对应活动标签数据！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L101-L102"
+      ]
+    },
+    {
+      "condition": "sortOrder 大于该标签 maxSort 或小于 minSort",
+      "result": "返回 HTTP 200、业务码 447，提示“输入排序号不合法！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L104-L105"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 signUserId 或 sortOrder",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "signUserId/sortOrder 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "updateSort 无事务包裹，batchUpdateSelective 中途失败时已更新的排序号不会回滚（运行时部分生效）。",
+    "getExistTags/getBySuIdAndTagIdWithSort 的 XML 动态 SQL 过滤条件（deleted 等）未完全展开，依赖运行库数据。",
+    "getFirstTagIdBySignUserId 同时涉及 xhy_sign_user_tag 与 zp_activity_tag，具体 JOIN 语义未在切片中展开。"
+  ]
+}

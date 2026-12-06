@@ -1,0 +1,186 @@
+{
+  "summary": "管理端批量删除题目接口（POST /admin/questionnaire/batchDeleteQuestion）：admin_required，经 Bearer 令牌/内网免登、请求签名与 @RequestShId 租户注入。控制器先校验问卷租户归属；服务端读取被跳转关联的题目 ID，把待删 ids 分为可删与不可删两组，可删组先按租户+问卷校验归属，再做题目逻辑删除与选项逻辑删除，存在被跳转关联的题目时抛 447 并回滚；无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 POST，绑定必填 @RequestParam ids、questionnaireId，@RequestShId 注入 shId，先调用 questionnaireService.assertQuestionnaireTenant(questionnaireId, shId)。",
+      "targets": ["ids 参数", "questionnaireId 参数", "shId 租户上下文"],
+      "outcome": "参数与鉴权通过后校验问卷归属；缺参/类型错误由 GlobeExceptionHandler 映射为 443/445。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L253-L260",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertQuestionnaireTenant 转 getQuestionnaireDetail：shId 为空抛 447「shId不能为空」；questionnaireMapper.selectByPrimaryKeyWithTenant(id,shId) 读 zp_questionnaire，查不到抛 447「未找到问卷信息！」。",
+      "targets": ["zp_questionnaire"],
+      "outcome": "确认问卷存在且属于当前租户。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L251-L261",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L263-L266"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取被跳转关联的题目：getJumpedQuestionIds 执行 questionnaireMapper.getJumpedQuestionIds(shId,questionnaireId,questionId)（XML 动态 SQL），把逗号串解析为题目 ID 列表 jqIds。",
+      "targets": ["zp_questionnaire_questions 跳转关系", "zp_questionnaire_options 跳转关系"],
+      "outcome": "得到不可删除的题目 ID 集合。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1798-L1802",
+        "xhy-biz/xhy-biz-questionnaire/src/main/resources/com/shy/db/dao/TkQuestionnaireMapper.xml#L44-L57"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "delIds 按 jqIds::contains 分组：canDelIds=可删题目、cantDelIds=被跳转关联不可删题目。",
+      "targets": ["待删题目分组"],
+      "outcome": "得到两组题目 ID 列表。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1070-L1074"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1075 if (CollUtil.isNotEmpty(canDelIds)) 成立时触发",
+      "action": "按 shId+questionnaireId 校验待删题目归属：questionsMapper.selectByExample(questionExample) 读 zp_questionnaire_questions，若 validQuestions.size() 与 canDelIds.size() 不等，抛 447「存在无效题目，请刷新后重试！」。",
+      "targets": ["zp_questionnaire_questions"],
+      "outcome": "确认所有待删题目都属于本租户本问卷，防止夹带他租户 id。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1076-L1084"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1075 if (CollUtil.isNotEmpty(canDelIds)) 成立时触发",
+      "action": "执行 questionsMapper.batchLogicDeleteByIds(canDelIds.toArray()) 逻辑删除题目，写入/更新 zp_questionnaire_questions。",
+      "targets": ["zp_questionnaire_questions"],
+      "outcome": "可删题目被批量逻辑删除。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1085-L1086"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1075 if (CollUtil.isNotEmpty(canDelIds)) 成立时触发",
+      "action": "batchDeleteOptionsByQuestionIds 以 shId+questionId in ids 为条件，执行 optionsMapper.updateByExampleSelective(record{deleted=1},example) 逻辑删除 zp_questionnaire_options。",
+      "targets": ["zp_questionnaire_options"],
+      "outcome": "被删题目的选项被逻辑删除（deleted=1）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1088",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1109-L1114"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1094 if (CollUtil.isNotEmpty(cantDelIds)) 成立时触发",
+      "action": "存在被跳转关联的题目时抛出 ValidateException(cantDelIds.size()+\"个题目被关联跳转无法删除！\")，触发事务回滚。",
+      "targets": ["事务回滚"],
+      "outcome": "返回 HTTP 200、业务码 447，提示 N 个题目被关联跳转无法删除，之前的删除一并回滚。",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1092-L1095"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "全部删除成功且无不可删题目时，控制器 return ResponseUtil.ok()。",
+      "targets": ["响应体"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为空。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L257-L259"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_questions",
+      "detail": "questionsMapper.batchLogicDeleteByIds(canDelIds.toArray()) 批量逻辑删除题目（digest dbOps 标记 kind=unknown，属删除类写操作）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1086"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_options",
+      "detail": "optionsMapper.updateByExampleSelective(record,example) 将题目选项 deleted 置 1",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1114"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "QuestionnaireServiceImpl.batchDeleteQuestion",
+      "detail": "@Transactional(rollbackFor=Exception.class) 删除题目与选项的事务边界，抛 447 时回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1066"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "待删题目中存在被其他题目跳转关联的题目（cantDelIds 非空）",
+      "result": "返回 HTTP 200、业务码 447，提示「N个题目被关联跳转无法删除！」，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1094-L1095"
+      ]
+    },
+    {
+      "condition": "待删题目包含不属于当前租户/问卷或不存在的 id",
+      "result": "返回 HTTP 200、业务码 447，提示「存在无效题目，请刷新后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1082-L1083"
+      ]
+    },
+    {
+      "condition": "shId 为空（@RequestShId 未注入有效值）",
+      "result": "返回 HTTP 200、业务码 447，提示「shId不能为空」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L253-L254"
+      ]
+    },
+    {
+      "condition": "questionnaireId 对应问卷不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到问卷信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L257-L258"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 ids 或 questionnaireId",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "请求参数类型转换失败（如 ids 非整数列表）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "batchLogicDeleteByIds 的 SQL 与影响行数未展开（dbOps 标记 kind=unknown），是否级联其它表不确定。",
+    "getJumpedQuestionIds 为 XML 动态 SQL，静态分析同时对 zp_questionnaire_questions 与 zp_questionnaire_options 标注读取，实际取表细节未完全展开。",
+    "排序号维护代码 L1090 已注释，删除后题目 sort_order 不会重排。",
+    "ids 传空列表或空白串时的参数绑定行为未静态确认。",
+    "抛 447 时依赖 @Transactional 回滚已执行的逻辑删除，代理/传播行为细节未展开。"
+  ]
+}

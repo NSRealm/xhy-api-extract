@@ -64,7 +64,51 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：复制流程模板及其表单定义。接口命中安全链白名单（public_ignore_path），完全跳过认证与主体校验，请求体由缓存过滤器解析。核心数据流为读取并校验 xhy_process_template、查询模板节点、递归读取并克隆 xhy_form/xhy_form_page/xhy_form_field，随后在编程式事务内批量写入三张表单表、插入 xhy_process_template 与 xhy_process_node 副本并返回新模板 ID。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（安全链白名单放行，跳过认证与主体校验，请求体由缓存过滤器解析） | 读取流程模板：templateMapper.selectByPrimaryKey(dto.getTemplateId()) | xhy_process_template | 得到模板实体或 null，供后续归属校验使用 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L32`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200` |
+| 2 | 无条件（读取模板后执行） | 校验模板存在、shId 与请求一致且未逻辑删除，失败抛 AssertUtils.error(...,"流程模板不存在") | xhy_process_template | 失败抛出 ValidateException，经全局异常处理返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L33` |
+| 3 | 无条件（模板校验通过后执行） | 查询模板节点：processNodeMapper.selectByExample(example)，按 shId/deleted/templateId 过滤并按 sort_order 排序 | xhy_process_node | 得到节点列表，用于构建节点 ID 到源表单 ID 的 sources/uses 映射 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1374`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L35` |
+| 4 | 仅在 sources 非空（存在待复制表单来源）时执行 | 批量读取 xhy_form：formMapper.selectByExample(buildExample(XhyForm.class,shId,"id",batch)) | xhy_form | 得到源表单定义；层级过深或记录数不符时抛 447 异常 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/FormDefinitionCopyService.java#L95`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/FormDefinitionCopyService.java#L92` |
+| 5 | 仅在 sources 非空（存在待复制表单来源）时执行 | 批量读取 xhy_form_page：pageMapper.selectByExample(buildExample(XhyFormPage.class,shId,"formId",batch)) | xhy_form_page | 按 formId 分组得到源分页配置 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/FormDefinitionCopyService.java#L99` |
+| 6 | 仅在 sources 非空（存在待复制表单来源）时执行 | 批量读取 xhy_form_field：fieldMapper.selectByExample(buildExample(XhyFormField.class,shId,"formId",batch)) | xhy_form_field | 得到字段定义；随后 cloneDefinition/remapFields/copyTemplates 在内存中生成带新 ID 的表单、分页、字段副本及 docx 模板 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/FormDefinitionCopyService.java#L102` |
+| 7 | 仅在 L221 if (!formList.isEmpty()) 成立时触发 | 事务内批量写入 xhy_form：formMapper.batchInsertSelectiveWithoutGeneratedKeys(formList) | xhy_form | 插入克隆后的表单定义记录 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L222` |
+| 8 | 仅在 L214 if (!pageList.isEmpty()) 成立时触发 | 事务内批量写入 xhy_form_page：pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) | xhy_form_page | 插入克隆后的表单分页记录 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215` |
+| 9 | 仅在 L207 if (!fieldList.isEmpty()) 成立时触发 | 事务内批量写入 xhy_form_field：fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) | xhy_form_field | 插入克隆后的表单字段记录 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208` |
+| 10 | 无条件（事务内表单副本写入后执行） | template.setId(null) 后插入模板副本：templateMapper.insertSelective(template) | xhy_process_template | 得到模板副本主键 template.getId() | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L55` |
+| 11 | 仅在 L69 if (!nodes.isEmpty()) 成立时触发 | 重映射节点 formId/passId/rejectId 等后批量写入 xhy_process_node：nodeMapper.batchInsertSelectiveWithoutGeneratedKeys(nodes) | xhy_process_node | 用 SequenceUtils.getLongSequence 生成节点新 ID 并插入节点副本，最终返回新模板 ID | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L70`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L57` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form`：formMapper.batchInsertSelectiveWithoutGeneratedKeys(formList) 批量插入克隆后的表单定义（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L222`）
+- **db_write** `xhy_form_page`：pageMapper.batchInsertSelectiveWithoutGeneratedKeys(pageList) 批量插入克隆后的表单分页（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L215`）
+- **db_write** `xhy_form_field`：fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量插入克隆后的表单字段（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208`）
+- **db_write** `xhy_process_template`：templateMapper.insertSelective(template) 插入流程模板副本（清空原主键后插入）（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L55`）
+- **db_write** `xhy_process_node`：nodeMapper.batchInsertSelectiveWithoutGeneratedKeys(nodes) 批量插入重映射后的流程节点副本（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L70`）
+
+### 5.3 边界条件与异常分支
+
+- 模板不存在、模板 shId 与请求不一致或模板已逻辑删除 → 返回 HTTP 200、业务码 447（流程模板不存在）（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/ProcessTemplateCopyService.java#L33`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 子表单依赖层级 depth 超过 20 → 返回 HTTP 200、业务码 447（子表单层级过深，无法复制）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/FormDefinitionCopyService.java#L92`）
+- 按 ID 批量查询到的表单数量与期望 ids 数量不一致 → 返回 HTTP 200、业务码 447（原表单不存在，无法复制）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/FormDefinitionCopyService.java#L96`）
+- 节点模板读取失败（source 为 null 或长度为 0） → 返回 HTTP 200、业务码 447（节点模板读取失败）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/FormDefinitionCopyService.java#L211`）
+- 模板字段旧 ID 存在歧义（targetId 为负且字段 formParamLimit 非空） → 返回 HTTP 200、业务码 447（模板字段旧ID存在歧义，请改用对应表单的当前字段ID）（`xhy-common/src/main/java/com/shy/common/util/FormTemplateCopyUtils.java#L119`）
+- 复制 docx 模板时取图片字节数组失败（filePath 为空） → 返回 HTTP 200、业务码 447（获取图片字节数组失败！）（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L572`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- FormTemplateCopyUtils.remapFields/copyOptions/copyTemplate 切片被截断，字段与 docx 占位符替换细节未展开。
+- COS 文件复制（getFileBytesFromUrl）在编程式事务外执行，失败时是否残留已复制文件不确定。
+- transactions 静态事实标为无事务，但源码使用 transactionTemplate.execute 编程式事务，边界以源码切片 L52 为准。
+- 节点 forkNodes 未参与现有流转计算、仅保留原配置，其对复制结果的实际影响未在切片展开。
+- BizException/IllegalStateException 的全局 HTTP 状态与业务码未在 digest 的 responses 中给出。
+- SequenceUtils 时钟回拨会抛 RuntimeException，此场景的回滚表现未在 digest 说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

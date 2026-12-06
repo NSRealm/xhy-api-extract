@@ -1,0 +1,279 @@
+{
+  "summary": "管理端 POST /admin/activityVote/launch 发起活动现场表决任务：需管理端登录（Bearer 会话、/admin 主体类型）、请求签名，并由 @RequestShId 注入租户 shId。服务层校验请求时间、活动归属与组织架构、分组可用性、参会代表名单后，在事务内把组内事项置为表决中、回写分组配置、创建任务与执行人并回写 task_id，随后写活动-任务关联，最后按名单异步发送通知。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入服务层即校验）",
+      "action": "AssertUtils.error 校验 dto、dto.activityId、dto.groupId 非空，且 endTime 必须晚于当前时间",
+      "targets": ["ActivityVoteLaunchDto"],
+      "outcome": "不满足抛 ValidateException，返回 HTTP 200、业务码 447；通过则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L119-L123"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（请求基础校验通过后执行）",
+      "action": "getActivity 经 activityMapper.selectByPrimaryKey(activityId) 读 xhy_activity，断言存在、归属 shId、未删除，并要求 orgId > 0",
+      "targets": ["xhy_activity"],
+      "outcome": "活动不存在抛 447“活动不存在”；orgId 为空或 <=0 抛 447“该活动未开启参会会员，无法发起表决”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L124-L126",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L293-L298"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（活动校验通过后执行）",
+      "action": "调用 listGroupOptions(shId, activityId) 重新计算可选分组并 anyMatch 校验 dto.groupId，防止绕过前端选择不可用分组",
+      "targets": ["可选分组列表"],
+      "outcome": "分组不在可选范围抛 447“该表决分组不可用于活动表决”；通过则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L128-L130"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（分组复核通过后执行，且在事务外）",
+      "action": "signUpDelegateService.listRegisteredAttendees 读已报名参会代表（SQL 查 xhy_sign_up_user），按会员去重键与 userId 双重去重得到 attendeeUserIds",
+      "targets": ["xhy_sign_up_user", "attendeeUserIds"],
+      "outcome": "名单为空抛 447“当前活动暂无已报名的参会代表，无法发起表决”；否则进入事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L132-L134",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpDelegateServiceImpl.java#L153"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（事务开启后先做前置校验）",
+      "action": "AssertUtils 校验参数后 groupMapper.selectByPrimaryKey(xhy_vote_group) 校验分组存在/归属/未限定组织架构，findTasksByLink 查 xhy_task 确认未发起过",
+      "targets": ["xhy_vote_group", "xhy_task"],
+      "outcome": "分组不存在、已按组织架构限定或已发起过表决任务均抛 447；通过后进入写入流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2204-L2219"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（分组校验通过后执行）",
+      "action": "getVoteListByGroupId 经 voteMapper.selectByExample(example) 读 zp_vote，筛出状态为未开始/进行中的可表决事项",
+      "targets": ["zp_vote"],
+      "outcome": "无可表决事项抛 447“该表决分组下没有可表决的事项，无法发起表决”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2221-L2226",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1614"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（存在可表决事项后执行）",
+      "action": "voteMapper.updateByExampleSelective(record,example) 批量把 zp_vote 组内事项状态改为表决中（batchUpdateVoteStatus）",
+      "targets": ["zp_vote"],
+      "outcome": "事项状态更新落库，事务内可回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2227",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L720"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（事项状态更新后执行）",
+      "action": "groupMapper.updateForActivityVote(groupPatch) 回写 xhy_vote_group 的起止时间、handSigned/noAbstain/needVoteNote 开关与 voteLimit=名单人数",
+      "targets": ["xhy_vote_group"],
+      "outcome": "分组表决配置落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2229-L2241"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（分组配置回写后执行）",
+      "action": "taskMapper.insertSelective(task) 创建任务；executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList) 批量写执行人",
+      "targets": ["xhy_task", "xhy_task_executor"],
+      "outcome": "任务与执行人记录落库，执行人为参会代表名单；执行人列表为空抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2243-L2252",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L261"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（任务创建完成后执行）",
+      "action": "groupMapper.updateByPrimaryKeySelective(taskPatch) 回写 xhy_vote_group 的 task_id 指向新建任务",
+      "targets": ["xhy_vote_group"],
+      "outcome": "分组唯一 task_id 更新落库，launchActivityVoteTask 返回任务 ID",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2254-L2259"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（事务内任务创建成功后执行）",
+      "action": "activityTaskMapper.insertSelective(ref) 写 xhy_activity_task，记录 shId/activityId/taskId 关联",
+      "targets": ["xhy_activity_task"],
+      "outcome": "活动与表决任务关联落库，事务返回新 taskId 与 attendeeCount",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L136-L142",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L329-L337"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L434 if (!messageList.isEmpty()) 成立时触发（通知名单非空；内部再按 L282 if (messages.get(0).getId() != null) 走批量更新，否则走批量插入）",
+      "action": "taskService.noticeVoteAttendees 触发通知，经 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 等写 xhy_user_message",
+      "targets": ["xhy_user_message"],
+      "outcome": "通知消息批量落库/更新；发送异常仅记日志，接口仍返回 noticeSent=false 不阻断发起结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L434-L435",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L145-L151"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_vote_group",
+      "detail": "groupMapper.updateForActivityVote(groupPatch) 更新起止时间/开关/voteLimit；groupMapper.updateByPrimaryKeySelective(taskPatch) 回写 task_id",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2241",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2259"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "taskMapper.insertSelective(task) 创建活动表决任务（linkType/linkId 指向表决分组，sourceBizType=活动表决）",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L107"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList) 批量写入任务执行人（参会代表名单）",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L261"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_activity_task",
+      "detail": "activityTaskMapper.insertSelective(ref) 写活动-任务关联记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L337"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_vote",
+      "detail": "voteMapper.updateByExampleSelective(record,example) 批量把组内事项状态更新为表决中",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L720"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys 批量插入、batchUpdateSelective 批量更新参会代表通知消息（异步推送链路）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L434-L435",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L282-L286"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate / @Transactional",
+      "detail": "发起流程在 transactionTemplate 内执行，launchActivityVoteTask 标注 @Transactional(rollbackFor=Exception.class)，异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2204",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L136-L142"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "@Async(\"noticeTaskExecutor\")",
+      "detail": "订阅模板批量推送异步执行（SubscribeTemplateServiceImpl.batchPush），与会话请求线程解耦",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L179"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN 微信小程序 token 缓存",
+      "detail": "通知链路经 redisUtil.get/set 读取并缓存小程序 token（7000 秒）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "dto 为空或 activityId/groupId 为空",
+      "result": "返回 HTTP 200、业务码 447，提示“活动或表决分组不能为空”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L119"
+      ]
+    },
+    {
+      "condition": "endTime 为空或不晚于当前时间",
+      "result": "返回 HTTP 200、业务码 447，提示“结束时间必须晚于当前时间”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L122"
+      ]
+    },
+    {
+      "condition": "活动不存在、跨协会或已被删除",
+      "result": "返回 HTTP 200、业务码 447，提示“活动不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L295-L297"
+      ]
+    },
+    {
+      "condition": "活动 orgId 为空或 <=0（未开启参会会员）",
+      "result": "返回 HTTP 200、业务码 447，提示“该活动未开启参会会员，无法发起表决”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L125-L126"
+      ]
+    },
+    {
+      "condition": "分组不在可选范围，或分组不存在/已删除/跨协会/已按组织架构限定",
+      "result": "返回 HTTP 200、业务码 447，提示“该表决分组不可用于活动表决”或“表决分组不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L130",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2210-L2213"
+      ]
+    },
+    {
+      "condition": "该表决分组已发起过表决任务（同一分组只允许一轮）",
+      "result": "返回 HTTP 200、业务码 447，提示“该表决分组已发起过表决任务，请选择其他分组（新一轮表决请新建分组）”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2217-L2219"
+      ]
+    },
+    {
+      "condition": "当前活动无已报名参会代表，或分组下没有可表决事项",
+      "result": "返回 HTTP 200、业务码 447，分别提示“当前活动暂无已报名的参会代表，无法发起表决”与“该表决分组下没有可表决的事项，无法发起表决”",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityVoteServiceImpl.java#L134",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L2226"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "listGroupOptions 内部再次查询分组/活动/任务，其具体过滤顺序依赖返回结果，切片中未完全展开。",
+    "createUserTask 与 noticeVoteAttendees 下层源码被截断，执行人与通知消息的写入细节依据 dbOps 静态事实。",
+    "通知发送失败仅 log.warn 并返回 noticeSent=false，不阻断发起结果，是否重发依赖前端手动操作。",
+    "SubscribeTemplateServiceImpl.batchPush 为 @Async 异步执行，消息落库时机与接口返回存在时序不确定性。",
+    "transactionTemplate 与 @Transactional 的传播/嵌套行为未在切片中体现，回滚范围按外层事务推断。",
+    "batchUpdateVoteStatus 的更新条件（命中哪些 zp_vote 记录）源码被截断，按 groupId 批量更新为推断。"
+  ]
+}

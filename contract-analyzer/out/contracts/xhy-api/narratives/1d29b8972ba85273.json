@@ -1,0 +1,287 @@
+{
+  "summary": "第三方 ticket 自动登录接口，安全链白名单（auth.ignore-path）放行、@DataSource(WRITE)：按 clientId 查 zp_open_account 校验 Nacos 白名单 shId，用 ticket 换手机号后查 xhy_user；仅在 L205 if (user == null) 分支写 xhy_user、xhy_form_answer，之后读 zp_chamber、按 principalType 生成 token 返回。异常转 567，缺参 443。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器即执行）",
+      "action": "命中 SecurityConfig 安全链白名单（跳过认证与主体校验）；@DataSource(DataSourceType.WRITE) 标注；@RequestParam 绑定必填 ticket、clientId",
+      "targets": [
+        "SecurityConfig 白名单",
+        "写库数据源"
+      ],
+      "outcome": "匿名可访问并进入 thirdTicketLoginService.loginForMms；缺少参数由全局处理器返回业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L74-L77"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "prepareThirdTicketLogin 调 OpenAccountService.getByAppId：clientId 空白抛“clientId不能为空”，appId 空白抛“非法请求-411”，openAccountMapper.selectByExampleLimitOne(example) 按 appId+deleted=0 查 zp_open_account，查不到抛“非法请求-411”",
+      "targets": [
+        "zp_open_account",
+        "openAccountMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "得到 ZpOpenAccount 与授权 shIds；授权 shIds 为空抛“无访问权限-413”",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/OpenAccountService.java#L57-L65",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L79-L85"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（开放账号校验通过后执行）",
+      "action": "resolveSupportedShId 读取 Nacos 配置 open.third.ticketLogin.shIds：白名单为空抛“第三方登录配置缺失”，逐项匹配开放账号 shIds，无交集抛“不支持该渠道的自动登录”",
+      "targets": [
+        "Nacos 配置 open.third.ticketLogin.shIds"
+      ],
+      "outcome": "解析出白名单内 shId 并构造 ThirdTicketContext；校验失败抛 ValidateException（控制器转 567）",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L94-L104",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L126-L130"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "resolveMobileByTicket：ticket 空白抛“ticket不能为空”；getThirdUserInfoUrl 校验 shId 白名单与 sdsyjxyyxhBaseInfoUrl 非空后，HttpUtil.createGet(url).timeout(10000) 携 ticket/clientId/secret 请求第三方用户信息接口",
+      "targets": [
+        "第三方用户信息接口"
+      ],
+      "outcome": "解析返回 JSON 取 data.mobile；调用异常、jsonObject 为空、errno!=0 或无手机号均抛 ValidateException（转 567）",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L149-L190",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L163"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（手机号解析完成后执行）",
+      "action": "doMmsLogin 调 memberUserService.getOneByMobile：getOneByMobileWithoutMemberInfo 内 userMapper.selectByExampleLimitOne(example) 按 shId+mobile+deleted=0 查 xhy_user",
+      "targets": [
+        "xhy_user",
+        "userMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "返回已有 XhyUser 或 null，为 null 时进入 L205 建号分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L111-L118"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L205 if (user == null) 成立时触发",
+      "action": "createUserByAuthMobile(@Transactional) 执行 userMapper.insertSelective(user) 插入 xhy_user；initUserPassword 内 userMapper.updateByPrimaryKeySelective(user) 回写协会个人初始密码",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "新用户与初始密码落库（同一事务）；异常回滚后由控制器转业务码 567",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L243-L252",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L205 if (user == null) 成立时触发",
+      "action": "userPoolFormSupport.createUserPoolAnswerForMobile 内 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量写入 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "首次登录用户的表单答案批量落库（同一事务内）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L205 if (user == null) 成立时触发",
+      "action": "memberUserService.setMemberInfos(user)：memberUserMapper.getMemberInfoByUserId(userId) 读 xhy_member_user、xhy_member，memberOfferMapper.selectByExample(example) 读 xhy_member_offer 补全会员信息",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member",
+        "xhy_member_offer"
+      ],
+      "outcome": "XhyUser.memberInfos 补全，供返回体 users 使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L37"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L205 if (user == null) 成立时触发",
+      "action": "会员信息装配继续读取 xhy_member（memberMapper.selectByExample）、zp_job（jobMapper.selectByExample）、zp_chamber_branch、xhy_global_config、xhy_global_form_config 补齐会员/岗位/机构/表单配置",
+      "targets": [
+        "xhy_member",
+        "zp_job",
+        "xhy_global_config"
+      ],
+      "outcome": "补全会员所属机构、岗位与表单配置数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L131",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L848",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L332",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（L205 建号分支处理完成后执行）",
+      "action": "memberUserService.disposeJobNameForWxUserInfo 为 memberType=2 会员在 jobName 追加企业名；chamberService.findById(shId) 执行 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber",
+      "targets": [
+        "xhy_member",
+        "xhy_company",
+        "zp_chamber"
+      ],
+      "outcome": "会员岗位展示名带企业名；得到当前协会 TkChamber",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1830-L1852",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L112"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L44 switch (principalType) 成立时触发",
+      "action": "tokenGenerator.getToken(userId,USER) 调 principalService.getPrincipal 按 principalType 分支查询主体（xhy_user、xhy_admin、zp_login、xhy_member、xhy_company）并生成 AccessToken",
+      "targets": [
+        "XhyPrincipalService.getPrincipal",
+        "AccessToken"
+      ],
+      "outcome": "得到 USER 主体与 AccessToken；principal 为空抛 AuthenticationCredentialsNotFoundException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L49",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L52",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L55",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L296",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（主体与 token 获取后执行）",
+      "action": "组装 res：token、chamber、users 与 z-token（AESUtil.aesEncrypt(chamber.getId().toString())），ResponseUtil.ok 返回",
+      "targets": [
+        "ResponseUtil.ok",
+        "res"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，body 含 token/chamber/users/z-token；未预期异常由控制器转业务码 567",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L211-L218",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "仅在 L205 if (user == null) 建号分支：userMapper.insertSelective(user)（UserWriteServiceImpl）与 userMapper.updateByPrimaryKeySelective(user)（UserPoolFormSupport 初始密码流程）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "仅在 L205 if (user == null) 建号分支：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量写入首次登录用户表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MmsQrController#thirdTicketLogin / UserWriteServiceImpl#createUserByAuthMobile",
+      "detail": "@DataSource(DataSourceType.WRITE) 控制器级写库数据源 + createUserByAuthMobile 上 @Transactional(rollbackFor=Exception.class)；XhyPrincipalService#getPrincipal 亦标注 @DataSource(WRITE)",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L76",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L243",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L41"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "第三方用户信息接口",
+      "detail": "HttpUtil.createGet 携带 ticket/clientId/secret 调用 Nacos 配置的 sdsyjxyyxhBaseInfoUrl（10 秒超时）换取用户手机号",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L163"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 ticket/clientId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "clientId 为空白、appId 为空，或按 appId 查不到未删除的 zp_open_account",
+      "result": "返回 HTTP 200、业务码 567（控制器 catch ValidateException），提示“clientId不能为空”或“非法请求-411”",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/OpenAccountService.java#L59",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/OpenAccountService.java#L65"
+      ]
+    },
+    {
+      "condition": "开放账号授权 shIds 为空",
+      "result": "返回 HTTP 200、业务码 567，提示“无访问权限-413”",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L85"
+      ]
+    },
+    {
+      "condition": "Nacos 白名单为空，或开放账号 shIds 与白名单无交集、当前 shId 不在白名单",
+      "result": "返回 HTTP 200、业务码 567，提示“第三方登录配置缺失”或“不支持该渠道的自动登录”",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L97",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L104"
+      ]
+    },
+    {
+      "condition": "ticket 为空白，或 sdsyjxyyxhBaseInfoUrl 未配置",
+      "result": "返回 HTTP 200、业务码 567，提示“ticket不能为空”或“第三方登录配置缺失”",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L151",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L141"
+      ]
+    },
+    {
+      "condition": "第三方用户信息接口调用异常、返回 errno!=0 或未返回手机号",
+      "result": "返回 HTTP 200、业务码 567，message 为 errmsg 或“获取第三方用户信息失败”/“未获取到用户手机号”",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L166",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L177",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/ThirdTicketLoginServiceImpl.java#L182"
+      ]
+    },
+    {
+      "condition": "主体不存在（principal 为 null），或生成用户 id 时时钟回拨（nowTime < lastStamp）",
+      "result": "抛 AuthenticationCredentialsNotFoundException 或 RuntimeException，由控制器兜底返回 HTTP 200、业务码 567",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L58",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103",
+        "xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L84-L86"
+      ]
+    },
+    {
+      "condition": "建号、会员组装或发 token 过程中出现其它未预期异常",
+      "result": "控制器 catch Exception 返回 HTTP 200、业务码 567，message 为“自动登录失败”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/MmsQrController.java#L84-L86"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "Nacos 配置项 open.third.ticketLogin.shIds 与 sdsyjxyyxhBaseInfoUrl 实际取值未知，渠道可用性依赖外部配置。",
+    "第三方用户信息接口响应结构与 errno 语义仅按解析代码推断，未取得真实报文。",
+    "initUserPassword/createUserPoolAnswerForMobile 下层 SQL 被截断，写库归属按 staticFacts 的 L205 建号分支。",
+    "setMemberInfos 与会员信息装配源码被截断，L205 分支内具体选表顺序以 staticFacts 为准。",
+    "AccessToken 的存储、过期与缓存策略在 TokenGenerator.genAccessToken 下层，未静态展开。"
+  ]
+}

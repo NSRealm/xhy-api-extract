@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -72,7 +72,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /mms/authCompanyEmployee 认证单位的单位员工：Bearer 令牌认证后由 AuthContext.current() 解析登录主体，requireShId() 取租户 shId（平台身份抛 NoAuthorityException，HTTP 200、业务码 426），随后按 id+shId 条件把 xhy_user.authStatus 更新为 true；接口无 Feign、无事务与事件，参数缺失/类型错误分别返回 443/445。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AuthContext.current() 先从 SecurityContext 取安全链写入的 XhyPrincipal，取不到回退 TokenUtils 从 Redis 会话读取，无请求上下文返回匿名实例。 | XhyPrincipal, AuthContext | 得到当前请求的登录主体，或匿名主体。 | `xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L48-L63`, `xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L81-L90` |
+| 2 | 无条件（前置校验通过后执行） | AuthContext.requireShId() 用 isPlatform() 判断主体（principal 为 null 或 shId 为空/<=0 视为平台身份），否则返回 principal.getShId()。 | AuthContext, shId | 平台身份抛 NoAuthorityException，HTTP 200、业务码 426；否则得到租户 shId。 | `xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L135-L145`, `xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L114-L119` |
+| 3 | 无条件（前置校验通过后执行） | userService.authCompanyEmployee(shId,userId) 委托 UserWriteServiceImpl，构造 ZPExample 条件 id=userId 且 shId=shId，组装仅含 authStatus=true、updateTime 的 XhyUser。 | UserWriteServiceImpl, ZPExample | 完成写库前的参数与更新条件准备，本步骤不读库。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L277-L281`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L198-L204` |
+| 4 | 无条件（前置校验通过后执行） | userMapper.updateByExampleSelective(user, example) 按 id+shId 条件更新 xhy_user 的 authStatus 与 updateTime。 | xhy_user | 命中行被更新为已认证；无匹配行时也不报错，影响行数未被校验。 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L199-L205` |
+| 5 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok() 成功响应对象。 | ResponseUtil.ok | HTTP 200、业务码 0。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L281`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_user`：userMapper.updateByExampleSelective(user,example) 按 id+shId 条件更新 authStatus=true、updateTime（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L205`）
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少必填查询参数 userId → HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- userId 传入非数字等类型转换失败 → HTTP 200、业务码 445（参数类型转换或绑定失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 登录主体为平台身份（principal 为 null 或 shId 为空/<=0） → HTTP 200、业务码 426（NoAuthorityException 上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L140-L142`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- mustExist=true 且请求未携带有效 Authorization 令牌 → 抛 AuthorityExpiredException（凭证缺失/登录过期）（`xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L132-L137`）
+- userId 与当前租户 shId 不匹配（id+shId 条件无命中行） → 更新 0 行但接口仍返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L200-L205`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByExampleSelective 返回的影响行数未校验，userId 与 shId 不匹配时静默成功。
+- AuthorityExpiredException 的响应业务码未在 digest 的 responses 分支中给出，仅知为登录过期语义。
+- AuthContext.resolve 回退读取 Redis 会话的细节依赖运行时配置，静态未完全展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

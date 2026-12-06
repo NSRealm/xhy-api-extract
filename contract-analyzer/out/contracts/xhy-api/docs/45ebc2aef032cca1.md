@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -81,7 +81,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端修改是否需要审核开关接口（POST /admin/form/modifyAudit）：需管理员 Bearer 令牌与请求签名校验，开发环境内网直连可免登注入租户；id 为必填参数，modifyAudit 未传时按默认值 1 解析为 true，shId 取登录态。流程先 assertFieldTenant 按 id+shId 读 xhy_form_field 校验字段归属（不符抛业务码 447），再 updateModifyAudit 经 fieldMapper.updateById(id, "modify_audit", modifyAudit) 更新 xhy_form_field 对应列并返回成功。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定 @RequestShId shId、必填 id 与 @RequestParam(defaultValue = "1") modifyAudit，调用 formService.assertFieldTenant(id, shId)。 | shId, id, modifyAudit | 进入字段租户校验 | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L242-L243`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | assertFieldTenant 执行 fieldMapper.selectByPrimaryKeyWithTenant(fieldId, shId) 读 xhy_form_field；id 为空或结果 null 时抛 ValidateException（业务码 447，未找到字段信息！）。 | xhy_form_field | 字段存在且属于当前租户，否则中断抛 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L336-L337` |
+| 3 | 无条件（前置校验通过后执行） | updateModifyAudit 调用 updateModifyAudit(id, modifyAudit)，内部执行 fieldMapper.updateById(id, "modify_audit", modifyAudit) 更新 xhy_form_field。 | xhy_form_field | modify_audit 列按入参落库 | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L244`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2643-L2644` |
+| 4 | 无条件（前置校验通过后执行） | ResponseUtil.ok() 以 HTTP 200、code=0 返回成功，响应体不含 data 数据。 | HTTP 响应 | 返回成功且无业务数据 | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L245`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_field`：fieldMapper.updateById(id, "modify_audit", modifyAudit) 更新 xhy_form_field 的 modify_audit 列（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2644`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 id（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 或 modifyAudit 参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- id 对应字段不存在或不属于当前 shId → 返回 HTTP 200、业务码 447，异常信息“未找到字段信息！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L336-L337`）
+- modifyAudit 未传（缺省取 defaultValue = 1） → 按 true 处理，等价于开启需要审核，返回 HTTP 200、业务码 0（`xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L242`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateById(id, "modify_audit", modifyAudit) 为按列名更新单列，实际 SQL 由通用 DAO 生成，切片未展开。
+- 本例未刷新 update_time（与 updateField 不同），是否同步维护时间戳无法从 digest 确认。
+- modify_audit 列存储 1/0 还是布尔值由 DAO 层处理，是否存在默认值约束未知。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

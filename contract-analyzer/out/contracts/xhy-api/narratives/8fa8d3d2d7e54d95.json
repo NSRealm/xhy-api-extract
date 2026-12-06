@@ -1,0 +1,239 @@
+{
+  "summary": "单位管理员查询本单位待报名池的只读接口（GET /mms/signUp/companyPre/pendingPool），需 Bearer 令牌认证、请求签名校验，响应标注 @DesensitizationData 脱敏，通过 @LoginInfo 注入 XhyPrincipal 取 shId/userId。接口先校验 suId 对应报名配置有效，再校验调用者是 companyId 单位管理员，随后读取 xhy_sign_up_request_pre 待报名记录及关联报名人员、会员、券、费用、表单答案与活动议程，汇总为 CompanyPrePendingPoolVo 返回。全程只读，无写库表与跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后首先执行）",
+      "action": "校验登录主体：requirePrincipalShId(principal) 取 shId，requirePrincipalUserId(principal) 取 userId",
+      "targets": [
+        "XhyPrincipal"
+      ],
+      "outcome": "principal 或 shId 为空抛 ValidateException（业务码 447）；userId 为空或 <=0 抛 NeedLoginException",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L444-L447",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L449-L454"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（登录主体校验通过后执行）",
+      "action": "校验报名配置 requireSignUpInfo(suId,shId)：signUpInfoMapper.selectByPrimaryKey(id)（SignUpInfoServiceImpl.getSignUpInfoById）",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "记录不存在、已删除或跨租户抛 ValidateException（447）未找到当前协会的报名配置！",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L456-L461",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L62"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（报名配置校验通过后执行）",
+      "action": "校验单位管理员 assertCompanyAdmin：memberUserMapper.getUsersByCompanyId(shId,companyId) 读 xhy_member，companyMapper.selectByPrimaryKey(companyId) 读 xhy_company",
+      "targets": [
+        "xhy_member",
+        "xhy_company"
+      ],
+      "outcome": "调用人不在管理员列表抛 ValidateException（447）无操作权限！；单位不存在或跨租户抛 447 单位不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L591-L601",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L457-L465"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（单位管理员校验通过后执行）",
+      "action": "查询待报名池 requestPreMapper.listPendingPool(shId,suId,adminCompany.getId()) 读 xhy_sign_up_request_pre",
+      "targets": [
+        "xhy_sign_up_request_pre"
+      ],
+      "outcome": "列表为空时直接返回 companyId/companyName、count=0、totalFee=0，不再执行后续补全",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L307-L317",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpRequestPreMapper.xml#L49-L58"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在待报名池列表非空时触发",
+      "action": "批量读取报名人员 getByIds(signUserIds)：signUpUserMapper.selectByExample(example) 读 xhy_sign_up_user，signUpInfoMapper.selectByExample(example) 回填 activityId/subjectId",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "得到待报名人员对应的报名人员实体集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L96-L110",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L129-L137"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L55 if (!users.isEmpty()) 成立时触发",
+      "action": "补全会员信息 setMemberInfo：memberUserMapper.getMemberInfoByUserIds(userIds) 读 xhy_member_user/xhy_member，并读 xhy_member_offer、zp_chamber_branch、zp_job",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member",
+        "xhy_member_offer"
+      ],
+      "outcome": "为报名人员回填 memberType/userType/isMember 等会员属性",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1282-L1298"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1295 if (withTagInfo) 成立时触发",
+      "action": "读取人员标签：tagMapper.selectByExample(example) 读 zp_activity_tag，userTagMapper.selectByExample(example) 读 xhy_sign_user_tag",
+      "targets": [
+        "zp_activity_tag",
+        "xhy_sign_user_tag"
+      ],
+      "outcome": "给报名人员回填标签信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1295-L1297",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L314"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（报名人员读取完成后执行）",
+      "action": "补回已占用券 fillHeldVouchers：voucherSpi.queryHeldRecords → voucherRecordMapper.selectByExample(example) 读 xhy_voucher_record",
+      "targets": [
+        "xhy_voucher_record"
+      ],
+      "outcome": "按 signUpUserId 还原 voucherId 与 voucherRecordInfo，供修改页带出原选券",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L573-L588",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L434"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L326 if (signUpInfo != null && signUpInfo.getFormId() != null) 成立时触发",
+      "action": "逐人取表单答案 getAnsByRecordIdLimitOne：answerMapper.selectByExampleLimitOne(example) 读 xhy_form_answer，并读 xhy_global_form_config、xhy_form_field",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_global_form_config",
+        "xhy_form_field"
+      ],
+      "outcome": "为每个报名人员回填 formAnswers（按创建时间倒序取一条）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L325-L330",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L331 if (signUpInfo != null && signUpInfo.getSubjectId() != null && Objects.equals(signUpInfo.getType(),1)) 成立时触发",
+      "action": "活动类报名填充议程 fillAgendaIdsForActivitySignUp：activityAgendaUserMapper.selectByExample(example) 读 zp_activity_agenda_user",
+      "targets": [
+        "zp_activity_agenda_user"
+      ],
+      "outcome": "为报名人员回填 agendaIds",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L331-L333",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L366"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（报名人员数据就绪后执行）",
+      "action": "汇总费用 getFeeListBySignUserIds(shId,signUserIds) → signUserFeeMapper.getFeeListBySignUserIds(shId,suIds) 读 xhy_sign_user_fee 与 xhy_sign_up_fee",
+      "targets": [
+        "xhy_sign_user_fee",
+        "xhy_sign_up_fee"
+      ],
+      "outcome": "按 signUserId 分组为多费用列表，供逐项组装使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L334-L335",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2176-L2179"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（数据汇总完成后执行）",
+      "action": "循环 preList 组装 CompanyPrePendingItemVo：跳过 signUser 缺失项，itemTotal 优先取 signUser.cost、为空时用费用行 totalFee 汇总，并累加 totalFee",
+      "targets": [
+        "CompanyPrePendingPoolVo",
+        "CompanyPrePendingItemVo"
+      ],
+      "outcome": "ResponseUtil.ok 返回 HTTP 200、业务码 0，body 含 companyId/companyName/count/list/totalFee",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L337-L367",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L348-L349"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 suId 或 companyId（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "suId/companyId 参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@LoginInfo 上下文注入缺失（NoAuthorityException），或登录态缺失",
+      "result": "返回 HTTP 200、业务码 426；userId 为空场景抛 NeedLoginException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L449-L454"
+      ]
+    },
+    {
+      "condition": "principal 为空或不含 shId",
+      "result": "返回 HTTP 200、业务码 447（未找到当前登录协会！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L444-L447"
+      ]
+    },
+    {
+      "condition": "suId 对应报名配置不存在、已删除或跨租户",
+      "result": "返回 HTTP 200、业务码 447（未找到当前协会的报名配置！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L457-L459"
+      ]
+    },
+    {
+      "condition": "调用人不在该单位管理员列表中",
+      "result": "返回 HTTP 200、业务码 447（无操作权限！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L593-L594"
+      ]
+    },
+    {
+      "condition": "companyId 对应单位不存在或不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447（单位不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L597-L598"
+      ]
+    },
+    {
+      "condition": "待报名池列表为空",
+      "result": "非异常分支：返回 HTTP 200、业务码 0，count=0、totalFee=0",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L314-L316"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getAdminIds 中 getUsersByCompanyId 的 SQL 过滤条件由 XhyMemberUserMapper.xml 决定，明细未展示",
+    "listPendingPool 的排序与状态过滤条件由 XML 动态 SQL 决定，未展开",
+    "@DesensitizationData 具体脱敏字段由脱敏注解与拦截器配置决定，未展开",
+    "活动、会员、岗位等多表查询仅静态事实层给出 XML 证据，未展示具体条件",
+    "signUser.cost 与费用行券后净额的差异说明见注释，但券前/券后计算的完整链路未展开"
+  ]
+}

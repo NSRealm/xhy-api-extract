@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -80,7 +80,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端相册分类标签列表接口（GET /mina/wx/album/getAlbumTypeList）。/mina/** 匿名准入并叠加 Bearer 令牌/开发环境内网免登，且需通过请求签名校验，必填 query 参数 shId。先查 xhy_classification 的 ALBUM 类型分类，再查 zp_album 相册按 tagId 分组，仅返回存在相册的分类与总数，全程只读、无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收必填 query 参数 shId 与可选 type，经鉴权、签名横切后调用 albumService.getAlbumTagList(shId, type)，其中先执行 classificationService.getListByType(shId, ALBUM, null)。 | xhy_classification | classificationMapper.selectByExample(example) 返回该租户 ALBUM 类型、deleted=0 的分类，按 sort_order asc, id 排序。 | `xhy-api/src/main/java/com/shy/wx/controller/WxAlbumController.java#L78-L80`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L59` |
+| 2 | 无条件（前置校验通过后执行） | 调用 selectList(shId, null, type, null, null, null)，执行 albumMapper.selectByExample(example) 查询相册：shId、deleted=0，type 非空时追加 type 条件，按 shooting_time desc。 | zp_album | 返回该租户未删除的相册列表，可按入参 type 过滤，按拍摄时间倒序。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L480`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L101` |
+| 3 | 无条件（前置校验通过后执行） | 内存过滤：剔除 tagId 为 null 的相册并再次按 type 过滤，按 tagId 分组得到 tagIds，用 tagIds 过滤分类列表，仅保留至少挂有一个相册的分类。 | xhy_classification, zp_album | 得到最终分类标签列表 tagList。 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L481-L488` |
+| 4 | 无条件（前置校验通过后执行） | 控制器组装 Map：list=tagList、total=tagList.size()，调用 ResponseUtil.ok(map) 返回。 | 响应体 list/total | 返回 HTTP 200、业务码 0 的 JSON：{list:[分类], total:分类数量}。 | `xhy-api/src/main/java/com/shy/wx/controller/WxAlbumController.java#L81-L84`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 或 type 传入非整数，参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型或绑定校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 该租户下无相册，或相册均未打 tagId → 返回 HTTP 200、业务码 0，list 为空数组、total=0（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L485-L488`）
+- type 非空但没有相册匹配该 type → 返回 HTTP 200、业务码 0，list 为空数组、total=0（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AlbumServiceImpl.java#L482-L484`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ClassificationTypeEnum.ALBUM 的具体 type 取值未在 digest 中给出。
+- 分类查询未传 isShow，公开状态是否参与过滤无法静态确认。
+- 请求签名校验失败时的 HTTP 状态与业务码未在 digest 中给出。
+- 内网免登按 shId 注入租户身份的判定细节依赖 IpUtil 实现，未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

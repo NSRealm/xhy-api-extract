@@ -1,0 +1,274 @@
+{
+  "summary": "会员端添加/编辑从业机构信息（需审核）：POST /mina/practitioner/upsertPractitioner，@RequestUser 注入 userId，受 @Idempotent 幂等锁与 @Transactional 事务约束。控制器先校验单位管理员权限（447），再进入 PractitionerFormServiceImpl.upsertPractitioner：读从业类型、按待审核/普通分支校验主体，upsert 归属行 xhy_actor_type_ref 与从业记录 xhy_practitioner，按分支保存 xhy_form_answer、替换 xhy_practitioner_equipment，并可能写 xhy_user、xhy_company、zp_company_content、zp_member_industry；同时发布用户同步事件并操作 Redis 计数器。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "接口进入后执行",
+      "action": "计算 companyId 并 assertCompanyAdmin(userId,shId,companyId) 校验单位管理员权限，通过后转调 practitionerService.upsertPractitioner(dto,true)",
+      "targets": ["assertCompanyAdmin", "xhy_company"],
+      "outcome": "校验通过继续；否则抛 ValidateException（HTTP 200、业务码 447 无权限操作该单位）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L338-L347",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L321-L327"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "前置校验通过后执行",
+      "action": "进入 @Transactional 事务，configMapper.getTypeInfo 联查 xhy_actor_type、xhy_practitioner_type_config、zp_cert，空则抛 447，并算 pendingCompanyAudit",
+      "targets": ["xhy_actor_type", "xhy_practitioner_type_config", "zp_cert"],
+      "outcome": "事务开启，类型信息就绪，pendingCompanyAudit = needAudit 且 subjectType==2",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L438-L443",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L439"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L444 if (pendingCompanyAudit) 成立时触发",
+      "action": "preparePendingCompanyAudit 校验单位存在且同租户、formAnswers 非空、单位名称非空并回填 subjectId，违反抛 447",
+      "targets": ["preparePendingCompanyAudit", "xhy_company"],
+      "outcome": "单位待审核信息校验通过；否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L444-L445",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L405-L421"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L354 if (typeInfo.getSubjectType() == 1) 成立时触发（外层为 L444 else !(pendingCompanyAudit)）",
+      "action": "checkUniqFlag 构造 UserFormDto，校验身份证/手机号非空并调 userService.updatePersonInfo 写 xhy_user，再回填并校验 subjectId",
+      "targets": ["xhy_user", "userService.updatePersonInfo"],
+      "outcome": "个人用户信息落库；校验失败抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L354-L364",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L448"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L354 else !(typeInfo.getSubjectType() == 1) 成立时触发（外层为 L444 else !(pendingCompanyAudit)）",
+      "action": "该分支构造 CompanyFormDto 并调 companyService.upsertCompanyInfo 写 xhy_company、zp_company_content，同步行业写 zp_member_industry",
+      "targets": ["xhy_company", "zp_company_content", "zp_member_industry"],
+      "outcome": "单位信息落库；单位名称为空或 subjectId 不一致抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L365-L377"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "前置校验通过后执行",
+      "action": "actorTypeRefMapper.selectByUniqueKey(shId,subjectType,subjectId,typeId) 查询 xhy_actor_type_ref 归属行",
+      "targets": ["xhy_actor_type_ref"],
+      "outcome": "得到归属行 exist 或 null",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L135"]
+    },
+    {
+      "order": 7,
+      "condition": "仅当 L138 if (Boolean.TRUE.equals(exist.getDeleted())) 成立时触发 updateById；归属行不存在时执行无 branch 的 insertSelective",
+      "action": "软删时 actorTypeRefMapper.updateById(exist.getId(),\"deleted\",false) 恢复；无记录时 actorTypeRefMapper.insertSelective(buildRef(...)) 新建并返回 practitionerId",
+      "targets": ["xhy_actor_type_ref", "ActorTypeRefServiceImpl.upsert"],
+      "outcome": "归属行恢复或新建成功，返回与从业记录共享的 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L139",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L145"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "前置校验通过后执行",
+      "action": "practitionerFormDto.setId(practitionerId) 后 practitionerMapper.selectByPrimaryKey(practitionerId) 读 xhy_practitioner",
+      "targets": ["xhy_practitioner"],
+      "outcome": "得到 exist 或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L457-L458"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L460 if (exist == null) 成立时触发 insert；仅在 L460 else !(exist == null) 成立时触发 update，其内仅在 L472 if (needAudit) 成立时触发 resetAuditStatus",
+      "action": "exist 为空时 practitionerMapper.insertSelective(exist)，否则 practitionerMapper.updateByPrimaryKeySelective(exist)；needAudit 时 practitionerMapper.resetAuditStatus(exist.getId())",
+      "targets": ["xhy_practitioner", "practitionerMapper.resetAuditStatus"],
+      "outcome": "从业记录新增或更新成功，审核状态按 needAudit 重置",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L465",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L473"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L476 if (pendingCompanyAudit) 成立时触发",
+      "action": "savePendingPractitionerAnswers：deleteFormAnswers 后 formService.saveAnswers(formAnswer,false) 写 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "待审核表单答案写入（saveAnswers 内按 exist 分支新增/更新）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L476-L478",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1476"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L480 if (Objects.equals(typeInfo.getSubjectType(),2) && practitionerFormDto.getEquipmentList() != null) 成立时触发",
+      "action": "practitionerEquipmentService.replaceAll 校验 shId/practitionerId 与机构归属后全量替换 xhy_practitioner_equipment（insertSelective/batchUpdateSelective）",
+      "targets": ["xhy_practitioner_equipment", "PractitionerEquipmentServiceImpl.replaceAll"],
+      "outcome": "设备列表全量替换；设备名/数量或机构归属校验失败抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L480-L483",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L177"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "业务处理成功后执行",
+      "action": "控制器返回 ResponseUtil.ok() 统一成功响应",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L346",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner",
+      "detail": "practitionerMapper.insertSelective(exist)、updateByPrimaryKeySelective(exist)、resetAuditStatus(exist.getId()) 新增/更新从业记录并重置审核状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L465",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L473"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_equipment",
+      "detail": "equipmentMapper.insertSelective(equipment) 新增与 equipmentMapper.batchUpdateSelective(updateList) 全量替换设备",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L177",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L144"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_actor_type_ref",
+      "detail": "归属行 actorTypeRefMapper.updateById(...,\"deleted\",false) 恢复软删行与 actorTypeRefMapper.insertSelective(buildRef(...)) 新建归属行",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L139",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L145"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "saveAnswers 内 answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective/insertSelective 新增或更新表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.insertSelective(user) 新增与 userMapper.updateByPrimaryKeySelective(user) 更新用户",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L80",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.insertSelective(company) 新建单位与 companyMapper.updateByPrimaryKeySelective(company) 更新单位",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "companyContentMapper.insertSelective 与 updateByPrimaryKeySelective 写入或更新单位内容",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L114"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 与 updateByExampleSelective 维护单位行业",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "PractitionerFormServiceImpl.upsertPractitioner",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，内层 checkUniqFlag/saveAnswers/replaceAll 各自事务单独提交",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L439"]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 发布用户个人信息同步事件",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + 字段/选项 id",
+      "detail": "表单选项计数器 redisUtil.get 读取、redisUtil.incr 累加与回退",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userId 无单位管理员身份，或管理员单位的 shId/companyId 与请求不一致",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：无权限操作该单位）",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L323-L325"]
+    },
+    {
+      "condition": "typeInfo 为空（从业类型不存在）",
+      "result": "返回 HTTP 200、业务码 447（该从业类型不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L442"]
+    },
+    {
+      "condition": "待审核分支下 subjectId/companyId 为空或单位不存在/跨租户",
+      "result": "返回 HTTP 200、业务码 447（单位信息不存在！）",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L408-L410"]
+    },
+    {
+      "condition": "待审核分支下 formAnswers 为空",
+      "result": "返回 HTTP 200、业务码 447（表单答案不能为空！）",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L411"]
+    },
+    {
+      "condition": "subjectType==1 分支下身份证与手机号均未填写",
+      "result": "返回 HTTP 200、业务码 447（身份证/手机号码不能为空！）",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L360"]
+    },
+    {
+      "condition": "设备列表校验失败：设备名称为空、数量小于 1，或从业机构不存在/无权操作",
+      "result": "返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L159-L162",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerEquipmentServiceImpl.java#L183-L184"
+      ]
+    },
+    {
+      "condition": "@RequestUser 注入的登录用户上下文缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "源码切片按预算截断（保留 24/118 方法），replaceAll、upsert 归属行、saveAnswers 内部细节依赖静态 dbOps 事实推断。",
+    "多层内部写库分支（exist==null、password 判空、industryIds 非空等）在步骤中按外层分支归并，未逐条单列。",
+    "xhy_form_answer 多条 DML 由 saveAnswers 内部按 exist 分支选择，命中哪条取决于运行时数据。",
+    "Redis 计数器与用户同步事件的触发取决于表单计数器配置与 updateUserInfo 标志。",
+    "@Idempotent 幂等锁的 key 生成与冲突响应细节未在摘要中展开。"
+  ]
+}

@@ -109,6 +109,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -142,7 +143,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：保存单份表单答案（POST /mms/form/savePageAnswers），受 Bearer 令牌认证、请求签名校验与控制器 @Idempotent 并发幂等锁保护。先由 QuestionnaireServiceImpl.checkRecordModifiable 查询 zp_questionnaire 校验问卷是否允许修改已提交记录，再由 FormServiceImpl.savePageAnswers 在 @Transactional 事务内读取 xhy_form_field、重算统计字段并组装答案 Map，按答案 ID 是否为空分支新增或更新 xhy_form_answer，最后返回答案主键。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 questionnaireService.checkRecordModifiable，按 shId+formId 执行 questionnaireMapper.selectByExampleLimitOne(example) 查询 zp_questionnaire 判断问卷是否允许修改已提交记录 | zp_questionnaire | formId/recordId 为空或问卷不存在时直接放行；问卷不允许修改时抛业务异常 | `xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L156`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2264` |
+| 2 | 无条件（前置校验通过后执行） | 调用 getFields 读取字段定义，经 FormQueryServiceImpl 执行 fieldMapper.selectByExample(example) 查询 xhy_form_field，并用 mergeFieldDefsIntoAnswers 补齐 paramType 与 formParamLimit | xhy_form_field | 得到完整字段定义供答案合并与统计使用 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2966`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94` |
+| 3 | 无条件（前置校验通过后执行） | recalcStatisticsFields 经 fillSubFormAggregates 查子表单字段 xhy_form_field（fieldMapper.selectByExample(example)）并按 recordId 查 xhy_form_answer（answerMapper.selectByExample(example)）计算 sum/avg，applyStatistics 回填 | xhy_form_field, xhy_form_answer | 统计类字段被重算并写回答案项 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5111`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6704` |
+| 4 | 无条件（前置校验通过后执行） | 调用 formAnswer.assembleAnswerMap() 把答案项按字段 ID 组装为 Map 并 setAnswer，同时 setUpdateTime(new Date()) | XhyFormAnswer.answer | 待落库的答案 JSON 与更新时间就绪 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2969-L2971`, `xhy-common/src/main/java/com/shy/common/itfc/BizFormDtoToFieldAnswer.java#L55` |
+| 5 | 仅在 L2972 if (formAnswer.getId() == null) 时触发 | setCreateTime 并调用 SequenceUtils.getLongSequence() 生成主键后执行 answerMapper.insertSelective(formAnswer) 向 xhy_form_answer 插入新答案行 | xhy_form_answer | 新增一行表单答案记录 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2975` |
+| 6 | 仅在 L2972 else !(formAnswer.getId() == null) 时触发 | 执行 answerMapper.selectByPrimaryKeyWithTenant(formAnswer.getId(),pageAnswers.getShId()) 按答案 ID + 租户读取 xhy_form_answer 现有行 | xhy_form_answer | 取得待更新的已有答案行 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2978` |
+| 7 | 仅在 L2972 else !(formAnswer.getId() == null) 时触发 | AssertUtils.error 校验 exist 非空且 formId/pageId/recordId 与请求一致，否则抛“未找到表单答案！” | xhy_form_answer | 归属校验通过后允许按 id+shId 更新 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2979-L2982` |
+| 8 | 仅在 L2972 else !(formAnswer.getId() == null) 时触发 | 构造 ZPExample（id+shId）并执行 answerMapper.updateByExampleSelective(formAnswer,answerExample) 选择性更新 xhy_form_answer | xhy_form_answer | 已有答案行被更新 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2985` |
+| 9 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok(ansId)，ansId 为 formService.savePageAnswers 新增或更新后的答案主键 | ansId | HTTP 200、业务码 0，响应体为答案 ID | `xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L157-L158`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：新增走 answerMapper.insertSelective，编辑走 answerMapper.updateByExampleSelective，写入表 xhy_form_answer（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2975`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2985`）
+- **transaction** `FormServiceImpl.savePageAnswers`：@Transactional(rollbackFor=Exception.class) 事务边界，异常时回滚写库（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2961`）
+- **redis** `Constants.FIELD_OPTION_COUNT 计数键`：字段读支持在 counterEnable 分支下通过 redisUtil.get 读取选项计数缓存（只读）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`）
+
+### 5.3 边界条件与异常分支
+
+- 问卷配置不允许修改已提交记录（isAllowModify 返回 false） → 返回 HTTP 200、业务码 447，提示“该问卷不允许修改已提交记录”（`xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1891`）
+- 编辑答案时 exist 为空或 formId/pageId/recordId 与请求不一致 → 返回 HTTP 200、业务码 447，提示“未找到表单答案！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2979-L2982`）
+- 雪花 ID 生成时检测到时钟回拨（nowTime < lastStamp） → 返回 HTTP 200、业务码 447（RuntimeException 经 GlobeExceptionHandler 统一异常映射）（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- 统计计算公式解析异常（括号未闭合、多余字符或无法解析因子等） → 返回 HTTP 200、业务码 447（BizException 经统一异常映射）（`xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L179`, `xhy-common/src/main/java/com/shy/common/util/StatFormulaUtil.java#L310`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- FormQueryServiceImpl.getFields 与 fillSubFormAggregates/applyStatistics 切片被截断，统计明细无法完全静态确认
+- 答案 Map 中实体属性经 BizFormDtoToFieldAnswer 反射拼装，具体取值依赖运行时对象
+- @Idempotent 幂等键构造与 Redis 锁细节位于切面内，未在切片中展开
+- recalcStatisticsFields 在 recordId 为空时如何取子表单行未静态确认
+- 全局异常映射的具体业务码在 GlobeExceptionHandler 中按异常类型分配，切片未完整展示
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

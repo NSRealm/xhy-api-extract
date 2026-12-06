@@ -71,6 +71,7 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
@@ -96,7 +97,45 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /mms/supplyDemand/release 发布供求（供应/需求）。请求需 Bearer 令牌（Redis 会话），并叠加 @Idempotent 幂等锁、请求签名校验和 @NeedSecCheck 内容安全校验，@RequestUser 注入当前用户；控制器先校验 type、写权限与今日发布上限（超限返回 456），服务层再校验 shId 归属与分类合法性（失败 426/447），最后在事务内插入 zp_supply_demand 并批量写入 zp_supply_demand_tag。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | assertWritePermission 先 validateType 校验 type 为 0/1，再 canWrite 查询角色资源判定写权限，不通过抛 NoAuthorityException | zp_role_resource | 校验失败返回 447（类型）或 426（无权限）；通过后继续 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L144-L149`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/ResourcePermissionSpiImpl.java#L47-L54` |
+| 2 | 无条件（前置校验通过后执行） | getLimitMessage 读取 xhy_global_config 的 supplyLimit/demandLimit，非空且不为 -1 时用 getCountByUserIdToday 统计当日发布数，达到上限返回 ResponseUtil.fail(456) | xhy_global_config, zp_supply_demand | 超限直接返回业务码 456（今日可发布次数已达上限！），否则继续 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L134-L142`, `xhy-api/src/main/java/com/shy/wx/service/WxSupplyDemandService.java#L180-L186` |
+| 3 | 无条件（前置校验通过后执行） | releaseMySupplyDemand 内 requireUserInChamber 读取用户及会员信息，校验用户存在且 shId 与请求一致，不符抛 NoAuthorityException | xhy_user, xhy_member_user | 不属于该协会返回业务码 426；通过后继续 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L524-L530`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L66-L84` |
+| 4 | 无条件（前置校验通过后执行） | validateMmsSupplyDemand 校验 type 并解析 supplyTagIds，非空时经 classificationService.getByIds 查询 xhy_classification 校验分类类型，非法抛 ValidateException | xhy_classification | type 或分类不合法返回业务码 447；通过后继续 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L487-L515`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L440-L449` |
+| 5 | 无条件（前置校验通过后执行） | assertMmsWritePermission 调用 checkWriteAccess 查询 zp_role_resource，canWrite 非 true 时抛 NoAuthorityException | zp_role_resource | 无写权限返回业务码 426；通过后进入写库 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L480-L485`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/ResourcePermissionSpiImpl.java#L47-L54` |
+| 6 | 无条件（前置校验通过后执行） | releaseSupplyOrDemand 内 supplyDemandMapper.insertSelective(supplyDemand) 写入 zp_supply_demand（雪花 ID、online=true、发布时间与创建/更新时间） | zp_supply_demand | 新增一条供求记录，生成的 id 供标签关联使用 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L387-L401` |
+| 7 | 仅在 L81 if (!tagList.isEmpty()) 成立时触发 | sdTagService.addSdTags 解析 supplyTagIds 后 demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写入 zp_supply_demand_tag | zp_supply_demand_tag | 标签关联批量落库；无标签时不写入 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L69-L84` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_supply_demand`：supplyDemandMapper.insertSelective(supplyDemand) 插入发布记录（id 由 SequenceUtils.getLongSequence 生成，online=true）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L398`）
+- **db_write** `zp_supply_demand_tag`：demandTagMapper.batchInsertSelectiveWithoutGeneratedKeys(tagList) 批量写入标签关联；仅在 L81 if (!tagList.isEmpty()) 时执行（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L82`）
+- **transaction** `SupplyDemandServiceImpl.releaseMySupplyDemand / releaseSupplyOrDemand`：@Transactional(rollbackFor=Exception.class) 两层事务，插入主体与标签任一失败整体回滚（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L452`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L388`）
+
+### 5.3 边界条件与异常分支
+
+- type 为 null 或不在 0/1 之间 → 返回 HTTP 200、业务码 447（供需类型不正确！）（`xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L165`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L490`）
+- canWrite 判定为 false（角色资源记录缺失或 canWrite 非 true） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L147`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/ResourcePermissionSpiImpl.java#L52`）
+- 用户不存在、已删除或所属 shId 与请求不一致（requireUserInChamber 校验失败） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L527`）
+- 全局配置发布上限非 null/-1 且今日发布数已达到上限 → 返回 HTTP 200、业务码 456（今日可发布次数已达上限！）（`xhy-api/src/main/java/com/shy/mms/controller/MmsSupplyDemandController.java#L95-L108`）
+- supplyTagIds 含非数字内容，或分类不存在、数量不符、类型不是供求分类 → 返回 HTTP 200、业务码 447（供需分类不正确！）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L500`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L513`）
+- @RequestUser 上下文注入缺失（如令牌无效或会话缺失） → 返回 HTTP 200、业务码 426（GlobeExceptionHandler 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 雪花 ID 生成时检测到时钟回拨（nowTime < lastStamp） → 抛出 RuntimeException（HTTP 200，由全局异常处理返回错误）（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- UserPermissionServiceImpl.getRoleCodeByResourceId 源码被预算截断，会员/任职/单位角色优先级细节未完全静态确认
+- 会员单位权限、专家身份等下层查询由被截断方法驱动，其触发条件与返回结构未完整确认
+- xhy_global_config 中 supplyLimit/demandLimit 的实际配置值无法静态确定
+- @NeedSecCheck 内容安全校验的具体规则与失败返回未在 digest 中给出
+- getCountByUserIdToday 的“今日”边界依赖 DateUtil 与服务器时区
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

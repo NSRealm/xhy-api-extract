@@ -1,0 +1,234 @@
+{
+  "summary": "管理端获取培训课程报名二维码：经管理端 Bearer 令牌、请求签名与 @RequestShId 租户注入后，按 courseId 查 zp_training_course（带租户过滤）并补总学时、内容引用信息，课程不存在返回 447。随后 genCode 校验协会、生成课程小程序码并 upsert zp_activity_wxacode，最终返回 registerCode。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收必填 query 参数 courseId 与 @RequestShId 注入的租户 shId；shId 非空时执行 courseMapper.selectByPrimaryKeyWithTenant(courseId,shId)，否则执行 courseMapper.selectByPrimaryKey(courseId) 查课程。",
+      "targets": [
+        "zp_training_course",
+        "shId 租户上下文"
+      ],
+      "outcome": "命中返回课程实体（shId 非空时同时校验课程归属），未命中返回 null 交给后续校验。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L267-L270",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/TrainingCourseQuerySupport.java#L74-L76"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L89 if (trainingCourse != null) 成立时触发",
+      "action": "调用 onlineClassroomService.getTotalHoursByCourseId，经 onlineClassroomMapper.getTotalHoursByCourseId(shId,contentCourseId) 统计课程总学时并回填 totalHours。",
+      "targets": [
+        "zp_online_classroom",
+        "totalHours"
+      ],
+      "outcome": "课程总学时回填到返回实体；SQL 必带 sh_id，引用课程时取内容源课程。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/TrainingCourseQuerySupport.java#L89-L90",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L334-L338"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L158 if (sourceCourseId != null && sourceCourseId > 0) 成立时触发",
+      "action": "fillContentReferenceInfo 中按 shId+sourceCourseId 执行 courseMapper.selectByExampleLimitOne(example) 查内容源课程，回填 contentSourceTitle。",
+      "targets": [
+        "zp_training_course",
+        "contentSourceTitle"
+      ],
+      "outcome": "源课程存在则回填标题；源课程已删时标题留空、不抛异常。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L156-L162",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L116-L122"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L89 if (trainingCourse != null) 成立时触发",
+      "action": "countReferences 执行 courseMapper.countByContentSourceId(shId,courseId) 统计课程被引用数并回填 refCount。",
+      "targets": [
+        "zp_training_course",
+        "refCount"
+      ],
+      "outcome": "被引用数回填到返回实体，供前端提示内容同步范围。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L125-L133",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L164-L166"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器执行 AssertUtils.error(course == null,\"未找到课程！\") 校验课程存在，课程为空即中断。",
+      "targets": [
+        "课程存在性校验"
+      ],
+      "outcome": "课程非空继续生成二维码；为空返回 HTTP 200、业务码 447“未找到课程！”。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L271"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 wxCodeService.genCode(shId,WX_CODE_COURSE,courseId)（@DataSource(WRITE)）：校验参数非空后执行 codeMapper.selectByExampleLimitOne(example) 按 shId+type+subjectId+deleted=0 查已有二维码。",
+      "targets": [
+        "zp_activity_wxacode",
+        "TkActivityWxacode"
+      ],
+      "outcome": "已有二维码且所需码未缺失时直接返回该记录，跳过后续协会查询与写库。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L97-L113",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L57-L63"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberService.findById(shId) 执行 chamberMapper.selectByPrimaryKey(shId) 查协会信息，查不到则抛错。",
+      "targets": [
+        "zp_chamber",
+        "TkChamber"
+      ],
+      "outcome": "命中返回协会 appid/secret 用于出码；为空返回 HTTP 200、业务码 447“未找到协会信息”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L116-L117",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L112"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L131 if (WxCodeTypeEnum.WX_CODE_COURSE.getKey() == type) 成立时触发",
+      "action": "buildCourseCode 拼装课程详情页路径并调用 wxQrCodeUtil.getWxaCode 生成报名二维码，写回 registerCode；出码前经 RedisUtil 读写小程序 access_token 缓存。",
+      "targets": [
+        "registerCode",
+        "小程序码生成"
+      ],
+      "outcome": "得到课程报名二维码图片地址并写入内存实体，本接口最终返回的正是该值。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L279-L287",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L151 if (wxCode.getId() == null) 成立时触发",
+      "action": "执行 insert(wxCode)：调用 codeMapper.insertSelective(wxCode) 向 zp_activity_wxacode 新增二维码记录（shId、type、subjectId、deleted=0）。",
+      "targets": [
+        "zp_activity_wxacode"
+      ],
+      "outcome": "zp_activity_wxacode 新增 1 行并返回含新主键的实体。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L151-L152"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L151 else !(wxCode.getId() == null) 成立时触发",
+      "action": "先置 updateTime 再执行 update(wxCode)：调用 codeMapper.updateByPrimaryKeySelective(wxCode) 更新 zp_activity_wxacode 的二维码字段。",
+      "targets": [
+        "zp_activity_wxacode"
+      ],
+      "outcome": "zp_activity_wxacode 对应该主键行被选择性更新。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L153-L155"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器取 code.getRegisterCode() 后返回 ResponseUtil.ok(...)，输出网关统一响应结构。",
+      "targets": [
+        "registerCode"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为课程报名二维码地址。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L272-L273"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_activity_wxacode",
+      "detail": "按 L151 分支以 id 是否为空选择 codeMapper.insertSelective(wxCode) 新增或 codeMapper.updateByPrimaryKeySelective(wxCode) 更新二维码记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L81",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "MINA_TOKEN + appId（小程序 access_token 缓存）",
+      "detail": "生成小程序码时经 RedisUtil.get / RedisUtil.set 读写以 appId 为后缀的 token 缓存（写入带过期时间）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "@DataSource(DataSourceType.WRITE)",
+      "detail": "genCode 标注写库数据源，二维码查询与写库走 WRITE 数据源。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L97"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 courseId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "courseId 类型转换失败或绑定校验失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 映射）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（租户身份不可用）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 由 GlobeExceptionHandler 映射）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "课程不存在或不属于当前租户（course == null）",
+      "result": "返回 HTTP 200、业务码 447“未找到课程！”。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L271"
+      ]
+    },
+    {
+      "condition": "genCode 入参 shId/type/subjectId 为空",
+      "result": "返回 HTTP 200、业务码 447“生成二维码参数不能为空”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L106"
+      ]
+    },
+    {
+      "condition": "协会不存在（chamber 查不到）",
+      "result": "返回 HTTP 200、业务码 447“未找到协会信息”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L117"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "wxQrCodeUtil.getWxaCode 内部小程序码图片生成失败的异常映射不在相关切片内，无法静态确认。",
+    "xhy_user 读取仅在 withCreateUser=true 时发生，本接口传 false，故创建人用户名不填充。",
+    "内容引用统计分支标注为 L89 if (trainingCourse != null)，为静态嵌套推断，具体调用层次以运行时为准。",
+    "redisUtil.set 第三参数 7000 的单位与过期语义未在切片中说明。"
+  ]
+}

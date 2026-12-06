@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminPayController#createOrder(com.shy.common.dto.ChamberOrderDto,java.lang.Long,java.lang.Integer)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L65-L76` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：63） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：64） |
 
 ## 2. 安全与横切策略链
 
@@ -319,7 +319,52 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：创建订单接口（POST /admin/pay/create），需管理端 Bearer 令牌认证并通过管理端主体校验、请求签名拦截，租户 ID 由 @RequestShId 注入并覆盖请求体 shId。dealPurchaseType 依据商会首次合同开始时间推断新购/续费后，OrderServiceImpl.insertOrder（@Transactional）构建订单与明细并落库；需要开票时同步生成开票记录与发票抬头表单答案。主要副作用：写 xhy_chamber_order、xhy_chamber_order_item、zp_invoice_record、xhy_form_answer。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | @RequestShId 的 shId 覆盖 orderDto.shId；dealPurchaseType 调 resolvePurchaseTypeByFirstContractStart(shId)，内部 chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber | zp_chamber | purchaseType 为空时按首次合同开始一年内(1)/超期(2)回填，商会或时间缺失则留空 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L65-L75`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberProductChargeServiceImpl.java#L65-L77` |
+| 2 | 仅在 L1224 if (orderDto.isNeedInvoice()) 时触发 | 校验 invoiceHeader、mailAddress、taxNumber 非空，否则 throw new ValidateException("发票必填项不能为空！") | ChamberOrderDto | HTTP 200、业务码 447 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1203-L1208` |
+| 3 | 无条件（前置校验通过后执行） | goodsId[0] 取首个商品，SequenceUtils.getLongSequence() 生成 orderSn，构建 payStatus=0、payType=2、purchaseType 默认 2 的订单对象 | XhyChamberOrder | 订单对象初始化完成（未落库） | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1209-L1227`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125` |
+| 4 | 仅在 L1224 if (orderDto.isNeedInvoice()) 时触发 | initInvoiceRecord 调 buildInvoiceByLast → orderMapper.getLastInvoiceInfo(shId) 读取 xhy_chamber_order/zp_invoice_record 的上次开票信息 | zp_invoice_record | 得到历史开票快照（税号、抬头、地址、邮箱等），随后以前端入参覆盖 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L610-L611`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L536-L544` |
+| 5 | 仅在 L1224 if (orderDto.isNeedInvoice()) 时触发 | invoiceService.addRecord 内 invoiceRecordMapper.insertSelective(record) 写 zp_invoice_record（type=2、状态 TODO、开票对象为协会） | zp_invoice_record | 开票记录落库并回填 order.invoiceRecordId | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L85-L90`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L603-L620` |
+| 6 | 仅在 L3254 if (exist.containsKey(entry.getKey())) 时触发 | 发票抬头表单答案经 FormServiceImpl.saveAnswers 执行 answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 写 xhy_form_answer | xhy_form_answer | 表单答案新增或更新；recordId/shId/formId/answers 缺失或重复提交抛 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572` |
+| 7 | 仅在 L624 if (order.getId() != null) 时触发 | orderMapper.updateByPrimaryKeySelective(order) 回填 invoiceRecordId 到 xhy_chamber_order（新建订单此时主键为空，通常不执行） | xhy_chamber_order | 订单更新开票记录 ID | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L622-L626`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L35` |
+| 8 | 无条件（前置校验通过后执行） | orderMapper.insertSelective(order) 写 xhy_chamber_order 并回填自增主键 | xhy_chamber_order | 订单落库，orderSn/金额/支付状态持久化 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1228` |
+| 9 | 无条件（前置校验通过后执行） | orderItemService.insertBatch(singletonList(item)) 内 orderItemMapper.insertSelective(item) 写 xhy_chamber_order_item | xhy_chamber_order_item | 订单明细落库（buyNum=1、总价=商品价） | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderItemServiceImpl.java#L51-L62`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1231-L1240` |
+| 10 | 无条件（前置校验通过后执行） | ResponseUtil.ok(order) 返回新建订单对象 | ResponseUtil | HTTP 200、业务码 0、data 为新订单 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L74-L75`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_chamber_order`：orderMapper.insertSelective(order) 新建订单；orderMapper.updateByPrimaryKeySelective(order) 回填 invoiceRecordId（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1228`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L35`）
+- **db_write** `xhy_chamber_order_item`：orderItemMapper.insertSelective(item) 逐条插入订单明细（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderItemServiceImpl.java#L60`）
+- **db_write** `zp_invoice_record`：invoiceRecordMapper.insertSelective(record) 写入开票记录（状态 TODO）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L89`）
+- **db_write** `xhy_form_answer`：answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 写发票抬头表单答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572`）
+- **redis** `Constants.FIELD_OPTION_COUNT + 字段/选项 ID`：表单读侧 redisUtil.get 与写侧 redisUtil.incr 维护选项已选数量缓存（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`）
+- **transaction** `OrderServiceImpl.insertOrder / InvoiceServiceImpl.addRecord / FormServiceImpl.saveAnswers`：@Transactional(rollbackFor=Exception.class) 覆盖订单创建，开票记录与表单答案各自在嵌套事务内写入（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1201`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86`）
+
+### 5.3 边界条件与异常分支
+
+- isNeedInvoice 为真但发票抬头/邮箱/税号为空 → HTTP 200、业务码 447，提示 发票必填项不能为空（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1206`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 序列号生成时系统时钟回拨（nowTime < lastStamp） → HTTP 200，抛 RuntimeException 由全局异常处理返回错误（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+- 发票抬头解析后无有效企业信息（无效税号） → HTTP 200、业务码 447，提示 发票信息保存失败，无效的税号（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L129`）
+- 发票抬头匹配不到企业信息 → HTTP 200、业务码 447，提示 发票信息保存失败，发票抬头错误（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L134`）
+- 保存表单答案时 recordId/shId/formId/answers 为空 → HTTP 200、业务码 447，提示对应字段不能为空（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3235`）
+- 同一用户重复提交表单答案 → HTTP 200、业务码 447，提示 您已提交，请勿重复提交（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240`）
+- 单选/多选选项已选数量超过上限 → HTTP 200、业务码 447，提示 选项数量已满（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296`）
+- 请求未携带有效管理端令牌或租户上下文注入失败 → HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- InvoiceServiceImpl.dealFormAnswer 方法体被切片截断，税号/抬头校验的完整链路依据 businessThrows 推断。
+- 发票抬头表单答案落库的触发条件（invoiceHeaderAnswer 非空）位于被截断的 addRecord 流程内。
+- ChamberOrderDto.goodsId 为空时缺少显式校验，可能抛运行时异常，闭包内无对应业务码。
+- 发票抬头企业信息查询 CompanyInfoQuery.searchByCompanyName 的外部依赖实现未展开。
+- Redis 选项计数仅在字段启用计数（counterEnable）时生效，具体开关配置未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -367,7 +412,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/63 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/64 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

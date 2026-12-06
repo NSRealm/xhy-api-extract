@@ -1,0 +1,257 @@
+{
+  "summary": "管理端批量生成证书编号接口（/admin/cert/batchGenNo）：需 Bearer 令牌与管理端主体校验，shId 由 @RequestShId 注入以隔离租户。流程为按 shId 查 zp_cert 模板、加载 xhy_no_rule 编号规则、读取 zp_member_cert 会员证书与表单答案/字段，逐条按规则生成编号并回填答案，最终批量更新 zp_member_cert、xhy_form_answer 并推进 xhy_no_rule 与 xhy_no_job_level_config 游标；事务边界含独立的 REQUIRES_NEW 计数器事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 certId+shId 查证书模板 certMapper.selectByExampleLimitOne(certExample)（zp_cert），并 openBatch 经 certNoMapper.selectByExample 加载 xhy_no_rule 规则、设置 updateIncr=false",
+      "targets": [
+        "zp_cert",
+        "xhy_no_rule"
+      ],
+      "outcome": "模板存在则继续；模板为空抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2111",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L470"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取会员证书 memberCertMapper.selectByExample(example)（zp_member_cert），并分批读取表单答案、xhy_global_form_config 配置与 xhy_form_field 字段；shId 为空抛 NoAuthorityException",
+      "targets": [
+        "zp_member_cert",
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "得到会员证书列表与答案映射，供逐条生成编号",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L558-L570",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6203-L6226"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L2121 if (memberCert != null && StringUtils.isBlank(memberCert.getCertNo()) && formAnswer != null) 成立时触发",
+      "action": "对无编号证书调用 certNoBatchHandle.nextNo → xhyNoService.genNo 拼号，并按标签读 noJobLevelConfigMapper.selectByExampleLimitOne(example)（xhy_no_job_level_config）",
+      "targets": [
+        "xhy_no_job_level_config",
+        "zp_member_cert"
+      ],
+      "outcome": "生成证书编号并回填答案；无递增规则片段时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/cert/spi/CertNoGenerateSpiImpl.java#L42-L47",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoConfigServiceImpl.java#L41"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L401 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType())) 成立时触发",
+      "action": "通用递增片段：noRuleMapper.selectByPrimaryKey(ruleId) 读规则后 noRuleMapper.incrCurrentValue(ruleId,inc) 原子递增 xhy_no_rule 当前值",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "编号规则当前值加 inc，执行于独立 REQUIRES_NEW 事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L58"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L408 if (Objects.equals(XhyNoEnum.INCREASE_JOB_LEVEL.getType(),rule.getType())) 成立时触发",
+      "action": "会员职级递增片段：noJobLevelConfigMapper.selectByExampleLimitOne(example) 读取配置后 incrJobLevelCurrentValue(shId,noId,jobLevelId,inc) 更新 xhy_no_job_level_config 计数器",
+      "targets": [
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "职级计数器递增，执行于独立 REQUIRES_NEW 事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L147"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L415 if (Objects.equals(XhyNoEnum.INCREASE_TAG.getType(),rule.getType())) 成立时触发",
+      "action": "标签递增片段：noJobLevelConfigMapper.selectByExampleLimitOne(example) 读取后 incrTagCurrentValue(shId,noId,tagId,inc) 更新 xhy_no_job_level_config 计数器",
+      "targets": [
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "标签计数器递增，执行于独立 REQUIRES_NEW 事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L135",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L154"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L422 if (Objects.equals(XhyNoEnum.INCREASE_BRANCH.getType(),rule.getType())) 成立时触发",
+      "action": "分支机构递增片段：noJobLevelConfigMapper.lockByBranchId/selectByBranchId 读取后 incrBranchCurrentValue(shId,noId,branch,inc) 更新 xhy_no_job_level_config",
+      "targets": [
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "分支机构计数器递增，执行于独立 REQUIRES_NEW 事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L83",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L84 if (config == null) 成立时触发",
+      "action": "分支机构配置不存在时 noJobLevelConfigMapper.insertSelective(config) 插入 xhy_no_job_level_config 配置行",
+      "targets": [
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "补建计数器配置记录后继续递增",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L446 if (!noBo.getAllFragments().isEmpty()) 成立时触发",
+      "action": "commit 阶段集中推进游标：certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 批量更新 xhy_no_rule",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "编号规则片段的当前值落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L446"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberCertMapper.batchUpdateSelective(memberCertList) 批量回写证书编号到 zp_member_cert",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "证书编号持久化",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2128",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2105-L2130"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.batchUpdateAnswer → answerMapper.batchUpdateSelective(updateList) 批量更新 xhy_form_answer 中的证书编号答案",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案落库后返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3567-L3573"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.batchUpdateSelective(memberCertList) 批量回写证书编号 certNo",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2128"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchUpdateSelective(updateList) 回填证书编号到表单答案 answers",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 推进规则当前值；noRuleMapper.incrCurrentValue(ruleId,inc) 原子递增",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "incrJobLevelCurrentValue/incrTagCurrentValue/incrBranchCurrentValue/insertSelective 维护职级、标签、分支机构计数器",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberCertServiceImpl#batchGenNo / XhyNoRuleAllocator",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹批量生成；计数器分配方法为 PROPAGATION_REQUIRES_NEW 独立事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L812",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "redis FIELD_OPTION_COUNT:*",
+      "detail": "读取表单字段选项计数（redisUtil.get），异常静默吞掉，仅影响字段选项计数展示",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "证书模板不存在（certId 不属于当前 shId 或已删除）",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到证书模板信息”",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2112"
+      ]
+    },
+    {
+      "condition": "编号规则中没有可递增片段（CommonUtil.collectionIsNull(change)）",
+      "result": "返回 HTTP 200、业务码 447，提示“请先设置可递增的编号规则！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "condition": "租户上下文未注入 shId（@RequestShId 解析为空）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L565"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 certId 或 mcIds",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（certId 非整数、mcIds 非 Long 集合）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "编号规则策略校验失败（AssertUtils.throwMsg，如未设置编号标签、职级规则或默认值为空）",
+      "result": "生成编号阶段随 throwException 抛出异常，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/noRuleStrategy/impl/ConstantTagRule.java#L29-L40"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "XhyNoRuleAllocator 的原子分配分支是否在本路径触发取决于规则类型与 atomicAllocate 开关，静态无法完全判定",
+    "updateIncr=false 时游标由 commit() 统一推进，各规则策略 updateCurrentValue 实现未在切片中展开",
+    "表单答案按 BatchExecutor 分批读取，批大小/去重逻辑在工具类内，切片未展开",
+    "编号拼号策略由 NoRuleFactory 按 type 动态分发，具体格式依赖 xhy_no_rule 配置",
+    "redis 选项计数读取异常被静默吞掉，计数缺失不影响编号生成"
+  ]
+}

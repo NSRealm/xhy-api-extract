@@ -78,7 +78,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端预生成证书小程序码的接口（GET /admin/cert/getCertQrCode）。访问需管理端 Bearer 令牌与主体类型校验，经请求签名拦截并由 @RequestShId 注入租户 shId，无其它查询参数。流程为雪花算法生成 id、按 shId 读 zp_chamber 取小程序 appid/secret，经 Redis 缓存 access_token 调用微信 getwxacodeunlimit 生成小程序码字节流并上传 COS，返回 {id, qrCode}（CDN 地址）。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET 请求：@RequestShId 注入租户 shId，无其它参数，调用 certService.getQrCode(shId) 转发 memberCertService.createQrCode(shId)。 | certService.getQrCode | 进入小程序码生成流程。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L295-L302` |
+| 2 | 无条件（前置校验通过后执行） | SequenceUtils.getLongSequence() 生成唯一 id；若 nowTime < lastStamp 则抛出 RuntimeException（Clock moved backwards. Refusing to generate id）。 | id | 得到 long 型 id；时钟回拨时请求抛 RuntimeException 中断。 | `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103` |
+| 3 | 仅在 shId 不为 null 时查询 zp_chamber，查不到返回 null | chamberReadSpi.getById(shId) 内 tkChamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber，记录不存在返回 null，否则拷贝为 ChamberBo（含 appid/secret）。 | zp_chamber, ChamberBo | 得到商会 ChamberBo 或 null。 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L23-L35` |
+| 4 | 仅在商会信息 chamber 非空时执行（源码未显式判空） | genQrCode(chamber, id) 调用 wxQrCodeUtil.getWxaCodeUnLimit(appid, secret, package-home/pages/certDetail/certDetail, chamber.getId(), id, true)。 | wxQrCodeUtil.getWxaCodeUnLimit | 进入获取 access_token 并生成小程序码图片流程。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L1300-L1303` |
+| 5 | 仅在 appId 非空时执行（appId 为空直接返回空 token） | getAccessToken：先 redisUtil.get(Constants.MINA_TOKEN+appId) 读缓存；未命中再 POST 微信 stable_token，token 非空时 redisUtil.set(...,7000) 回写。 | Redis access_token 缓存, 微信 stable_token | 返回 accessToken；微信返回空或 token 为空时返回空串并记录日志。 | `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L55`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57-L79` |
+| 6 | 仅在 accessToken 非空（StringUtils.isBlank 为 false）时执行 | getQrCodeUnLimit POST 微信 /wxa/getwxacodeunlimit 取图片字节，再 cosClientUtils.uploadFile(bytes, shId, QR_CODE, JPG) 上传 COS。 | 微信 getwxacodeunlimit, COS 对象存储 | 返回 CDN 图片地址作为 qrCode；accessToken 为空时 qrCode 为空串。 | `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L208-L216`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120` |
+| 7 | 无条件（前置校验通过后执行） | createQrCode 组装 Map 放入 id 与 qrCode；控制器通过 ResponseUtil.ok(map) 返回。 | id, qrCode | HTTP 200、业务码 0，data 为 {id, qrCode}。 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L2024-L2027`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.MINA_TOKEN + appId`：读取小程序 access_token 缓存；未命中时获取 token 后以 7000 秒 TTL 回写 Redis。（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78`）
+- **other** `https://api.weixin.qq.com/cgi-bin/stable_token 与 https://api.weixin.qq.com/wxa/getwxacodeunlimit`：通过 restTemplate 调用微信开放接口获取 access_token 与小程序码图片字节流（外部 HTTP 调用，非 Feign 跨服务调用）。（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L155`）
+- **file** `COS 对象存储（cosClientUtils.uploadFile）`：将微信返回的小程序码图片上传对象存储，文件名 shy/{shId}{QR_CODE 路径}{UUID}.jpg，返回 CDN 地址。（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1120`）
+
+### 5.3 边界条件与异常分支
+
+- @RequestShId 无法注入当前租户 shId（上下文注入缺失） → 返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 系统时钟回拨，nowTime < lastStamp（L102 if (nowTime < lastStamp)） → 抛出 RuntimeException（Clock moved backwards. Refusing to generate id），请求失败且 digest 未给出业务码映射。（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+- 小程序 appId 为空，或获取 access_token 失败导致 token 为空 → getWxaCodeUnLimit 直接返回空字符串，接口仍返回 HTTP 200、业务码 0，qrCode 为空串。（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L48-L50`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L210-L212`）
+- 微信 stable_token 返回空 body，或响应中 token 为空 → 记录错误日志并返回空字符串作为 token，后续不生成小程序码。（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L67-L75`）
+- COS 上传抛 CosClientException → uploadFile 捕获异常返回空字符串，qrCode 为空串（HTTP 200、业务码 0）。（`xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L291-L295`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- shId 为 null 或 zp_chamber 无记录时 chamber 为 null，genQrCode 直接访问 chamber.getAppid() 可能抛 NPE，digest 未给出该异常映射。
+- 微信接口与 COS 上传属外部依赖，restTemplate 抛异常或微信返回错误 JSON 时的最终响应静态无法判定。
+- accessToken 缓存 TTL 以源码 7000 秒为准，微信侧实际有效期与续期策略可能不同。
+- 小程序码地址前缀取决于 COS/CDN 配置（genKey 使用 config.getCdnAddress()），静态无法判定具体域名。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

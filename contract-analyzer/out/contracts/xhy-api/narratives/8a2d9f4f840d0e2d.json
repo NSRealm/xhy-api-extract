@@ -1,0 +1,234 @@
+{
+  "summary": "管理端删除会员：按 shId 与 memberId 查询会员（不存在抛 447），按 userType 分支汇总负责人（无负责人抛 447）。随后在 @Transactional 中逻辑删除 xhy_member 并重排、置 xhy_member_user.deleted、清理 zp_login.memberId，发布 MemberDeleteEvent/MemberModifyEvent 并清会员数缓存。需 admin 主体 Bearer 令牌认证与 @AdminOperateLog 审计。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器接收 shId、memberId，经 @AdminOperateLog(DELETE_MEMBER) 审计后调用 memberService.deleteMember",
+      "targets": [
+        "deleteMember"
+      ],
+      "outcome": "进入服务层删除流程；缺参/类型错误返回 443/445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L381-L383"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional(rollbackFor=Exception.class)，getByIdAndShId → memberMapper.selectByPrimaryKeyWithTenant 读取 xhy_member",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "得到会员记录（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L271-L273"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L274 if (member == null) 成立时触发",
+      "action": "抛出 ValidateException「会员信息有误！」并中断删除流程",
+      "targets": [
+        "ValidateException"
+      ],
+      "outcome": "HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L275"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L795 if (userType == null) 成立时触发",
+      "action": "memberUserMapper.getContactUsers(memberId) 读取 xhy_member_user、xhy_user 联系人用户列表",
+      "targets": [
+        "xhy_member_user",
+        "xhy_user"
+      ],
+      "outcome": "得到联系人用户集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L796"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L795 if (userType == null) 成立时触发",
+      "action": "memberUserMapper.getDelegateUser(memberId) 读取 xhy_member、xhy_user 负责人，追加后按 userType 排序返回",
+      "targets": [
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "得到联系人+负责人合并列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L797"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L802 if (userType == 1) 成立时触发",
+      "action": "memberUserMapper.getDelegateUser(memberId) 读取 xhy_member、xhy_user，返回单元素列表",
+      "targets": [
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "得到仅含负责人的列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L803"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L279 if (primary == null) 成立时触发",
+      "action": "负责人 primary 为空时抛出 ValidateException「删除失败，未找到负责人信息！」",
+      "targets": [
+        "ValidateException"
+      ],
+      "outcome": "HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L280"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberMapper.logicDeleteById 逻辑删除 xhy_member，再 updateSortByDelete(shId,branchId,sortOrder) 重排同分支排序",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "会员被逻辑删除且排序号压缩",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L282-L283"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberUserService.deleteByMemberId → memberUserMapper.updateByExampleSelective 置 xhy_member_user.deleted=true",
+      "targets": [
+        "xhy_member_user"
+      ],
+      "outcome": "会员与用户关联记录逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1078"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "遍历 users 执行 cleanMemberIdByUserId：组装用户/会员信息后 loginMapper.updateByExampleSelective 清理 zp_login.memberId",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "各关联用户登录记录 memberId 被清理",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "发布 MemberDeleteEvent、MemberModifyEvent，并 redisUtil.del(Constants.MEMBER_COUNT+shId) 清除会员数缓存",
+      "targets": [
+        "MemberDeleteEvent",
+        "MemberModifyEvent"
+      ],
+      "outcome": "事件与缓存副作用完成，返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174-L194"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "logicDeleteById 逻辑删除 + updateSortByDelete 重排排序",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L282-L283"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_user",
+      "detail": "updateByExampleSelective(memberUser,example) 置 deleted=true",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1078"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.updateByExampleSelective 清理 memberId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberWriteServiceImpl.deleteMember",
+      "detail": "@Transactional(rollbackFor=Exception.class) 异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L271"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberDeleteEvent, MemberModifyEvent",
+      "detail": "publishEvent(MemberDeleteEvent) 与 publishEvent(MemberModifyEvent)",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L189-L194"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MEMBER_COUNT + shId",
+      "detail": "redisUtil.del 删除协会会员数缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 memberId",
+      "result": "HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "memberId 参数类型转换/绑定校验失败",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "L274 if (member == null)：按 memberId+shId 未查到会员",
+      "result": "HTTP 200、业务码 447（会员信息有误！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L275"
+      ]
+    },
+    {
+      "condition": "L279 if (primary == null)：无 userType==1 的负责人",
+      "result": "HTTP 200、业务码 447（删除失败，未找到负责人信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L280"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getContactUsers/getDelegateUser 的具体 SQL 与返回列由 XML 决定，未逐列展开",
+    "Redis 缓存删除位于事务提交前，缓存与事务一致性未在切片中保证",
+    "users 遍历中 getByIdWithMemberInfo 深层查询较多，仅按静态事实列出相关表",
+    "@AdminOperateLog 审计日志的落库细节未在切片中展开"
+  ]
+}

@@ -1,0 +1,270 @@
+{
+  "summary": "会员端 POST 保存表单答案接口：/mina 匿名准入，Bearer 令牌或开发环境内网直连注入租户身份，控制器方法带 @Idempotent 幂等锁并受请求体缓存过滤器约束。先校验问卷是否允许修改并把答题用时回写到 zp_questionnaire_commit_record，再在 @Transactional 内校验 recordId/shId/formId/answers 与可选字段唯一性，读取 xhy_global_form_config、既有 xhy_form_answer 和字段定义后按页更新或批量插入 xhy_form_answer，并维护选项计数缓存。无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestBody XhyFormAnswer，经 @Idempotent 幂等锁后调用 questionnaireService.checkRecordModifiable(shId, formId, recordId) 并调用 updateCommitTimeUsed",
+      "targets": [
+        "WxFormV2Controller.saveAnswers",
+        "IdempotentAspect"
+      ],
+      "outcome": "幂等与问卷可修改校验通过后进入保存流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxFormV2Controller.java#L220-L229"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 shId+formId 读取问卷 questionnaireMapper.selectByExampleLimitOne(example)（zp_questionnaire），问卷不存在则直接放行",
+      "targets": [
+        "zp_questionnaire",
+        "questionnaireMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "得到问卷配置；allowModify=false 时抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2260-L2265"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "问卷类型为问卷且 timeUsed 合法时，读取提交记录 commitRecordMapper.selectByPrimaryKey(recordId)（zp_questionnaire_commit_record）",
+      "targets": [
+        "zp_questionnaire_commit_record",
+        "commitRecordMapper.selectByPrimaryKey"
+      ],
+      "outcome": "校验提交记录存在、未删除且 shId/questionnaireId 匹配，否则跳过用时回写",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1894-L1919"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "回写答题用时 commitRecordMapper.updateByPrimaryKeySelective(update)，写入 timeUsed 与 updateTime",
+      "targets": [
+        "zp_questionnaire_commit_record",
+        "commitRecordMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "提交记录的答题用时被更新；非法用时（负数或超过 30 天）不覆盖旧值",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1918"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 formAnswers 的 recordId、shId、formId、answers 非空（AssertUtils.error）",
+      "targets": [
+        "XhyFormAnswer",
+        "AssertUtils.error"
+      ],
+      "outcome": "任一为空抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3229-L3264"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L3238 if (formAnswers.getUserId() != null && formAnswers.getUserId() > 0) 成立时触发",
+      "action": "字段唯一性校验：读取 checkUnique=1 的字段 fieldMapper.selectByExample(example)（xhy_form_field，getCheckUniqueFields）",
+      "targets": [
+        "xhy_form_field",
+        "fieldMapper.selectByExample"
+      ],
+      "outcome": "得到参与唯一性校验的字段列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L238-L243"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L4436 if (CollUtil.isNotEmpty(conditions)) 成立时触发",
+      "action": "按 formId/userId 与唯一字段条件调用 answerMapper.getByConditions(formId,userId,conditions,result) 查询 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "answerMapper.getByConditions"
+      ],
+      "outcome": "命中其他记录时抛 ValidateException（业务码 447）「您已提交，请勿重复提交」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4351",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L42-48"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取全局表单配置 formConfigMapper.selectByPrimaryKey(shId)（xhy_global_form_config）与当前记录既有答案 answerMapper.selectByExample(example)（xhy_form_answer，idx asc,id asc 排序）",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_answer",
+        "answerMapper.selectByExample"
+      ],
+      "outcome": "得到按 pageId 分组的既有答案，用于决定每页走更新还是新增",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1213-L1231"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按答案字段 id 补读字段定义 fieldMapper.selectByExample(example)（getFieldByIds），移除查不到定义的答案项；子表单答案递归调用 saveAnswers 保存",
+      "targets": [
+        "xhy_form_field",
+        "FormServiceImpl.fillAnswerFields"
+      ],
+      "outcome": "请求答案被补全字段属性，非本表单字段被丢弃",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1490-L1498",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3266-L3285"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "已存在页答案走 doUpdatePageAns：answerMapper.updateByExampleSelective(answer,example) 与 answerMapper.batchUpdateSelective(updateList) 更新 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer",
+        "answerMapper.updateByExampleSelective",
+        "answerMapper.batchUpdateSelective"
+      ],
+      "outcome": "该页答案被本次提交内容覆盖，并同步选项计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "不存在页答案走 doAddPageAns：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量插入 xhy_form_answer，并按计数开关调整 Redis 选项计数",
+      "targets": [
+        "xhy_form_answer",
+        "answerMapper.batchInsertSelectiveWithoutGeneratedKeys"
+      ],
+      "outcome": "新页答案落库；选项计数已满时抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3301-L3310"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ResponseUtil.ok()",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，无返回数据体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxFormV2Controller.java#L220-L229"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 新增页答案，answerMapper.updateByExampleSelective(answer,example) 与 answerMapper.batchUpdateSelective(updateList) 更新已存在页答案，均写 xhy_form_answer",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_commit_record",
+      "detail": "commitRecordMapper.updateByPrimaryKeySelective(update) 回写提交记录的 timeUsed 与 updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1918"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl.saveAnswers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹必填校验、唯一性校验、按页答案写入与选项计数处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT 选项计数缓存",
+      "detail": "仅在 L1294 if (diff < 0) 时读取 redisUtil.get(key)，仅在 L1304 if (diff != 0) 时 redisUtil.incr(key,diff) 增减选项计数；读取字段时另有一次 redisUtil.get 只读",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "问卷配置 allowModify=false（不允许修改已提交记录）",
+      "result": "HTTP 200、业务码 447，提示「该问卷不允许修改已提交记录」",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1891"
+      ]
+    },
+    {
+      "condition": "recordId、shId、formId、answers 任一为空",
+      "result": "HTTP 200、业务码 447，分别提示「recordId不能为空！」「shId不能为空！」「formId不能为空！」「表单答案不能为空！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3229-L3264"
+      ]
+    },
+    {
+      "condition": "userId>0 且答案中唯一字段的值在其它记录中已存在",
+      "result": "HTTP 200、业务码 447，提示「您已提交，请勿重复提交」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3240"
+      ]
+    },
+    {
+      "condition": "选项计数扣减后为负（数量已满）",
+      "result": "HTTP 200、业务码 447，提示「选项：xx，数量已满！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "condition": "问卷不存在或问卷类型非问卷（不统计数据用时）",
+      "result": "跳过用时回写，继续保存答案，最终 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1894-L1919"
+      ]
+    },
+    {
+      "condition": "提交记录不存在、已删除或 shId/questionnaireId 不匹配",
+      "result": "跳过提交记录更新，继续保存答案，最终 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1894-L1919"
+      ]
+    },
+    {
+      "condition": "timeUsed 为负或超过 30 天",
+      "result": "sanitize 为 null，不覆盖提交记录中的旧用时；保存答案仍继续（HTTP 200、业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L798-L806"
+      ]
+    },
+    {
+      "condition": "同一请求并发或重复提交（@Idempotent 幂等锁命中）",
+      "result": "由 IdempotentAspect 直接拦截重复请求，不再执行保存逻辑（HTTP 状态与业务码未在 digest 标注）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "doUpdatePageAns、doAddPageAns、dealAns 源码被截断，按页内 idx 拆分与合并的具体规则无法完全静态确认。",
+    "updateUserInfo 分支（L3260）在本接口固定传 false，故不读取 xhy_user、也不发布 UserPersonInfoSyncEvent。",
+    "getByConditions 的唯一性校验 SQL 为动态 XML（foreach/if/trim），实际过滤条件只能按 digest 推断。",
+    "问卷提交记录用时回写发生在业务事务之外，两段写库的一致性保障机制不在 digest 范围内。",
+    "选项计数 Redis 与数据库答案写入不在同一事务，计数失败后的补偿策略未在 digest 中说明。"
+  ]
+}

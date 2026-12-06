@@ -1,0 +1,86 @@
+{
+  "summary": "管理端修改会员风采接口（POST /admin/member_guide/update），要求管理端登录态（Bearer/Redis 会话）、签名校验与 @RequestShId 租户注入等横切规则。控制器先校验 guide.id 非空，服务层再按 id+租户查询 zp_member_guide 确认归属，随后 updateByPrimaryKeySelective 更新该表记录，并删除 PC_MEMBER_GUIDE 前缀 Redis 缓存后返回成功。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（入口先做参数校验）",
+      "action": "检查入参 TkMemberGuide.getId() 是否为 null，为空则直接 return ResponseUtil.badArgument()",
+      "targets": ["TkMemberGuide.id"],
+      "outcome": "id 为空时返回 HTTP 200、业务码 443；非空继续",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L111-L114", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 guide.shId=shId 后调用 memberGuideService.update(guide,shId)，内部执行 memberGuideMapper.selectByPrimaryKeyWithTenant(guide.getId(),shId) 按 id+租户读取 zp_member_guide",
+      "targets": ["zp_member_guide", "memberGuideService.update"],
+      "outcome": "查询结果为空时抛 ValidateException(\"会员风采不存在！\")（业务码 447）；否则继续更新",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L213-L217"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 memberGuideMapper.updateByPrimaryKeySelective(guide) 更新 zp_member_guide 记录",
+      "targets": ["zp_member_guide", "memberGuideMapper.updateByPrimaryKeySelective"],
+      "outcome": "会员风采记录按非空字段更新，事务提交后生效",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L207"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 redisUtil.batchDel(Constants.PC_MEMBER_GUIDE + guide.getShId()) 通配扫描并删除该租户会员风采缓存",
+      "targets": ["Redis PC_MEMBER_GUIDE 前缀缓存"],
+      "outcome": "匹配前缀的缓存键被删除，后续读请求缓存失效",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L208", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L126"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()",
+      "targets": ["HTTP 响应体"],
+      "outcome": "返回 HTTP 200、业务码 0 表示修改成功",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L117-L118", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_guide",
+      "detail": "memberGuideMapper.updateByPrimaryKeySelective(guide) 按主键选择性更新 zp_member_guide 记录",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L207"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.PC_MEMBER_GUIDE + shId 前缀",
+      "detail": "redisUtil.batchDel 通过 SCAN 匹配前缀并删除缓存键，finally 中解绑 Redis 连接",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L208", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L112-L128"]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberGuideServiceImpl.update",
+      "detail": "update(guide,shId) 与 update(guide) 均标注 @Transactional(rollbackFor=Exception.class)，异常时整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L212", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L205"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "guide.id 为 null",
+      "result": "返回 HTTP 200、业务码 443（参数校验失败）",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberGuideController.java#L112-L114", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "按 id+租户查不到会员风采（memberGuide == null）",
+      "result": "返回 HTTP 200、业务码 447，异常信息“会员风采不存在！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberGuideServiceImpl.java#L216-L218", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    },
+    {
+      "condition": "@RequestShId 上下文租户注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    }
+  ],
+  "uncertainties": [
+    "updateByPrimaryKeySelective 的具体 SET 列由动态 SQL 生成，digest 未展开对应 XML。",
+    "redisUtil.batchDel 底层 SCAN 游标遍历与删除的完整中间件行为未在 digest 中展开。"
+  ]
+}

@@ -44,8 +44,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -124,7 +124,28 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员变更配置查询接口：GET /mms/changeApply/getConfig 按必填 shId、changeType 查询 xhy_change_apply_config 中未删除的配置并返回。需 Bearer 令牌与请求签名校验；纯只读，无写库、无跨服务调用、无事务副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | MmsChangeApplyController.getConfig 接收必填 query 参数 shId、changeType，调用 changeApplyService.getConfig(shId, changeType) | GET /mms/changeApply/getConfig, changeApplyService.getConfig | 进入配置查询服务层 | `xhy-api/src/main/java/com/shy/mms/controller/MmsChangeApplyController.java#L86-L91` |
+| 2 | 无条件（前置校验通过后执行） | 构造 ZPExample 条件 shId、changeType、deleted=false，执行 changeApplyConfigMapper.selectByExampleLimitOne(example) 读取 xhy_change_apply_config | xhy_change_apply_config | 命中返回配置实体，未命中返回 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L562-L567` |
+| 3 | 无条件（前置校验通过后执行） | controller 以 ResponseUtil.ok(config) 包装查询结果返回 | ApiResult<XhyChangeApplyConfig> | HTTP 200、业务码 0，data 为配置实体或 null | `xhy-api/src/main/java/com/shy/mms/controller/MmsChangeApplyController.java#L89-L90`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId 或 changeType → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- shId/changeType 非整数导致参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- shId+changeType 无匹配配置，或配置 deleted=true → 返回 HTTP 200、业务码 0，data 为 null（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChangeApplyServiceImpl.java#L564-L566`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 若同一 shId+changeType 存在多条未删除配置，selectByExampleLimitOne 的选取顺序依赖 SQL，未静态确认。
+- 配置实体各字段的业务含义由未展示的 xhy_change_apply_config 表结构决定，未静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

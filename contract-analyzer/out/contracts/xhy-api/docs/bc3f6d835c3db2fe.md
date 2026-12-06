@@ -54,6 +54,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（5 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -78,7 +79,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端批量给报名主体添加活动标签（POST /admin/activityTag/batchAddTags），admin_required 鉴权，请求体 AcitivityTagDto 携带 tagId、shId、signUserIds。服务先校验标签可用与报名人员归属，再去重已打过的关系，批量写入 xhy_sign_user_tag，随后按每人剩余标签重算冗余 tagId 并更新/清空 xhy_sign_up_user；无事务、无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @RequestBody @Validated AcitivityTagDto acitivityTagDto 并调用 activityTagService.batchAddTags(acitivityTagDto)。 | acitivityTagDto, tagId, signUserIds | 进入服务层 batchAddTags。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityTagController.java#L72-L77` |
+| 2 | 无条件（前置校验通过后执行） | requireAvailableTag(tagId, shId)：tagId 为空抛错；否则 tagMapper.selectByPrimaryKey(tagId) 查 zp_activity_tag，标签不存在/已删除或 shId 既非 0 也不等于当前租户时抛错。 | zp_activity_tag, tagId | 校验失败抛 ValidateException（业务码 447“标签不存在！”）；通过则继续。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L374-L386` |
+| 3 | 无条件（前置校验通过后执行） | requireSignUpUsers(signUserIds, shId)：列表为空抛错；去重去 null 后 signUpUserMapper.selectCountByExample 统计 xhy_sign_up_user（shId+id in+deleted=0），数量与入参不一致抛错。 | xhy_sign_up_user, signUserIds | 校验失败抛业务码 447（“报名人员不能为空！”/“报名人员不存在！”）；通过则继续。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L388-L404` |
+| 4 | 无条件（前置校验通过后执行） | getBySignUserIdsAndTag(shId, signUserIds, tagId) 用 userTagMapper.selectByExample 查 xhy_sign_user_tag 已存在关系，并把已打过该标签的 signUserId 从入参列表中 removeAll。 | xhy_sign_user_tag | 入参 signUserIds 只保留尚未打该标签的人员。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L426-L430`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L367-L372` |
+| 5 | 仅在 L432 if (acitivityTagDto.getSignUserIds().isEmpty()) 成立时触发 | 直接 return，跳过批量插入与冗余标签更新（全部人员已打过该标签，避免空 IN 查询）。 | acitivityTagDto.signUserIds | 接口正常返回，不产生任何写库。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L431-L434` |
+| 6 | 无条件（前置校验通过后执行） | 为剩余 signUserId 构造 XhySignUserTag（SequenceUtils.getLongSequence() 生成 id，补 createTime/updateTime），userTagMapper.batchInsertSelectiveWithoutGeneratedKeys(addItems) 批量写入 xhy_sign_user_tag。 | xhy_sign_user_tag | 新增人员-标签关系落库。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L435-L446` |
+| 7 | 无条件（前置校验通过后执行） | dealTag(shId, signUserIds)：getSignUserTagBySignUserIds(shId, signUserIds) 读 xhy_sign_user_tag（deleted=0，shId 非空时限定 shId），按 signUserId 分组出每人剩余 tagId 列表。 | xhy_sign_user_tag | 得到 userTagMap 供重算冗余 tagId 使用。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L448`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L358-L365` |
+| 8 | 仅在 L457 if (userTagMap.containsKey(e)) 成立时触发 | getMinTagId(该用户 tagIds) 取 sortOrder 最靠前的标签（多标签时 tagMapper.selectByExample 查 zp_activity_tag），再 signUpUserWriteSupport.updateById 调 signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 回写冗余 tagId。 | xhy_sign_up_user, zp_activity_tag | 报名人 xhy_sign_up_user.tagId 更新为当前排序最靠前标签。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L457-L462`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L36-L39` |
+| 9 | 仅在 L457 else !(userTagMap.containsKey(e)) 成立时触发 | signUpUserWriteSupport.clearTagId(shId, e) 调 signUpUserMapper.clearTagId 清空该报名人在 xhy_sign_up_user 上的冗余标签。 | xhy_sign_up_user | 报名人冗余标签被清空（当时无任何剩余标签）。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L463-L465`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L44-L46` |
+| 10 | 无条件（前置校验通过后执行） | 控制器 return ResponseUtil.ok()。 | HTTP 响应 | 返回 HTTP 200、业务码 0，data 为空。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityTagController.java#L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_user_tag`：userTagMapper.batchInsertSelectiveWithoutGeneratedKeys(addItems) 批量插入人员-标签关系（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L446`）
+- **db_write** `xhy_sign_up_user`：signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 在 L457 if (userTagMap.containsKey(e)) 时回写 tagId；signUpUserMapper.clearTagId(shId,signUserId) 在 else 分支清空 tagId（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L45`）
+
+### 5.3 边界条件与异常分支
+
+- tagId 为空（请求体未带标签 id） → 返回 HTTP 200、业务码 447“标签不存在！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L378-L379`）
+- 标签不存在、已删除，或标签 shId 既非 0 也不等于当前租户 shId → 返回 HTTP 200、业务码 447“标签不存在！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L381-L384`）
+- signUserIds 为空或去重去 null 后为空 → 返回 HTTP 200、业务码 447“报名人员不能为空！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L392-L397`）
+- 存在 signUserId 不属于当前 shId（未删除报名人数量与入参不一致） → 返回 HTTP 200、业务码 447“报名人员不存在！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L401-L402`）
+- 全部待处理人员均已打过该标签（移除已存在关系后列表为空） → 返回 HTTP 200、业务码 0，直接 return，不产生写库（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L431-L434`）
+- SequenceUtils.getLongSequence() 检测到时钟回拨 → 抛出 RuntimeException“Clock moved backwards. Refusing to generate id”，digest 标注 HTTP 200 但未给出业务码（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- AcitivityTagDto 的 @Validated 约束以及 shId 来源未在 digest 展开（控制器未显式 setShId）。
+- getMinTagId 仅在标签数>1 时查 zp_activity_tag，sortOrder 的具体语义与默认值未在 digest 说明。
+- batchInsertSelectiveWithoutGeneratedKeys 与 clearTagId 的 XML 映射、批量大小未在 digest 中给出。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

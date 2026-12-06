@@ -1,0 +1,228 @@
+{
+  "summary": "会员端会费官方函接口：GET /mina/wx/officialLetter/findMemberFeeOfficialLetter，按缴费会员、职务、套餐与年数渲染会费通知函。控制器注入 @LoginInfo 主体，旧链接用本人会籍补全 memberId，跨商会 memberId 直接抛 NoAuthorityException（426）；接口受 /mina 匿名准入、Bearer 令牌、请求签名与 IP+URI 频控约束。服务按 shId+type=2 查 xhy_official_letter，命中且传 memberId 时读取 xhy_member、zp_job、xhy_user、xhy_company、xhy_global_config，按套餐键/年数/默认口径算会费并可用会籍剩余会费抵扣，最后替换变量返回；全程只读、无写库与事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（通过 /mina 准入、Bearer 令牌与请求签名校验后执行）",
+      "action": "控制器绑定 shId、userId（必填）与 memberId、orderSn、memberFeeOptionKey、payYear，注入 @LoginInfo XhyPrincipal；memberId 为空且 userId/shId 均为本人时取 principal.getMemberId()。",
+      "targets": [
+        "WxOfficialLetterController#findMemberFeeOfficialLetter",
+        "XhyPrincipal"
+      ],
+      "outcome": "确定本次缴费目标 memberId，进入业务查询",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxOfficialLetterController.java#L38-L47"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L48 if (memberId != null && memberId > 0 && !Objects.equals(shId,principal.getShId())) 时触发",
+      "action": "抛出 new NoAuthorityException() 拦截跨商会代缴请求；否则调用 officialLetterService.findMemberFeeOfficialLetter(shId,userId,memberId,orderSn,memberFeeOptionKey,payYear)。",
+      "targets": [
+        "NoAuthorityException",
+        "OfficialLetterServiceImpl.findMemberFeeOfficialLetter"
+      ],
+      "outcome": "越权时返回 HTTP 200、业务码 426；否则继续查询官方函",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxOfficialLetterController.java#L48-L52"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（进入服务方法后执行）",
+      "action": "findByType(shId,2) 按 shId、type=2、deleted=false 执行 officialLetterMapper.selectByExampleLimitOne(example) 读取 xhy_official_letter 会费函模板。",
+      "targets": [
+        "xhy_official_letter",
+        "officialLetterMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "命中返回会费函模板，未命中 officialLetter 为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L141",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L96-L98"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L142 if (officialLetter != null && memberId != null && memberId > 0) 时触发",
+      "action": "memberService.getMemberById 读 xhy_member 并校验 shId 与 deleted；jobService.findById(orderSn 或 member.getJobId()) 执行 jobMapper.selectByPrimaryKey 读 zp_job 并校验，任一不合法抛 ValidateException。",
+      "targets": [
+        "xhy_member",
+        "zp_job"
+      ],
+      "outcome": "校验失败返回业务码 447（未找到缴费会员 / 未找到缴费会员等级）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L144-L151"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L142 if (officialLetter != null && memberId != null && memberId > 0) 时触发",
+      "action": "userQueryService.getById(member.getUserId()) 读 xhy_user 作为经办人变量；member.companyId>0 时 companyQueryService.findById 读 xhy_company 并校验，单位不合法抛 ValidateException。",
+      "targets": [
+        "xhy_user",
+        "xhy_company"
+      ],
+      "outcome": "组装姓名/单位名变量；单位不合法返回业务码 447（未找到缴费单位）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L153-L166"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L142 if (officialLetter != null && memberId != null && memberId > 0) 时触发",
+      "action": "chamberConfigService.getGlobalConfig(shId) 执行 globalConfigMapper.selectByPrimaryKey 读 xhy_global_config；若 jobChanged 且未开启 memberFeeChosen 抛 ValidateException。",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "继续会费计算；未开启会费职务选择返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L167-L173"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L176 if (selectedOption) 时触发",
+      "action": "调用 memberFeeService.resolveMemberFeePaymentPlan(member,job,chamberSetting,memberFeeOptionKey,jobChanged) 取套餐金额；参数不完整或套餐不匹配抛 ValidateException。",
+      "targets": [
+        "MemberFeeServiceImpl.resolveMemberFeePaymentPlan"
+      ],
+      "outcome": "得到所选套餐会费；失败返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L365-L375",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L176-L178"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L179 if (payYear != null) 时触发（memberFeeOptionKey 为空）",
+      "action": "调用 memberFeeService.getMembershipPayFeeByMember(member,job,payYear,jobChanged,chamberSetting) 按年数计算会费，payYear<=0 抛 ValidateException。",
+      "targets": [
+        "MemberFeeServiceImpl.getMembershipPayFeeByMember"
+      ],
+      "outcome": "得到按年缴费会费；年数非法返回业务码 447（缴费年数必须大于0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L179-L181"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L182 else 分支时触发（memberFeeOptionKey 为空且 payYear 为空）",
+      "action": "jobChanged 时取 job.getMembershipFees()，否则调用 memberFeeService.getMembershipFeeByMemberId(member,job) 按会员定制价或等级标准价计算 memberFee。",
+      "targets": [
+        "MemberFeeServiceImpl.getMembershipFeeByMemberId"
+      ],
+      "outcome": "得到默认基础会费金额",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L182-L184"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L186 if (jobChanged && (selectedOption || Objects.equals(job.getFeeType(),1))) 时触发",
+      "action": "memberService.getJobMembership(member.getId(),shId) 读会籍（xhy_member/zp_job/zp_role）取 remainFee，从 memberFee 中抵扣，套餐场景下限为 0。",
+      "targets": [
+        "xhy_member",
+        "ZpMyJobMemShipList.remainFee"
+      ],
+      "outcome": "会费按剩余会费抵扣后减少或不变",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L387",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L186-L193"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L142 if (officialLetter != null && memberId != null && memberId > 0) 时触发",
+      "action": "设置 memberType 并调用 replaceVarIfNecessary 替换公司名、会费、职务、姓名、创建时间变量后返回 XhyOfficialLetter。",
+      "targets": [
+        "XhyOfficialLetter.content",
+        "replaceVarIfNecessary"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0 与变量已替换的会费函",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L195-L197",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L214-L244"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L201 if (officialLetter != null && userId != null) 时触发",
+      "action": "旧链接分支（memberId 缺失）：MemberUserService.getByIdWithMemberInfo(userId) 读 xhy_member_user/xhy_member，取首个会籍金额作为 memberFee 后 replaceVarIfNecessary 替换变量。",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "返回带会费变量的官方函，无写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L201-L210"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 shId 或 userId（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "memberId > 0 且 shId 与登录主体的 shId 不一致（跨商会代缴）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxOfficialLetterController.java#L48-L49",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "缴费会员不存在、跨商会或已逻辑删除",
+      "result": "返回 HTTP 200、业务码 447（未找到缴费会员）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L145-L147"
+      ]
+    },
+    {
+      "condition": "会员等级不存在、跨商会或已删除",
+      "result": "返回 HTTP 200、业务码 447（未找到缴费会员等级）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L150-L151"
+      ]
+    },
+    {
+      "condition": "缴费单位不存在、跨商会或已删除",
+      "result": "返回 HTTP 200、业务码 447（未找到缴费单位）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L161-L163"
+      ]
+    },
+    {
+      "condition": "jobChanged 且商会未开启会员会费职务选择",
+      "result": "返回 HTTP 200、业务码 447（当前商会未开启会费职务选择）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfficialLetterServiceImpl.java#L171-L172"
+      ]
+    },
+    {
+      "condition": "套餐参数不完整或所选套餐已变更",
+      "result": "返回 HTTP 200、业务码 447（会费套餐参数不完整 / 会费套餐已变更）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L369-L375"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "会费套餐分档与定制价（getMemberFeePaymentPlans、getV2CustomMemberFeePriceConfig）源码被截断，金额规则无法完全静态判定。",
+    "replaceVarIfNecessary 模板变量内容依赖官方函富文本配置，替换结果依赖运行期数据。",
+    "getJobMembership/buildJobMembershipDetail 及 XhyMemberMapper.xml 动态 SQL 未完全展开，剩余会费口径无法静态确定。",
+    "旧链接分支中 XhyUser.memberInfos 的填充来源（getByIdWithMemberInfo）源码截断，仅据调用点推断。",
+    "@LoginInfo 在 /mina 匿名或旧版令牌场景下 principal 的取值依赖会员端过滤器实现，未逐条展开。"
+  ]
+}

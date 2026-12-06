@@ -47,7 +47,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -229,7 +229,7 @@
 
 ### 5.3 边界条件与异常分支
 
-- 请求参数类型转换或绑定失败（TypeMismatch/BindException） → 由 GlobeExceptionHandler 处理，返回 HTTP 200，业务码 445（`xhy-info-service/src/main/java/com/info/controller/mms/MmsArticleController.java#L91-L94`）
+- 请求参数类型转换或绑定失败（MethodArgumentTypeMismatchException） → 由 GlobeExceptionHandler 处理，返回 HTTP 200，业务码 445（`xhy-info-service/src/main/java/com/info/controller/mms/MmsArticleController.java#L91-L94`）
 
 ### 5.4 静态不可判定 / 待核实项
 

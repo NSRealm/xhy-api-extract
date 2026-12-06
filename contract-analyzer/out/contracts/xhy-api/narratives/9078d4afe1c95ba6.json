@@ -1,0 +1,172 @@
+{
+  "summary": "支付宝异步支付回调接口（POST /admin/pay/ali/pay-notify），位于安全链白名单，完全跳过认证与主体校验。控制器解析支付宝回调参数并做 RSA2 验签，仅在验签通过且 trade_status 为 TRADE_SUCCESS 时调用 OrderServiceImpl.handleAliPaySuccess（@Transactional）完成订单置已支付与按商品类型分发业务处理，最终回执字符串 success 或 fail。主要副作用：更新 xhy_chamber_order、写 zp_sms_recharge、更新 zp_chamber、发布 SslConfigAfterPaidEvent 并删除短信告警缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取 out_trade_no、trade_status、trade_no 并按 ISO_8859_1 转 UTF-8，调用 AlipaySignature.rsaCheckV1(params, publicKey, UTF-8, RSA2) 验签",
+      "targets": ["HttpServletRequest 回调参数", "aliPayConfig"],
+      "outcome": "验签通过进入分支；验签失败或解析异常记录日志后回执 fail",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L156-L182"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L185 if (\"TRADE_SUCCESS\".equals(tradeStatus)) 时触发",
+      "action": "调用 orderService.handleAliPaySuccess(outTradeNo, tradeNo)，进入 @Transactional(rollbackFor=Exception.class) 事务处理",
+      "targets": ["OrderServiceImpl.handleAliPaySuccess"],
+      "outcome": "事务内完成订单置已支付与业务分发，成功后回执字符串 success",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L185-L189", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L971-L972"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L185 if (\"TRADE_SUCCESS\".equals(tradeStatus)) 时触发",
+      "action": "getByOrderSn 执行 orderMapper.selectByExampleLimitOne(example) 读取 xhy_chamber_order，并校验订单存在且 payNo 为空",
+      "targets": ["xhy_chamber_order"],
+      "outcome": "订单不存在或重复回调抛 ValidateException，由外层 AdminPayController#L195-L198 捕获并回执纯文本字符串 fail",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L102", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L975-L976", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L188", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L185 if (\"TRADE_SUCCESS\".equals(tradeStatus)) 时触发",
+      "action": "updateOrder(order,true) 经 OrderWriteSupport 执行 orderMapper.updateByPrimaryKeySelective(order)，置 payNo、payStatus=1、payTime",
+      "targets": ["xhy_chamber_order"],
+      "outcome": "订单更新为已支付",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L29-L35", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L980"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L185 if (\"TRADE_SUCCESS\".equals(tradeStatus)) 时触发",
+      "action": "dealBusiness 内 orderMapper.selectByPrimaryKey(id) 读订单，orderItemMapper.selectByExample(example) 读 xhy_chamber_order_item 明细",
+      "targets": ["xhy_chamber_order", "xhy_chamber_order_item"],
+      "outcome": "订单缺失抛异常后被外层 catch 捕获回执纯文本 fail；isDeal 已处理或 payStatus!=1 或明细为空时直接返回",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L986-L1002", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderItemServiceImpl.java#L34", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1010 switch (type) 时触发",
+      "action": "type=4 调 dealSmsCharge：smsRechargeMapper.insertSelective(recharge) 写 zp_sms_recharge，再回写订单 subjectId 并再次更新 xhy_chamber_order",
+      "targets": ["zp_sms_recharge", "xhy_chamber_order"],
+      "outcome": "生成短信充值记录并关联到订单",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1111", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1086-L1089"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1010 switch (type) 时触发",
+      "action": "type=6 调 dealProductCharge：chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，updateByPrimaryKeySelective(chamber) 与 reduceChamberSmsNumber(shId,num) 写商会配置与短信余额",
+      "targets": ["zp_chamber"],
+      "outcome": "回写商会等级/到期时间与短信数量；商会不存在或产品类型不存在抛异常并被外层 catch 捕获回执纯文本 fail",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L290", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L131", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1099 if (optUserId != null) 时触发",
+      "action": "insertRecharge 内 userMapper.selectByPrimaryKey(userId) 查询操作人，并执行 redisUtil.del(Constants.SMS_WARN_MESSAGE + shId) 清理短信告警缓存",
+      "targets": ["xhy_user"],
+      "outcome": "返回操作人信息并删除短信告警缓存键",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1115"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L1024 if (orderItems.stream().anyMatch(item -> item != null && GoodsEnum.isSslGoods(item.getGoodsId()))) 时触发",
+      "action": "eventPublisher.publishEvent(new SslConfigAfterPaidEvent(orderId)) 发布证书自动配置事件",
+      "targets": ["SslConfigAfterPaidEvent"],
+      "outcome": "支付事务提交后由监听器异步触发证书一键配置",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1042"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L185 if (\"TRADE_SUCCESS\".equals(tradeStatus)) 时触发",
+      "action": "dealBusiness 末尾 orderMapper.updateByPrimaryKeySelective(order) 将 isDeal 置 true 后再次更新 xhy_chamber_order",
+      "targets": ["xhy_chamber_order"],
+      "outcome": "订单标记为业务已处理",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1028-L1029"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_chamber_order",
+      "detail": "orderMapper.updateByPrimaryKeySelective(order)：置支付状态/支付时间/支付流水号，回填 subjectId 与 isDeal",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L35", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1028-L1029"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_sms_recharge",
+      "detail": "smsRechargeMapper.insertSelective(recharge) 插入短信充值记录",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1111"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.updateByPrimaryKeySelective(chamber) 与 chamberMapper.reduceChamberSmsNumber(shId,num) 更新商会产品配置与短信余额",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L290", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L131"]
+    },
+    {
+      "kind": "transaction",
+      "target": "OrderServiceImpl.handleAliPaySuccess",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹订单置已支付与业务处理，异常时整体回滚",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L971"]
+    },
+    {
+      "kind": "event",
+      "target": "SslConfigAfterPaidEvent",
+      "detail": "eventPublisher.publishEvent 在支付事务提交后触发证书一键配置监听器",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1042"]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.SMS_WARN_MESSAGE + shId",
+      "detail": "redisUtil.del 删除该商会的短信告警缓存键",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1115", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L95"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "支付宝回调参数缺失（如 out_trade_no 为空）导致解析异常",
+      "result": "异常被 catch 捕获，记录日志后 HTTP 200、回执字符串 fail",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L164-L170", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "condition": "验签失败或 trade_status 非 TRADE_SUCCESS",
+      "result": "HTTP 200、回执字符串 fail，不进入订单处理",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L182-L194"]
+    },
+    {
+      "condition": "out_trade_no 查不到订单",
+      "result": "服务层抛出业务异常（订单不存在）触发事务回滚，被 AdminPayController#L195-L198 的 catch(Exception) 捕获并记录日志后返回 HTTP 200、纯文本字符串 fail（不进入 GlobeExceptionHandler）",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L975", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L188", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "condition": "订单 payNo 已存在（重复回调）",
+      "result": "服务层抛出业务异常（重复回调，订单已经回调成功）触发事务回滚，被 AdminPayController#L195-L198 捕获后返回 HTTP 200、纯文本字符串 fail",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L976", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L188", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "condition": "dealBusiness 按订单主键查不到订单记录",
+      "result": "服务层抛出业务异常（未找到有效订单记录）触发事务回滚，被 AdminPayController#L195-L198 捕获后返回 HTTP 200、纯文本字符串 fail",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L989", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L188", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "condition": "短信业务分支订单商品明细为空",
+      "result": "服务层抛出业务异常（订单商品明细缺失）触发事务回滚，被 AdminPayController#L195-L198 捕获后返回 HTTP 200、纯文本字符串 fail",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L1124", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L188", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "condition": "产品缴费分支按 shId 查不到商会",
+      "result": "服务层抛出业务异常（商会不存在）触发事务回滚，被 AdminPayController#L195-L198 捕获后返回 HTTP 200、纯文本字符串 fail",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberProductChargeServiceImpl.java#L33", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L188", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    },
+    {
+      "condition": "产品缴费分支产品类型枚举不存在",
+      "result": "服务层抛出业务异常（该产品类型不存在）触发事务回滚，被 AdminPayController#L195-L198 捕获后返回 HTTP 200、纯文本字符串 fail",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberProductChargeServiceImpl.java#L35", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L188", "xhy-api/src/main/java/com/shy/admin/controller/AdminPayController.java#L195-L198"]
+    }
+  ],
+  "uncertainties": [
+    "insertRecharge 与 userMapper 查询所在方法体已被切片截断，执行顺序依据 dbOps 与 branch 推断。",
+    "zp_chamber 更新与短信扣减的具体触发条件位于被截断的 ChamberProductChargeServiceImpl.dealProductCharge。",
+    "SslConfigAfterPaidListener 监听器的具体行为不在本次闭包内。",
+    "支付宝公钥来源 aliPayConfig.getAliPayCertPath 的外部配置未展开。",
+    "success/fail 之外的回执 mediaType 未在源码中显式声明。"
+  ]
+}

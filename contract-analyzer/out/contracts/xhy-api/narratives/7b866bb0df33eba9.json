@@ -1,0 +1,174 @@
+{
+  "summary": "管理端任职离任：@RequestShId 注入登录租户 shId，@AdminOperateLog 记录审计、@Idempotent 防并发重复提交，依赖管理端 Bearer 认证。事务内按 offerId+shId 读 xhy_member_offer，校验存在性与分会机构权限后置离任状态并 updateByPrimaryKeySelective，再读 xhy_global_form_config 把离任时间回写 xhy_form_answer 静态字段。无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器把 @RequestShId 的 shId 写入 OfferDepartSubmitDto，@Idempotent 幂等锁与 @AdminOperateLog(OFFER_DEPART) 审计生效后调用 memberOfferService.depart(dto)",
+      "targets": [
+        "OfferDepartSubmitDto"
+      ],
+      "outcome": "进入 depart 事务方法",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L202-L210"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取任职记录：memberOfferMapper.selectByPrimaryKeyWithTenant(offerDepartSubmitDto.getOfferId(),offerDepartSubmitDto.getShId()) 查 xhy_member_offer",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "得到任职实体（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L955"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(memberOffer == null,\"未找到任职信息！\") 校验任职记录存在",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "记录为空时返回 HTTP 200、业务码 447「未找到任职信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L957"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）；仅在 L83 if (!Objects.equals(adminBranch,targetBranchId)) 成立时抛出异常",
+      "action": "机构收口 branchScopeGuard.assertBranch(memberOffer.getBranchId())：分会管理员仅可操作本分会任职，任职 branchId 为空按总会 0 处理",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "跨分会操作抛 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "回填离任字段：offerStatus=0、departAttachment、departReason、expireTime=departTime，调用 memberOfferMapper.updateByPrimaryKeySelective(memberOffer) 更新 xhy_member_offer",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "任职记录标记为已离任并写入离任信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L963"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取全局表单配置：formService.getGlobalFormConfig(memberOffer.getShId()) → formConfigMapper.selectByPrimaryKey(shId) 查 xhy_global_form_config，取 memberPool 作为会员池表单 id",
+      "targets": [
+        "xhy_global_form_config"
+      ],
+      "outcome": "得到会员池表单 id 用于回写静态字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "回写到期时间答案：formService.upsertStaticFieldAnswer 调 answerMapper.upsertSingleFieldAnswer(shId,formId,recordId,staticField.getId(),JsonUtils.objectToJson(answer)) 更新 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "表单答案中 StaticFieldPool.EXPIRE_TIME 字段更新为离任日期",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L22-25"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "事务提交后控制器返回 ResponseUtil.ok()；任一步抛异常由 @Transactional(rollbackFor=Exception.class) 整体回滚",
+      "targets": [
+        "MemberOfferServiceImpl#depart"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L953",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L202-L210"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "memberOfferMapper.updateByPrimaryKeySelective(memberOffer) 更新离任状态 offerStatus=0、离任附件/原因与失效时间 expireTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L963"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.upsertSingleFieldAnswer(shId,formId,recordId,staticField.getId(),JsonUtils.objectToJson(answer)) 回写静态字段 EXPIRE_TIME 的离任日期答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L22-25"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberOfferServiceImpl.depart",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹任职状态更新与表单答案回写，任一步异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L953"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "offerId 对应任职不存在或不属于当前租户 shId",
+      "result": "返回 HTTP 200、业务码 447「未找到任职信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L957"
+      ]
+    },
+    {
+      "condition": "分会管理员操作其他分会（或总会）的任职，branchId 与登录 adminBranch 不一致",
+      "result": "抛 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"
+      ]
+    },
+    {
+      "condition": "当前请求上下文缺失（RequestContextUtil.getRequest() 返回 null）",
+      "result": "抛 BizException「系统异常，未获取到请求」，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L38"
+      ]
+    },
+    {
+      "condition": "Redis 会话中查不到该 Bearer token 的认证信息",
+      "result": "抛 AuthorityExpiredException，返回 HTTP 200、业务码 426（全局异常处理）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L45"
+      ]
+    },
+    {
+      "condition": "事务内任一步抛异常（如更新 xhy_member_offer 或回写 xhy_form_answer 失败）",
+      "result": "整体回滚，接口返回 HTTP 200 且携带统一异常业务码",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L953"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "formConfig 为空时 depart 内 formConfig.getMemberPool() 可能空指针，闭包内未见空值保护。",
+    "@Idempotent 的 key 生成与重复提交错误码未在切片展开（IdempotentAspect/IdempotentKeyUtil）。",
+    "upsertSingleFieldAnswer 对不存在答案行是否插入取决于 XhyFormAnswerMapper.xml 的 upsert 语义，切片仅含片段。",
+    "离任时间 departTime 为空时 DateUtil.formatDate 的行为及 DTO 校验注解未展开。",
+    "selectByPrimaryKeyWithTenant 的租户条件是否同时含 deleted 过滤未在切片展开。"
+  ]
+}

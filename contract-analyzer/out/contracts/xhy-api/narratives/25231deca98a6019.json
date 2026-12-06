@@ -1,0 +1,242 @@
+{
+  "summary": "管理端删除分支机构接口（POST /admin/chamber_branch/delete），需 Bearer 令牌与管理端主体校验，仅总会身份可调用（分会身份抛 426），shId 由 @RequestShId 注入。流程依次校验机构归属、读取机构并检查会员占用、逻辑删除分支机构且重排排序值、协会无剩余机构时回写 zp_chamber.haveBranch、发布 BranchDeleteEvent；入驻商会（branchType=3）还会逻辑删除 zp_supply_demand_tag 标签。整个流程处于 @Transactional(rollbackFor=Exception.class) 事务内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验仅总会可执行：branchScopeGuard.assertHeadquarters()，当 currentAdminBranch() > 0 时抛 NoAuthorityException",
+      "targets": [
+        "身份校验"
+      ],
+      "outcome": "分会身份被拒绝（业务码 426），总会继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L92-L93"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 id/shId 非空并读取机构 chamberBranchMapper.selectByPrimaryKeyWithTenant(id,shId)（zp_chamber_branch），校验存在且未删除",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "参数缺失或分支机构不存在/已删除时抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L200-L204"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "再次读取机构 chamberBranchMapper.selectByPrimaryKey(id)（zp_chamber_branch），为空时直接返回 0",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "机构不存在时删除提前结束（返回 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L512"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "查询该机构下未删除会员 memberMapper.selectByExampleLimitOne(example)（xhy_member，shId+branchId+deleted=0），存在则抛 ValidateException",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "机构内仍有会员时拒绝删除（业务码 447，提示“分支机构中存有会员，无法删除！”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L205",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L519"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将机构 deleted 置 1 并 chamberBranchMapper.updateByPrimaryKeySelective(branch) 写 zp_chamber_branch",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "逻辑删除落库；影响行数小于 1 时返回 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L522"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "updateSortByDelete → chamberBranchMapper.updateSortByDelete(shId,sortOrder) 重排同协会分支机构排序（zp_chamber_branch）",
+      "targets": [
+        "zp_chamber_branch"
+      ],
+      "outcome": "被删机构之后的排序值前移",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L555",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/TkChamberBranchMapper.xml#L27-L29"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L529 if (chamberBranches.isEmpty()) 成立时触发",
+      "action": "查询该协会全部分支机构 chamberBranchMapper.selectByExample(example)（zp_chamber_branch），为空时 chamberMapper.updateByPrimaryKeySelective(chamber) 将 zp_chamber.haveBranch 置 0",
+      "targets": [
+        "zp_chamber_branch",
+        "zp_chamber"
+      ],
+      "outcome": "协会无剩余分支机构时重置 haveBranch 标记",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L533"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "发布事件 applicationContext.publishEvent(new BranchDeleteEvent(branch.getShId(),branch.getId()))",
+      "targets": [
+        "BranchDeleteEvent"
+      ],
+      "outcome": "删除事件进入应用事件发布流程，监听实现见 uncertainties",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L536"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L539 if (Integer.valueOf(3).equals(branch.getBranchType())) 成立时触发",
+      "action": "入驻商会类型调用 sdTagService.deleteAllTagById → demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 逻辑删除标签（zp_supply_demand_tag）",
+      "targets": [
+        "zp_supply_demand_tag"
+      ],
+      "outcome": "供需标签对应行 deleted 置 1",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L100",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L539"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 delete(id,shId) 结果，控制器 ResponseUtil.ok() 返回空成功体",
+      "targets": [
+        "返回体"
+      ],
+      "outcome": "成功返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L546-L552",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberBranchController.java#L95-L100"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_branch",
+      "detail": "chamberBranchMapper.updateByPrimaryKeySelective(branch) 逻辑删除 deleted=1；chamberBranchMapper.updateSortByDelete(shId,sortOrder) 重排同协会机构排序",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L522",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L555"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.updateByPrimaryKeySelective(chamber) 在 chamberBranches.isEmpty() 时将 haveBranch 置 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L533"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand_tag",
+      "detail": "demandTagMapper.updateByExampleSelective(zpSupplyDemandTag,example) 逻辑删除入驻商会关联标签",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L100"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "BranchDeleteEvent",
+      "detail": "applicationContext.publishEvent(new BranchDeleteEvent(shId,id)) 发布分支机构删除事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L536"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ChamberBranchServiceImpl#delete",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹删除主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L547"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "当前登录身份为分会（currentAdminBranch() > 0）调用本删除接口",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L92-L93",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "id 或 shId 为空",
+      "result": "返回 HTTP 200、业务码 447，提示“机构参数不正确！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L201"
+      ]
+    },
+    {
+      "condition": "分支机构不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447，提示“分支机构不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L203"
+      ]
+    },
+    {
+      "condition": "分支机构中仍存在未删除会员（exist != null）",
+      "result": "返回 HTTP 200、业务码 447，提示“分支机构中存有会员，无法删除！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L519"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 id",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 非整数导致参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "登录态缺失或上下文注入失败（@RequestShId 无法解析）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "未携带/无效 Bearer 令牌或非管理端主体访问 /admin 前缀",
+      "result": "由 SecurityConfig 鉴权链拦截（管理端主体校验），不进入控制器方法",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "BranchDeleteEvent 的监听实现未在切片内展开，事件处理是否产生额外写库无法静态判定",
+    "updateSortByDelete 的 SQL 排序规则由 TkChamberBranchMapper.xml 决定，具体重排范围未展开",
+    "内层 delete(id) 同样标注 @Transactional，但同类自调用不经过代理，实际回滚边界依赖外层事务",
+    "sdTagService 仅在 branchType=3 时执行，标签记录是否已删除取决于 update 影响行数"
+  ]
+}

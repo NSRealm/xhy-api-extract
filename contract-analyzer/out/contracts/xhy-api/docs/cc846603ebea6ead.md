@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -71,7 +71,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除表单题目（GET），需 admin 主体 Bearer 令牌，并受请求签名、全局 IP+URI 频控等横切约束。服务端先读取 xhy_form_field 题目，再加载同表单题目并解析选项跳转配置，若该题目被其它题目的跳转指向则返回业务码 447；随后逻辑删除主题目，并批量逻辑删除 refId 指向它的引用字段，整体处于事务中。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | fieldMapper.selectByPrimaryKey(id) 读取 xhy_form_field 题目 | xhy_form_field | 取得待删除题目（未做空值校验） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L977` |
+| 2 | 无条件（前置校验通过后执行） | checkJump 经 getFields 读取同表单 xhy_form_field（fieldMapper.selectByExample）并回填 Redis 选项计数，选项跳转 j 含该 id 时抛 ValidateException("题目被关联跳转，无法删除！") | xhy_form_field | 被跳转关联时返回业务码 447，阻断删除 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6572-L6574`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94` |
+| 3 | 无条件（前置校验通过后执行） | fieldMapper.logicDeleteById(id) 逻辑删除 xhy_form_field 主记录 | xhy_form_field | 主题目被逻辑删除 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L979` |
+| 4 | 无条件（前置校验通过后执行） | 以 refId=id 为条件调用 fieldMapper.updateByExampleSelective(record,example) 批量逻辑删除引用字段（deleted=true、updateTime） | xhy_form_field | 引用该题目的字段被同步逻辑删除 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L986` |
+| 5 | 无条件（前置校验通过后执行） | 返回 ResponseUtil.ok()，HTTP 200、业务码 0 |  | 响应成功，无返回数据 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminFormController.java#L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_field`：fieldMapper.logicDeleteById(id) 逻辑删除主题目；fieldMapper.updateByExampleSelective(record,example) 以 refId=id 批量逻辑删除引用字段（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L979`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L986`）
+- **transaction** `FormServiceImpl.deleteField`：@Transactional(rollbackFor=Exception.class) 包裹两次逻辑删除，异常整体回滚（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L975`）
+- **redis** `Constants.FIELD_OPTION_COUNT`：checkJump 读取题目选项计数缓存 redisUtil.get(FIELD_OPTION_COUNT+fieldId+':'+optionId)，仅 counterEnable 且有选项时读取，异常静默忽略（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L52`）
+
+### 5.3 边界条件与异常分支
+
+- 题目被其它题目的选项跳转配置引用（option.j 拆分后含该题目 id） → HTTP 200、业务码 447，消息“题目被关联跳转，无法删除！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6573-L6574`）
+- 缺少必填请求参数 id → HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 参数类型转换失败（非数字） → HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 题目不存在时源码未做 null 校验，checkJump 可能抛 NullPointerException，异常映射未在 digest 中给出。
+- 选项 j 字段按逗号拆分后直接 Long.parseLong，非数字内容会抛 NumberFormatException，异常映射未在 digest 中给出。
+- Redis 选项计数为读操作，失败被静默吞掉；Constants.FIELD_OPTION_COUNT 的具体键值未展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

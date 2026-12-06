@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -110,7 +110,7 @@
 
 - result == 0 提前返回分支与 DAO 返回值差异：ArticleServiceImpl 判断 if (result == 0) return 0 以防止跨租户级联误删，但 XhyArticleDaoImpl.deleteWithEs 调用 articleMapper.deleteWithEs 后未取其返回值而固定返回 1 → 正常执行下 result 恒为 1，不会触发提前返回 0；即使文章不属于当前 shId，仍会继续删除 xhy_article_category 与 xhy_home_slide 中按 articleId 匹配的记录（`xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L409-L413`, `xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L35-L37`）
 - 上下文缺少 @RequestShId 租户身份注入 → 抛出 NoAuthorityException，返回 HTTP 200、businessCode 426（`xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L59`）
-- 路径参数 id 缺失或类型转换失败 → 分别触发 MissingServletRequestParameterException（businessCode 443）或 TypeMismatch/BindException（businessCode 445）（`xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L59`）
+- 路径参数 id 缺失或类型转换失败 → 分别触发 MissingServletRequestParameterException（businessCode 443）或 MethodArgumentTypeMismatchException（businessCode 445）（`xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L59`）
 
 ### 5.4 静态不可判定 / 待核实项
 

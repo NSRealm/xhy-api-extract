@@ -1,0 +1,193 @@
+{
+  "summary": "会员端按报名记录 id 查询活动通行证（GET /mms/activity_user/pass）。该路由在安全白名单内（跳过安全链认证），控制器仍通过 @LoginInfo 取会话主体并强制要求 userId，仅允许查看本人通行证。流程：读 xhy_sign_up_user 校验归属 → getPass 复核 xhy_sign_up_user/xhy_sign_up_info → buildPass 组装活动、用户、会员、费用、证书、议程、资源、座位、奖品与表单信息，报名状态非成功返回 null；全程只读，无写库与 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 @LoginInfo 登录主体（白名单路由回退 Redis 会话）：requirePrincipalUserId 在 principal 为空、userId 为空或 ≤0 时抛 NeedLoginException",
+      "targets": ["XhyPrincipal"],
+      "outcome": "未登录或会话失效返回 HTTP 200、业务码 401；通过后取得 principal.userId",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L351-L356"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireOwnedSignUpUser：requirePrincipalShId 无 shId 抛 ValidateException；signUpUserService.getById 执行 signUpUserMapper.selectByPrimaryKey(id) 读 xhy_sign_up_user",
+      "targets": ["xhy_sign_up_user"],
+      "outcome": "记录不存在、已删除、跨协会或非本人/非代报人时抛 ValidateException（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L333-L344",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L82-L85"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(!Objects.equals(activityUser.getUserId(), userId), 无权查看该通行证！) 二次校验记录归属本人",
+      "targets": ["activityUser.userId"],
+      "outcome": "登录用户与记录 userId 不一致（含代报名人）时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L199-L203",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1453-L1456"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "activityUserService.getPass 执行 getById 再查 signUpUserMapper.selectByPrimaryKey(xhy_sign_up_user) 与 signUpInfoMapper.selectByPrimaryKey(xhy_sign_up_info)，复校 userId/suId 归属",
+      "targets": ["xhy_sign_up_user", "xhy_sign_up_info"],
+      "outcome": "记录缺失或归属不一致分别抛 447（未找到报名人员信息/无权查看/通行证参数不匹配）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1445-L1462",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1613-L1621"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 registrationStatus 属于 SUCCESS 或 SUCCESS_LIVE_PAY 时继续组装",
+      "action": "buildPass 判断 registrationStatus 是否属于 RegistrationStatusEnum.SUCCESS 或 SUCCESS_LIVE_PAY，不属于直接返回 null",
+      "targets": ["ActivityPass"],
+      "outcome": "非成功状态返回 HTTP 200、业务码 0、data=null",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1465-L1469"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装基础通行证：setTagInfo 读 xhy_sign_user_tag/zp_activity_tag，读 xhy_user、xhy_member、xhy_activity、zp_pay_invoice_setting，getFeeListBySignUserId 读 xhy_sign_user_fee/xhy_sign_up_fee",
+      "targets": ["xhy_user", "xhy_activity", "xhy_sign_user_fee"],
+      "outcome": "得到含用户、活动、会员、费用明细的 ActivityPass 基础数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1470-L1478",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2235"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1487 if (member != null && !member.getDeleted()) 或 L1491 if (user.getCompanyId() != null && user.getCompanyId() > 0) 成立时触发",
+      "action": "setMemberPayInfo 读 zp_job 并回填 memberPayTo/memberArrears；公司成员场景 getByCompanyId 读 xhy_member 后回填岗位与缴费信息",
+      "targets": ["xhy_member", "zp_job"],
+      "outcome": "通行证带岗位名、会员缴费至与欠费标记",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1485-L1497",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L275"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1500 if (signUpInfo.getCertId() != null && signUpInfo.getCertId() > 0) 成立时触发",
+      "action": "getCertLevelByUserIdAndCertId 读 zp_member_cert 与 zp_cert，回填 certLevel（无等级时为「无等级」）",
+      "targets": ["zp_member_cert", "zp_cert"],
+      "outcome": "通行证带证书等级信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1499-L1503",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L636"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）；其中座位布局仅在 L1521 if (meetingSeat != null) 成立时触发",
+      "action": "读取并回填议程 zp_activity_agenda_user、资源 zp_activity_resource*、座位 xhy_meeting_seat、奖品 zp_activity_prize*/zp_activity_prize_user",
+      "targets": ["zp_activity_agenda_user", "xhy_meeting_seat", "zp_activity_prize_user"],
+      "outcome": "通行证含已选议程、资源分配、座位标签与奖品列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1512-L1530"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1591 if (totalFee.doubleValue() > 0) 成立时触发费用名称与支付信息查询；支付通知仅在 L1596 else !(request.getPyId() <= 0) 成立时读取",
+      "action": "setFeeName 读 xhy_sign_up_request/xhy_sign_request_fee 取费用名；setSignUpFormInfo 读 xhy_global_form_config/xhy_form_field/xhy_form_answer 组装表单；最后 ResponseUtil.ok(pass)",
+      "targets": ["xhy_sign_up_request", "xhy_form_field", "ActivityPass"],
+      "outcome": "返回 HTTP 200、业务码 0 的通行证 JSON（可能 data=null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1532-L1535",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpPayQuerySupport.java#L174"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 键 Constants.FIELD_OPTION_COUNT + fieldId + \":\" + optionId",
+      "detail": "表单字段选项计数器只读访问（redisUtil.get）；仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142-L144"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带有效登录态（白名单路由 @LoginInfo 回退 Redis 会话失败）",
+      "result": "返回 HTTP 200、业务码 401「登录过期！」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/LoginInfoResolver.java#L30-L57",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L128-L130"
+      ]
+    },
+    {
+      "condition": "principal 存在但缺少 shId",
+      "result": "返回 HTTP 200、业务码 447「未找到当前登录协会！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L346-L349",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L106"
+      ]
+    },
+    {
+      "condition": "id 对应记录不存在、已删除、跨协会或既非本人也非本人代报",
+      "result": "返回 HTTP 200、业务码 447「未找到您的活动报名信息!」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L333-L344"
+      ]
+    },
+    {
+      "condition": "登录用户与报名记录 userId 不一致（含代报名人）",
+      "result": "返回 HTTP 200、业务码 447「无权查看该通行证！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L201-L202",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1453-L1456"
+      ]
+    },
+    {
+      "condition": "suId 与报名记录不一致",
+      "result": "返回 HTTP 200、业务码 447「通行证参数不匹配！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1449-L1452",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1457-L1460"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 id",
+      "result": "返回 HTTP 200、业务码 443（参数不对）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 无法转换为 Long（类型不匹配）",
+      "result": "返回 HTTP 200、业务码 445（参数值不对）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "报名状态不属于 SUCCESS / SUCCESS_LIVE_PAY",
+      "result": "返回 HTTP 200、业务码 0、data=null（不生成通行证）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1465-L1469"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getPass 服务层保留匿名 userId 空分支，但控制器强制 requirePrincipalUserId，匿名路径在本路由不可达。",
+    "buildPass 中资源分配、座位标签、表单等下层方法源码切片被截断，已按 callSite 与 XML 证据概括。",
+    "白名单路由鉴权依赖 @LoginInfo 的 Redis 会话回退，会话校验细节未在 digest 展开。"
+  ]
+}

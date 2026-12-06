@@ -52,8 +52,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -78,7 +78,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端支付订单详情接口（GET /admin/pay_notify/detail），需 Bearer 令牌或开发环境内网直连免登鉴权并校验管理端主体，当前租户 shId 由 @RequestShId 注入。控制器接收必填查询参数 pyId 后调用 getByIdAndShId，按主键与租户查询 zp_pay_notify；未命中返回业务码 456，命中返回订单详情，业务码 0。接口只读，无写库、事务、事件或 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestShId 注入的租户 shId 与必填查询参数 pyId | shId, pyId | 完成参数绑定；pyId 缺失或类型错误时由 GlobeExceptionHandler 转业务码 443/445 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L90` |
+| 2 | 无条件（前置校验通过后执行） | 调用 payNotifyService.getByIdAndShId(pyId, shId)，notifyId 或 shId 为 null 时直接返回 null | zp_pay_notify | 参数为空则跳过查库，把 null 交给控制器判空 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L91`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L495-L497` |
+| 3 | 无条件（前置校验通过后执行） | payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId, shId) 按主键与租户查询 zp_pay_notify | zp_pay_notify | 返回当前租户下的支付通知记录，未命中返回 null | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L498` |
+| 4 | 仅在 L92 if (notify == null) 成立时触发 | 返回 ResponseUtil.fail(456, "未找到支付订单！") | zp_pay_notify | 返回 HTTP 200、业务码 456，body 为未找到支付订单提示 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L92-L94` |
+| 5 | 仅在 L92 if (notify == null) 不成立时触发 | 返回 ResponseUtil.ok(notify) 输出订单详情对象 | zp_pay_notify | 返回 HTTP 200、业务码 0，data 为支付通知对象 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L95`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少必填参数 pyId（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443，提示缺少必填请求参数（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- pyId 参数类型转换失败（TypeMismatchException/MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445，参数格式错误（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 租户上下文注入缺失（@RequestShId 抛 NoAuthorityException） → 返回 HTTP 200、业务码 426，提示上下文缺失（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 按 pyId 与 shId 未查询到支付通知（notify == null） → 返回 HTTP 200、业务码 456，提示「未找到支付订单！」（`xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L92-L94`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的具体 SQL 与租户过滤字段未在 digest 中给出，无法确认是否附加逻辑删除等条件。
+- 未携带令牌或无权限访问时的安全框架拒绝响应未在 digest 中给出，只能确认需管理端主体。
+- MyBatis 慢 SQL 监控仅记录执行超过 1000ms 的 SQL，不改变接口返回内容。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

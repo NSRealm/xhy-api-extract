@@ -1,0 +1,182 @@
+{
+  "summary": "会员端查询发票详情的只读接口，GET /mina/wx/pay/invoiceInfo，按 pyId 取支付通知单，再按通知单 invoiceId 取发票记录并回填动态表单抬头/接收人答案。安全链按 mina_bearer_or_legacy 放行（/mina/** 匿名准入、Bearer 会话或内网免登）。无写库与跨服务调用，仅读 zp_pay_notify、zp_invoice_record 及表单配置/答案/字段表，并读取 Redis 选项计数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收必填 @RequestParam Integer pyId，经 /mina/** 匿名准入、Bearer/内网免登与请求签名校验后进入控制器。",
+      "targets": [
+        "/mina/wx/pay/invoiceInfo",
+        "pyId"
+      ],
+      "outcome": "pyId 完成绑定，缺失或类型错误由全局异常处理器转换",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L87-L88",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "查询支付通知单：payNotifyService.getById → payNotifyMapper.selectByPrimaryKey(notifyId) 读取 zp_pay_notify。",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "返回支付通知单或 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L89-L89",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 notify == null || notify.getInvoiceId() == null || notify.getInvoiceId() == 0 成立时触发",
+      "action": "通知单缺失或未关联发票时提前返回 ResponseUtil.ok()，data 为空，不再查发票。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L90-L92"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 invoiceId 查询发票记录：invoiceService.getByIdWithForm 以 shId=null 进入，执行 invoiceRecordMapper.selectByPrimaryKey(invoiceId) 读取 zp_invoice_record（不命中有租户重载）。",
+      "targets": [
+        "zp_invoice_record"
+      ],
+      "outcome": "返回发票记录或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L185-L188",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L190-L194"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L195 if (record != null) 成立时触发",
+      "action": "读取全局表单配置：formService.getGlobalFormConfig → formQueryService → formConfigMapper.selectByPrimaryKey(shId) 查询 xhy_global_form_config。",
+      "targets": [
+        "xhy_global_form_config"
+      ],
+      "outcome": "得到租户级表单配置（含各类发票表单 ID）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1580-L1584",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L195 if (record != null) 成立时触发",
+      "action": "由 getFormId（invoicingTo===1 取个人表单，否则按 specialTicket 取专票/普票表单）定 formId，查表单答案 answerMapper.selectByExampleLimitOne 读 xhy_form_answer，并读字段池 xhy_form_field 用于 trans2Answers。",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field"
+      ],
+      "outcome": "发票记录被回填抬头答案与接收人答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L229-L232",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L201 if (record.getInvoiceHeaderAnswer() == null && record.getInvoiceReceiverAnswer() == null) 成立时触发",
+      "action": "兼容老数据：genInvoiceFormAnswer 反射读取 record 字段拼装答案，期间经 getFields → fieldMapper.selectByExample 再读 xhy_form_field（含 shId=0 系统字段）。",
+      "targets": [
+        "xhy_form_field",
+        "ZpInvoiceRecord"
+      ],
+      "outcome": "为无动态表单的老发票记录合成抬头/接收人答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L208-L227",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L234-L261"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "action": "字段读取支撑 fillOptionCounter 对开启计数的选项执行 redisUtil.get(Constants.FIELD_OPTION_COUNT+字段id+选项id) 回填选项计数，异常被静默吞掉。",
+      "targets": [
+        "Redis FIELD_OPTION_COUNT"
+      ],
+      "outcome": "选项计数被回填；Redis 异常时不报错",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L56",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 ResponseUtil.ok(record) 包装发票记录返回。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为发票记录（含表单答案）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L93-L95",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis FIELD_OPTION_COUNT:* 计数键",
+      "detail": "FormFieldReadSupport.fillOptionCounter 逐选项执行 redisUtil.get(Constants.FIELD_OPTION_COUNT+字段id+选项id) 读取计数，只读不写；异常被静默吞掉。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L56",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 pyId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "pyId 无法转换为 Integer",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "payNotify 不存在或其 invoiceId 为空/为 0",
+      "result": "返回 HTTP 200、业务码 0，data 为空，不抛业务异常",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L90-L92"
+      ]
+    },
+    {
+      "condition": "通知单 invoiceId 对应的发票记录不存在（record == null）",
+      "result": "跳过表单配置/答案回填，返回 HTTP 200、业务码 0，data 为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L195-L205",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L93-L94"
+      ]
+    },
+    {
+      "condition": "读取 Redis 选项计数时抛异常",
+      "result": "异常被 catch 静默吞掉，返回 HTTP 200、业务码 0，选项计数为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L56"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "FormServiceImpl 两个方法已下沉 FormQueryService，转发之外是否有额外语义无法完全确认",
+    "控制器仅用 pyId、未使用登录用户身份，是否校验通知单归属会员无法从切片确认",
+    "trans2Answers 对答案项与字段的映射细节未在切片内展开",
+    "shId=null 时不会命中 selectByPrimaryKeyWithTenant，租户隔离分支未在本次调用验证",
+    "genInvoiceFormAnswer 中 subjectType/subjectId 赋值被注释掉，老数据兼容语义存在不确定性"
+  ]
+}

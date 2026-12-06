@@ -1,0 +1,142 @@
+{
+  "summary": "导入历届会员预检：POST /admin/chamberSession/importPreview 为管理端接口，受 Bearer/管理端主体校验、请求签名与 @RequestShId 租户注入约束。解析上传的 Excel（MultipartFile）后逐行校验必填项、手机号、已导入与重复情况，并按会员类型补齐 memberId；本接口不写数据库，仅查询若干业务表，最后将预检数据以 600 秒 TTL 写入 Redis 并返回统计结果。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 MultipartFile file、必填 sessionNum 与注入的 shId，调用 chamberSessionService.importSessionFilePreview(shId, sessionNum, file)",
+      "targets": ["MultipartFile", "shId"],
+      "outcome": "进入预检流程",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminChamberSessionController.java#L172-L176"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "EasyExcel.read(multipartFile.getInputStream(), new MemberSessionImportListener(fixedFields)) 逐行解析上传的 Excel",
+      "targets": ["MemberSessionImportListener"],
+      "outcome": "得到按行号索引的 fixedFields 映射",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L465-L468"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "查询本协会该届已存在的个人/单位会员：memberSessionMapper.selectByExample(example)（zp_member_session，memberType=1/2、deleted=0）",
+      "targets": ["zp_member_session"],
+      "outcome": "得到已存在的手机号列表 existMobile 与单位名称列表 existCompany",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L681", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L687"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "逐行校验：checkNullField 必填项、validMobile 手机号、checkIsExist 是否已导入、checkIsUnique 是否重复，失败抛 ValidateException",
+      "targets": ["checkNullField", "validMobile", "checkIsExist"],
+      "outcome": "任一行校验失败即中断，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L483-L495", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L655-L674"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验并规范化会员职务：getJobs(shId) 经 jobMapper.select(record) 查 zp_job，reviseUserJob 拆分职务并收集未匹配项到 otherJobNameList",
+      "targets": ["zp_job", "reviseUserJob"],
+      "outcome": "jobName 被标准化，未匹配职务名收集到 otherJobNameList",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L737", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L709-L729"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L500 if (memberType == 1) 成立时触发",
+      "action": "memberType==1 分支：getOneByMobile 经 userMapper.selectByExampleLimitOne(example) 查 xhy_user 并回填 memberId",
+      "targets": ["xhy_user", "memberId"],
+      "outcome": "命中用户则回填其 memberId，否则 memberId 为 null",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L500-L508", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L118"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L509 if (memberType == 2) 成立时触发",
+      "action": "memberType==2 分支：getMemberIdByCompanyName(shId,companyName) 查 xhy_member/xhy_company，未命中用 SequenceUtils.getLongSequence() 生成 memberId",
+      "targets": ["xhy_member", "xhy_company", "memberId"],
+      "outcome": "回填已存在或新生成的 memberId",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L509-L516", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L281"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L165 if (user != null) 成立时触发",
+      "action": "user!=null 分支：setMemberInfos 补全会员信息，查 xhy_member_user、xhy_member_offer、xhy_member、zp_chamber_branch、zp_job",
+      "targets": ["xhy_member_user", "xhy_member_offer", "zp_chamber_branch"],
+      "outcome": "会员扩展信息被填充到 XhyUser",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L131"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "缓存预检结果：key=UUIDGen.getUUID()，redisUtil.set(key, ImportCacheJsonUtils.toJson(memberSessionList), 600) 写入 Redis，TTL 600 秒",
+      "targets": ["Redis", "UUIDGen.getUUID"],
+      "outcome": "预检数据以 600 秒 TTL 写入缓存，key 作为 saveFilePath 返回",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L520-L524"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 {allRowCount, rightRowCount, saveFilePath} 并返回 ResponseUtil.ok(map)",
+      "targets": ["allRowCount", "rightRowCount", "saveFilePath"],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L526-L530", "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberSessionController.java#L175-L176"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 预检缓存 key=UUID",
+      "detail": "redisUtil.set(key, ImportCacheJsonUtils.toJson(memberSessionList), 600) 将预检数据以 600 秒 TTL 写入 Redis，供 /admin/chamberSession/import 读取",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L524", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberType 为空（checkNullField L657）",
+      "result": "返回 HTTP 200、业务码 447，提示“请填写导入的会员类型，行号：X”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L658"]
+    },
+    {
+      "condition": "memberType==2 且单位名称为空（L661）",
+      "result": "返回 HTTP 200、业务码 447，提示“请填写导入的单位名称，行号：X”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L662"]
+    },
+    {
+      "condition": "memberType==1 且姓名或手机号为空（L666、L669）",
+      "result": "返回 HTTP 200、业务码 447，提示“请填写导入的姓名/手机号，行号：X”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L667", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L670"]
+    },
+    {
+      "condition": "会员等级 jobName 为空（L673），或手机号不合法（L703）",
+      "result": "返回 HTTP 200、业务码 447，提示对应行号错误信息",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L674", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L704"]
+    },
+    {
+      "condition": "Excel 内同一单位名称/手机号重复（L628、L633）",
+      "result": "返回 HTTP 200、业务码 447，提示“单位会员单位名称重复”或“个人会员手机号重复”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L629", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L634"]
+    },
+    {
+      "condition": "与库中已导入的历届会员重复（L641、L646）",
+      "result": "返回 HTTP 200、业务码 447，提示“该会员已导入到历届会员，行号:X”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L642", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L647"]
+    },
+    {
+      "condition": "生成 memberId 时系统时钟回拨（SequenceUtils L102）",
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，digest 的 responses 未给出对应 HTTP 状态与业务码映射",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    },
+    {
+      "condition": "缺少必填参数 sessionNum 或 file（MultipartFile）",
+      "result": "返回 HTTP 200、业务码 443 或 445（参数缺失/类型不符）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    }
+  ],
+  "uncertainties": [
+    "MemberSessionImportListener 的 Excel 列映射与行号生成逻辑未在 digest 中展开",
+    "getJobs 与 setMemberInfos 等方法切片被截断，其 SQL 条件与字段补全细节无法静态确认",
+    "memberType 为 1/2 之外的值时仅跳过 memberId 回填，未在 digest 中给出对应错误分支",
+    "SequenceUtils 抛出 RuntimeException 时的全局异常映射未在 responses 中给出",
+    "RedisUtil.set 捕获异常仅返回 false，服务未检查返回值，缓存写失败时仍可能返回成功"
+  ]
+}

@@ -54,7 +54,7 @@
 
 | 方法 | 路径 | 摘要 | 权限 | 复杂度 | 读写表 | 文档 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `GET` | `/open/ai/skillExam/list` | 拉取职业技能认定批次列表（按创建时间倒序，title 支持模糊搜索） | `public_ignore_path` | `BRANCHED` | `xhy_admin`, `xhy_skill_exam`, `xhy_skill_examiner` | [✨ LLM](docs/a03c532750b7ed82.md) |
+| `GET` | `/open/ai/skillExam/list` | 拉取职业技能认定批次列表（按创建时间倒序，title 支持模糊搜索） | `public_ignore_path` | `BRANCHED` | `xhy_admin`, `xhy_skill_exam` | [✨ LLM](docs/a03c532750b7ed82.md) |
 | `POST` | `/open/ai/skillExam/bindingForm` | 绑定打分表单到指定认定批次（formId 为 addForm 返回的 useTo=3 打分表单 id） | `public_ignore_path` | `COMPLEX` | `xhy_activity`, `xhy_admin`, `xhy_form` ... | [✨ LLM](docs/a8860797ca39685f.md) |
 
 ## AiStatController

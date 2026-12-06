@@ -1,0 +1,206 @@
+{
+  "summary": "会员端 OA 表单详情接口：GET /mina/process/form/applyDetail 按 query 参数 id 返回申请单详情、当前待办操作人与动态表单答案。/mina/** 匿名准入兼容 Bearer 与开发内网身份，@LoginInfo 注入的 shId+userId 决定租户与可见性，跨租户或无关会员统一报 447。链路为 applyMapper.getApplyDetail → requireMemberProcess 租户校验 → assertMemberCanView（申请人/已办/抄送/待办四选一）→ 组装操作人与表单答案；全程只读，无写库、无 Feign，仅读 Redis 选项计数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验必填 query 参数 id 并注入 @LoginInfo XhyPrincipal，调用 processService.getMemberOaApplyDetail(principal.getShId(), id, principal.getUserId())",
+      "targets": [
+        "GET /mina/process/form/applyDetail",
+        "XhyPrincipal"
+      ],
+      "outcome": "id 缺失返回 HTTP 200、业务码 443，类型错误返回 445，主体注入失败返回 426；否则进入服务层",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxOaApplyController.java#L79-L84",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ProcessServiceImpl.getMemberOaApplyDetail 以 @DataSource(WRITE) 委托 processTodoService，再由 oaApplyService.applyDetail 调 applyMapper.getApplyDetail(shId,id) 读 xhy_oa_apply",
+      "targets": [
+        "xhy_oa_apply",
+        "applyMapper.getApplyDetail"
+      ],
+      "outcome": "返回 XhyOaApplyVo（含 processId/applyUser/formId 等），查不到时为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L306-L310",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L289-L296"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 detail == null 或 detail.getProcessId() == null 且申请人不匹配时触发",
+      "action": "detail 为 null 时抛 ValidateException(MSG_NO_PERMISSION)；processId 为空时按申请人自看处理，applyUser 与 userId 不等同样抛 MSG_NO_PERMISSION",
+      "targets": [
+        "XhyOaApplyVo",
+        "applyUser"
+      ],
+      "outcome": "返回 HTTP 200、业务码 447，提示无权访问或申请不存在",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L487-L496"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L299 if (formApplyVo.getProcessId() != null) 成立时触发",
+      "action": "requireMemberProcess 以 processMapper.selectByPrimaryKeyWithTenant(processId,shId) 做租户校验，processId 为空抛「流程不存在！」，查询为空抛 MSG_NO_PERMISSION",
+      "targets": [
+        "xhy_process",
+        "processMapper.selectByPrimaryKeyWithTenant"
+      ],
+      "outcome": "跨租户或流程不存在返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L548-L561"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertMemberCanView 依次判定申请人、processLogMapper.findByProcessId 已办人、processMapper.existsProcessCc 抄送人、existsMemberTodo 待办人，四者均不命中抛 MSG_NO_PERMISSION",
+      "targets": [
+        "xhy_process_log",
+        "xhy_process_cc",
+        "xhy_process_node"
+      ],
+      "outcome": "无权访问返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L526-L546",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L539"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L299 if (formApplyVo.getProcessId() != null) 成立且前三种身份均未命中时触发",
+      "action": "existsMemberTodo 先经 getOperateUsers/assembleCompanyOpUsers/adminService.getByUserId/resolveOfferBranchJobPairs 组装操作人，再调 processMapper.existsMemberTodo(...) 判定待办人",
+      "targets": [
+        "xhy_process",
+        "xhy_member_offer",
+        "xhy_process_group"
+      ],
+      "outcome": "当前用户是待办操作人则放行，否则继续抛 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L563-L574",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1323-L1349"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L299 if (formApplyVo.getProcessId() != null) 成立时触发",
+      "action": "setProcessAndFormInfo 调 applicationService.getCurOperateUserInfo(shId,processId) 取当前待办操作人，内部 processLogMapper.findNodeLogs 读节点日志并回填 ProcessUserBo",
+      "targets": [
+        "xhy_process_log",
+        "xhy_process_node",
+        "ProcessUserBo"
+      ],
+      "outcome": "详情携带当前待办操作人 processUserBo",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/OaApplyServiceImpl.java#L298-L305",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L51"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L292 if (formApplyVo != null) 成立时触发（该分支内顺序执行）",
+      "action": "formService.getAnsByRecordIdLimitOne(shId,formId,id) 经 formConfigMapper.selectByPrimaryKey、answerMapper.selectByExampleLimitOne、fieldMapper.selectByExample 组装答案，并按字段读取 Redis 选项计数",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_global_form_config",
+        "xhy_form_field"
+      ],
+      "outcome": "详情携带 formAnswers（动态表单答案与选项计数）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器以 ResponseUtil.ok(detail) 包装 XhyOaApplyVo 返回",
+      "targets": [
+        "ResponseUtil.ok",
+        "XhyOaApplyVo"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为申请详情",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxOaApplyController.java#L83",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT:{fieldId}:{answerId}",
+      "detail": "表单字段选项计数只读查询（redisUtil.get），本接口不写入缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 id",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 非数字导致参数类型转换/绑定失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@LoginInfo 主体注入失败（无登录上下文/无权限）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "applyMapper.getApplyDetail 查不到申请单（申请不存在或跨租户 id）",
+      "result": "返回 HTTP 200、业务码 447，提示无权访问或申请不存在",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L487-L490",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "申请单尚未起流程（processId 为空）且 applyUser 与当前 userId 不一致",
+      "result": "返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L491-L496"
+      ]
+    },
+    {
+      "condition": "关联流程在租户内不存在，或 processId 为空",
+      "result": "返回 HTTP 200、业务码 447（「流程不存在！」或 MSG_NO_PERMISSION）",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L552-L558"
+      ]
+    },
+    {
+      "condition": "当前用户既非申请人、未出现在流程日志、非抄送人、也非待办操作人",
+      "result": "返回 HTTP 200、业务码 447，提示无权访问或申请不存在",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L545",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTodoServiceImpl.java#L526-L546"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ProcessOperateUserServiceImpl#getCurOperateUserInfo 源码切片被截断，节点日志到待办操作人的具体组装规则未完全展开。",
+    "表单字段选项计数取自 Redis 键 FIELD_OPTION_COUNT:{fieldId}:{answerId}，计数缺失时的展示口径未在闭包内。",
+    "MSG_NO_PERMISSION 文案常量定义在 xhy-common，具体中文文案未在 digest 中逐字给出。",
+    "processMapper.existsMemberTodo 的 XML 含 foreach/if 动态 SQL，操作人 IN 列表上限与索引命中情况未静态确认。",
+    "超管（isAdmin>=3）分支的操作人可见范围依赖运行时用户组与部门数据，静态闭包无法给出具体集合。"
+  ]
+}

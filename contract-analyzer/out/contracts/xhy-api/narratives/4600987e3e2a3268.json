@@ -1,0 +1,298 @@
+{
+  "summary": "秘书处代支付接口（POST /admin/apply_user/payByAdmin），以 @Idempotent 防重，经 Bearer 令牌、管理端主体校验与 @RequestShId 注入租户 shId。先按租户查入会申请，无支付单时走 offlinePay 创建线下支付订单与发票记录，随后更新支付单状态并执行支付成功处理，最后按需补写支付流水。写库涉及 zp_pay_notify、xhy_pay_log、zp_invoice_record、xhy_form_answer、xhy_user_message，含事务、Redis 计数与 UserPersonInfoSyncEvent 事件。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 POST payByAdmin，@Idempotent 并发防重，绑定必填 @RequestParam Long applyId 与 payTicket、注入 @RequestShId 租户 shId，调用 userApplyService.getByIdAndShId(applyId, shId)。",
+      "targets": [
+        "admin/apply_user/payByAdmin",
+        "@Idempotent"
+      ],
+      "outcome": "进入申请查询；重复提交由幂等切面拦截",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyController.java#L90-L100",
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getByIdAndShId 中 applyId/shId 任一为空返回 null，否则执行 memberApplyMapper.selectByPrimaryKeyWithTenant(applyId,shId) 查 xhy_member_apply，并 fillApplyDetail 补主体与表单信息；为 null 抛 ValidateException“未找到申请信息！”。",
+      "targets": [
+        "xhy_member_apply",
+        "fillApplyDetail"
+      ],
+      "outcome": "得到 XhyMemberApply；不存在返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1220-L1226",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1228-L1240"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payMemberApplyByAdmin 断言 memberApply 与 processId 非 null，否则抛 447；再经 payHandlerContext.getPayHandler(MEMBER_APPLY) 选择支付处理器并读取 payId。",
+      "targets": [
+        "MemberApplyPayServiceImpl.payMemberApplyByAdmin",
+        "PayHandlerContext.getPayHandler"
+      ],
+      "outcome": "得到 AbstractPayHandler；payId 为空时进入线下支付建单分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyPayServiceImpl.java#L60-L64",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-L49"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L66 if (payId == null || payId == 0) 成立时触发",
+      "action": "组装 MinaPreOrderDto（orderType=MEMBER_APPLY、invoice=false、payTicket）与 ZpLogin 后调用 payHandler.offlinePay(orderDto, login, false)，内部 valid 校验并读 zp_pay_invoice_setting 校验发票/现场支付规则。",
+      "targets": [
+        "AbstractPayHandler.offlinePay",
+        "zp_pay_invoice_setting"
+      ],
+      "outcome": "进入线下支付建单事务；校验失败返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyPayServiceImpl.java#L66-L78",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L420-L439"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L66 if (payId == null || payId == 0) 成立时触发",
+      "action": "线下支付事务内 setInvoiceInfo 按开票设置经 invoiceService.addRecord 执行 invoiceRecordMapper.insertSelective(record) 写 zp_invoice_record；发票抬头/税号无效抛 ValidateException（447）。",
+      "targets": [
+        "zp_invoice_record",
+        "setInvoiceInfo"
+      ],
+      "outcome": "生成发票记录（无需开票时跳过）；校验失败返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L442-L445",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86-L89"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L66 if (payId == null || payId == 0) 成立时触发",
+      "action": "doSelf(order, login) 生成 TkPayNotify，payStatus==1 抛“订单已支付，请刷新页面查看！”（447）；payNotifyService.saveOrUpdate(notify) 按 id 是否为空执行 insertSelective 或 updateByPrimaryKeySelective 写 zp_pay_notify。",
+      "targets": [
+        "zp_pay_notify",
+        "saveOrUpdate"
+      ],
+      "outcome": "返回新支付单 ID（notify.getId()）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L446-L460",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L181-L188"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payNotifyService.getById(payId) 查回支付单，置 payStatus=1/payTime 后 updateById 执行 payNotifyMapper.updateByPrimaryKeySelective 更新 zp_pay_notify，再调用 payHandler.handlerAfterNotify(notify)。",
+      "targets": [
+        "zp_pay_notify",
+        "handlerAfterNotify"
+      ],
+      "outcome": "支付单置为已支付并触发支付成功处理（事务方法）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyPayServiceImpl.java#L80-L84",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发",
+      "action": "支付成功处理后经 FormServiceImpl.saveAnswers 对 xhy_form_answer 执行 batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective 写表单答案，并 publishEvent(UserPersonInfoSyncEvent) 同步用户信息。",
+      "targets": [
+        "xhy_form_answer",
+        "UserPersonInfoSyncEvent"
+      ],
+      "outcome": "表单答案按存在与否批量插入或更新，发布用户信息同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L434 if (!messageList.isEmpty()) 成立时触发",
+      "action": "支付成功/审核通知消息落库：MessageServiceImpl 执行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 写 xhy_user_message，订阅模板推送路径另执行 insertSelective(message)（branch L151）。",
+      "targets": [
+        "xhy_user_message",
+        "MessageServiceImpl"
+      ],
+      "outcome": "消息批量写入用户消息表，@Async 推送订阅模板",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L434-L435",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L151-L164"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L87 if (payLog == null) 成立时触发",
+      "action": "getPayLogByPayId 以 payLogMapper.selectByExampleLimitOne 查 xhy_pay_log，无记录时 createPayLog 用 SequenceUtils.getLongSequence 生成 id 并 payLogMapper.insertSelective(payLog)。",
+      "targets": [
+        "xhy_pay_log",
+        "createPayLog"
+      ],
+      "outcome": "补写支付流水（已存在则跳过）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2013-L2037",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyPayServiceImpl.java#L86-L89"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payMemberApplyByAdmin 正常结束后控制器调用 ResponseUtil.ok() 返回空 data。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyController.java#L99",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_pay_notify",
+      "detail": "支付单写入：offlinePay 事务内 saveOrUpdate 在 id 为空时 payNotifyMapper.insertSelective，否则 updateByPrimaryKeySelective；支付成功后 updateById 再 updateByPrimaryKeySelective 更新 payStatus/payTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L181-L188",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L456-L460"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_pay_log",
+      "detail": "支付流水补写：getPayLogByPayId 无记录时 createPayLog 执行 payLogMapper.insertSelective(payLog)，id 由 SequenceUtils 生成",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2012-L2039"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_invoice_record",
+      "detail": "线下支付建单事务内 setInvoiceInfo 调 invoiceService.addRecord，invoiceRecordMapper.insertSelective(record) 写发票记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L86-L89"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "支付成功处理 saveAnswers 中 answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 批量写表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "消息通知：userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys 批量插入与 SubscribeTemplateServiceImpl 的 insertSelective 单条插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional 事务边界",
+      "detail": "payMemberApplyByAdmin、AbstractPayHandler.handlerAfterNotify、InvoiceServiceImpl.addRecord、FormServiceImpl.saveAnswers 均为 @Transactional(rollbackFor=Exception.class)，offlinePay 写段另由 transactionTemplate 包裹",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyPayServiceImpl.java#L59",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 键 Constants.FIELD_OPTION_COUNT# / Constants.REFUND_KEY#",
+      "detail": "表单选项计数 redisUtil.get/incr 增减与退款去重锁 redisUtil.hasKey/set，均仅在对应分支触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2023"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "UserPersonInfoSyncEvent",
+      "detail": "saveAnswers 更新用户信息后 SpringUtil.publishEvent(new UserPersonInfoSyncEvent(...)) 发布用户信息同步事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 applyId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "applyId 等参数类型转换/绑定失败",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "按 applyId+shId 未查到入会申请",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException“未找到申请信息！”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyController.java#L96"
+      ]
+    },
+    {
+      "condition": "申请记录缺少 processId（未找到申请流程）",
+      "result": "HTTP 200、业务码 447，AssertUtils.error“未找到申请流程”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberApplyPayServiceImpl.java#L62"
+      ]
+    },
+    {
+      "condition": "支付单 payStatus 已为 1（订单已支付）",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException“订单已支付，请刷新页面查看！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L449"
+      ]
+    },
+    {
+      "condition": "订单为现场支付但支付设置不支持 livePay",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException“暂不支持现场支付！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L435"
+      ]
+    },
+    {
+      "condition": "开启发票校验且发票信息为空，或发票抬头/税号无效",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException“发票信息必填！”/“发票信息保存失败，无效的税号！”/“发票抬头错误！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L432",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L129"
+      ]
+    },
+    {
+      "condition": "@RequestShId 等上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "handlerAfterNotify 为抽象方法，具体子类执行链被切片截断，xhy_form_answer/xhy_user_message 写入的确切时机与顺序为静态推断。",
+    "@Idempotent 幂等键生成规则与过期时间依赖 IdempotentKeyUtil 实现，切片未完整展示。",
+    "offlinePayAuditNotifySpi.notifyOfflinePayAudit 实现被截断，审核通知链路读取商会/公众号/订阅模板等 SPI 细节无法静态确认。",
+    "setInvoiceInfo/doSelf 的具体实现未展示，发票记录是否实际写入取决于运行期开票设置与订单参数。",
+    "Redis FIELD_OPTION_COUNT 计数增减在 saveAnswers 中的时机（branch L1294/L1304）依赖表单字段配置。"
+  ]
+}

@@ -1,0 +1,174 @@
+{
+  "summary": "获取指定会员申请（applyId）的职务信息，并按当前申请重新计算会员费与价格选项。GET 接口，Bearer 令牌认证并受请求签名、参数解析与慢 SQL 监控等横切约束。流程为读 xhy_member_apply → applyJob 非空时读 zp_job → 查 zp_role 回填会员模型、重算会员费（含员工折扣与 V2 价格选项）、回填已缴费至。全链路只读，无写库与跨服务 Feign 调用；申请不存在或会员类型未配置表单时返回业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getById(applyId) → memberApplyMapper.selectByPrimaryKey 读 xhy_member_apply 并 fillApplyDetail：setApplySubject 读 xhy_user/xhy_company、getApplyFormId、practitionerType>0 时读 xhy_actor_type/xhy_practitioner_type_config/zp_cert",
+      "targets": [
+        "xhy_member_apply",
+        "xhy_user"
+      ],
+      "outcome": "得到装配后的申请对象 apply",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1217",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1228-L1240"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 apply.getApplyJob() 为 null 或 0 时触发",
+      "action": "直接 return null，不再查询职务与会员费",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务码 0，data 为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L921-L923"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "jobService.findById(apply.getApplyJob()) → jobMapper.selectByPrimaryKey(jobId) 读取 zp_job 得到职务",
+      "targets": [
+        "zp_job"
+      ],
+      "outcome": "得到 TKJob 职务对象（可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L275",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L924"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L925 if (job != null) 成立时触发",
+      "action": "roleService.getByRoleCode(shId,job.getRoleCode()) → roleMapper.selectLimitOne 读取 zp_role，并 job.setMemberModel(role.getMemberModel())",
+      "targets": [
+        "zp_role"
+      ],
+      "outcome": "职务带上会员模型 memberModel",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L97",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L926-L927"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L925 if (job != null) 成立时触发",
+      "action": "memberService.getMembershipFeeByMemberApply 重算会员费：memberType==1 经 xhy_user 与 xhy_member_user/xhy_member 折扣计算，否则取 zp_job.membershipFees，写入 job.membershipFees",
+      "targets": [
+        "xhy_user",
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "job 返回重算后的会员费金额",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L143-L146",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L925 if (job != null) 成立时触发",
+      "action": "attachApplyPayedTo → resolveMemberPayedToForApply：memberId>0 读 xhy_member，个人/企业分支读 xhy_member_user+xhy_member，取已缴费至 payedTo 写入 job.payedTo",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "job.payedTo 被填充（无关联会员时不设置）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L947-L966",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L161"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L925 if (job != null) 成立时触发",
+      "action": "memberFeeService.attachApplyMemberFeePriceOptions → chamberConfigService.getGlobalConfig 读 xhy_global_config；memberFeePriceConfig 为 V2 时设置 memberFeePricingVersion 与 memberFeePriceOptions",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "V2 价格选项被附加；非 V2 或无配置时静默跳过",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L493-L505"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1055 if (hasEmployeeFeeDiscount(authPermission)) 成立时触发",
+      "action": "员工折扣计算读 xhy_member_user/xhy_member，并 companyEmployeePermissionMapper.selectByExampleLimitOne 读 xhy_company_employee_permission 取员工权限",
+      "targets": [
+        "xhy_member_user",
+        "xhy_company_employee_permission"
+      ],
+      "outcome": "得到员工折扣系数，用于会员费与价格选项",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1080",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1093"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 TKJob，由 ResponseUtil.ok 包装为统一响应",
+      "targets": [],
+      "outcome": "返回 HTTP 200、业务码 0，data 为职务与费用信息",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserApplyController.java#L82-L87"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 shId 或 applyId（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443，提示缺少必填请求参数",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/applyId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445，提示参数类型错误",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "L920 申请记录不存在（apply == null）",
+      "result": "AssertUtils.error 抛出，返回 HTTP 200、业务码 447，提示 申请记录不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L920"
+      ]
+    },
+    {
+      "condition": "会员类型/执业类型未匹配到申请类型，或匹配记录 formId 为 0（fillApplyDetail 内解析表单）",
+      "result": "AssertUtils.error 抛出，返回 HTTP 200、业务码 447，提示 未找到对应会员类型的申请表单！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L307"
+      ]
+    },
+    {
+      "condition": "L921 applyJob 为空或为 0（申请未关联职务）",
+      "result": "返回 HTTP 200、业务码 0，data 为 null，不查询 zp_job 与费用",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L921-L923"
+      ]
+    },
+    {
+      "condition": "L637 memberFeePriceConfig 为空/空白或解析结果非 V2 版本",
+      "result": "getV2MemberFeePriceConfig 返回 null，不设置价格选项，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L636-L644"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "源码切片被截断（50 个核心方法仅保留 24 个），buildMemberFeePriceOptions/getEmployeeFeeDiscountByUser 等费率计算细节未展开。",
+    "会员费与折扣依赖 xhy_company_employee_permission、xhy_member_user 数据及全局配置，具体金额静态无法判定。",
+    "job.setMemberModel 直接取 role.getMemberModel()，role 为 null 时会 NPE 并由全局异常处理器兜底，契约未明确该场景业务码。",
+    "memberFeePriceConfig 的 JSON 解析失败（JsonUtils.jsonToPojo）时的行为未在切片中展示。",
+    "setApplySubject 中 xhy_user/xhy_company 查询为空时可能 NPE，相关空值分支未在切片中体现。"
+  ]
+}

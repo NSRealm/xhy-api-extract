@@ -1,0 +1,216 @@
+{
+  "summary": "删除问卷提交记录的写接口，兼容投稿类问卷与普通问卷。recordId、userId、questionnaireId 均为必填查询参数，需通过 Bearer 令牌与请求签名校验；服务层先按 questionnaireId 读问卷判断类型：投稿类逻辑删除 xhy_works_commission，普通问卷逻辑删除 zp_questionnaire_commit_record，两条分支均校验记录存在与 userId 删除权限，并调用 formService.deleteAnswer 批量逻辑删除 xhy_form_answer、回补 Redis 选项计数，整体受 @Transactional 保护。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestParam recordId、userId、questionnaireId（均必填），经鉴权与签名校验后调用 worksCommissionService.deleteRecord(recordId,userId,questionnaireId) 并返回 ResponseUtil.ok()",
+      "targets": [
+        "MmsQuestionnaireController#deleteRecord"
+      ],
+      "outcome": "进入服务层；参数缺失/类型错误由全局异常处理为 443/445",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsQuestionnaireController.java#L129-L133"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "WorksCommissionServiceImpl#deleteRecord（@Transactional）调用 questionnaireService.getQuestionnaireDetail(questionnaireId)，经 questionnaireMapper.selectByPrimaryKey 读 zp_questionnaire 并校验问卷非空",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "问卷为空抛业务码 447“未找到信息”，否则按问卷类型分流",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L435-L440",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L246-L249"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L440 if (questionnaire.getType().equals(QuestionnaireTypeEnum.SUBMISSION_WORKS.getType())) 成立时触发",
+      "action": "投稿类分支调用 delete(recordId,userId)：shId 为 null 时执行 worksCommissionMapper.selectByPrimaryKey(id) 读 xhy_works_commission，校验记录存在未删除且 userId 有删除权限（userId != -1 时须与记录 userId 一致）",
+      "targets": [
+        "xhy_works_commission"
+      ],
+      "outcome": "记录缺失抛 447“未找到投稿记录”，越权抛 447“无删除权限”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L127-L136"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L440 if (questionnaire.getType().equals(QuestionnaireTypeEnum.SUBMISSION_WORKS.getType())) 成立时触发",
+      "action": "执行 worksCommissionMapper.logicDeleteById(id) 逻辑删除 xhy_works_commission，随后重查问卷并调用 formService.deleteAnswer(id, formId) 清理表单答案",
+      "targets": [
+        "xhy_works_commission"
+      ],
+      "outcome": "投稿记录被逻辑删除，表单答案在独立事务中清理",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L138-L142"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L440 else !(questionnaire.getType().equals(QuestionnaireTypeEnum.SUBMISSION_WORKS.getType())) 成立时触发",
+      "action": "普通问卷分支调用 QuestionnaireServiceImpl#deleteRecord：commitRecordMapper.selectByPrimaryKey(recordId) 读 zp_questionnaire_commit_record，校验记录存在、userId 删除权限、问卷存在且 isAllowModify 为真",
+      "targets": [
+        "zp_questionnaire_commit_record"
+      ],
+      "outcome": "记录缺失、越权或问卷不允许删除分别抛业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1867-L1877",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L393-L399"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L440 else !(questionnaire.getType().equals(QuestionnaireTypeEnum.SUBMISSION_WORKS.getType())) 成立时触发",
+      "action": "执行 commitRecordMapper.logicDeleteById(recordId) 逻辑删除 zp_questionnaire_commit_record，再调用 formService.deleteAnswer(recordId, questionnaire.getFormId())",
+      "targets": [
+        "zp_questionnaire_commit_record"
+      ],
+      "outcome": "提交记录被逻辑删除，表单答案在独立事务中清理",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1878-L1879"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L440 else !(questionnaire.getType().equals(QuestionnaireTypeEnum.SUBMISSION_WORKS.getType())) 成立时触发",
+      "action": "formService.deleteAnswer：formMapper.selectByPrimaryKey 读 xhy_form（为空直接返回），读 xhy_form_field 与 xhy_form_answer 子表单答案，逐条置 deleted=true 后执行 answerMapper.batchUpdateSelective(answerList)",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form"
+      ],
+      "outcome": "主表答案与子表单答案被批量逻辑删除，并回补选项计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1239-L1264",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6704"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "两条分支执行完成后 deleteRecord 结束，控制器返回 ResponseUtil.ok()（无 data）",
+      "targets": [
+        "ResponseUtil#ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsQuestionnaireController.java#L129-L133",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_works_commission",
+      "detail": "投稿类分支 worksCommissionMapper.logicDeleteById(id) 逻辑删除 xhy_works_commission",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L138"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire_commit_record",
+      "detail": "普通问卷分支 commitRecordMapper.logicDeleteById(recordId) 逻辑删除 zp_questionnaire_commit_record",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1878"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "formService.deleteAnswer 中 answerMapper.batchUpdateSelective(answerList) 批量把 xhy_form_answer 置为已删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1264"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "WorksCommissionServiceImpl#deleteRecord / QuestionnaireServiceImpl#deleteRecord / FormServiceImpl#deleteAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class)：投稿与非投稿分支各一条事务链路，deleteAnswer 为独立事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L436",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1868",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1240"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis Constants.FIELD_OPTION_COUNT:<fieldId>:<optionId>",
+      "detail": "删除答案时 recoverOptionCounter/dealOptionCounter 回补选项计数：redisUtil.get 校验余量、redisUtil.incr(key,diff) 调整计数",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 recordId、userId 或 questionnaireId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数传入空白串或非数字导致类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "questionnaireId 对应的问卷不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到信息”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L439"
+      ]
+    },
+    {
+      "condition": "投稿类分支：xhy_works_commission 中记录不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到投稿记录！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L134"
+      ]
+    },
+    {
+      "condition": "投稿类分支：userId != -1 且与投稿记录 userId 不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“无删除权限！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/WorksCommissionServiceImpl.java#L136"
+      ]
+    },
+    {
+      "condition": "普通问卷分支：zp_questionnaire_commit_record 中提交记录不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到提交记录！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1871"
+      ]
+    },
+    {
+      "condition": "普通问卷分支：userId != -1 且与提交记录 userId 不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“无删除权限！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1873"
+      ]
+    },
+    {
+      "condition": "普通问卷分支：问卷不存在，或问卷 allowModify=false 不允许删除已提交记录",
+      "result": "返回 HTTP 200、业务码 447（“未找到问卷信息！”/“该问卷不允许删除已提交记录”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L1876-L1877"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "投稿分支调用 delete(recordId,userId) 时 shId 传 null，按 id 单键查询；跨协会防护依赖上层，digest 未说明。",
+    "isAllowModify 对 allowModify 空值按允许删除处理，历史数据实际取值未知。",
+    "Redis 选项计数回补仅对 counterEnable 的选项字段生效，键值格式与异常处理未完整展开。"
+  ]
+}

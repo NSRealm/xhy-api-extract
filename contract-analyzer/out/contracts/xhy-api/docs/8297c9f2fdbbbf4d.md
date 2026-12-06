@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -183,7 +183,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端广告位详情查询接口（GET /admin/adSpace/detail），需管理端 Bearer 令牌与主体类型校验，并叠加请求签名、开发环境内网直连免登及 @RequestShId 租户注入。控制器接收必填 id 与登录租户 shId，调用 AdSpaceServiceImpl.getDetail 按 id+租户执行 adSpaceMapper.selectByPrimaryKeyWithTenant 查询 zp_ad_space，未命中返回 null，命中则回填 article 内容后由 ResponseUtil.ok 包装返回。接口只读，无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET /admin/adSpace/detail，绑定必填参数 id 与 @RequestShId 注入的当前登录租户 shId，并放行管理端鉴权与请求签名校验。 | /admin/adSpace/detail, id, shId | 进入 adSpaceService.getDetail(id, shId) 服务方法 | `xhy-api/src/main/java/com/shy/admin/controller/AdminAdSpaceController.java#L45-L49` |
+| 2 | 无条件（前置校验通过后执行） | 调用 adSpaceMapper.selectByPrimaryKeyWithTenant(id, shId)，按主键 id 与租户 shId 查询 zp_ad_space 单条记录。 | zp_ad_space, adSpaceMapper.selectByPrimaryKeyWithTenant | 命中则得到 ZpAdSpace 实体，未命中得到 null | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdSpaceServiceImpl.java#L100` |
+| 3 | 无条件（前置校验通过后执行） | 查询结果为 null 时直接 return null；否则调用 adSpace.articleContent() 把富文本内容回填到 article 字段。 | ZpAdSpace.article | 返回 ResponseUtil.ok(detail)，业务码 0，data 为详情对象或 null | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdSpaceServiceImpl.java#L101-L105`, `xhy-api/src/main/java/com/shy/admin/controller/AdminAdSpaceController.java#L47-L48` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 id（MissingServletRequestParameterException） → HTTP 200、业务码 443，返回必填请求参数缺失提示（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 参数类型转换失败或绑定校验失败（MethodArgumentTypeMismatchException） → HTTP 200、业务码 445，参数转换失败提示（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → HTTP 200、业务码 426，上下文缺失提示（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- id 在本租户下不存在（selectByPrimaryKeyWithTenant 返回 null） → HTTP 200、业务码 0，data 为 null，不抛业务异常（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/AdSpaceServiceImpl.java#L100-L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的 XML/SQL 未在摘要中展开，租户与软删除过滤的具体 WHERE 条件未静态确认。
+- articleContent() 为实体派生方法，其取值来源字段未在摘要中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

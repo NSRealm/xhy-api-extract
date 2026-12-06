@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.minaAdmin.controller.MinaAdminMemberApplyController#audit(java.lang.Integer,com.shy.db.dto.MemberApplyAuditDto,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyController.java#L57-L64` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：242） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：244） |
 
 ## 2. 安全与横切策略链
 
@@ -146,7 +146,61 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端入会/入驻审核接口（POST /minaAdmin/apply_user/audit）。需 Bearer+Redis 管理端会话，叠加签名、@Idempotent 防重与 @AdminOperateLog 审计日志，并注入租户/操作人上下文。主链路 @Transactional：按租户读 xhy_member_apply 并做分会机构收口，校验岗位后按 auditStatus 分流：有流程走流程引擎（写 xhy_process_log、xhy_process、xhy_form_answer，发事件与 Feign 回调），无流程则通过或拒绝（拒绝可写 zp_pay_notify 退款），最终更新 xhy_member_apply 返回业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端鉴权、请求签名、@Idempotent 并发防重、@AdminOperateLog 审计日志与 @RequestShId/@RequestUser 上下文注入后，调用 userApplyService.audit(applyDto, userId, shId)。 | MinaAdminMemberApplyController.audit | 进入 @Transactional 审核主链路。 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyController.java#L57-L64` |
+| 2 | 无条件（前置校验通过后执行） | AssertUtils.error(apply.getId() == null, "applyId不能为空！") 校验申请 ID 非空。 | applyId | 校验失败返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L192-L193` |
+| 3 | 无条件（前置校验通过后执行） | memberApplyMapper.selectByPrimaryKeyWithTenant(apply.getId(), shId) 按租户读 xhy_member_apply，为空抛“申请不存在！”；再经 branchScopeGuard.assertApplyBranch 做分会机构收口。 | xhy_member_apply | 不存在返回 447；分会越权抛 NoAuthorityException（426）。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L196-L199`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L83-L84` |
+| 4 | 仅在 L200 if (auditStatus == 3) 成立时触发 | auditStatus==3 时 ignore(apply.getId())：读回申请后置 WAIT_CHECK、auditStatus=3、auditTime，调用 memberApplyMapper.updateByPrimaryKeySelective(updateItem) 更新 xhy_member_apply 并直接返回。 | xhy_member_apply | 申请置为忽略态，接口返回业务码 0。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L200-L203`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L153-L165` |
+| 5 | 仅在 L205 if (memberApply.getApplyJob() == null) 成立时触发 | 申请未绑定任职岗位时抛 ValidateException：linkId!=0 提示“请选择任职职务”，否则“请选择会员等级！”。 | xhy_member_apply | 返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L205-L206` |
+| 6 | 仅在 L209 if (memberApply.getProcessId() != null) 成立时触发 | processService.findProcessById 读取 xhy_process；doAuditProcess 读取 xhy_member_apply 并携带 expectedNodeId 调用 applicationService.audit 进入流程引擎审批。 | xhy_process, xhy_member_apply | 流程校验失败抛 447；成功则继续节点流转。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L209-L213`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L673-L685` |
+| 7 | 仅在 L209 if (memberApply.getProcessId() != null) 成立时触发 | 流程引擎写审批轨迹与表单：processLogMapper.insertSelective(processLog) 写 xhy_process_log，processMapper.updateByPrimaryKeySelective/updateByExampleSelective 更新 xhy_process，answerMapper 批量写 xhy_form_answer。 | xhy_process_log, xhy_process, xhy_form_answer | 节点状态、审批日志与审核表单答案在事务内落库并发布事件。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75` |
+| 8 | 仅在 L53 if (CollUtil.isNotEmpty(nodes)) 成立时触发 | 流程回调调用 DeclareClient.getRecordById 查询 /admin/declaration/server/getRecordById（targetApp=xhy-declare）获取申报记录。 | DeclareClient.getRecordById, xhy-declare | 申报记录用于流程回调处理，远端结果影响回调分支。 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L53-L54` |
+| 9 | 仅在 L216 switch (auditStatus) 命中 case 1 时触发（其中读 zp_job 仅在 L218 if (memberApply.getApplyType() == 11) 成立时触发） | auditStatus==1 时：applyType==11 走 userGetPass、否则 settleUserGetPass；jobService.findById 读 zp_job 校验职务，置审核通过并 approveMemberApply，再由 updateApply 调用 memberApplyMapper.updateByPrimaryKeySelective 写 xhy_member_apply。 | xhy_member_apply, zp_job | 申请审核通过并按入会/入驻分别处理，写回申请状态。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L167-L187`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L723-L725` |
+| 10 | 仅在 L180 else !(apply.getApplyType() == 11) 成立时触发（静态闭包内 addMemberOffer→addFromApply 路径） | addFromApply 经 candidateMapper.insertSelective/updateByPrimaryKeySelective 写 xhy_member_offer_candidate，并经 MemberOfferServiceImpl 与编号分配器写 xhy_member_offer、xhy_no_rule、xhy_no_job_level_config。 | xhy_member_offer_candidate, xhy_member_offer | 任职候选/任职记录与编号规则计数更新（受分支控制）。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L349`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L720` |
+| 11 | 仅在 L216 switch (auditStatus) 命中 case 2 时触发 | refuse(shId, reason, applyId)：按租户读 xhy_member_apply；有缴费时读 zp_pay_notify，已支付则置退款状态并 saveOrUpdate 写 zp_pay_notify；置 auditStatus=2 后 updateApply 写 xhy_member_apply 并发拒绝通知事件。 | xhy_member_apply, zp_pay_notify | 申请置为拒绝态，必要时登记退款并异步通知申请人。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L113-L146`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L181-L188` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_member_apply`：memberApplyMapper.updateByPrimaryKeySelective(updateItem) 更新 xhy_member_apply 的 applyStatus/auditStatus/auditTime（updateApply，L723-L725）。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L723-L725`）
+- **db_write** `xhy_process_log`：processLogMapper.insertSelective(processLog) 写 xhy_process_log 审批日志（L40）。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L40`）
+- **db_write** `xhy_process`：processMapper.updateByPrimaryKeySelective(process)（L75）与 processMapper.updateByExampleSelective(update,example)（L93）更新 xhy_process 节点与状态。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L75`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L93`）
+- **db_write** `xhy_form_answer`：answerMapper.batchInsertSelectiveWithoutGeneratedKeys（L3456）、batchUpdateSelective（L3572）、updateByExampleSelective（L3564）及 insertSelective/updateByPrimaryKeySelective（L3742/L3749）写 xhy_form_answer。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742`）
+- **db_write** `xhy_member_offer_candidate`：candidateMapper.updateByPrimaryKeySelective(update)（L328）与 candidateMapper.insertSelective(candidate)（L349）写 xhy_member_offer_candidate。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L328`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L349`）
+- **db_write** `xhy_member_offer`：memberOfferMapper.updateSortByAdd(shId,branchId,offer.getSortOrder(),1)（L711）与 memberOfferMapper.insertSelective(offer)（L720）写 xhy_member_offer。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L711`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L720`）
+- **db_write** `xhy_no_rule`：certNoMapper.batchUpdateSelective(noBo.getAllFragments())（L447）与 noRuleMapper.incrCurrentValue(ruleId,inc)（L57）更新 xhy_no_rule 编号规则。（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57`）
+- **db_write** `xhy_no_job_level_config`：noJobLevelConfigMapper.incrJobLevelCurrentValue（L118）、incrTagCurrentValue（L135）、insertSelective（L97）、incrBranchCurrentValue（L100）写 xhy_no_job_level_config 编号计数。（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100`）
+- **db_write** `zp_pay_notify`：payNotifyMapper.insertSelective(payNotify)（L184）与 payNotifyMapper.updateByPrimaryKeySelective(payNotify)（L186）写 zp_pay_notify，拒绝时登记退款状态。（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L184`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L186`）
+- **outbound_feign** `DeclareClient.getRecordById (/admin/declaration/server/getRecordById)`：流程回调查询申报记录，targetApp=xhy-declare，仅在流程节点包含申报节点（L53 if (CollUtil.isNotEmpty(nodes))）时触发。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/callback/ProjectDeclareProcessCallback.java#L54`）
+- **transaction** `UserApplyAuditServiceImpl.audit / ProcessApplicationService.audit`：@Transactional(rollbackFor=Exception.class) 覆盖审核主链路、流程审批与申请状态更新。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L190`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L111`）
+- **event** `MemberApplyAuditNotifyEvent / MemberApplyApprovedEvent`：eventPublisher.publishEvent 在事务提交后异步发送审核通过/拒绝通知及入会通过事件（L225、L143、L411）。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L225`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L411`）
+- **redis** `RedisUtil 表单选项计数键`：表单选项计数读取与 incr 更新（FormFieldReadSupport L49、FormServiceImpl L1305）。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+
+### 5.3 边界条件与异常分支
+
+- 请求体 memberApply.id 为空 → 返回 HTTP 200、业务码 447，提示“applyId不能为空！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L192-L193`）
+- 按 applyId+shId 查不到申请记录（含跨租户） → 返回 HTTP 200、业务码 447，提示“申请不存在！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L196-L197`）
+- 分会管理员审核非本机构申请（assertBranch 不匹配） → 抛 NoAuthorityException，返回 HTTP 200、业务码 426。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L83-L84`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+- 申请的 applyJob 为空 → 返回 HTTP 200、业务码 447，按 linkId 提示“请选择任职职务”或“请选择会员等级！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L205-L206`）
+- 流程不存在、当前节点不存在或节点已是结束节点 → 返回 HTTP 200、业务码 447，提示“流程不存在！”/“未找到当前节点！”/“流程已结束，不能再审批！”。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L523`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L531-L533`）
+- 提交的 curNodeId 与流程当前节点不匹配（重复/停留页面审核） → 返回 HTTP 200、业务码 447，提示“与流程所处节点不匹配，请检查是否重复提交！”。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L543`）
+- 操作人无当前节点审批权限，或审批未开始/已结束 → 返回 HTTP 200、业务码 447，提示“没有操作权限”/“审批还未开始！”/“审批已结束！”。（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L491`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L451-L457`）
+- 拒绝审核时存在对公转账未处理或订单已退款 → 返回 HTTP 200、业务码 447，提示“请先去处理对公转账审核！”或“用户订单已退款，无法通过审核！”。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyAuditServiceImpl.java#L425-L429`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 流程引擎、事件监听与申报回调等深层方法被截断（242 个方法仅保留 24 个切片），完整回调链无法静态确认。
+- addMemberOffer→addFromApply（任职候选/任职/编号规则写库）位于静态闭包，但 userGetPass 仅在 applyType==11 时调用，实际可达性存疑。
+- approveMemberApply 源码被截断，入会通过后会员/任职相关写库细节未展示。
+- DeclareClient 回调仅在流程节点包含申报节点时触发，取决于流程配置。
+- 表单答案与编号分配的批量 SQL 由 Mapper XML 动态生成，部分实现未展示。
+- Redis 表单选项计数与事务提交后通知的实际消费依赖运行期配置。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -239,7 +293,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/242 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/244 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminActivitySettingTemplateController#detail(java.lang.Integer,java.lang.Integer,com.shy.common.auth.entity.XhyPrincipal)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivitySettingTemplateController.java#L53-L57` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：21） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：22） |
 
 ## 2. 安全与横切策略链
 
@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
@@ -137,7 +137,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端查看单个活动设置模板详情。请求需通过 admin Bearer 令牌认证与请求签名校验；从路径取 id、从上下文取 shId 与 principal。流程先校验 id/shId 非空，再按 id+shId+deleted=false 查询 xhy_activity_setting_template，查不到抛 447“模板不存在或无权查看”；分支管理员仅能查看 belongType=BRANCH 的模板。最后组装含 formId、settings（空值用平台默认补齐并 overlay 白名单字段）、sourceActivityId 的详情 VO 返回，无写库操作。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器读取路径参数 id，通过 @RequestShId 注入 shId、@LoginInfo 注入 principal 后调用 getDetail。 | 请求上下文注入 | 得到 id/shId/principal；路径参数缺失或类型错误由绑定异常返回 443/445，注入缺失返回 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivitySettingTemplateController.java#L53-L57` |
+| 2 | 无条件（前置校验通过后执行） | getOwned 中执行 AssertUtils.notNull(id,"id")、AssertUtils.notNull(shId,"shId") 校验必填上下文。 | 必填入参 | id 或 shId 为空时抛 ValidateException（447） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L575`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L576` |
+| 3 | 无条件（前置校验通过后执行） | 构建 id+shId+deleted=false 的 ZPExample 并执行 templateMapper.selectByExampleLimitOne(buildOwnedExample(id,shId))，结果为 null 时抛 447“模板不存在或无权查看”。 | xhy_activity_setting_template | 取得归属当前租户且未删除的模板行，否则直接报错返回 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L577`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L578` |
+| 4 | 仅在 L597 if (isBranchAdmin(principal)) 成立时触发 | assertCanView 校验分支管理员可见性：仅允许 belongType=BELONG_BRANCH 的模板，否则抛 447“模板不存在或无权查看”。 | 模板查看权限 | 分支管理员访问总会模板被拒绝；总会管理员可见本租户全部模板 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L596-L601` |
+| 5 | 无条件（前置校验通过后执行） | toDetailVo 组装视图：toListVo 取基础字段，补充 formId、settings（parseSettings 对空串用 sanitizeSettings(null) 以平台默认打底并 overlay 白名单字段）、sourceActivityId，随后 ResponseUtil.ok 返回。 | 详情响应 | HTTP 200、业务码 0 返回模板详情 JSON | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L679-L685`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L687-L692` |
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少路径参数 id（路径不匹配） → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException/参数缺失映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 路径参数 id 非整数导致类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId / @LoginInfo 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- id 为空 → 返回 HTTP 200、业务码 447，提示 id 不能为空（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L575`）
+- shId 为空 → 返回 HTTP 200、业务码 447，提示 shId 不能为空（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L576`）
+- 模板不存在、已删除或不属于当前租户 → 返回 HTTP 200、业务码 447，提示“模板不存在或无权查看”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L578`）
+- 分支管理员查看 belongType 非分支机构（总会）的模板 → 返回 HTTP 200、业务码 447，提示“模板不存在或无权查看”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L598`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- settings 解析依赖 ActivitySettingDefaults.overlaySettings 与 normalizePaySetWxPay，部分下层实现被截断，字段归一化细节不确定。
+- toDetailVo 返回的 VO 完整字段集合以源码为准，切片仅展示 formId/settings/sourceActivityId 等增量字段。
+- parseSettings 中 JSON.parseObject 对异常 JSON 的处理未被切片覆盖，失败行为无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -167,6 +195,7 @@
 - `[L3 service]` `com.shy.db.service.impl.ActivitySettingTemplateServiceImpl#toListVo(com.shy.db.entity.XhyActivitySettingTemplate)` → `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L669-L677`
 - `[L3 service]` `com.shy.db.service.impl.ActivitySettingTemplateServiceImpl#parseSettings(java.lang.String)` → `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L687-L692`
 - `[L4 service]` `com.shy.db.service.impl.ActivitySettingTemplateServiceImpl#sanitizeSettings(com.alibaba.fastjson.JSONObject)` → `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L553-L572`（条件：`L688 if (CommonUtil.isBlank(json))`）
+- `[L4 service]` `com.shy.db.service.impl.ActivitySettingTemplateServiceImpl#sanitizeSettings(com.alibaba.fastjson.JSONObject)` → `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L553-L572`
 - `[L5 other]` `com.shy.db.support.ActivitySettingDefaults#buildSettings()` → `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/support/ActivitySettingDefaults.java#L43-L103`（条件：`L688 if (CommonUtil.isBlank(json))`）
 - `[L5 other]` `com.shy.db.support.ActivitySettingDefaults#overlaySettings(com.alibaba.fastjson.JSONObject,com.alibaba.fastjson.JSONObject)` → `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/support/ActivitySettingDefaults.java#L129-L148`（条件：`L688 if (CommonUtil.isBlank(json))`）
 - `[L5 service]` `com.shy.db.service.impl.ActivitySettingTemplateServiceImpl#normalizePaySetWxPay(com.alibaba.fastjson.JSONObject)` → `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivitySettingTemplateServiceImpl.java#L540-L551`（条件：`L688 if (CommonUtil.isBlank(json))`）

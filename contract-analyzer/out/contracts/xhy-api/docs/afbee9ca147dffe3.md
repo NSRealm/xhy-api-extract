@@ -92,7 +92,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端绑定会员关系接口，需管理端 Bearer 令牌与请求体签名校验，body 中 shId 由 TenantBodyShIdAdvice 覆盖为登录租户。服务层在 relationId 与 shId 均非空时按主键+租户回查 zp_relation 校验关系归属（不存在返回 447），随后补 createTime/updateTime、用 SequenceUtils.getLongSequence() 生成主键，并 insertSelective 写入 zp_member_user_relation，最后返回业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | createUserRelation 接收 @RequestBody ZpMemberUserRelation relation，调用 memberRelationService.createUserRelation(relation) 后 ResponseUtil.ok()。 | /admin/relation/user/create | 进入会员关系绑定流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberRelationController.java#L67-L72` |
+| 2 | 仅在 L170 if (relation.getRelationId() != null && relation.getShId() != null) 成立时触发 | relationMapper.selectByPrimaryKeyWithTenant(relation.getRelationId(),relation.getShId()) 回查 zp_relation；结果为空或已删除时抛 ValidateException“关系不存在！”。 | zp_relation, relationMapper.selectByPrimaryKeyWithTenant | 关系归属校验通过；不存在返回业务码 447 并终止 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L170-L174` |
+| 3 | 无条件（前置校验通过后执行） | 补 relation.setCreateTime(new Date())、setUpdateTime(new Date())，并用 relation.setId(SequenceUtils.getLongSequence()) 生成雪花主键。 | SequenceUtils.getLongSequence() | 得到新主键与审计时间；时钟回拨时抛 RuntimeException | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L176-L178`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L103` |
+| 4 | 无条件（前置校验通过后执行） | userRelationMapper.insertSelective(relation) 将会员关系选择性插入 zp_member_user_relation。 | zp_member_user_relation, userRelationMapper.insertSelective(relation) | zp_member_user_relation 新增一行会员关系绑定记录 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L179` |
+| 5 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok()，不返回业务数据体。 | ResponseUtil | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberRelationController.java#L71` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_user_relation`：userRelationMapper.insertSelective(relation) 在 createUserRelation 中向 zp_member_user_relation 插入会员关系绑定记录（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L179`）
+
+### 5.3 边界条件与异常分支
+
+- relationId 与 shId 均非空，但对应关系不存在或已逻辑删除 → 返回 HTTP 200、业务码 447，抛出 ValidateException“关系不存在！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRelationServiceImpl.java#L172-L173`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+- SequenceUtils 检测到系统时钟回拨（nowTime < lastStamp） → 返回 HTTP 200、系统异常（RuntimeException: Clock moved backwards. Refusing to generate id）（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L101-L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- relationId 或 shId 为 null 时跳过关系归属校验，可能允许插入未校验关系 id 的绑定记录。
+- SequenceUtils 的 appId/START_STAMP 等静态配置由部署环境决定，生成 id 的具体形态无法静态判定。
+- body 中其余字段（memberId、shId、deleted 等）的必填与默认值约束未在 digest 中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

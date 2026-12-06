@@ -1,0 +1,164 @@
+{
+  "summary": "会员端获取会员字段接口（GET /mina/wx/user/memberInfo），属 /mina/** 匿名准入+Bearer 令牌认证并受请求签名等横切规则约束。先按注入的 userId 读 zp_login 校验登录记录与 memberId 归属（否则 426），再校验会员存在并按 memberType 从 xhy_global_form_config 取会员表单 id，读 xhy_form_page、xhy_form_field、xhy_form_answer 组装 FormPageBo 列表；仅个人字段页面分支再单条读取 xhy_form_answer。无写库与 Feign 副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "接收并解析必填参数 shId、memberId，并由 @RequestUser 注入当前登录 userId；缺参或类型错误由全局异常处理器返回 443/445",
+      "targets": ["shId", "memberId", "@RequestUser userId"],
+      "outcome": "参数与当前登录用户就绪",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L380-L386",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkAuth 调 loginService.getByUserId(userId)，底层 loginMapper.selectByExampleLimitOne(example) 查 zp_login（userId 等值、deleted=0）",
+      "targets": ["zp_login", "checkAuth", "loginMapper.selectByExampleLimitOne(example)"],
+      "outcome": "login 为 null 或其 memberId 与请求 memberId 不一致时抛 NoAuthorityException（426）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L42",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L396-L401"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberService.getMemberById(memberId) 取会员信息，member == null 时 AssertUtils.error 抛 ValidateException",
+      "targets": ["会员存在性校验"],
+      "outcome": "会员不存在则返回业务码 447（未找到会员信息！），存在则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L666-L671"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getMemberPagesWithAnswer 按 memberType 取会员表单：getGlobalFormConfig 经 formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config，再 formConfig.memberForm(memberType) 得 formId",
+      "targets": ["xhy_global_form_config", "formConfigMapper.selectByPrimaryKey(shId)", "formId"],
+      "outcome": "得到本次要读取的会员表单 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2309-L2321"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils 校验 formId 非空后 pageMapper.selectByExample(example) 读 xhy_form_page（shId+formId+deleted=0，按 sort_order 排序）",
+      "targets": ["xhy_form_page", "pageMapper.selectByExample(example)"],
+      "outcome": "formId 为空抛 447（表单id不能为空！）；否则得到页面列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5224-L5238",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "fieldMapper.selectByExample(example) 读 xhy_form_field：getFields 取展示字段、getFormAllFields 取 shId in (shId,0) 全部字段；fillOptionCounter 对计数字段按需读 Redis",
+      "targets": ["xhy_form_field", "fieldMapper.selectByExample(example)", "fillOptionCounter"],
+      "outcome": "得到页面字段定义及字段-页面分组映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L36"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAnsByRecordId：重取 formConfig 的 poolForm 后 answerMapper.selectByExample(example) 读 xhy_form_answer（shId+poolForm+recordId+deleted=0，order by idx,id）并 trans2Answers 回填",
+      "targets": ["xhy_form_answer", "answerMapper.selectByExample(example)"],
+      "outcome": "按 pageId 分组的既有答案；recordId 为空时返回空 Map",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L5279 if (page.getFlag().equals(SubjectEnum.PERSON_FIELD_FORM.getSubjectType())) 成立时触发",
+      "action": "个人字段页面从用户资料池补齐：answerMapper.selectByExampleLimitOne(example) 读 xhy_form_answer；同类企业/会员/联系人字段页面走各自资料池分支",
+      "targets": ["xhy_form_answer", "answerMapper.selectByExampleLimitOne(example)", "getAnsByRecordIdLimitOne"],
+      "outcome": "页面答案由资料池单条答案映射为 PageFieldBo",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L51"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildPageFieldAnswer 组装 FormPageBo（无答案页面仅返回字段定义，联系人页按 contactIds 多份答案），最后 ResponseUtil.ok 返回列表",
+      "targets": ["FormPageBo", "ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0 与会员各页面字段/答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5251-L5320",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 字段选项计数（Constants.FIELD_OPTION_COUNT+fieldId+':'+optionId）",
+      "detail": "字段回填时 fillOptionCounter 经 redisUtil.get 读取选项计数缓存（仅 e.getCounterEnable() && e.getOption() != null 时）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 memberId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 或 memberId 类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（无法取得当前登录用户）",
+      "result": "抛出 NoAuthorityException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "登录记录不存在，或其 memberId 与请求 memberId 不一致",
+      "result": "抛出 NoAuthorityException，返回 HTTP 200、业务码 426（无权访问该会员）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L399"
+      ]
+    },
+    {
+      "condition": "memberId 对应会员不存在",
+      "result": "返回 HTTP 200、业务码 447（未找到会员信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L669"
+      ]
+    },
+    {
+      "condition": "全局表单配置中该会员类型对应 formId 为空",
+      "result": "返回 HTTP 200、业务码 447（表单id不能为空！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "会员主数据 getMemberById 的底层查询切片被截断，xhy_member 未列入 tablesRead，无法静态确认其读取来源。",
+    "buildPageFields/getAnsByRecordIds/getPageFields 源码被截断，企业/会员/联系人资料回填细节无法完全确认。",
+    "fillOptionCounter 的 Redis 键内容与计数来源依赖运行时写入，静态包未展开。",
+    "getFields 4 参重载（onlyShow 过滤）源码截断，字段可见性规则未完全确认。"
+  ]
+}

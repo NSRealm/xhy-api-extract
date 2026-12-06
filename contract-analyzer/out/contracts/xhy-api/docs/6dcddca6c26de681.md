@@ -78,6 +78,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -103,7 +104,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端编辑活动奖项（POST /admin/activity_prize/update），需管理端 Bearer 令牌、/admin 主体类型校验与请求签名校验，shId 由 @RequestShId 注入当前租户。控制器将 sortOrder 置空以防改动排序，服务层按租户校验奖品与所属活动存在后选择性更新表 zp_activity_prize；当 worth 为空时额外执行 setWorthNull 清空该字段。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器将 sortOrder 置为 null，回填 @RequestShId 注入的 shId 后调用 activityPrizeService.update(prize) | AdminActivityPrizeController#updatePrize | 进入服务层更新流程，编辑不会影响排序 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityPrizeController.java#L35-L42` |
+| 2 | 无条件（前置校验通过后执行） | 按租户读取奖品：activityPrizeMapper.selectByPrimaryKeyWithTenant(prize.getId(),prize.getShId()) 查询表 zp_activity_prize | zp_activity_prize | 得到 oldPrize；为空或 deleted=1 时抛出 447（未找到奖品信息！） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L81-L84` |
+| 3 | 无条件（前置校验通过后执行） | 调用 requireActivity 校验活动归属：activityId 为空先抛异常，否则 activityMapper.selectByPrimaryKeyWithTenant 查询表 xhy_activity | xhy_activity | 活动为空或 deleted=1 时抛出 447（活动不存在！） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L45-L56` |
+| 4 | 无条件（前置校验通过后执行） | 将 prize.activityId 强制覆盖为 oldPrize.getActivityId()，禁止编辑接口改变奖项所属活动 | zp_activity_prize | 活动归属锁定为原记录所属活动，避免奖项漂移到其他活动 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L85-L87` |
+| 5 | 无条件（前置校验通过后执行） | 执行 activityPrizeMapper.updateByPrimaryKeySelective(prize) 选择性更新表 zp_activity_prize | zp_activity_prize | 奖品记录按非空字段更新 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L88` |
+| 6 | 仅在 L89 if (prize.getWorth() == null) 成立时触发 | 执行 activityPrizeMapper.setWorthNull(prize.getId()) 将表 zp_activity_prize 的 worth 字段置空 | zp_activity_prize | worth 被显式清空，且不依赖 selective 更新是否携带该列 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L89-L91` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_activity_prize`：activityPrizeMapper.updateByPrimaryKeySelective(prize) 选择性更新表 zp_activity_prize；当 prize.getWorth() 为 null 时再执行 activityPrizeMapper.setWorthNull(prize.getId()) 清空 worth（branch=L89 if (prize.getWorth() == null)）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L88`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L89-L91`）
+
+### 5.3 边界条件与异常分支
+
+- prize.id 对应奖品不存在或已逻辑删除（oldPrize == null 或 deleted == 1） → 返回 HTTP 200、业务码 447，提示 未找到奖品信息！（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L82-L84`）
+- activityId 或 shId 为 null，或活动不属于当前租户/已逻辑删除 → 返回 HTTP 200、业务码 447，提示 活动不存在！（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L49-L51`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeServiceImpl.java#L53-L55`）
+- @RequestShId 无法注入当前登录租户上下文（NoAuthorityException） → 返回 HTTP 200、业务码 426，由 GlobeExceptionHandler 统一映射（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateByPrimaryKeySelective 的 mapper XML 未在包内展开，实际更新的列集合无法静态确认。
+- TkActivityPrize 上 @Validated(Valid.Update.class) 的字段级约束未在包内展开，参数校验失败分支未列入 digest responses。
+- digest 未说明 prize.id 为 null 时 selectByPrimaryKeyWithTenant 的行为，取决于底层 SQL。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

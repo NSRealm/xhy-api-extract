@@ -59,7 +59,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -89,7 +89,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端产品列表接口（GET /admin/product/list），需 admin Bearer 令牌认证、/admin 主体类型校验与请求签名校验，响应按 @JsonView(XhyProduct.ListView.class) 裁剪。控制器接收 companyName、productName、tagId、audit、online、page/size 与 @RequestShId 租户 shId，经 getPage 按 tagId 解析 productIds 后分页联表查询 xhy_product、xhy_company，并汇总 zp_article_interactive 浏览量。接口只读，无写库、Feign、事务等副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 请求经 Bearer 认证、/admin 主体类型校验与签名校验后进入控制器，接收 companyName、productName、tagId、audit、online、page、size 与 @RequestShId 租户 shId，调用 productService.getPage | AdminProductController.list, shId | 获得查询条件、分页参数与租户上下文 | `xhy-api/src/main/java/com/shy/admin/controller/AdminProductController.java#L29-L36`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 仅在 L61 if (tagId != null) 成立时触发 | 调用 sdTagService.getSdTagsByTagId(shId, tagId)，执行 demandTagMapper.selectByExample(tagExample) 查询 zp_supply_demand_tag 得到 productIds；结果为空时直接返回空 HashMap | zp_supply_demand_tag | productIds 作为产品过滤条件；无匹配标签时提前返回空结果 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/SupplyDemandTagServiceImpl.java#L66` |
+| 3 | 无条件（前置校验通过后执行） | 调用 PageHelper.startPage(page, size) 后，执行 productMapper.getList(shId, companyName, productName, productIds, audit, online) 分页联表查询 xhy_product 与 xhy_company | xhy_product, xhy_company | 返回当前页产品列表并可由 PageInfo 取总条数 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L69`, `xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyProductMapper.xml#L43-68` |
+| 4 | 无条件（前置校验通过后执行；shId 或列表为空时直接返回，不查询浏览量） | 调用 setViewDisplay(shId, list)，经 articleInteractiveService.getDataByTypeAndArticleIds(shId, 10, ids) 获取产品浏览量数据 | 产品浏览量 | 进入浏览量汇总逻辑，为空时跳过回填 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L80-L96` |
+| 5 | shId 非空且产品列表非空时触发 | 执行 articleInteractiveMapper.getArticleInteractiveDataByTypeAndIds 与 getArticleInteractiveDifDataByTypeAndIds 查询 zp_article_interactive，按差值计算后回填 viewCount、viewDisplay | zp_article_interactive | 列表产品逐条补充浏览量与展示浏览量 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L264`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L266` |
+| 6 | 无条件（前置校验通过后执行） | 将 count 与 list 放入 HashMap，由控制器调用 ResponseUtil.ok(map) 返回 | 响应 {count, list} | 返回 HTTP 200、业务码 0 的 {count, list} JSON，字段按 ListView 视图裁剪 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L57-L78`, `xhy-api/src/main/java/com/shy/admin/controller/AdminProductController.java#L29-L36` |
+
+### 5.3 边界条件与异常分支
+
+- page、size、tagId、audit 等参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 登录上下文缺失，@RequestShId 解析抛 NoAuthorityException → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 仅在 L61 if (tagId != null) 成立且该标签无关联记录（productIds 为空） → 提前返回空 HashMap，返回 HTTP 200、业务码 0，data 为空 Map（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L57-L78`）
+- shId 为空或产品列表为空时 setViewDisplay 直接返回 → 返回 HTTP 200、业务码 0，viewCount、viewDisplay 不回填（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ProductServiceImpl.java#L80-L96`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyProductMapper.xml 的 foreach/if 动态条件（companyName、productName、audit、online 为空时是否过滤）未展开。
+- setViewDisplay 的浏览量差值计算依赖 zp_article_interactive 的虚构数据，缺数据时默认展示未展开。
+- @JsonView(XhyProduct.ListView.class) 裁剪的具体字段由实体注解决定，未在 digest 中展开。
+- page/size 传 0 或负数时 PageHelper 行为未在 digest 中说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

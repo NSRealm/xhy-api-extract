@@ -82,6 +82,7 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `443` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -107,7 +108,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端编辑会刊，POST /admin/periodical/updatePeriodical，需管理端 Bearer 令牌并按 /admin 主体类型校验，开发环境内网直连可免登注入 shId。控制器以 ZpPeriodical 表单模型接收记录，id 为空直接返回业务码 443；否则置 consoleFlag=1 后调用 updateRecord：shId 非空时先按 id+sh_id 校验会刊归属（不存在/已删除抛 447），回填 shId 后按选择性字段更新 zp_periodical，返回受影响行数。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器后执行） | 校验 record.getId()，为空则调用 ResponseUtil.badArgument() 直接返回 | HTTP 响应 | id 为空返回 HTTP 200、业务码 443（参数不对） | `xhy-api/src/main/java/com/shy/admin/controller/AdminPeriodicalController.java#L62-L63`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85` |
+| 2 | 无条件（id 非空校验通过后执行） | record.setConsoleFlag(1) 标记该会刊经过控制台编辑 | 请求记录 consoleFlag | consoleFlag 以 1 进入更新对象 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPeriodicalController.java#L66` |
+| 3 | 仅在 L133 if (shId == null) 不成立（shId 非空）时触发 | requirePeriodical(record.getId(),shId) 执行 periodicalMapper.selectByPrimaryKeyWithTenant 校验归属，通过后 record.setShId(shId) | zp_periodical | 命中未删除会刊则回填 shId；为空或 deleted=1 时抛 ValidateException("会刊不存在！") | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L136-L137`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L259` |
+| 4 | 仅在 L133 if (shId == null) 时触发 | periodicalMapper.updateByPrimaryKeySelective(record) 按主键选择性更新 zp_periodical | zp_periodical | 返回受影响行数，传入的空字段不覆盖原值 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L128` |
+| 5 | 无条件（更新执行后返回） | 控制器 ResponseUtil.ok(result) 包装受影响行数 | HTTP 响应 | 返回 HTTP 200、业务码 0，data 为更新行数 | `xhy-api/src/main/java/com/shy/admin/controller/AdminPeriodicalController.java#L67-L68`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_periodical`：periodicalMapper.updateByPrimaryKeySelective(record) 按主键选择性更新会刊（consoleFlag=1，shId 非空时回填租户）；branch=L133 if (shId == null)（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L128`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L136`）
+
+### 5.3 边界条件与异常分支
+
+- 请求记录 id 为空 → 返回 HTTP 200、业务码 443（参数不对），不执行更新（`xhy-api/src/main/java/com/shy/admin/controller/AdminPeriodicalController.java#L62-L63`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 会刊不存在、不属于当前租户或已软删除（shId 非空） → 返回 HTTP 200、业务码 447，提示「会刊不存在！」（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L259`）
+- shId 为空（未注入租户）时 → 跳过归属校验，直接按请求体 id 选择性更新，返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/PeriodicalServiceImpl.java#L133-L134`）
+- @RequestShId 上下文注入缺失 → 返回 HTTP 200、业务码 426（无访问权限！）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ZpPeriodical 表单模型（modelAttribute）的可绑定字段清单未在 digest 展示
+- updateByPrimaryKeySelective 对应 Mapper XML 未展示，实际更新列集与更新条件无法静态确认
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -41,8 +41,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -67,7 +67,7 @@
 ### 5.3 边界条件与异常分支
 
 - 缺少必填查询参数 shIds，或空白字符串被解析器转为 null → 触发 MissingServletRequestParameterException，由 GlobeExceptionHandler 处理并返回 HTTP 200、业务码 443（JSON）（`xhy-info-service/src/main/java/com/info/server/InfoServer.java#L283`）
-- 查询参数 shIds 元素无法转换为 Integer 类型 → 触发 TypeMismatch/BindException，由 GlobeExceptionHandler 处理并返回 HTTP 200、业务码 445（JSON）（`xhy-info-service/src/main/java/com/info/server/InfoServer.java#L283`）
+- 查询参数 shIds 元素无法转换为 Integer 类型 → 触发 MethodArgumentTypeMismatchException，由 GlobeExceptionHandler 处理并返回 HTTP 200、业务码 445（JSON）（`xhy-info-service/src/main/java/com/info/server/InfoServer.java#L283`）
 - 传入的 shIds 为空集合时调用 wrapper.in(XhyWebDomainSite::getShId, shIds) → 未对空集合做前置判空，MyBatis-Plus 拼接 IN () 可能导致 SQL 语法异常或依赖框架拦截处理（切片未展开）（`xhy-info-service/src/main/java/com/info/dao/impl/XhyWebDomainSiteDaoImpl.java#L42`）
 - 查询结果中存在 shId 为 null 的 XhyWebDomainSiteBo 记录 → Collectors.groupingBy(XhyWebDomainSiteBo::getShId) 不允许 null key，会抛出 NullPointerException（`xhy-info-service/src/main/java/com/info/service/impl/WbDomainSiteServiceImpl.java#L275`）
 

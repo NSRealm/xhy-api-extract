@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -88,7 +88,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取会员导入 Excel 模板：按 @RequestShId 注入的 shId 读取租户全局表单配置，再按 memberType 取会员表单页与字段定义（memberType 为空或 0 时合并池字段与单位/个人会员表单），据此组装表头、必填清单与备注，生成必填项标红的 xlsx 字节流上传 COS 后返回下载地址。接口只读 xhy_global_form_config、xhy_form_page、xhy_form_field，无写库/事务/Feign；字段开启选项计数时会读 Redis 计数缓存，受管理端令牌+主体校验、签名校验与租户注入约束。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求到达控制器后执行） | 控制器接收必填 @RequestParam memberType 与 @RequestShId shId，调用 memberDataImportService.getMemberImportExcel(shId, memberType)，结果包装 ResponseUtil.ok 返回 | AdminImportController#getMemberImportExcel, Integer memberType | 进入服务层；成功时返回 HTTP 200、业务码 0 的 Excel 下载地址 | `xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L38-L46`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | getMemberPageFields 先调 getGlobalFormConfig(shId) 执行 formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config 租户全局表单配置 | xhy_global_form_config | 得到会员池/单位会员/个人会员/任职表单的表单 id 配置 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1580-L1584` |
+| 3 | 仅在 L2870 if (memberType == null \|\| memberType == 0) 成立时触发 | getPageList(shId, formId) 执行 pageMapper.selectByExample(example) 按 shId+formId+deleted=0、sort_order 排序查 xhy_form_page 表单页 | xhy_form_page | 得到表单页列表，并按 flag=MEMBER_FIELD_FORM 过滤参与后续组装 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L996` |
+| 4 | 仅在 L2870 if (memberType == null \|\| memberType == 0) 成立时触发 | getFields 经 FormQueryServiceImpl 执行 fieldMapper.selectByExample(example) 查 xhy_form_field 字段定义；字段 counterEnable 且 option 非空时再执行 redisUtil.get 读选项计数缓存 | xhy_form_field, Redis 选项计数缓存 | 得到字段定义与选项计数（缓存缺失时按未计数展示） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49` |
+| 5 | 无条件（前置校验通过后执行） | 按 memberType 组装表头：memberType==2 移除单位名称字段、memberType==4 将分支机构设为必填、memberType==1 追加拟任职机构与拟任职职务列，并生成 heads 与 required 清单 | heads 表头, required 必填清单 | 得到每列带备注 note 的 Excel 表头与必填字段名集合 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L829-L863` |
+| 6 | 无条件（前置校验通过后执行） | 调用 ExcelUtils.writeExcel(new ArrayList<>(0), 导入模板, heads, null, CellWriteHandler) 生成 xlsx 字节流，表头命中 required 时置红色 14 号字体与实心填充样式 | ExcelUtils.writeExcel | 得到模板字节数组；needHead 且 headers/clazz 均为空时抛 ValidateException | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L865-L892`, `xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L96-L98` |
+| 7 | 无条件（前置校验通过后执行） | 调用 cosClientUtils.uploadFile(bytes, shId, 导入模板, CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX) 以 shy/<shId><路径>/导入模板-<时间戳>.xlsx 上传 COS 并返回访问地址 | COS 对象存储 | 返回 HTTP 200、业务码 0 的 COS 下载地址（data 为 excel 地址字符串） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L893`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.FIELD_OPTION_COUNT + 字段id + : + 选项id`：字段 counterEnable 且 option 非空时执行 redisUtil.get(...) 读取选项计数缓存（RedisTemplate.opsForValue 读取后解绑连接）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142`）
+- **file** `COS 对象存储 / 导入模板 xlsx`：ExcelUtils.writeExcel 生成字节流后 cosClientUtils.uploadFile 以 shy/<shId>...xlsx 上传 COS 并返回访问地址（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L893`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153-L1155`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 memberType → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- memberType 参数类型转换失败（非 Integer） → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 无法注入登录租户 shId（@RequestShId 上下文缺失） → 返回 HTTP 200、业务码 426（NoAuthorityException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- Excel 表头数据为空（ExcelUtils 内部 needHead 且 headers、clazz 均为 null） → 返回 HTTP 200、业务码 447（ValidateException：excel表头数据不能为空！）（`xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L113-L114`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- memberType 非 0 时走 getPageWithFields 同样读 xhy_form_page/xhy_form_field，但闭包把这两条读库标注在 L2870 分支下，两分支实际均会访问。
+- 全局表单配置为 null 时 getMemberPageFields 直接取值可能 NPE，digest 未展示空配置保护。
+- COS 上传失败时 COSClientUtils.uploadFile 捕获异常后返回空串，模板获取失败的具体响应未展开。
+- Redis 选项计数缓存的键空间与过期策略未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

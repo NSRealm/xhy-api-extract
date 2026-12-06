@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -78,7 +78,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /mms/pay/getApplyInfo：按协会 shId 与一批报名申请 id 汇总待缴会费金额。接口要求 Bearer 令牌，applyIds 与 shId 均为必填 @RequestParam，未注入 @LoginInfo 主体；service 先断言集合非空，再读 xhy_member_apply、zp_job、xhy_global_config，并逐条计算会费（按分支可能读 xhy_user、xhy_company_employee_permission、xhy_member、xhy_member_user）后求和返回。静态闭包内无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定 @RequestParam List<Long> applyIds 与 Integer shId。 | applyIds, shId | 参数就绪；缺失返回 HTTP 200 业务码 443，类型转换失败返回业务码 445。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L135-L136`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66` |
+| 2 | 无条件（前置校验通过后执行） | userApplyService.getApplyInfoByIds(shId, applyIds) 内 AssertUtils.error(applyIds.isEmpty(),「请选择待支付的记录！」) 校验集合非空。 | UserApplyService.getApplyInfoByIds | 非空继续；为空返回 HTTP 200 业务码 447「请选择待支付的记录！」。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L791-L792` |
+| 3 | 无条件（前置校验通过后执行） | 按 shId、id in applyIds 构造 ZPExample，memberApplyMapper.selectByExample(example) 查 xhy_member_apply，并提取 applyJob 去重。 | xhy_member_apply | 得到报名申请列表与去重后的职位 id 集合。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L793-L796` |
+| 4 | 无条件（前置校验通过后执行） | jobService.getByIds(jobIds) → jobMapper.selectByExample 查 zp_job（deleted=0）并组装 id 到 TKJob 的映射，空集合直接返回空 Map。 | zp_job | 得到职位 Map；applyJob 无对应职位时取值缺失。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L797`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L840-L848` |
+| 5 | 无条件（前置校验通过后执行） | chamberConfigService.getGlobalConfig(shId) → globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，作为会费计价配置。 | xhy_global_config | 得到协会全局配置（可能为 null）。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L798`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59` |
+| 6 | 仅在 L143 if (memberApply.getMemberType() == 1) 成立时触发 | 个人会员分支：userQueryService.getById → userMapper.selectByPrimaryKey 读 xhy_user，再按员工折扣计算基础会费 baseFee。 | xhy_user | 得到 baseFee；job 为 null 时返回 null，用户不存在时退回职位会费。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L138-L149`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47` |
+| 7 | 仅在 L1055 if (hasEmployeeFeeDiscount(authPermission)) 成立时触发；其中单位会员子分支仅在 L1056 if (Boolean.TRUE.equals(user.getAuthStatus()) && user.getCompanyId() != null && user.getCompanyId() > 0) 成立时触发 | getPermissionConfig 查 xhy_company_employee_permission（shId/deleted=0/type），命中后按条件读 xhy_member_user（XML）、xhy_member 判定有效会员与员工折扣系数。 | xhy_company_employee_permission, xhy_member_user, xhy_member | 返回员工折扣系数；未命中或会员失效时返回 1（不打折）。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1087-L1094`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L157-L162` |
+| 8 | 无条件（前置校验通过后执行） | calculateMembershipPayFee 按 job.feeType、动态缴费开关与会员价配置（含 V2 零元入会价）计算单条会费，stream reduce 累加后 ResponseUtil.ok(fee)。 | BigDecimal, MmsPayController.getApplyInfo | 返回累计应缴金额（无匹配申请时为 0）；payYear 小于等于 0 时抛 447。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L241-L278`, `xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L137-L138` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 applyIds 或 shId → 返回 HTTP 200、业务码 443。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- applyIds 或 shId 参数类型转换失败 → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- applyIds 为空集合 → 返回 HTTP 200、业务码 447，提示「请选择待支付的记录！」。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L792`）
+- 缴费年数 years 小于等于 0 → 返回 HTTP 200、业务码 447，提示「缴费年数必须大于0！」。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L245-L246`）
+- applyIds 均不属于该协会，查不到任何会员申请 → job 集合与累加流为空，返回金额 0（BigDecimal.ZERO）。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L795-L801`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- applyJob 无对应职位时 getMembershipFeeByMemberApply 返回 null，累计计价处未判空，是否触发空指针需运行确认。
+- shId 直接取自请求参数且本接口无 @LoginInfo，闭包内无主体与协会归属校验，越权风险由签名/网关层承担。
+- 会费优惠价配置（MemberFeePriceConfig）的解析与 V1/V2 取值规则未在切片展开，配置异常时按基础价计算的细节未完全确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

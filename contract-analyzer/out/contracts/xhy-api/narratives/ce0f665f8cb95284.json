@@ -1,0 +1,163 @@
+{
+  "summary": "从本届正式任职带入候选接口（POST /admin/memberOffer/candidate/importFromOffers），管理端 Bearer 鉴权 + @RequestShId 租户注入，@Idempotent(ttlSeconds=600) 防重；事务内先做分会机构收口与分支机构校验，读取该机构在任任职（xhy_member_offer），逐条跳过已存在候选并 insertSelective 写入 xhy_member_offer_candidate，最后返回 imported/skipped 计数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "先 branchScopeGuard.assertBranch(branchId) 做分会收口，再 assertBranch(shId,branchId)：branchId=0 放行，否则必须为已存在的分支机构",
+      "targets": [
+        "MemberBranchScopeGuard",
+        "zp_chamber_branch"
+      ],
+      "outcome": "跨机构操作抛 NoAuthorityException（426）；branchId 非法/机构不存在抛 ValidateException（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L239-L240",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L420-L426"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberOfferService.getByBranchId(shId,branchId) → memberOfferMapper.selectByExample 按 shId+deleted=0+branchId 查任职，并补全 jobName（读 zp_chamber_branch、zp_job）",
+      "targets": [
+        "xhy_member_offer",
+        "zp_chamber_branch",
+        "zp_job"
+      ],
+      "outcome": "得到该机构全部任职记录，供逐条过滤与带入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferQueryServiceImpl.java#L57-L64",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L866-L869"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（遍历每条任职时执行）",
+      "action": "过滤无效任职：offerStatus 非 1，或 userId、jobId 为空的记录直接跳过（不计数）",
+      "targets": [
+        "xhy_member_offer"
+      ],
+      "outcome": "非在任或信息不全的任职不参与带入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L244-L247"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（遍历过滤后的在任任职时执行）",
+      "action": "findPending 按 shId+branchId+PENDING 再按 userId 调 candidateMapper.selectByExampleLimitOne 查重复候选",
+      "targets": [
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "已存在候选中记录时 skipped 计数 +1 并跳过，不重复插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L248-L251",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L390-L393"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（未存在候选时执行）",
+      "action": "insertCandidate 组装候选（SequenceUtils.getLongSequence、nextSort、sourceType=IMPORT、状态 PENDING），candidateMapper.insertSelective(candidate) 落库，imported 计数 +1",
+      "targets": [
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "新增候选中记录，带入计数递增",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L252-L254",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L332-L349"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "汇总断言：imported==0 且 skipped==0 时报错，否则组装 Map 返回 imported 与 skipped 计数",
+      "targets": [
+        "xhy_member_offer",
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "无数据抛 ValidateException（447）；有数据返回 HTTP 200、业务码 0 且 data 含 imported/skipped",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L256-L260",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L415-L416"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer_candidate",
+      "detail": "candidateMapper.insertSelective(candidate) 为每条命中且未重复的在任任职插入候选中记录（PENDING、sourceType=IMPORT）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L332-L349"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberOfferCandidateServiceImpl.importFromCurrentOffers",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹读取在任任职与逐条插入，异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L237"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "该机构既没有可带入的在任任职，也没有已存在的候选（imported==0 且 skipped==0）",
+      "result": "返回 HTTP 200、业务码 447，提示“当前没有可带入的在任任职”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L256"
+      ]
+    },
+    {
+      "condition": "分会管理员传入非本机构的 branchId",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L85"
+      ]
+    },
+    {
+      "condition": "branchId 为空或为负",
+      "result": "返回 HTTP 200、业务码 447，提示“请选择分支机构”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L424"
+      ]
+    },
+    {
+      "condition": "branchId 非 0 但分支机构在当前协会不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“分支机构不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L426"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 branchId（@RequestParam）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "branchId 参数类型转换失败（非整数）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨导致 SequenceUtils 无法生成候选 id",
+      "result": "抛 RuntimeException“Clock moved backwards. Refusing to generate id”，接口异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getByBranchId 未按任职状态过滤，是否在任由应用侧 offerStatus==1 判断。",
+    "fillJobName 会额外读取分支与职务数据，仅用于展示字段，不影响带入逻辑。",
+    "imported/skipped 通过 ResponseUtil.ok(data) 的 data 返回，字段名为 Map 键。",
+    "候选 sortOrder 取候选表统计数+1，并发下是否重复取决于库表约束，静态不可判定。"
+  ]
+}

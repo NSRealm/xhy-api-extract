@@ -1,0 +1,134 @@
+{
+  "summary": "动态条件搜索接口：位于安全白名单（public_ignore_path，跳过认证与主体校验），仍受全局 IP+URI 频控、请求体缓存、请求签名与响应脱敏横切；租户由 @DomainMapping 域名映射注入 mappingShId。conditions 为空时直接分页读 xhy_info_set 并经 FormClient.getFields 组装字段；非空时经 FormClient.checkKeyWord 校验后调用 EsClient.searchInfoSetByEs 检索 ID，再按 ID 读 xhy_info_set 并过滤隐藏字段返回。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "解析 @DomainMapping 域名映射注入 mappingShId，并校验 infoId/page/size 三个必填 @RequestParam；白名单跳过认证但仍过频控与签名拦截器",
+      "targets": ["mappingShId (pcWeb.domainShId)", "infoId/page/size"],
+      "outcome": "参数缺失返回 HTTP 200/业务码 443，类型错误业务码 445；频控/签名不通过由过滤器拦截",
+      "evidence": ["xhy-info-service/src/main/java/com/info/controller/pcweb/PcWebInfoQueryController.java#L43-L46", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "infoQueryDao.findById(infoId) 查询 xhy_info_query，校验记录不存在、已删除或 shId 与 mappingShId 不一致",
+      "targets": ["xhy_info_query"],
+      "outcome": "任一不满足抛 BizException「查询通道已关闭！」（HTTP 200、业务码 447）",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L226-L230"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L231 if (CollUtil.isEmpty(conditions)) 时触发",
+      "action": "infoSetDao.findPageByInfoId 分页查询 xhy_info_set（sortFieldId>0 时按 JSON_EXTRACT 排序），buildResult 再查 xhy_info_query 并调 FormClient.getFields 组装字段、过滤 onShow=0",
+      "targets": ["xhy_info_set", "xhy_info_query", "FormClient.getFields (/server/form/getFields)"],
+      "outcome": "返回 XhyPage<XhyInfoSetBo> 分页结果（含字段名/类型/答案）",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L231-L237", "xhy-info-service/src/main/java/com/info/dao/impl/XhyInfoSetDaoImpl.java#L21-L29"]
+    },
+    {
+      "order": 4,
+      "condition": "conditions 非空时执行（L231 分支不成立）",
+      "action": "formClient.checkKeyWord(shId, conditions, infoId, SubjectEnum.INFO_QUERY) 调用 FormClient.checkKeyWord 校验关键字/动态条件合法性",
+      "targets": ["FormClient.checkKeyWord (/server/form/checkKeyWord)"],
+      "outcome": "返回校验后的条件列表；非法关键字由 xhy-api 表单服务处理",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L238"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "过滤 optionId 与 keyword 均为空的条件项并映射为 FieldSearchVo（canVague、fieldKey=fieldId），得到 esConditions",
+      "targets": ["FieldSearchVo 列表"],
+      "outcome": "esConditions 为空时直接返回空分页（current/size 已设置），不查 ES",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L239-L256"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "esClient.searchInfoSetByEs(shId, esConditions, infoId, page-1, size, sortFieldId) 调用 EsClient.searchInfoSetByEs 检索命中 ID 与总数",
+      "targets": ["EsClient.searchInfoSetByEs (/admin/es/server/searchInfoSetByEs)"],
+      "outcome": "返回 null 时返回空分页；否则设置 total，ids 为空直接返回",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L258-L267"]
+    },
+    {
+      "order": 7,
+      "condition": "esClient 返回非 null 且 ids 非空时执行",
+      "action": "infoSetDao.findByIdsAndShId 读 xhy_info_set，按 ES ids 顺序排序后 buildResult（FormClient.getFields 取字段定义、过滤隐藏字段）",
+      "targets": ["xhy_info_set"],
+      "outcome": "回填 records，按字段 sortOrder 排序后作为分页数据返回",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L265-L271", "xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L129-L162"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 ResponseUtil.ok 包装 XhyPage 返回，响应按 @DesensitizationData 做字段脱敏",
+      "targets": ["XhyPage<XhyInfoSetBo>"],
+      "outcome": "HTTP 200、业务码 0，JSON 分页结果",
+      "evidence": ["xhy-info-service/src/main/java/com/info/controller/pcweb/PcWebInfoQueryController.java#L47", "xhy-info-service/src/main/java/com/info/config/web/WebMvcConfig.java#L49"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.checkKeyWord (/server/form/checkKeyWord)",
+      "detail": "目标应用 xhy-api，非空 conditions 时校验关键字/动态查询条件合法性",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L238"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "EsClient.searchInfoSetByEs (/admin/es/server/searchInfoSetByEs)",
+      "detail": "目标应用 xhy-es，按动态条件检索信息集 ID 与总数（page 从 0 开始）",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L258"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "FormClient.getFields (/server/form/getFields)",
+      "detail": "目标应用 xhy-api，条件为空的分支下取表单字段定义用于结果组装与隐藏字段过滤",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L132"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 infoId/page/size（MissingServletRequestParameterException）",
+      "result": "HTTP 200、业务码 443，JSON 错误响应",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "参数类型转换或绑定失败（TypeMismatch/BindException）",
+      "result": "HTTP 200、业务码 445，JSON 错误响应",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@DomainMapping/@LoginInfo 等上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426，JSON 错误响应",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "查询通道不存在、已删除或 shId 与域名映射租户不一致（L227-L228）",
+      "result": "HTTP 200、业务码 447，抛 BizException「查询通道已关闭！」",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L227-L229"]
+    },
+    {
+      "condition": "conditions 为空分支二次查询通道记录为空（L131 AssertUtils.error）",
+      "result": "HTTP 200、业务码 447，抛 ValidateException「未找到对应的信息查询！」",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L130-L131"]
+    },
+    {
+      "condition": "conditions 非空但全部被过滤（optionId/keyword 均为空）",
+      "result": "HTTP 200、业务码 0，直接返回空分页（不调用 ES、不查库）",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L254-L256"]
+    },
+    {
+      "condition": "ES 返回 null，或返回 ids 为空",
+      "result": "HTTP 200、业务码 0，返回空分页（total 保持 ES 返回的 totalCount）",
+      "evidence": ["xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L259-L267"]
+    }
+  ],
+  "uncertainties": [
+    "全局 IP+URI 频控的具体阈值与超限响应体未在 digest 给出。",
+    "ES 索引结构与 totalCount 精确语义依赖 xhy-es 服务，未在本接口展开。",
+    "@DomainMapping 解析失败时是否一定抛 426 由 responses 推断，具体触发链未展开。",
+    "xhy_info_set 按 sh_id 分表（ShardingSphere XhyInfoSetRule）的物理表后缀规则未展开。",
+    "@DesensitizationData 的具体脱敏字段与规则未展开。",
+    "签名校验（SignValidInterceptor）失败的业务码未在 responses 中单列。"
+  ]
+}

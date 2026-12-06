@@ -1,0 +1,213 @@
+{
+  "summary": "实例完成归档接口（POST /admin/stage/instance/finish），需管理端登录态且仅总会（HQ）身份可调用。服务读取实例并校验租户归属与 RUNNING 状态，再读阶段快照确认当前阶段为最后一个阶段，随后在同一 @Transactional 内把当前阶段与实例置为已完成并写入操作流水 xhy_stage_log；校验失败返回 426/447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入接口后执行）",
+      "action": "AdminStageInstanceController.finish 接收 @RequestParam Long instanceId、String remark 与 @LoginInfo XhyPrincipal，调用 finishInstance(shId,instanceId,remark,userId,username)。",
+      "targets": [
+        "/admin/stage/instance/finish",
+        "finishInstance"
+      ],
+      "outcome": "进入服务层完成归档流程，控制器以 ResponseUtil.ok() 返回。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminStageInstanceController.java#L151-L155"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "权限校验：permissionChecker.currentPrincipal() 取登录主体，随后 assertHq(principal) 要求 adminBranch 为 HQ_BRANCH_ID，非总会直接拒绝。",
+      "targets": [
+        "currentPrincipal",
+        "assertHq"
+      ],
+      "outcome": "主体缺失或非总会抛 NoAuthorityException（业务码 426）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L507-L508",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L87-L92"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getInstance 校验实例：AssertUtils.notNull(instanceId,\"instanceId\")、AssertUtils.notNull(shId,\"shId\")、assertSameShId，随后 instanceMapper.selectByPrimaryKey(instanceId) 读取 xhy_stage_instance。",
+      "targets": [
+        "xhy_stage_instance",
+        "getInstance"
+      ],
+      "outcome": "参数/越权校验失败抛 447 或 426；实例不存在或已删除抛 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L509",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1427-L1432"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "permissionChecker.assertInstanceRunning(instance.getState())：state 非 RUNNING 时抛 BizException（活动已归档，不可再提交表单或推进阶段）。",
+      "targets": [
+        "assertInstanceRunning",
+        "StageInstanceStateEnum"
+      ],
+      "outcome": "已归档实例的重复完成请求被拒绝，返回 HTTP 200 业务异常。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L510",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L126-L129"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "stageQuery.getInstanceStageSnapshots → instanceStageMapper.selectByExample 读取 xhy_stage_instance_stage_snapshot，indexOfStage 定位当前阶段；下标 <0 或不是最后一个阶段均抛 447。",
+      "targets": [
+        "xhy_stage_instance_stage_snapshot",
+        "indexOfStage"
+      ],
+      "outcome": "确认当前阶段为最后阶段后才继续归档；否则返回业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L512-L516",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L150-L154"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "instanceStageMapper.updateByPrimaryKeySelective(last) 将当前阶段快照 status 置为 FINISHED、写入 endTime/updateTime，更新表 xhy_stage_instance_stage_snapshot。",
+      "targets": [
+        "xhy_stage_instance_stage_snapshot",
+        "updateByPrimaryKeySelective"
+      ],
+      "outcome": "当前阶段快照更新为已完成。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L519-L523"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "instanceMapper.updateByPrimaryKeySelective(instance) 将实例 state 置为 FINISHED（state=2）、写入 endTime/updateTime，更新表 xhy_stage_instance。",
+      "targets": [
+        "xhy_stage_instance",
+        "updateByPrimaryKeySelective"
+      ],
+      "outcome": "实例归档为已完成；后续提交/推进按业务侧「已归档」拒绝。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L526-L529"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "insertLog 构造 XhyStageLog（action=FINISH、content=\"完成归档：<阶段名>\"、remark、操作人、时间）并 stageLogMapper.insertSelective(log) 写入 xhy_stage_log。",
+      "targets": [
+        "xhy_stage_log",
+        "stageLogMapper.insertSelective"
+      ],
+      "outcome": "操作留痕与业务写同事务落库，完成接口返回 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L531-L532",
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1620"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_stage_instance_stage_snapshot",
+      "detail": "instanceStageMapper.updateByPrimaryKeySelective(last)：当前阶段快照置为 FINISHED 并写 endTime/updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L523"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_stage_instance",
+      "detail": "instanceMapper.updateByPrimaryKeySelective(instance)：实例 state 置为 FINISHED、写 endTime/updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L529"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_stage_log",
+      "detail": "stageLogMapper.insertSelective(log)：写入 FINISH 操作流水（操作人、备注、时间）",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1620"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "StageInstanceServiceImpl.finishInstance",
+      "detail": "@Transactional(rollbackFor = Exception.class) 包裹阶段/实例更新与日志插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L505"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 instanceId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "登录态缺失或登录主体 shId 为空",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L51-L52",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "登录身份非总会（adminBranch != HQ_BRANCH_ID）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException），记录越权告警。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L87-L92"
+      ]
+    },
+    {
+      "condition": "instanceId 传入空值或 shId 为空",
+      "result": "返回 HTTP 200、业务码 447（AssertUtils.notNull 抛出）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1427-L1428"
+      ]
+    },
+    {
+      "condition": "实例不存在或已被逻辑删除",
+      "result": "返回 HTTP 200、业务码 447，提示「阶段流实例不存在」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1431"
+      ]
+    },
+    {
+      "condition": "实例已归档（state != RUNNING）时再次调用完成",
+      "result": "返回 HTTP 200 业务异常（BizException「活动已归档，不可再提交表单或推进阶段」）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L126-L129"
+      ]
+    },
+    {
+      "condition": "当前阶段 id 在阶段快照中找不到（currentIndex < 0）",
+      "result": "返回 HTTP 200、业务码 447，提示「当前阶段异常，请刷新后重试」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L514"
+      ]
+    },
+    {
+      "condition": "当前阶段不是最后一个阶段",
+      "result": "返回 HTTP 200、业务码 447，提示「当前不是最后一个阶段，不能完成归档」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L516"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "BizException「活动已归档…」的业务码未在 digest 显式标注，仅知其对应 HTTP 200 业务异常。",
+    "实例 state=2 对应的 StageInstanceStateEnum.FINISHED 枚举定义未在切片中展示。",
+    "请求签名/防重放、请求体缓存等横切规则由全局拦截器处理，本接口无独立实现。"
+  ]
+}

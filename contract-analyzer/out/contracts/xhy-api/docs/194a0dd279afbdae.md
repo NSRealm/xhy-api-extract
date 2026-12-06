@@ -55,8 +55,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
@@ -304,7 +304,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端 GET /mina/practitioner/getRegistrationByCompanyId，查询从业机构注册详情。/mina/** 匿名准入叠加签名校验与全局 IP+URI 频控；controller 先 assertCompanyAdmin 校验当前用户为该单位管理员（shId 与 companyId 均需匹配），否则抛 447。通过后按主体+类型反查从业记录与最近登记，组装 PractitionerFormDto（主体详情、登记表单答案、单位与登记类型展示字段），只读 xhy_user/xhy_member_user/xhy_member/xhy_actor_type_ref/xhy_practitioner/xhy_practitioner_registration 等表并读 Redis 选项计数缓存，无写库、无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入接口后即执行） | 接收 GET 请求，绑定必填 query 参数 companyId、practitionerType、shId，并通过 @RequestUser 注入当前登录用户 userId。 | companyId, practitionerType, shId | 参数绑定成功后进入鉴权；缺失或类型错误由全局异常处理映射为 443/445。 | `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L331-L332` |
+| 2 | 无条件（前置校验通过后执行） | assertCompanyAdmin 调 checkIsCompanyAdmin(userId)：userMapper.selectByPrimaryKey(userId) 读 xhy_user、memberUserMapper.getMemberInfoByUserId(userId) 读 xhy_member_user/xhy_member，判定是否单位管理员。 | xhy_user, xhy_member_user, xhy_member | 得到单位对象；为空或 shId/companyId 不匹配时抛 ValidateException（无权限操作该单位）。 | `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L322-L325`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L397-L416` |
+| 3 | 无条件（前置校验通过后执行） | getRegistrationDetailBySubjectIdAndType(companyId,practitionerType)：findActiveBySubjectAndType 经 actorTypeRefMapper.selectByExampleLimitOne(example) 查 xhy_actor_type_ref，再 practitionerMapper.selectByPrimaryKey(ref.getId()) 取 xhy_practitioner。 | xhy_actor_type_ref, xhy_practitioner | 关联行缺失或从业记录已软删时返回 null，接口最终返回 ok(null)；否则进入登记查询。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L384-L390`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L65-L69` |
+| 4 | 无条件（前置校验通过后执行） | getLastRegistration(practitioner.getId()) 调 registrationMapper.selectByExampleLimitOne(example)，按 practitionerId、deleted=0、registration_time desc,id desc 取 xhy_practitioner_registration 最近一条。 | xhy_practitioner_registration | 返回最近登记记录或 null，决定后续走登记详情还是主体详情分支。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L367-L371` |
+| 5 | 仅在 L408 if (lastRegistration == null) 成立时触发 | practitionerDetail 组装主体详情：practitionerMapper.selectByPrimaryKey、refOf、getTypeInfo、getGlobalFormConfig 及表单字段/答案查询，并读选项计数缓存。 | xhy_practitioner, xhy_actor_type_ref, xhy_global_form_config | 返回仅含主体详情的 PractitionerFormDto（含类型、证书、表单答案与待审标记）。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L408-L409`, `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L119-L133` |
+| 6 | 仅在 L135 if (includePendingAnswers && Objects.equals(practitionerType.getSubjectType(),2) && Objects.equals(pract...) 成立时触发 | loadPendingPractitionerAnswers 经 answerMapper.selectByExample(example) 读 xhy_form_answer 待审答案，覆盖 formAnswers 并置 pendingFormAnswers=true。 | xhy_form_answer | 表单答案替换为处理中申请答案，响应标记 pendingFormAnswers=true。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L135-L143`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L48-L51` |
+| 7 | 仅当 L408 if (lastRegistration == null) 不成立（存在最近登记）时触发 | getRegistrationDetail(lastRegistration.getId())：registrationMapper.selectByPrimaryKey(regId) 读 xhy_practitioner_registration，缺失抛登记信息不存在；补单位名与登记类型名并挂表单答案。 | xhy_practitioner_registration, xhy_global_form_config, xhy_form_answer | 返回带 registration 详情与表单答案的 PractitionerFormDto；登记记录缺失时抛 ValidateException。 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L183-L192`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L44-L55` |
+| 8 | 无条件（流程完成后执行） | controller 用 ResponseUtil.ok(practitionerInfo) 包装查询结果返回。 | ResponseUtil | HTTP 200、业务码 0，data 为 PractitionerFormDto 或 null。 | `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L334-L335`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `Redis 选项计数缓存（Constants.FIELD_OPTION_COUNT）`：表单字段装配时 FormFieldReadSupport 对启用计数且有选项的字段按字段/选项 ID 读取选项计数缓存；本接口无写库、无跨服务调用。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142-L144`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 companyId/practitionerType/shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- query 参数类型转换失败（如 companyId 非数字） → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 当前用户不是单位管理员，或单位 shId/companyId 与入参不匹配 → 返回 HTTP 200、业务码 447，提示无权限操作该单位。（`xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L323-L325`）
+- 主体+类型查不到关联行，或从业记录已软删 → 返回 HTTP 200、业务码 0，data 为 null（不抛错）。（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L384-L390`, `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L334-L335`）
+- 有最近登记 id 但登记记录查不到（registrationMapper.selectByPrimaryKey 返回空） → 返回 HTTP 200、业务码 447，提示登记信息不存在。（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L183-L184`）
+- 无登记记录分支中从业记录或从业类型数据缺失 → 返回 HTTP 200、业务码 447，分别提示该从业人员不存在/从业类型不存在。（`xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L119-L125`）
+- 会员端身份上下文注入缺失（@RequestUser 解析失败等） → 返回 HTTP 200、业务码 426（NoAuthorityException 经 GlobeExceptionHandler 映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByExampleLimitOne 等动态 SQL 的 where/order 细节按源码切片推断，未展开完整 Mapper XML。
+- getPractitionerFormAnswers、loadPendingPractitionerAnswers 等被截断方法的内部实现未在切片中展开。
+- getRegistrationTypeName 内部登记类型展示名映射未展开，取值口径不确定。
+- Redis 选项计数缓存不可用时的降级逻辑未在静态事实中体现。
+- checkIsCompanyAdmin 中 companyQueryService.findById/getAdminExist 的底层实现未在切片中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

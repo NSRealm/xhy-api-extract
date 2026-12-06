@@ -48,8 +48,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -279,7 +279,28 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端获取从业机构列表（地图用，GET /mina/practitioner/companyPractitionerListForMap）。仅按必填 shId 与可选 typeId、companyName 查询，控制器固定以 lng/lat=null 调用，因此不做距离计算。鉴权为 /mina/** 匿名准入叠加 Bearer/旧版令牌、请求签名与全局 IP+URI 频控等横切规则；查询只读关联 xhy_practitioner、xhy_actor_type_ref、xhy_actor_type、xhy_company，无任何写库、Feign、事务或事件副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 绑定 @RequestParam shId/typeId/companyName，调用 practitionerService.searchPractitionerByCompany(shId, null, null, typeId, companyName) | shId, typeId, companyName | 缺 shId 返回 HTTP 200、业务码 443；类型转换失败返回 445 | `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L307-L311` |
+| 2 | 无条件（参数解析通过后执行） | practitionerMapper.searchPractitionerByCompany(shId,startLng,endLng,startLat,endLat,typeId,companyName) 关联查询 xhy_practitioner、xhy_actor_type_ref、xhy_actor_type、xhy_company（XML 动态 if 条件） | xhy_practitioner, xhy_actor_type_ref, xhy_company | 返回 PractitionerInfo 列表（含机构经纬度等展示字段） | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L99`, `xhy-biz/xhy-biz-practitioner/src/main/resources/com/shy/db/dao/XhyPractitionerMapper.xml#L266-L297` |
+| 3 | 无条件（查询返回后执行） | lng/lat 均为 null 时 L101 的距离计算分支不成立，不设置 distance，ApiResult.ok 原样封装列表返回 | PractitionerInfo.distance | HTTP 200、业务码 0，distance 字段不填充 | `xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerDirectoryServiceImpl.java#L101-L106`, `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L310` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- shId/typeId 类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 查询无匹配机构 → 返回 HTTP 200、业务码 0，data 为空列表（`xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XML searchPractitionerByCompany 的动态 if 仅知位于 XhyPractitionerMapper.xml#L266-297，经纬度/类型/名称过滤的具体组合未展开。
+- nearestKilometers 为类配置值，本接口经纬度传 null 不参与计算，其外部配置来源无法静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

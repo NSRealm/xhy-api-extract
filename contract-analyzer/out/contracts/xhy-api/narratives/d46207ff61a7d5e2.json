@@ -1,0 +1,267 @@
+{
+  "summary": "管理端删除考试：POST /admin/examination/deleteExamination，admin_required 接口，需 Bearer 令牌、管理端主体校验、请求签名与 @RequestShId 租户注入。控制器先按 id+shId 查详情校验归属，再在 @Transactional(rollbackFor=Exception.class) 事务内逻辑删除 zp_examination，并清理报名用户/申请/配置、积分关系与报名二维码；任一步 ValidateException 返回业务码 447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "接收 POST 请求的 @RequestShId shId 与 @RequestParam Long examinationId，调用 examinationService.getDetail(examinationId, shId) 做租户内存在性校验",
+      "targets": [
+        "AdminExaminationController#deleteExamination"
+      ],
+      "outcome": "考试存在则继续删除，不存在返回业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExaminationController.java#L112-L115"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getDetail 执行 examinationMapper.selectByPrimaryKeyWithTenant(id,shId) 按 id+租户读取 zp_examination（为空抛 447“考试不存在！”），再回填 xhy_exercise 与 zp_examination_setting 配置",
+      "targets": [
+        "zp_examination",
+        "xhy_exercise",
+        "zp_examination_setting"
+      ],
+      "outcome": "未命中返回 HTTP 200、业务码 447；命中则继续删除流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3264-L3266",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3267-L3272"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器调用 examinationService.deleteExamination(examinationId)；服务内 getExaminationById 执行 examinationMapper.selectByPrimaryKey(examinationId) 再次读取 zp_examination，为空抛 ValidateException(\"未找到考试信息！\")",
+      "targets": [
+        "zp_examination"
+      ],
+      "outcome": "为空返回 447；非空进入删除事务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExaminationController.java#L116",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L259-L263"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 resultCountByExaminationId：examinationResultMapper.selectCountByExample 统计 zp_examination_result 中该考试 shId/deleted=0/commited=1 的提交记录数",
+      "targets": [
+        "zp_examination_result"
+      ],
+      "outcome": "返回提交记录计数，用于下一步删除拦截",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L507-L512"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L3232 if (resultCountByExaminationId(examination.getShId(),examination.getId()) > 0) 成立时触发",
+      "action": "抛出 ValidateException(\"考试已存在提交记录，不允许删除!\")，终止删除流程",
+      "targets": [
+        "zp_examination"
+      ],
+      "outcome": "HTTP 200、业务码 447，事务回滚，考试与报名数据均不删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3232-L3233"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "在 @Transactional(rollbackFor = Exception.class) 事务内执行 examinationMapper.logicDeleteById(examinationId) 逻辑删除 zp_examination 主记录",
+      "targets": [
+        "zp_examination"
+      ],
+      "outcome": "考试主记录 deleted 标记置位，后续异常可整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3228",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3235"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L3238 if (examination.getType() == 1) 成立时触发",
+      "action": "signUpUserService.deleteBySubjectIdAndType 依次逻辑删除 xhy_sign_up_user、xhy_sign_up_request、xhy_sign_up_info（updateByExampleSelective 与 logicDeleteById）",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_sign_up_request",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "常规考试(type=1)的报名用户、报名申请与报名配置被逻辑删除；缺报名配置时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L297-L306",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L453"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpInfoService.deleteBySubjectId：signUpInfoMapper.updateByExampleSelective(record,example) 将 xhy_sign_up_info 中该考试报名配置 deleted 置 1",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "考试报名配置统一逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L482-L488"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L596 if (userPointEnum != null) 成立时触发",
+      "action": "userPointService.clearPointRelation：pointRelationMapper.clearPointRelation(subjectId, autoType) 清理 xhy_point_relation 中该考试的积分关系",
+      "targets": [
+        "xhy_point_relation"
+      ],
+      "outcome": "考试积分关系被清理，SQL 见 XhyPointRelationMapper.xml",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L595-L597",
+        "xhy-biz/xhy-biz-point/src/main/resources/com/shy/db/dao/XhyPointRelationMapper.xml#L17-23"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "wxCodeService.logicDeleteByTypeAndSubjectId：codeMapper.updateByExampleSelective 将 zp_activity_wxacode 中该考试报名二维码 deleted 置 1",
+      "targets": [
+        "zp_activity_wxacode"
+      ],
+      "outcome": "报名二维码记录逻辑删除，无外部服务调用",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L342-L348"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok() 统一成功响应",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，删除完成",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExaminationController.java#L117",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_examination",
+      "detail": "examinationMapper.logicDeleteById(examinationId) 逻辑删除考试主记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3235"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByExampleSelective 将报名用户记录 deleted 置 1",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L299-L302"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request",
+      "detail": "requestMapper.updateByExampleSelective 将报名申请记录 deleted 置 true",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestWriteSupport.java#L36-L39"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_info",
+      "detail": "signUpInfoMapper.logicDeleteById 与 signUpInfoMapper.updateByExampleSelective 两处逻辑删除报名配置记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L438",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L486-L488"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "pointRelationMapper.clearPointRelation 清理该考试的积分关系，XML 语句定义见 XhyPointRelationMapper.xml",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L596-L597",
+        "xhy-biz/xhy-biz-point/src/main/resources/com/shy/db/dao/XhyPointRelationMapper.xml#L17-23"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_wxacode",
+      "detail": "codeMapper.updateByExampleSelective 将报名二维码记录 deleted 置 1",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/ActivityWxacodeServiceImpl.java#L346-L348"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExaminationServiceImpl#deleteExamination",
+      "detail": "@Transactional(rollbackFor = Exception.class) 包裹考试及报名数据删除；SignUpUserBasicServiceImpl#deleteBySubjectIdAndType 另开同类事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3228",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L293"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 与 examinationId 组合查不到考试（getDetail 断言失败）",
+      "result": "返回 HTTP 200、业务码 447，提示“考试不存在！”，不执行删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3266"
+      ]
+    },
+    {
+      "condition": "考试下已存在已提交的考试结果记录（resultCount > 0）",
+      "result": "返回 HTTP 200、业务码 447，提示“考试已存在提交记录，不允许删除!”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3232-L3233"
+      ]
+    },
+    {
+      "condition": "deleteExamination 内二次按 id 读取考试为空",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到考试信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L262-L263"
+      ]
+    },
+    {
+      "condition": "考试 type=1 但该考试没有有效报名配置",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到报名配置！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L453"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 examinationId",
+      "result": "返回 HTTP 200、业务码 443，缺少必填请求参数",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "examinationId 类型转换失败或为非数字空白串",
+      "result": "返回 HTTP 200、业务码 445，参数转换/绑定失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法取到租户上下文（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426，上下文注入缺失",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "deleteExamination 仅按 examinationId 删除，未显式按 shId 过滤，是否由多租户插件补条件无法静态确认。",
+    "clearPointRelation 的 XML 动态条件仅部分展示，实际删除范围以完整 SQL 为准。",
+    "getDetail 内部回填流程较多，报名/练习相关读取的完整闭包可能仍有未展示分支。"
+  ]
+}

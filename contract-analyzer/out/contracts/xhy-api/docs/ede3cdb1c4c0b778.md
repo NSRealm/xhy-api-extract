@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -89,7 +89,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端批量查询主体标签接口（GET /admin/tag/batchGetSubjectTags），鉴权为 admin_required：需 Bearer 令牌且主体类型为管理端（/admin），开发环境内网可免登，并受请求签名防重放约束；非 String 的 @RequestParam 空白串会被转为 null，登录租户由 @RequestShId 注入。服务层按 subjectIds in + shId + subjectType + deleted=0 查询 xhy_tag_subject，按 tagId 分组后只返回所有 subjectId 都持有的 tagId 列表，最终由 ResponseUtil.ok 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET 请求：@RequestShId 注入当前登录租户 shId，@RequestParam 绑定必填 subjectIds(List<Long>) 与 subjectType，经 Bearer 会话认证与管理端主体类型校验后进入 AdminTagController.batchGetSubjectTags | AdminTagController.batchGetSubjectTags, tenant.shId | 参数缺失/类型错误/上下文缺失分别映射为 443/445/426 业务码；绑定成功则调用 service | `xhy-api/src/main/java/com/shy/admin/controller/AdminTagController.java#L134-L141`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | subjectMapper.selectByExample(example) 查询 xhy_tag_subject：subjectId in subjectIds、shId、subjectType、deleted=0 | xhy_tag_subject, subjectMapper.selectByExample | 返回这批主体在该租户下该类型的有效标签关联列表 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L416-L422` |
+| 3 | 无条件（前置校验通过后执行） | 按 tagId 分组聚合 subjectId，并过滤出 distinct subjectId 数量等于 subjectIds.size() 的 tagId（即所有主体都有的标签） | tagMap.keySet | 得到 List<Integer> tagId 交集列表 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L423-L425` |
+| 4 | 无条件（前置校验通过后执行） | 控制器 return ResponseUtil.ok(tagService.batchGetSubjectTags(...)) 返回查询结果 | ResponseUtil.ok | HTTP 200，业务码 0，data 为共有 tagId 列表（可能为空数组） | `xhy-api/src/main/java/com/shy/admin/controller/AdminTagController.java#L140`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 subjectIds 或 subjectType（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- subjectIds/subjectType 参数类型转换失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 无法取得登录租户上下文（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- subjectIds 中的主体在该租户/该类型下没有任何有效标签关联 → 分组结果为空，返回 HTTP 200、业务码 0 与空 tagId 列表（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L422-L425`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- subjectIds 传空集合时 andIn 生成的 SQL 与返回结果未在切片中体现
+- shId 为 null 时 andEqualTo("shId", null) 的 SQL 拼接行为未定
+- @RequestShId 在开发环境内网免登场景下的取值来源未在当前切片展开
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

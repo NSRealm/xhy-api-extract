@@ -1,0 +1,82 @@
+{
+  "summary": "更新会员端主题帖（POST /mina/wx/forum/topic/update），请求体 XhyForumTopicPost 按 Valid.Update 分组校验，@LoginInfo 注入 XhyPrincipal；接口处于会员端匿名准入、Bearer/开发内网免登与请求签名横切之下。流程为先按 id 查询主题帖并校验只有创建者或管理员可操作，再按 id+shId+deleted=false 选择性更新。核心副作用是写表 xhy_forum_topic_post，无跨服务调用与事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入 handler 前由过滤器/拦截器执行）",
+      "action": "接收 POST /mina/wx/forum/topic/update，按 Valid.Update 分组校验并反序列化请求体 XhyForumTopicPost，由 @LoginInfo 注入登录主体 principal；会员端 /mina/** 匿名准入，Bearer 令牌/开发环境内网免登与请求签名校验生效。",
+      "targets": ["XhyForumTopicPost", "XhyPrincipal"],
+      "outcome": "请求体解析与登录主体注入完成，进入控制器逻辑。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxForumTopicPostController.java#L94-L99", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L51 if (shId == null) 成立时触发",
+      "action": "按 id 查询主题帖：forumTopicPostService.getTopicPostById(id) 以 shId=null 调用 xhyForumTopicPostMapper.selectTopicPostById(id)，读取 xhy_forum_topic_post 并关联读取 xhy_user，返回 XhyForumTopicPostDto。",
+      "targets": ["xhy_forum_topic_post", "xhy_user"],
+      "outcome": "返回 existingPost（可能为 null），供后续数据权限校验使用。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L49-L55", "xhy-biz/xhy-biz-content/src/main/resources/com/shy/db/dao/XhyForumTopicPostMapper.xml#L86-92"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置查询完成后执行）",
+      "action": "调用 forumTopicPostService.checkDataAuth(principal, existingPost)：主题帖为 null 时抛 BizException(\"主题帖不存在\")；创建者与 principal.userId 不一致且 principal.isAdmin==0 时抛 BizException(\"无权限操作此主题帖\")。",
+      "targets": ["XhyForumTopicPost", "XhyPrincipal"],
+      "outcome": "校验通过则继续；否则抛 BizException，HTTP 200 业务失败返回。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L177-L187"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 forumTopicPostService.updateTopicPost(xhyForumTopicPost)：以 id、shId、deleted=false 构造 Example，执行 xhyForumTopicPostMapper.updateByExampleSelective(xhyForumTopicPost,example) 写表 xhy_forum_topic_post，选择性更新非空字段。",
+      "targets": ["xhy_forum_topic_post"],
+      "outcome": "按 id+shId+deleted=false 条件更新主题帖记录。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L82-L90"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（更新完成后执行）",
+      "action": "控制器返回 ApiResult.ok()（空 data），HTTP 200、业务码 0。",
+      "targets": ["ApiResult"],
+      "outcome": "返回 HTTP 200、业务码 0，表示更新成功。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxForumTopicPostController.java#L104-L105", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_forum_topic_post",
+      "detail": "ForumTopicPostServiceImpl.updateTopicPost 通过 xhyForumTopicPostMapper.updateByExampleSelective(xhyForumTopicPost,example) 选择性更新表 xhy_forum_topic_post（条件 id、shId、deleted=false）。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L89"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "existingPost 为 null（按 id 查不到主题帖）",
+      "result": "HTTP 200，抛 BizException(\"主题帖不存在\")，业务失败（具体业务码未在摘要中给出）。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L179-L180"]
+    },
+    {
+      "condition": "登录用户不是主题帖创建者且 principal.getIsAdmin()==0",
+      "result": "HTTP 200，抛 BizException(\"无权限操作此主题帖\")，业务失败（具体业务码未在摘要中给出）。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumTopicPostServiceImpl.java#L184-L185"]
+    },
+    {
+      "condition": "上下文注入缺失（如 @LoginInfo 抛出 NoAuthorityException）",
+      "result": "由 GlobeExceptionHandler 统一包装为 HTTP 200、业务码 426。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "请求体未通过 Valid.Update 校验",
+      "result": "进入控制器前被参数校验拦截，具体映射分支与业务码未在摘要中给出。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxForumTopicPostController.java#L97-L99"]
+    }
+  ],
+  "uncertainties": [
+    "BizException 全局映射的业务码未在摘要中给出，仅知其 HTTP 状态为 200。",
+    "@Validated(Valid.Update.class) 的具体校验字段与失败响应未在摘要中给出。",
+    "请求体自带 shId 作为更新条件，是否与登录租户上下文比对未在摘要中体现。",
+    "主题帖 DTO 关联 xhy_user 的字段与裁剪规则未在源码切片中展开。",
+    "请求签名校验的版本/密钥判定细节未展开。"
+  ]
+}

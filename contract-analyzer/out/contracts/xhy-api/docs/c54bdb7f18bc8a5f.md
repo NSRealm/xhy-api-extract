@@ -58,8 +58,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -84,7 +84,43 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端编辑入会申请流程配置。接口在 /minaAdmin 下要求管理员 Bearer 令牌主体，并受签名、频控、请求体缓存等全局拦截。控制器接收 body applySetting 与必填 query shId，先校验“缴纳会费”与“审核后缴费”节点互斥（违规抛 BizException），再把 applySetting 序列化为 JSON 写入 XhyGlobalConfig(id=shId) 的 applyConfig，交由 ChamberConfigService.updateGlobalConfig 按 updateArrearsDays 分支更新 xhy_global_config，并按条件清理官网导航与文章缓存。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入即执行参数绑定） | 绑定请求体 applySetting（MemberApplySetting）与必填 query 参数 shId，缺失/格式错误由全局异常处理器映射。 | applySetting, shId | 得到 applySetting 与 shId；否则 200/443 或 200/445 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyConfigController.java#L35-L40`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66` |
+| 2 | 无条件（进入服务后立即执行校验） | AssertUtils.check(!(applySetting.isPay() && applySetting.isPayAfterAudit()),"缴纳会费节点互斥，无法全部开启！")，两个缴费节点同时开启时抛 BizException。 | MemberApplySetting | 校验通过继续；违规抛 BizException | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L388-L391`, `xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L9-L13` |
+| 3 | 无条件（互斥校验通过后执行） | 新建 XhyGlobalConfig 并设置 id=shId、applyConfig=JsonUtils.objectToJson(applySetting)，调用 chamberConfigService.updateGlobalConfig(globalConfig)。 | XhyGlobalConfig | 待更新配置对象组装完成并进入 updateGlobalConfig | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L392-L395` |
+| 4 | 无条件（进入 updateGlobalConfig 后执行） | 以 Boolean.TRUE.equals(globalConfig.getMemberFeeArrearsDaysSet()) 计算 updateArrearsDays，为 true 时 validateMemberFeeArrearsDays 校验欠费天数 0~3650，并设置 updateTime。 | XhyGlobalConfig | 得到 updateArrearsDays 标志与 updateTime | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L186-L191`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L210-L217` |
+| 5 | 仅在 L192 if (updateArrearsDays) 成立时触发 | globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig,Collections.singletonList("memberFeeArrearsDays")) 强制更新 xhy_global_config，使欠费时长留空也能清空。 | xhy_global_config | 含 memberFeeArrearsDays 字段在内的选择性强制更新 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L192-L195` |
+| 6 | 仅在 L192 else !(updateArrearsDays) 成立时触发 | globalConfigMapper.updateByPrimaryKeySelective(globalConfig) 按主键选择性更新 xhy_global_config。 | xhy_global_config | 跳过 null 字段更新配置行 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L196-L198` |
+| 7 | 仅在 L201 if (StrUtil.isNotBlank(globalConfig.getBranchColumnConfig()) \|\| globalConfig.getApplyTypeConfig() != null) 成立时触发 | redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + globalConfig.getId() + ":") 按前缀扫描并删除官网导航缓存。 | Redis:PC_WEB_NAVIGATION:* | 匹配前缀的缓存 key 被批量删除 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L200-L203`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L106-L130` |
+| 8 | 仅在 L205 if (globalConfig.getArticleNewFlag() != null) 成立时触发 | redisUtil.del(Constants.ARTICLE_NEW_FLAG + globalConfig.getId()) 删除文章新标记缓存。 | Redis:ARTICLE_NEW_FLAG | 指定 key 被删除 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L204-L206`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104` |
+| 9 | 无条件（配置更新完成后执行） | 返回 ResponseUtil.ok()。 | ResponseUtil | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyConfigController.java#L38-L39`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_global_config`：globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig,Collections.singletonList("memberFeeArrearsDays")) 或 globalConfigMapper.updateByPrimaryKeySelective(globalConfig) 更新 xhy_global_config（id=shId）的 apply_config 等配置字段（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L194`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L197`）
+- **cache** `Redis: PC_WEB_NAVIGATION:{shId}:* / ARTICLE_NEW_FLAG:{shId}`：redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + id + ":") 批量删除导航缓存，redisUtil.del(Constants.ARTICLE_NEW_FLAG + id) 删除文章新标记缓存（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L203`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L206`）
+
+### 5.3 边界条件与异常分支
+
+- applySetting.isPay() 与 isPayAfterAudit() 同时为 true → 抛出 BizException（“缴纳会费节点互斥，无法全部开启！”），由全局异常处理返回 HTTP 200（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L390`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- updateArrearsDays 为 true 且 memberFeeArrearsDays 非空且超出 0~3650 → 抛出 ValidateException，返回 HTTP 200、业务码 447，提示“允许欠费时长须为 0 到 3650 的整数，留空表示不启用”（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L214-L215`）
+- 缺少 query 参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- 请求体 applySetting 无法解析或类型不匹配 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- MemberApplySetting 字段结构未在包内，isPay/isPayAfterAudit 语义按方法名推断
+- 本接口构造的 XhyGlobalConfig 未设置 memberFeeArrearsDaysSet，实际多走 else 分支的结论属静态推断
+- PC_WEB_NAVIGATION、ARTICLE_NEW_FLAG 常量值与缓存 key 结构未在包内给出
+- updateGlobalConfig 无事务，写库与清缓存的原子性未保证
+- shId 对应 xhy_global_config 行不存在时更新影响 0 行，未见存在性校验
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

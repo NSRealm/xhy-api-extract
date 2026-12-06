@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminMemberFollowController#create(com.shy.db.vo.MemberFollowReqVo,java.lang.Long)` |
 | 声明返回类型 | `com.shy.common.entity.ApiResult<java.lang.Object>` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberFollowController.java#L79-L84` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：52） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：53） |
 
 ## 2. 安全与横切策略链
 
@@ -118,6 +118,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（11 处） |
 
@@ -140,7 +141,50 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端根据会员批量创建跟进记录接口（POST /admin/memberFollow/createByMember），请求体经 @Validated(Create) 校验，需管理端登录令牌并注入 @RequestUser，租户由请求体提供并受 TenantShIdBody 登录租户覆盖约束。流程：校验租户与跟进类型、解析动态表单字段，按 memberIds 查会员并过滤其他租户，组装个人/单位跟进对象后批量写 zp_member_follow_up，再逐个 saveAnswers 写 xhy_form_answer；事务 rollbackFor=Exception，无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入服务方法即执行） | createByMember 内 AssertUtils.error 断言 req.shId 非空，为空抛 ValidateException（协会ID不能为空） | MemberFollowReqVo.shId | 返回 HTTP 200、业务码 447；校验通过则继续 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L396` |
+| 2 | 无条件（前置校验通过后执行） | requireType 断言 shId/typeId 非空后，memberFollowTypeMapper.selectByPrimaryKeyWithTenant(typeId,shId) 查询 xhy_member_follow_type 校验类型归属 | xhy_member_follow_type | 返回 followType（含 formId）；类型不存在或已删除抛 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L652-L657` |
+| 3 | 无条件（前置校验通过后执行） | formService.getFieldPropertyAnswer 经 getFieldByIds 执行 fieldMapper.selectByExample 查询 xhy_form_field 构建表单答案属性映射 | xhy_form_field, propertyAnswerMap | 得到字段属性到答案内容的映射，用于填充 followUpNote | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1436-L1442`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1487` |
+| 4 | 无条件（前置校验通过后执行） | memberQueryService.getByIds(memberIds) 查询 xhy_member（deleted=0）后按 req.shId 过滤掉其他租户会员 | xhy_member, memberList | 得到当前租户会员列表，供拆分个人/单位会员 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L402-L405` |
+| 5 | 仅在 L408 if (!CollectionUtils.isEmpty(personalMemberIds)) 成立时触发 | 个人会员分支：memberUserService.getByMemberIds 经 getContactUsersByMemberIds/getDelegateUserByMemberIds 查 xhy_member_user、xhy_user，逐用户 buildFollowByReq | xhy_member_user, xhy_user, followUpList | 为每个联系人/受托人构造 ZpMemberFollowUp | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L407-L417`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L869-L873` |
+| 6 | 无条件（个人会员分支之后执行） | 单位会员分支：遍历 companyIds 逐个 buildFollowByReq(req, COMPANY, companyId, adminId, note) | companyIds, followUpList | 为单位会员追加跟进对象 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L419-L425` |
+| 7 | 仅在 L427 if (!CollectionUtils.isEmpty(followUpList)) 成立时触发 | memberFollowUpMapper.batchInsertSelectiveWithoutGeneratedKeys(followUpList) 批量写入 zp_member_follow_up | zp_member_follow_up | 批量新增跟进记录（id 由 SequenceUtils 生成） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L427-L429` |
+| 8 | 仅在 L449 if (CommonUtil.collectionIsNotNull(answerList)) 成立时触发 | 遍历 answerList 逐个调用 formService.saveAnswers(answer,false)，其内断言 recordId/shId/formId/answers 非空并做唯一性校验 | answerList, XhyFormAnswer | 为每条跟进记录保存动态表单答案 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L449-L453` |
+| 9 | 仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发 | saveAnswers 按页命中已有答案走 doUpdatePageAns：answerMapper.updateByExampleSelective 或 answerMapper.batchUpdateSelective 更新 xhy_form_answer | xhy_form_answer | 更新已有页答案行；前置断言或唯一性校验不通过抛 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572` |
+| 10 | 仅在 L3254 else !(exist.containsKey(entry.getKey())) 成立时触发 | saveAnswers 按页未命中已有答案走 doAddPageAns：answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 新增 xhy_form_answer | xhy_form_answer | 新增该页的表单答案行 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_follow_up`：memberFollowUpMapper.batchInsertSelectiveWithoutGeneratedKeys(followUpList) 批量新增跟进记录（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L428`）
+- **db_write** `xhy_form_answer`：saveAnswers 经 doAddPageAns/doUpdatePageAns 用 answerMapper.batchInsertSelectiveWithoutGeneratedKeys、batchUpdateSelective、updateByExampleSelective 写动态表单答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572`）
+- **transaction** `zp_member_follow_up / xhy_form_answer`：MemberFollowServiceImpl.createByMember 与 FormServiceImpl.saveAnswers 均标注 @Transactional(rollbackFor=Exception.class)，写库失败整体回滚（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L393`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3230`）
+- **redis** `FIELD_OPTION_COUNT:{fieldId}:{optionId}`：选项计数缓存：FormFieldReadSupport.fillOptionCounter 读取回填，dealOptionCounter 通过 redisUtil.incr 回补（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+- **event** `UserPersonInfoSyncEvent`：仅在 updateUserInfo=true 时 SpringUtil.publishEvent 发布用户资料同步事件；本接口 saveAnswers 传 false，通常不触发（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221`）
+
+### 5.3 边界条件与异常分支
+
+- req.shId 为空 → 返回 HTTP 200、业务码 447（协会ID不能为空）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L396`）
+- req.typeId 为空 → 返回 HTTP 200、业务码 447（跟进类型不能为空！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L654`）
+- 跟进类型不存在或已逻辑删除 → 返回 HTTP 200、业务码 447（跟进类型不存在！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L656`）
+- saveAnswers 的 recordId/shId/formId/answers 为空 → 返回 HTTP 200、业务码 447（recordId不能为空！/shId不能为空！/formId不能为空！/表单答案不能为空！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3235`）
+- 表单字段唯一性校验不通过（重复提交同一表单） → 返回 HTTP 200、业务码 447（您已提交，请勿重复提交）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3238-L3240`）
+- 选项计数已满（diff < 0 且 Redis 计数不足） → 返回 HTTP 200、业务码 447（选项：X，数量已满！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296`）
+- memberIds 为空或全部会员均属于其他租户 → followUpList 与 answerList 为空，不写任何数据，仍返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L402-L405`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFollowServiceImpl.java#L427-L429`）
+- @RequestUser 上下文注入缺失（无法解析当前管理员 userId） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- memberQueryService.getByIds 对 xhy_member 的查询未出现在 dbOps 静态事实，过滤细节依据源码切片推断。
+- checkUniqueField/doAddPageAns/doUpdatePageAns 源码已截断，按页写入细节依据静态 dbOps 推断。
+- 成员联系人/受托人查询为动态 XML（foreach/if），实际 SQL 条件未完全展开。
+- updateUserInfoByAnswers 的用户资料同步事件仅在 updateUserInfo=true 时发布，本接口传 false。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -190,7 +234,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/52 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/53 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

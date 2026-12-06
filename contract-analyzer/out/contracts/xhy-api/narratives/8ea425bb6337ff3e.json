@@ -1,0 +1,165 @@
+{
+  "summary": "管理端手工添加积分明细（POST /admin/point/addPoint）：请求体以表单绑定并经 @Validated(Create) 校验，控制器用 @RequestShId 覆盖 shId；服务在事务内读取积分全局配置与可选的积分规则，计算积分为非 0 时插入 xhy_point。写库仅限 xhy_point，无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器以 @RequestShId 覆盖表单绑定对象 record.shId，再调用 userPointService.addPoint(record,false)",
+      "targets": [
+        "XhyPoint",
+        "XhyPoint.shId"
+      ],
+      "outcome": "record.shId 固定为当前登录租户",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserPointController.java#L59-L63"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务后执行）",
+      "action": "addPoint 方法以 @Transactional 包裹，并读取租户积分全局配置 scoreConfigMapper.selectByPrimaryKey(shId)",
+      "targets": [
+        "xhy_global_score_config"
+      ],
+      "outcome": "命中返回配置；未命中为 null，有效期按永久处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L91-L93",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L345-L348"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（配置读取后执行）",
+      "action": "SequenceUtils.getLongSequence 生成主键 id，initializePointMetadata 初始化 createTime/updateTime/eventTime 与 expireTime",
+      "targets": [
+        "XhyPoint.expireTime"
+      ],
+      "outcome": "时间与有效期就绪；时钟回拨时抛 RuntimeException",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L100-L101",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L119-L125"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L161 if (record.getRuleId() != null) 成立时触发",
+      "action": "calScore 按 ruleId 读取积分规则（pointRuleMapper.selectByPrimaryKey，xhy_point_rule_new），校验同租户与规则类型后按策略计算积分",
+      "targets": [
+        "xhy_point_rule_new"
+      ],
+      "outcome": "规则不存在、跨租户或类型未知抛 447“规则不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L161-L178",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L162"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "设置 record.point=score 后 pointMapper.insertSelective(record) 写入积分明细",
+      "targets": [
+        "xhy_point"
+      ],
+      "outcome": "新增一条积分流水；score 为 0 时不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L104-L106"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L109 if (!ignoreException) 成立时触发",
+      "action": "try/catch 捕获异常后回抛 new ValidateException(\"添加积分失败\")，事务回滚；本接口传入 ignoreException=false",
+      "targets": [
+        "ValidateException"
+      ],
+      "outcome": "HTTP 200、业务码 447，@Transactional(rollbackFor=Exception.class) 回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L108-L112"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（写入或跳过写入后执行）",
+      "action": "控制器返回 ResponseUtil.ok()，不返回积分明细内容",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserPointController.java#L62-L63",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "仅在 L104 if (score != 0) 时 pointMapper.insertSelective(record) 插入积分明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserPointServiceImpl.addPoint / addPointWithScoreConfig",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务包裹；回抛 ValidateException 时回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L91",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L97"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "加分规则不存在或与当前租户不一致",
+      "result": "返回 HTTP 200、业务码 447“规则不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L164"
+      ]
+    },
+    {
+      "condition": "规则 scoreRuleType 无法匹配 ScoreRuleTypeEnum",
+      "result": "返回 HTTP 200、业务码 447“规则不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L166"
+      ]
+    },
+    {
+      "condition": "计算或插入过程中抛异常且 ignoreException=false",
+      "result": "返回 HTTP 200、业务码 447“添加积分失败”",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L109-L110"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨（nowTime < lastStamp）导致 ID 生成失败",
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，未被已知业务异常分支覆盖",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    },
+    {
+      "condition": "登录租户上下文缺失（@RequestShId 注入失败）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "计算得到的积分 score 恰为 0",
+      "result": "跳过 insertSelective、不写库，仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L104-L107"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "record 的 @Validated(Create) 具体字段约束未在闭包中列出，绑定校验失败错误码未在响应分支给出。",
+    "积分规则策略（FixRule/RangeRule 等）内部计算与额外读取被截断，score 最终值的完整规则不可知。",
+    "catch 吞异常与 @Transactional 回滚的最终效果依赖 ignoreException，本接口为 false。",
+    "expireTime 按 pointType 1/2/3 取不同有效天数，配置为 0/空时返回永久有效。",
+    "ScoreRuleFactory 按规则类型注册的策略集合未完整展开，未知类型走不到的路径不可判定。"
+  ]
+}

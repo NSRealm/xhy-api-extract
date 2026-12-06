@@ -1,0 +1,317 @@
+{
+  "summary": "会员端现场多人报名代签接口（POST /mina/wx/activity_user/signBatch）：/mina/** 允许匿名准入，Bearer 令牌会话与开发环境内网免登横切生效，@RequestUser(false) 注入当前用户，userId=0 抛 NeedLoginException。方法按 requestId 校验报名单归属与代签资格后抢 Redis 锁，在编程式事务内按整单分拣「已报名且从未签到」人员批量签到，写 xhy_sign_up_user/xhy_check_record/xhy_user_attend，异步加积分 xhy_point、自动排座写 xhy_meeting_seat 与 xhy_meeting_seat_layout，并按 needSignCredit 入队发证，返回 SignBatchResultBo。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 方法 signBatch 用 @RequestUser(false) 注入 userId，userId==0 抛 NeedLoginException，否则调用 activityUserService.updateCheckStatusByRequest(shId, activityId, requestId, userId)",
+      "targets": [
+        "userId 登录态",
+        "activityUserService.updateCheckStatusByRequest"
+      ],
+      "outcome": "登录态有效则进入代签逻辑；未登录返回业务码 401「登录过期！」，新版客户端返回 449",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxActivityUserController.java#L190-L195",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L118-L123"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requestMapper.selectByPrimaryKey 读 xhy_sign_up_request，校验未删除/同协会/本人提交/非秘书处代报名(memberId=-1)/isLive 为真；再读 xhy_sign_up_info、xhy_activity 校验报名事项属于本场活动且活动未删除未结束",
+      "targets": [
+        "xhy_sign_up_request",
+        "xhy_sign_up_info",
+        "xhy_activity"
+      ],
+      "outcome": "任一校验不通过抛 ValidateException（业务码 447）；全部通过后进入加锁",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1879-L1940",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L961-L964"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.getLock(LIVE_SIGN_LOCK_PREFIX + requestId) 取 Redisson 锁，以 tryLock 串行化同一报名单的现场代签（required=true 仅尝试一次）",
+      "targets": [
+        "Redis 分布式锁 LIVE_SIGN_LOCK_PREFIX+requestId"
+      ],
+      "outcome": "抢锁成功进入事务；抢不到抛 ValidateException，业务码 447「签到处理中，请稍后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L2125-L2156",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L645-L652"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "锁内重读 xhy_sign_up_request 与本单成员：getListByRequestId 经 signUpUserMapper.selectByExample 查 xhy_sign_up_user，统计本人是否已签到、是否存在其他成员",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "本人报名单（无其他成员）直接返回 SignBatchResultBo(0,0,NONE,selfChecked)，后端不代签；多人单继续分拣",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1942-L2000"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1968 if (needSelfCheckIn(activity)) 成立时触发",
+      "action": "现场签到闸门：活动要求本人现场签到（签名/拍照/定位/入场码）时一个人都不签，返回 blockReason=SELF_CHECK_IN 与未签人数",
+      "targets": [
+        "SignBatchResultBo.blockReason"
+      ],
+      "outcome": "返回 signed=0、blockReason=SELF_CHECK_IN，由前端给出提示；不写任何库",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1942-L2000"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1976 if (isSignBatchExpired(request)) 成立时触发",
+      "action": "时间窗闸门：resolveBlockReason 先分拣待支付/待审核人员，报名单超出代签时间窗时按 resolveExpiredReason 返回 blockReason 与未签人数，不写库",
+      "targets": [
+        "SignBatchResultBo.blockReason"
+      ],
+      "outcome": "返回 signed=0、notSigned 按是否带特定 blockReason 计算，本次不执行签到写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1942-L2000"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1987 if (!toSignIds.isEmpty()) 成立时触发",
+      "action": "批量签到：updateCheckStatus(toSignIds, IS_CHECK, userId, null) 复用后台批量签到，signUpUserMapper.batchUpdateSelective(needUpdates) 将待签人员置为已签到（写 xhy_sign_up_user）",
+      "targets": [
+        "xhy_sign_up_user"
+      ],
+      "outcome": "newlySigned=toSignIds.size()；命中本人那一行时 selfChecked=true",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1942-L2000"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L1805 if (checkStatus == 1) 成立时触发",
+      "action": "写签到与参与记录：checkRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(checkRecordList) 批量写 xhy_check_record；userAttendMapper.batchUpdateSelective(attends) 回写 xhy_user_attend 签到时间",
+      "targets": [
+        "xhy_check_record",
+        "xhy_user_attend"
+      ],
+      "outcome": "每位代签人新增一条签到记录，并刷新参与记录 attendTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L158",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "异步加积分：UserPointAutoGrantServiceImpl.addUserPoint（@Async + @DataSource(WRITE)）按积分规则 pointMapper.insertSelective(record) 写 xhy_point",
+      "targets": [
+        "xhy_point"
+      ],
+      "outcome": "按规则给签到人员记活动积分；规则缺失、score=0 或会员校验不通过则不写",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L73-L133"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L1842 if (checkStatus == 1) 成立时触发",
+      "action": "签到自动排座：autoAssignOnCheckIn 读布局与座位后 seatMapper.updateByPrimaryKeySelective(targetSeat)，L392 if (seat != null) 分支再 seatMapper.updateByPrimaryKey(seat) 写 xhy_meeting_seat",
+      "targets": [
+        "xhy_meeting_seat"
+      ],
+      "outcome": "为签到人分配或释放座位；排座异常被捕获仅告警，不影响批量签到结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L318",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L395"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L594 if (next == null) / L599 if (nextAvailable == null) / L599 else !(nextAvailable == null) 成立时触发",
+      "action": "排座后调整布局签到锚点：layoutMapper.clearCheckInAnchorById(layout.id) 或 layoutMapper.updateCheckInAnchorById(layout.id, rowNum, colNum) 写 xhy_meeting_seat_layout",
+      "targets": [
+        "xhy_meeting_seat_layout"
+      ],
+      "outcome": "布局签到锚点被清空或推进到下一个可用座位",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L595",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L602"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "仅在 L1843 if (needSignCredit) 成立时触发（发证入队）；锁释放与结果返回在 finally 中无条件执行",
+      "action": "needSignCredit 为真时 redisUtil.sSet(Constants.SIGN_CERT_AWARD, signUpUserId) 入队发证；unlockLiveSign 释放 Redis 锁后返回 buildAndLogSignBatchResult 结果",
+      "targets": [
+        "Redis Set Constants.SIGN_CERT_AWARD"
+      ],
+      "outcome": "返回 HTTP 200、errno=0 的 SignBatchResultBo（signed/notSigned/blockReason/selfChecked）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L2158-L2169"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_check_record",
+      "detail": "checkRecordMapper.batchInsertSelectiveWithoutGeneratedKeys(checkRecordList) 批量新增签到记录（branch L1805 if (checkStatus == 1)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L158"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.batchUpdateSelective(needUpdates) 将待签人员批量置为已签到（branch L1987 if (!toSignIds.isEmpty())）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "userAttendMapper.batchUpdateSelective(attends) 回写参与记录签到时间（branch L1805 if (checkStatus == 1)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L138"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "pointMapper.insertSelective(record) 由异步 addUserPoint 按积分规则写入（branch L104 if (score != 0)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat",
+      "detail": "seatMapper.updateByPrimaryKeySelective(targetSeat) 与 seatMapper.updateByPrimaryKey(seat) 自动排座/释放旧座位（branch L1842 if (checkStatus == 1)、L392 if (seat != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L318",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L395"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_meeting_seat_layout",
+      "detail": "layoutMapper.clearCheckInAnchorById 与 layoutMapper.updateCheckInAnchorById 维护签到锚点",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L595",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L602"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate.execute(signCompanions)",
+      "detail": "updateCheckStatusByRequest 在 Redis 锁内以编程式事务包裹整单批量签到写入；排座方法另有 @Transactional(rollbackFor=Exception.class)",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1879-L1940",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/MeetingSeatServiceImpl.java#L534"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 分布式锁 LIVE_SIGN_LOCK_PREFIX+requestId",
+      "detail": "redisUtil.getLock 获取 Redisson 锁并 tryLock，事务提交后 unlockLiveSign 释放",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L2130",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L651"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis Set Constants.SIGN_CERT_AWARD",
+      "detail": "redisUtil.sSet(Constants.SIGN_CERT_AWARD, signUpUserId) 入队签到发证（branch L1843 if (needSignCredit)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "异步积分线程 @Async",
+      "detail": "UserPointAutoGrantServiceImpl.addUserPoint 以 @Async + @DataSource(WRITE) 异步执行积分写入",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L74"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userId==0（@RequestUser(false) 未取到登录用户）",
+      "result": "返回 HTTP 200、业务码 401「登录过期！」；minaVersion≥阈值的新版客户端返回 449「请先登录」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxActivityUserController.java#L192-L193",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L118-L123"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 shId/activityId/requestId 或参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 443「参数不对」（缺失/BindException）或 445「参数值不对」（类型不匹配）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L93"
+      ]
+    },
+    {
+      "condition": "L1900 报名单不存在、已逻辑删除或不属于本协会",
+      "result": "返回 HTTP 200、业务码 447「报名信息不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1901"
+      ]
+    },
+    {
+      "condition": "L1903 报名单不是当前登录人本人提交",
+      "result": "返回 HTTP 200、业务码 447「只能为本人提交的报名单签到！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1904"
+      ]
+    },
+    {
+      "condition": "L1909 报名单 memberId=-1（秘书处代报名）",
+      "result": "返回 HTTP 200、业务码 447「秘书处代报名的报名单不支持代签！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1910"
+      ]
+    },
+    {
+      "condition": "L1913 报名单 isLive 不为 TRUE（非现场扫码报名）",
+      "result": "返回 HTTP 200、业务码 447「仅现场扫码报名支持代签！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1914"
+      ]
+    },
+    {
+      "condition": "L1921 报名事项缺失、类型不是活动或 subjectId 不等于 activityId",
+      "result": "返回 HTTP 200、业务码 447「报名单不属于本场活动！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1924"
+      ]
+    },
+    {
+      "condition": "L1929 活动闸门不通过（活动不存在/已删除/跨协会或已结束）；或 L2151 抢不到 Redis 代签锁",
+      "result": "返回 HTTP 200、业务码 447，文案为「活动异常！」「活动已结束，无法签到！」或「签到处理中，请稍后重试！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1930",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L2152"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "signCompanions 依赖的 needSelfCheckIn/resolveBlockReason/isSignBatchExpired 等方法源码被切片截断，判定字段与时间窗取值无法核对。",
+    "updateCheckStatus（L1794-L1852）实现被截断，签到记录/积分/参与记录/排座的精确写入顺序与分支以该方法源码为准。",
+    "@Async 积分与发证入队在独立线程或事务提交后执行，其失败是否影响主响应无法静态判定。",
+    "Redis 锁的 waitSeconds、看门狗续约与 Redisson 配置细节未在闭包内展开。",
+    "数据库 mapper 动态 SQL 仅部分给出，实际 where 条件与落库字段以 mapper XML/实体为准。",
+    "开发环境内网免登（InnerAccessAuthFilter）是否在本部署启用取决于配置，无法静态判定。"
+  ]
+}

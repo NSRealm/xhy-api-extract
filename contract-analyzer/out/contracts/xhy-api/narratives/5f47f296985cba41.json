@@ -1,0 +1,128 @@
+{
+  "summary": "会员端 GET /mina/wx/point/applyRecords：分页查询当前登录会员（shId + @RequestUser 注入的 userId）的积分申请记录，并按 pointType 关联积分规则过滤。数据流为 PageHelper 分页读 xhy_point_apply，pointType 非空时先读 xhy_point_rule_new，再批量读 xhy_process/xhy_process_log/xhy_process_node 组装当前处理人与审批状态，返回 {list,total}。请求经 /mina/** 匿名准入、Bearer 令牌（Redis 会话）/内网免登、请求签名及 @RequestUser 上下文注入等横切规则处理；纯读无写库与 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestParam shId、pointType、page、size，@RequestUser Long userId 由 RequestUserResolver 从登录上下文注入后调用 userPointService.getApplyRecords(shId, pointType, userId, page, size)。",
+      "targets": [
+        "shId",
+        "pointType",
+        "page",
+        "size"
+      ],
+      "outcome": "进入查询；上下文缺失时抛 NoAuthorityException 返回业务码 426，成功时 ResponseUtil.ok 返回业务码 0。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserPointController.java#L114-L119"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PageHelper.startPage(page,size) 分页；构造 XhyPointApply 条件 shId+applyUser=userId+deleted=false，按 create_time desc 排序，pointApplyMapper.selectByExample(example) 读 xhy_point_apply。",
+      "targets": [
+        "xhy_point_apply",
+        "pointApplyMapper.selectByExample"
+      ],
+      "outcome": "得到当前页积分申请记录列表（分页参数由 PageHelper 拦截 SQL 生效）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L738-L758"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L744 if (pointType != null) 成立时触发",
+      "action": "findByType(shId,pointType) 调 pointRuleMapper.selectByExample 读 xhy_point_rule_new（shId+deleted=0+pointType）；规则为空时直接返回 {list:[],total:0}，否则 criteria.andIn(“ruleId”, ruleIds)。",
+      "targets": [
+        "xhy_point_rule_new",
+        "pointRuleMapper.selectByExample"
+      ],
+      "outcome": "积分申请按规则 ID 过滤；无匹配规则时提前返回 HTTP 200、业务码 0 的空列表且不再查询 xhy_point_apply。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L744-L755",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L314-L318"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "收集非空 processId 后调 getCurOperateUserInfoBatch：processIds 为空直接返回空 Map；否则 findByIds 读 xhy_process、findNodesByTemplateIdsAndNodeType 读 xhy_process_node、processLogMapper.findNodeLogs 读 xhy_process_log。",
+      "targets": [
+        "xhy_process",
+        "xhy_process_node",
+        "xhy_process_log"
+      ],
+      "outcome": "得到流程实例、模板节点与节点日志数据，供后续处理人解析使用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L104-L120",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L96-L104"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildOperateUserContext 构造上下文后经 OperateUserResolverRegistry.resolveBatch 批量解析操作人，回填 logOperateUserIds、auditResultType、reSubmit、canRevoke 及 passNode/rejectNode、nodeType、startTime/endTime、canAudit、feeAmount，构建 Map<processId,ProcessUserBo>。",
+      "targets": [
+        "ProcessUserBo",
+        "OperateUserResolverRegistry.resolveBatch"
+      ],
+      "outcome": "每个流程实例得到当前处理人、可审计/可撤回标记；节点或操作人为空时跳过部分字段。",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L126-L133",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L152-L168"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "pointApplies.forEach 将 processUserBo 回填到每条申请，map 写入 list 与 total=PageInfo.of(pointApplies).getTotal()，控制器 ResponseUtil.ok 返回。",
+      "targets": [
+        "list",
+        "total"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，响应体为 {list, total}；每条申请附带当前处理人信息。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L759-L769"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 shId、pointType、page 或 size",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId/pointType/page/size 参数类型转换失败（非整数）",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（无登录用户/会话缺失），RequestUserResolver 抛 NoAuthorityException",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "pointType 非空但 xhy_point_rule_new 中无匹配规则",
+      "result": "返回 HTTP 200、业务码 0，list 为空、total=0，且提前返回不再查询 xhy_point_apply",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L744-L752"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "OperateUserResolverRegistry.resolveBatch 内部各解析器实现被切片截断，用户组/部门/单位候选人的解析口径无法静态判定。",
+    "findNodeLogs 的 XML 动态 SQL（foreach）与 nodeType 传 null 时的返回范围未被完整展示，日志筛选细节待核实。",
+    "PageHelper 分页真实总数依赖分页插件配置，total 由 PageInfo.of(pointApplies).getTotal() 计算。"
+  ]
+}

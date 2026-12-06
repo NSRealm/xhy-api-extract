@@ -1,0 +1,114 @@
+{
+  "summary": "管理端编辑入会申请流程配置接口，POST /admin/user_apply_config/updateApplyConfig；需 admin Bearer 会话与请求签名校验，shId 由 @RequestShId 注入。先校验“缴纳会费”与“审核后缴费”节点互斥，再把 MemberApplySetting 序列化为 applyConfig 写入 xhy_global_config（允许欠费时长开启时强制写该字段）；按条件清理 Redis 导航/文章缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 POST 请求：@RequestBody MemberApplySetting applySetting、@RequestShId shId，调用 userApplyConfigService.updateApplyConfig(shId, applySetting)。",
+      "targets": ["AdminMemberApplyConfigController#updateApplyConfig", "userApplyConfigService.updateApplyConfig"],
+      "outcome": "进入服务层；shId 注入失败由全局异常处理映射 426。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyConfigController.java#L34-L38"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 AssertUtils.check(!(applySetting.isPay() && applySetting.isPayAfterAudit()), \"缴纳会费节点互斥，无法全部开启！\")，两开关同时为 true 时抛 BizException。",
+      "targets": ["AssertUtils.check", "BizException"],
+      "outcome": "校验通过继续；失败返回 HTTP 200、业务码 447，提示缴费节点互斥。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L388-L390", "xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L9-L13"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 XhyGlobalConfig(id=shId, applyConfig=JsonUtils.objectToJson(applySetting))，调用 chamberConfigService.updateGlobalConfig(globalConfig)。",
+      "targets": ["XhyGlobalConfig", "ChamberConfigService#updateGlobalConfig"],
+      "outcome": "配置对象进入全局配置更新服务。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L392-L395"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行；其中 L188 if (updateArrearsDays) 成立时执行欠费天数校验）",
+      "action": "计算 updateArrearsDays=TRUE.equals(memberFeeArrearsDaysSet) 并设置 updateTime；为 true 时校验 memberFeeArrearsDays 须在 0~3650（null 跳过，否则抛 ValidateException）。",
+      "targets": ["memberFeeArrearsDays", "validateMemberFeeArrearsDays"],
+      "outcome": "校验通过后继续写库；欠费天数越界返回业务码 447。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L185-L192", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L210-L216"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L192 if (updateArrearsDays) 成立时触发",
+      "action": "调用 globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig, Collections.singletonList(\"memberFeeArrearsDays\")) 写 xhy_global_config，强制写入允许欠费时长（留空可清空）。",
+      "targets": ["xhy_global_config", "updateByPrimaryKeySelectiveForce"],
+      "outcome": "入会申请配置与允许欠费时长一并落库。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L192-L195"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L192 else !(updateArrearsDays) 成立时触发",
+      "action": "调用 globalConfigMapper.updateByPrimaryKeySelective(globalConfig) 选择性写 xhy_global_config（不强制欠费时长字段）。",
+      "targets": ["xhy_global_config", "updateByPrimaryKeySelective"],
+      "outcome": "入会申请配置落库，未设置的字段保持原值。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L196-L197"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L201 if (StrUtil.isNotBlank(globalConfig.getBranchColumnConfig()) || globalConfig.getApplyTypeConfig() != null) 成立时触发",
+      "action": "调用 redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + globalConfig.getId() + \":\")，通过 scan 匹配前缀后批量删除 PC 导航缓存。",
+      "targets": ["RedisUtil#batchDel", "PC_WEB_NAVIGATION"],
+      "outcome": "相关导航缓存被清理；本接口只设置 applyConfig，通常不满足该条件。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L200-L203", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L106-L130"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L205 if (globalConfig.getArticleNewFlag() != null) 成立时触发",
+      "action": "调用 redisUtil.del(Constants.ARTICLE_NEW_FLAG + globalConfig.getId()) 删除文章新标记缓存。",
+      "targets": ["RedisUtil#del", "ARTICLE_NEW_FLAG"],
+      "outcome": "文章新标记缓存被删除；本接口通常不设置该字段，故一般不触发。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L205-L206", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L104"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 调 ResponseUtil.ok() 返回成功响应。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0，响应体无业务数据。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminMemberApplyConfigController.java#L38", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_global_config",
+      "detail": "updateArrearsDays 为 true 时 globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig, Collections.singletonList(\"memberFeeArrearsDays\"))；否则 globalConfigMapper.updateByPrimaryKeySelective(globalConfig)。写入 applyConfig 的 JSON 配置。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L192-L197"]
+    },
+    {
+      "kind": "redis",
+      "target": "PC_WEB_NAVIGATION<shId>:* 与 ARTICLE_NEW_FLAG<shId>",
+      "detail": "L201 条件成立时 redisUtil.batchDel 按前缀 scan 删除导航缓存；L205 条件成立时 redisUtil.del 删除文章新标记。本次请求仅设置 applyConfig，两个条件字段为 null，实际通常不触发。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L200-L206"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "applySetting.isPay 与 isPayAfterAudit 同时为 true",
+      "result": "返回 HTTP 200、业务码 447，提示缴纳会费节点互斥、无法全部开启。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L390", "xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L11"]
+    },
+    {
+      "condition": "memberFeeArrearsDaysSet 为 true 且 memberFeeArrearsDays 小于 0 或大于 3650",
+      "result": "返回 HTTP 200、业务码 447，提示允许欠费时长须为 0 到 3650 的整数。",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L214-L215", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"]
+    },
+    {
+      "condition": "@RequestShId 上下文无法注入 shId",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    }
+  ],
+  "uncertainties": [
+    "BizException 与 ValidateException 统一映射为业务码 447，具体映射行在 GlobeExceptionHandler 中未逐行展开。",
+    "MemberApplySetting 的字段集合与业务含义未在切片中展开，仅见 isPay/isPayAfterAudit。",
+    "PC_WEB_NAVIGATION、ARTICLE_NEW_FLAG 前缀常量值未展开；且本接口未设置对应字段，缓存清理通常不触发。",
+    "updateByPrimaryKeySelectiveForce 的强制字段 SQL 语义由 mapper 实现决定。"
+  ]
+}

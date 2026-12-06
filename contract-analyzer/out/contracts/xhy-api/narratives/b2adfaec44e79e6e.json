@@ -1,0 +1,205 @@
+{
+  "summary": "管理端导入技能考评员：上传 Excel（姓名、手机号两列），按手机号匹配本协会系统用户后写入批次考评员名单。接口要求 admin 主体（Bearer 令牌 + 管理端主体校验 + 请求签名校验 + @RequestShId 注入租户），先校验批次与报名配置（xhy_skill_exam、xhy_sign_up_info），再解析 Excel、文件内去重、匹配用户、剔除已在名单者，最后在短事务内批量向 xhy_skill_examiner 插入考评员并返回成功/失败统计。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(examId == null) 与 AssertUtils.error(file == null || file.isEmpty()) 校验必填参数，缺失时分别抛「请先保存批次信息！」/「请上传文件！」",
+      "targets": [
+        "examId",
+        "file"
+      ],
+      "outcome": "校验通过则继续；失败抛 ValidateException，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L628-L629"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getExamDetail(examId, shId)：skillExamMapper.selectByExampleLimitOne(example) 查 xhy_skill_exam（id+shId+deleted=false），再经 signUpInfoService 查 xhy_sign_up_info 报名配置（type=技能认证）",
+      "targets": [
+        "xhy_skill_exam",
+        "xhy_sign_up_info"
+      ],
+      "outcome": "批次缺失抛「未找到考试批次！」；报名配置缺失抛 ValidateException（参数错误-223）或「未找到报名配置！」，均为 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L171-L181",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81-L83"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 readExaminerImportRows(file)，用 EasyExcel 读取（表头第 1 行、autoTrim）解析首个 sheet，监听器按行数上限实时判断并提前中断",
+      "targets": [
+        "MultipartFile file",
+        "SkillExamExaminerImportListener"
+      ],
+      "outcome": "行数超限抛 447「单次导入数据建议不超过 N 条」；非超限的解析异常原样抛出 ExcelAnalysisException",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L706-L724"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(CollUtil.isEmpty(rows)) 校验解析结果；第一轮遍历 rows，空白姓名/手机号计入 emptyNames、文件内手机号重复计入 duplicateNames、其余放入 nameByMobile",
+      "targets": [
+        "rows",
+        "nameByMobile"
+      ],
+      "outcome": "无有效数据抛 447「未解析到有效数据！」；否则得到去重后的待匹配手机号集合与四类失败名单",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L633-L654"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "第二轮调用 userService.getByMobiles(shId, mobiles)（下游 userQueryService.getByMobiles 按手机号批量查用户），比对 user.getShId() 与 shId",
+      "targets": [
+        "mobiles",
+        "importUserIdByMobile"
+      ],
+      "outcome": "匹配用户写入 importUserIdByMobile；未匹配者计入 notFoundNames 仅统计失败，不阻断导入",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L656-L668",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L121-L125"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L671 if (!importUserIdByMobile.isEmpty()) 成立时触发",
+      "action": "调用 selectExaminerUserIds(shId, examId, userIds)，skillExaminerMapper.selectByExample(existExample) 查 xhy_skill_examiner 本批次已有考评员并逐一剔除",
+      "targets": [
+        "xhy_skill_examiner",
+        "existUserIds"
+      ],
+      "outcome": "已是该批次考评员的用户计入 existsNames 并从待插入列表移除",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L671-L682",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L590-L601"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "transactionTemplate.execute 调用 insertExaminers：事务内先再次 selectExaminerUserIds 查 xhy_skill_examiner，再对每个新用户执行 skillExaminerMapper.insertSelective(examiner) 写入（生成 id、sort_order 递增）",
+      "targets": [
+        "xhy_skill_examiner",
+        "insertExaminers"
+      ],
+      "outcome": "返回实际 insertedCount（null 按 0 计）；落库异常回滚该短事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L684-L687",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L556-L588"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装返回 Map：successCount、failCount（姓名/手机号为空 + 文件内重复 + 不在系统 + 已是考评员四类之和）、failReasons（按原因顿号拼接姓名）",
+      "targets": [
+        "successCount",
+        "failCount",
+        "failReasons"
+      ],
+      "outcome": "经 ResponseUtil.ok 返回 HTTP 200、业务码 0 的 JSON",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L689-L698",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSkillExamController.java#L145-L151"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_skill_examiner",
+      "detail": "skillExaminerMapper.insertSelective(examiner) 逐条写入考评员行（id、shId、examId、userId、sortOrder、deleted=false、createTime/updateTime），仅写入事务内且已排除本批次已存在用户",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L582"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SkillExamServiceImpl.importExaminers 落库段短事务",
+      "detail": "transactionTemplate.execute 包裹 insertExaminers，事务内只做 xhy_skill_examiner 的读写，不持有外部 IO；事务外完成 Excel 解析与用户/已存在名单查询",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L684-L687"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带 examId 或 examId 为空",
+      "result": "返回 HTTP 200、业务码 447，提示「请先保存批次信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L628"
+      ]
+    },
+    {
+      "condition": "未上传 file 或文件内容为空",
+      "result": "返回 HTTP 200、业务码 447，提示「请上传文件！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L629"
+      ]
+    },
+    {
+      "condition": "未传 examId 请求参数（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "examId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "考试批次不存在或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到考试批次！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L176"
+      ]
+    },
+    {
+      "condition": "该批次未配置技能认证报名信息",
+      "result": "返回 HTTP 200、业务码 447（ValidateException「参数错误-223」或「未找到报名配置！」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81-L83",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L178"
+      ]
+    },
+    {
+      "condition": "Excel 无有效数据行，或解析行数超过单次导入上限",
+      "result": "返回 HTTP 200、业务码 447（「未解析到有效数据！」或「单次导入数据建议不超过 N 条」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L633",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L721-L722"
+      ]
+    },
+    {
+      "condition": "Excel 解析异常且非行数超限，或写入前 SequenceUtils.getLongSequence 检测到时钟回拨",
+      "result": "异常向上抛出，返回 HTTP 200（无 447 业务码，由全局异常处理兜底）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/SkillExamServiceImpl.java#L714-L718",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "EXAMINER_IMPORT_MAX_ROWS 的具体上限值未在 digest 中给出，仅知超限即中断解析。",
+    "userService.getByMobiles 下游分批查询实现被截断，手机号是否做归一化/去空格无法完全确认。",
+    "EasyExcel 仅按首个 sheet 且表头第 1 行解析，其余 sheet 与列映射行为无法静态确认。",
+    "transactionTemplate 的传播行为与回滚异常类型依赖外部配置，digest 未给出。",
+    "failCount 为四类失败人数直接相加，跨类别同名是否去重未在代码中体现。",
+    "SequenceUtils 生成 id 依赖 appId/机器位等外部配置，具体取值未展开。"
+  ]
+}

@@ -116,7 +116,23 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：获取入会申请前言模板，GET /minaAdmin/user_apply_config/describe/template。属管理端接口：需 Bearer 令牌会话、/minaAdmin 主体类型校验，并受全局 IP+URI 频控与请求签名校验约束。实现为构造 ZpHelpDoc（type=2）后直接调用 helpDocMapper.selectLimitOne(doc,null,null) 查询 zp_help_doc 并原样返回，无入参、无写库与 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器后执行） | 构造查询对象 ZpHelpDoc 并执行 doc.setType(2)，指定前言模板的文档类型 | ZpHelpDoc, doc.type=2 | 得到带 type=2 的查询条件对象 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyConfigController.java#L44-L46` |
+| 2 | 无条件（查询对象构造完成后执行） | helpDocMapper.selectLimitOne(doc, null, null) 查询 zp_help_doc 表中 type=2 的模板记录（取第一条） | zp_help_doc, helpDocMapper.selectLimitOne(doc,null,null) | 得到模板帮助文档记录，未命中时为 null | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyConfigController.java#L47` |
+| 3 | 无条件（查询完成后执行） | 返回 ResponseUtil.ok(result)，将查询到的 ZpHelpDoc 原样序列化 | ResponseUtil.ok, ZpHelpDoc | HTTP 200、业务码 0，body 为模板记录或 null | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyConfigController.java#L47`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectLimitOne 的过滤字段、排序与 limit 逻辑由通用 mapper 实现，digest 未展示。
+- 查询条件仅由 ZpHelpDoc.type=2 驱动，未见 shId/租户条件，是否按商会隔离不确定。
+- 接口无显式入参，鉴权、签名与频控阈值均来自全局配置，未在切片中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

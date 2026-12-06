@@ -1,0 +1,333 @@
+{
+  "summary": "管理端导入从业数据接口（POST /admin/practitioner/import），需 Bearer 令牌与 /admin 主体类型校验，开发环境内网直连可按 shId 免登注入租户身份，并受请求签名防重放约束。先读取 Redis 预检缓存并反序列化，再依次 upsert 公司与用户主体、从业记录与归属、表单答案、登记信息及行业关系，最后删除缓存并返回 importCount；写库覆盖 10 张表且方法级事务回滚。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取 Redis 导入预检缓存 redisUtil.get(impKey) 并反序列化 JSON 为 PractitionerImportBo 列表",
+      "targets": [
+        "Redis 导入预检缓存 impKey"
+      ],
+      "outcome": "缓存命中且非空则继续；缓存缺失、损坏或数据为空时抛 ValidateException（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L139",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L151"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "upsertPractitionerSubject 汇总公司名与身份证/手机号，批量查询已有公司与用户并组装新增/更新列表",
+      "targets": [
+        "xhy_company",
+        "xhy_user"
+      ],
+      "outcome": "得到公司/用户的新增与更新列表，身份证与手机号匹配到不同用户时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L156",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L184"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L229 if (!addCompanyList.isEmpty()) 成立时触发新增；仅在 L232 if (!updateCompanyList.isEmpty()) 成立时触发更新",
+      "action": "companyMapper.batchInsertSelectiveWithoutGeneratedKeys 新增、companyMapper.batchUpdateSelective 更新，companyContentMapper 同批写入",
+      "targets": [
+        "xhy_company",
+        "zp_company_content"
+      ],
+      "outcome": "公司主体与公司内容按新增/更新分支批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L181",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L146"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L235 if (!addUserList.isEmpty()) 成立时触发新增；仅在 L238 if (!updateUserList.isEmpty()) 成立时触发更新",
+      "action": "userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) 新增、userMapper.batchUpdateSelective(updateUsers) 更新",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "用户主体批量新增或批量更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L126"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L306 if (!addList.isEmpty()) 成立时触发新增；仅在 L312 if (!updateList.isEmpty()) 成立时触发更新",
+      "action": "practitionerMapper.batchInsertSelectiveWithoutGeneratedKeys(addList) 新增、practitionerMapper.batchUpdateSelective(updateList) 更新",
+      "targets": [
+        "xhy_practitioner"
+      ],
+      "outcome": "从业记录批量新增或批量更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L108",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L116"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L198 if (!toInsert.isEmpty()) 成立时触发",
+      "action": "actorTypeRefMapper.batchInsertSelectiveWithoutGeneratedKeys(toInsert) 批量新增主体与从业类型的归属行",
+      "targets": [
+        "xhy_actor_type_ref"
+      ],
+      "outcome": "从业记录与主体归属关系落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L200"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys 新增、answerMapper.batchUpdateSelective 更新表单答案",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "从业表单答案批量新增或更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L401 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType())) 成立时触发递增；L446 if (!noBo.getAllFragments().isEmpty()) 控制批量更新",
+      "action": "noRuleMapper.incrCurrentValue(ruleId,inc) 递增当前值、certNoMapper.batchUpdateSelective 批量更新规则片段",
+      "targets": [
+        "xhy_no_rule"
+      ],
+      "outcome": "编号规则当前值递增并回写规则片段",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L408 if (Objects.equals(XhyNoEnum.INCREASE_JOB_LEVEL.getType(),rule.getType())) 成立时触发递增；L415/L422 控制标签与分行，L84 if (config == null) 控制初始化插入",
+      "action": "noJobLevelConfigMapper.incrJobLevelCurrentValue、incrTagCurrentValue、incrBranchCurrentValue 递增，insertSelective 初始化",
+      "targets": [
+        "xhy_no_job_level_config"
+      ],
+      "outcome": "等级/标签/分行编号当前值递增，缺失配置时插入新行",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L419 if (!insertRegistrationList.isEmpty()) 成立时触发新增；仅在 L422 if (!updateRegistrationList.isEmpty()) 成立时触发更新",
+      "action": "registrationMapper.batchInsertSelectiveWithoutGeneratedKeys 新增、registrationMapper.batchUpdateSelective 更新登记记录",
+      "targets": [
+        "xhy_practitioner_registration"
+      ],
+      "outcome": "执业登记记录按新增/更新分支批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L420",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L423"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L165 if (!companyListWithIndustry.isEmpty()) 成立时触发（内部写库另受 L246/L71/L229 分支控制）",
+      "action": "memberIndustryMapper 批量更新/新增行业关系，随后 redisUtil.del(impKey) 删除预检缓存并返回 importCount",
+      "targets": [
+        "zp_member_industry",
+        "Redis 导入预检缓存 impKey"
+      ],
+      "outcome": "行业关系落库、预检缓存删除，响应 {importCount}",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L262",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L172"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.batchInsertSelectiveWithoutGeneratedKeys(companyList) 新增、companyMapper.batchUpdateSelective(companyList) 更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L181",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L146"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "companyContentMapper.batchInsertSelectiveWithoutGeneratedKeys(contentList) 新增、companyContentMapper.batchUpdateSelective(contentList) 更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L182",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L153"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.batchInsertSelectiveWithoutGeneratedKeys(addUsers) 新增、userMapper.batchUpdateSelective(updateUsers) 更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L117",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L126"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner",
+      "detail": "practitionerMapper.batchInsertSelectiveWithoutGeneratedKeys(addList) 新增、practitionerMapper.batchUpdateSelective(updateList) 更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L108",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L116"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_actor_type_ref",
+      "detail": "actorTypeRefMapper.batchInsertSelectiveWithoutGeneratedKeys(toInsert) 批量新增归属行",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L200"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 新增、answerMapper.batchUpdateSelective(updateList) 更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_registration",
+      "detail": "registrationMapper.batchInsertSelectiveWithoutGeneratedKeys(insertRegistrationList) 新增、registrationMapper.batchUpdateSelective(updateRegistrationList) 更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L420",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L423"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_rule",
+      "detail": "noRuleMapper.incrCurrentValue(ruleId,inc) 递增、certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 批量更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_no_job_level_config",
+      "detail": "noJobLevelConfigMapper.incrJobLevelCurrentValue/incrTagCurrentValue/incrBranchCurrentValue 递增、insertSelective 初始化",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.updateByExampleSelective 更新、memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys 新增行业关系",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L262",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L100"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "PractitionerImportServiceImpl#importPracticingInstitutionData",
+      "detail": "@Transactional(rollbackFor=Exception.class) 方法级事务，任一步异常整体回滚；但 XhyNoRuleAllocator 采用 @Transactional(propagation=Propagation.REQUIRES_NEW) 独立提交编号游标，若已分配编号后主事务异常回滚，游标不会回退（重试时可能出现跳号）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L137",
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52-L58"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 导入预检缓存 impKey",
+      "detail": "redisUtil.get(impKey) 读取预检数据、redisUtil.del(impKey) 在导入成功后删除缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L139",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L172"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "Redis 中不存在 impKey 对应的预检缓存",
+      "result": "返回 HTTP 200、业务码 447，提示“导入预检数据已失效，请重新点击上传！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L149"
+      ]
+    },
+    {
+      "condition": "预检缓存 JSON 反序列化失败（如旧版缓存残留 $ref 标记）",
+      "result": "返回 HTTP 200、业务码 447，提示“导入预检数据已损坏，请重新上传文件后再导入！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L146"
+      ]
+    },
+    {
+      "condition": "缓存解析出的导入数据为 null 或空列表",
+      "result": "返回 HTTP 200、业务码 447，提示“无新增数据！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L152"
+      ]
+    },
+    {
+      "condition": "身份证号与手机号分别匹配到不同用户",
+      "result": "返回 HTTP 200、业务码 447，提示身份证号与手机号不匹配，需先修正用户数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L214"
+      ]
+    },
+    {
+      "condition": "导入行携带登记编号但该从业已存在有效执业登记记录",
+      "result": "返回 HTTP 200、业务码 447，提示无法修改登记编号",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L375"
+      ]
+    },
+    {
+      "condition": "登记编号规则未配置可递增规则（仅在 L339 if (CommonUtil.collectionIsNull(change)) 成立时触发）",
+      "result": "返回 HTTP 200、业务码 447，提示“请先设置可递增的编号规则！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数 practitionerType 或 impKey",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "上下文注入缺失（@RequestShId 解析失败）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException 由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "编号分配成功（XhyNoRuleAllocator#allocate 等 REQUIRES_NEW 独立事务已提交）后，后续主事务写入或校验失败",
+      "result": "主事务回滚业务表写入，但 xhy_no_rule / xhy_no_job_level_config 编号游标已独立提交不会回退，重试时可能出现跳号",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52-L58"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "upsertPractitionerData、upsertPracticingRegistration、bindPractitionerId 源码切片被预算截断，内部数据组装与分支细节无法逐一确认。",
+    "xhy_no_rule 与 xhy_no_job_level_config 的递增写入由编号分配器按规则类型触发，导入流程实际命中哪些规则无法静态确认。",
+    "zp_member_industry 存在多处插入/更新分支，实际执行哪几条取决于导入数据中的行业与公司信息。",
+    "各批量写库是否执行取决于对应新增/更新列表是否为空，空列表时跳过该表写入。",
+    "Redis 缓存由 importPreview 写入、本接口读取，缓存内容格式由 ImportCacheJsonUtils 序列化逻辑决定。"
+  ]
+}

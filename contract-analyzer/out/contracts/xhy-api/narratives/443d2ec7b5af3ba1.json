@@ -1,0 +1,98 @@
+{
+  "summary": "为当前登录用户生成一次性 ticket 供第三方平台换取用户信息：GET /mms/user/baseTicket 通过 @RequestUser(false) 注入 auth.user，userId 为空时直接返回空串；否则循环生成 XHY_ 前缀随机 ticket 并以 SETNX 写入 Redis（键前缀 OPEN_TICKET，TTL 180 秒）。接口无数据库读写、无 Feign，唯一副作用是 Redis 写入。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@RequestUser(false) 从鉴权上下文注入当前用户 userId（contextKey=auth.user，非必填），并受 Bearer 令牌与会话注入横切规则约束。",
+      "targets": [
+        "MmsUserController.baseTicket",
+        "auth.user"
+      ],
+      "outcome": "得到 userId，可能为 null。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L383-L385"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L386 if (userId == null) 成立时触发",
+      "action": "userId 为空时直接 return ResponseUtil.ok(\"\")，不生成 ticket、不写 Redis。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0、data 为空字符串。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L386-L388"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "循环生成 ticket = XHY_ + RandomUtil.randomString(12).toUpperCase()，调用 redisUtil.setIfAbsent(Constants.OPEN_TICKET + ticket, userId, 60 * 3) 抢占键，最多重试 Constants.BASE_TICKET_RETRY_COUNT 次。",
+      "targets": [
+        "OPEN_TICKET",
+        "RedisUtil.setIfAbsent"
+      ],
+      "outcome": "SETNX 成功即结束循环；Redis 异常时 setIfAbsent 内部捕获返回 false 并继续重试。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L389-L396",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L760-L768"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回 ResponseUtil.ok(ticket)。",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0、data 为生成的 ticket（重试耗尽时为最后一次随机值或 null）。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L397",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "OPEN_TICKET:{ticket}",
+      "detail": "redisUtil.setIfAbsent(Constants.OPEN_TICKET + ticket, userId, 180) 写入 ticket→userId 映射，SETNX 保证唯一，TTL 180 秒",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L394",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L762"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "上下文未注入用户（@RequestUser(false) 得到 null）",
+      "result": "返回 HTTP 200、业务码 0、data 为空字符串，不生成 ticket",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L385-L388"
+      ]
+    },
+    {
+      "condition": "鉴权上下文注入缺失（如 @LoginInfo / @RequestShId 抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "Redis 不可用或写入异常",
+      "result": "setIfAbsent 捕获异常返回 false，循环重试至 BASE_TICKET_RETRY_COUNT 耗尽后仍返回最后一次 ticket（可能未写入）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L760-L765",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L392-L397"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "Constants.BASE_TICKET_RETRY_COUNT 与 OPEN_TICKET 常量值由 Constants 类定义，切片未展开具体数值。",
+    "ticket 的消费端（第三方平台凭 ticket 换取用户信息）不在本接口闭包内，换取逻辑未静态确认。",
+    "随机串碰撞概率极低，但重试耗尽后返回的 ticket 是否已成功落 Redis 无法静态保证。"
+  ]
+}

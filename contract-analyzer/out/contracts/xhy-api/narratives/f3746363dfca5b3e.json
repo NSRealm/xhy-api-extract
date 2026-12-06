@@ -1,0 +1,244 @@
+{
+  "summary": "会员端确认代开申请接口（POST /mina/wx/invoiceAgent/confirmAgency）：先校验代开记录归属，再读取用户与代开配置、校验税局登录态与补正材料，直连票税通提交确认；随后按应补税额走开票或取缴款码分支，最后把申请单状态写回 xhy_invoice_agency。鉴权为 /mina/** 匿名准入 + Bearer/内网免登，并叠加请求签名校验与 @RequestUser 注入。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "请求进入控制器后首先执行",
+      "action": "controller 读取必填 id 与 @RequestUser 注入的 userId，调用 invoiceAgencyService.assertOwnedByUser(id, userId) 校验记录归属",
+      "targets": [
+        "WxInvoiceAgentController.confirmInvoice",
+        "xhy_invoice_agency"
+      ],
+      "outcome": "记录不存在、已删除或非本人时抛 ValidateException，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxInvoiceAgentController.java#L84-L89",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L387-L392"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "confirmInvoice 中 getAgency(id, null) 执行 invoiceAgencyMapper.selectByPrimaryKey(id) 读取 xhy_invoice_agency 代开记录",
+      "targets": [
+        "xhy_invoice_agency"
+      ],
+      "outcome": "记录为空时抛 ValidateException，返回 HTTP 200、业务码 447「未找到代开记录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L501-L504",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L844-L853"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "通过 userPoolSpi.getById 读取用户（userMapper.selectByPrimaryKey 查 xhy_user），经 toXhyUser 转为 XhyUser",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "得到手机号、身份证号等票税通签名要素，供后续直连调用使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L505",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getSettingByShId 执行 settingMapper.selectByExampleLimitOne 读取 xhy_invoice_agency_setting 代开配置",
+      "targets": [
+        "xhy_invoice_agency_setting"
+      ],
+      "outcome": "返回该协会有效代开配置（税局编码、地区、买方信息等），未返回时后续调用取不到配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L506",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L473-L478"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 obtainLoginStatus 以 taxBureauCode 与用户手机号直连税局查询登录态",
+      "targets": [
+        "PstEleInvoiceUtil.obtainLoginStatus"
+      ],
+      "outcome": "success=false 或 code 不等于 S000 时抛 BizException(416)「登录过期，需重新登陆税局！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L507",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L997-L1017"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅当 PstEleInvoiceUtil.checkAgencyNeedFiles 抛出异常且 L513 if (StringUtils.isBlank(invoiceAgency.getProofFiles())) 成立时触发",
+      "action": "补正分支调用 uploadProofFiles：读取 xhy_global_form_config、xhy_form_answer、xhy_form_field，上传身份证与业务合同并回填 proofFiles",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field",
+        "PstEleInvoiceUtil.uploadIdentityFile"
+      ],
+      "outcome": "用户信息缺失抛 447「未找到用户信息！」，身份证正反面或业务合同缺失分别抛 447 提示；成功则写回 proofFiles JSON",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L508-L516",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L562-L581"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 confirmAgencyInvoice 组装 proofFiles 与 requestId，直连票税通提交确认（serviceId=commitFpdksq），回填 taxRequestId",
+      "targets": [
+        "PstEleInvoiceUtil.confirmAgencyInvoice",
+        "xhy_invoice_agency"
+      ],
+      "outcome": "taxRequestId 为空时抛 BizException「审核状态中，请等待一天后审核完成后再缴费」；否则得到票税通返回 JSON",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L517-L521",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1158-L1168"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L524 if (fee == null || new BigDecimal(fee).compareTo(BigDecimal.ZERO) == 0) 成立时触发",
+      "action": "应补税额为 0 时调用 agencyInvoice（dkqdfp、hqdkfpbswj）开具发票，并经 uploadPdf2Cos 上传税局 PDF、回填 invoiceImg 与 INVOICED 状态",
+      "targets": [
+        "PstEleInvoiceUtil.agencyInvoice",
+        "COS 发票 PDF"
+      ],
+      "outcome": "发票 PDF 上传 COS 得到 invoiceImg，invoiceStatus 置为已开票；分支返回票税通 JSON",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L522-L527",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1261-L1271",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L583-L587"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L524 else !(fee == null || new BigDecimal(fee).compareTo(BigDecimal.ZERO) == 0) 成立时触发",
+      "action": "应补税额大于 0 时调用 getAgencyPayCode（serviceId=hqjkewm）获取缴款码，回填 eTaxNo 与 WAIT_PAY 状态",
+      "targets": [
+        "PstEleInvoiceUtil.getAgencyPayCode",
+        "xhy_invoice_agency"
+      ],
+      "outcome": "返回含 dzsphm 的票税通 JSON，invoiceStatus 置为待支付",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L528-L532",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1247-L1252"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "invoiceAgencyMapper.updateByPrimaryKeySelective(invoiceAgency) 将 taxRequestId、invoiceImg、ETaxNo、invoiceStatus 写回 xhy_invoice_agency，并返回票税通 JSON",
+      "targets": [
+        "xhy_invoice_agency"
+      ],
+      "outcome": "代开记录最终状态落库，返回 HTTP 200、业务码 0 与票税通返回报文",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L534-L535"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_invoice_agency",
+      "detail": "invoiceAgencyMapper.updateByPrimaryKeySelective(invoiceAgency) 回填 taxRequestId、invoiceImg、ETaxNo 与 invoiceStatus",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L534"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "票税通/税局直连 HTTP",
+      "detail": "obtainLoginStatus、checkAgencyNeedFiles、confirmAgencyInvoice、agencyInvoice、getAgencyPayCode 经 PstEleInvoiceUtil.executeForBody 直连 HTTP",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1003-L1007",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1162-L1168"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 发票 PDF",
+      "detail": "应补税额为 0 的分支经 uploadPdf2Cos 下载税局 PDF 并 cosClientUtils.uploadFile 上传 COS",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L583-L587"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 表单选项计数缓存",
+      "detail": "补正分支读取表单字段时 FormFieldReadSupport 通过 redisUtil.get/opsForValue 读取选项计数缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "id 对应记录不存在、已删除或 userId 非当前登录用户（L390）",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到开票费用信息」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L387-L392"
+      ]
+    },
+    {
+      "condition": "getAgency 未查到代开记录（L504）",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到代开记录！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L503-L504"
+      ]
+    },
+    {
+      "condition": "确认后 taxRequestId 仍为 null（L519）",
+      "result": "返回 HTTP 200，抛出 BizException「审核状态中，请等待一天后审核完成后再缴费」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L518-L521"
+      ]
+    },
+    {
+      "condition": "税局登录态返回 success=false 或 code 不等于 S000（L1011、L1014）",
+      "result": "返回 HTTP 200，抛出 BizException(416)「登录过期，需重新登陆税局！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1011-L1015"
+      ]
+    },
+    {
+      "condition": "需补正文件但用户信息、身份证正反面、业务合同缺失（L565、L568、L572、L574）",
+      "result": "返回 HTTP 200、业务码 447，分别提示未找到用户信息、需上传身份证正面/背面照片、需上传业务合同材料",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L562-L581"
+      ]
+    },
+    {
+      "condition": "票税通返回 code 不等于 0000（L1090）",
+      "result": "返回 HTTP 200，抛出 BizException，message 为票税通返回的 msg",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L1089-L1092"
+      ]
+    },
+    {
+      "condition": "直连票税通网络异常或读超时（L824-L829）",
+      "result": "返回 HTTP 200 并抛出 BizException，文案为对应动作「超时/失败，请稍后重试…」",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L802-L806",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L824-L831"
+      ]
+    },
+    {
+      "condition": "缺少必填 id、id 类型错误或 @RequestUser 上下文注入缺失",
+      "result": "分别返回 HTTP 200 的业务码 443（缺参）、445（类型/绑定失败）、426（上下文缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getSettingByShId 返回 null 时 L507 直接使用 taxBureauCode，可能 NPE，未静态确认兜底",
+    "PstEleInvoiceUtil.request 加解密细节与 AGENCY_* 外部常量未在切片展示",
+    "uploadProofFiles 仅在 checkAgencyNeedFiles 抛异常时触发，异常类型未在切片展示",
+    "票税通返回 ybsfe/dzsphm 等字段语义依赖外部接口，无法静态确认"
+  ]
+}

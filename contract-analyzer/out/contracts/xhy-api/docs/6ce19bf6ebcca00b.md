@@ -87,7 +87,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端保存开票设置的接口（POST /admin/invoiceAgency/saveSetting），要求 admin 鉴权（Bearer 令牌 + 管理端主体类型，开发环境内网直连免登）。先校验 taxRegion 按逗号切分后至少 3 段，再按 shId 查询 xhy_invoice_agency_setting：不存在则 insertSelective 新增，存在则回填 id 后 updateByPrimaryKeySelective 更新，最终返回 HTTP 200、业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestBody XhyInvoiceAgencySetting，经 admin 鉴权后调用 invoiceAgencyService.saveSetting(agencySetting)；body 中的 shId 可能先被 TenantBodyShIdAdvice 以登录租户覆盖 | AdminInvoiceAgencyController#saveSetting, XhyInvoiceAgencySetting | 进入保存逻辑 | `xhy-api/src/main/java/com/shy/admin/controller/AdminInvoiceAgencyController.java#L155-L160`, `xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28` |
+| 2 | 无条件（前置校验通过后执行） | String[] arr = agencySetting.getTaxRegion().split(",") 后 AssertUtils.error(arr.length < 3,"暂不支持该区域！") 校验区域格式 | agencySetting.taxRegion | 切分不足 3 段抛 ValidateException，HTTP 200、业务码 447；否则继续 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L482-L483` |
+| 3 | 无条件（前置校验通过后执行） | 调用 getSettingByShId 以 settingMapper.selectByExampleLimitOne(example) 按 shId 与 deleted=false 读取 xhy_invoice_agency_setting | xhy_invoice_agency_setting, settingMapper.selectByExampleLimitOne | 得到已有设置实体或 null | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L484`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L473-L478` |
+| 4 | 仅在 L485 if (invoiceAgencySetting == null) 时触发 | 设置 createTime/updateTime 后调用 settingMapper.insertSelective(agencySetting) 新增 xhy_invoice_agency_setting 记录 | xhy_invoice_agency_setting, settingMapper.insertSelective | 新增一条开票设置记录 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L486-L488` |
+| 5 | 仅在 L485 else !(invoiceAgencySetting == null) 时触发 | 回填已有 invoiceAgencySetting.getId()、设置 updateTime 后调用 settingMapper.updateByPrimaryKeySelective(agencySetting) 更新 xhy_invoice_agency_setting | xhy_invoice_agency_setting, settingMapper.updateByPrimaryKeySelective | 按主键选择性更新设置记录 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L490-L492` |
+| 6 | 无条件（前置校验通过后执行） | controller 调用 ResponseUtil.ok() 包装成功响应 | ResponseUtil.ok | HTTP 200、业务码 0，body 无业务数据 | `xhy-api/src/main/java/com/shy/admin/controller/AdminInvoiceAgencyController.java#L158-L159`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_invoice_agency_setting`：settingMapper.insertSelective(agencySetting) 新增（L485 null 分支）或 settingMapper.updateByPrimaryKeySelective(agencySetting) 更新（else 分支）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L488`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L492`）
+
+### 5.3 边界条件与异常分支
+
+- taxRegion 按逗号切分后不足 3 段（如非“省,市,区”格式） → 返回 HTTP 200、业务码 447，提示“暂不支持该区域！”（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceAgencyServiceImpl.java#L482-L483`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- TenantBodyShIdAdvice 是否覆盖 XhyInvoiceAgencySetting（是否实现 TenantShIdBody）未在 digest 中确认。
+- taxRegion 为 null 时调用 split 会抛 NullPointerException，digest 未给出该异常的业务码映射。
+- 并发首次保存时是否依赖 xhy_invoice_agency_setting 的唯一键兜底防重，切片中未体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

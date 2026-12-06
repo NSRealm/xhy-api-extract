@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.wx.controller.WxSignUpController#getBatchUserFee(com.shy.db.dto.BatchUserSignFeeDto,java.lang.String,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L345-L361` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：101） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：103） |
 | 路径占位符 | `${minaCp.name}` → `mina` (external-nacos-inferred) |
 
 > Javadoc: 会员端多人报名批量预览费用，沿用单人算价接口按协会和 openId 解析当前登录会员。
@@ -122,7 +122,7 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `401` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）或参数绑定/@Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（20 处） |
 
@@ -148,7 +148,45 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端多人报名批量费用预览接口，POST /mina/wx/signUp/getBatchUserFee，按 wx_user_openid 与 @RequestUser 解析当前登录会员并校验协会归属。服务层先整批校验参数、直接单位报名开关、代表单位与票种归属，再一次性预取用户/单位/会籍/优惠/代金券只读快照，逐人计算费用并返回 SingleUserSignFeeVo 列表。方法标注 @DataSource(WRITE) 但只读算价，无写库与 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后先解析登录） | 执行 loginMapper.selectByExampleLimitOne(example) 按 dto.shId 与 wx_user_openid 解析 zp_login 登录记录。 | zp_login | 登录缺失或与 @RequestUser 不一致时返回业务码 401；login.userId=0 抛 NeedLoginException | `xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L352-L358` |
+| 2 | 无条件（登录解析通过后执行） | 调用 validateBatchUserFeeRequest 逐项断言 dto、shId、suId、userId、userFeeList、signUpCount、multiRegister，失败即整批抛错。 | BatchUserSignFeeDto | 参数合法则继续；任一断言失败抛 ValidateException（HTTP 200、业务码 447） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L376-L390` |
+| 3 | 无条件（参数校验通过后执行） | 以 userMapper.selectByPrimaryKey(userId) 校验登录用户协会归属，以 signUpInfoMapper.selectByPrimaryKey(id) 读取 xhy_sign_up_info 校验报名配置。 | xhy_user, xhy_sign_up_info | 登录用户不属于该协会或报名配置不属于当前协会时抛 ValidateException（447） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L392-L398`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 4 | 无条件（登录与报名配置校验通过后执行） | 按人员项 directCompanyRegister 调用 assertDirectCompanyPreviewAllowed 与 assertDirectCompanyRepresentative 校验单位报名开关、代表单位一致性，并校验多人报名开关与限报人数。 | xhy_sign_up_info, xhy_company | 直接单位报名未开启、审核开启、缺代表单位或混用单位、多人报名关闭或超限时抛 ValidateException（447） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L399-L414`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L437-L447`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L452-L470` |
+| 5 | 无条件（配置校验通过后执行） | collectBatchFeeIds 去重收集票种 id 后，feeMapper.getFeeByIdsWithTypeInfo(batch) 批量读取 xhy_sign_up_fee 与 xhy_fee_type，并校验票种协会/报名事项归属。 | xhy_sign_up_fee, xhy_fee_type | 得到 feeMap；票种越权抛 ValidateException（447），票种已删除/已下线抛 BizException | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L475-L479`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L213-L221`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L481-L490` |
+| 6 | 仅在 L365 if (feeIds.isEmpty()) 成立时返回空结果 | 调用 buildEmptyBatchFeeResult 按请求人数构造空 SingleUserSignFeeVo 列表并直接返回。 | SingleUserSignFeeVo | HTTP 200、业务码 0，data 为与人数等长的空费用 VO 列表 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L365-L367`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L512-L518` |
+| 7 | 无条件（票种校验通过且存在票种时执行） | prepareBatchUserFeeContext 预取 memberService.getMemberById 与 preloadBatchUsers/preloadBatchCompanyData/preloadBatchMemberData/preloadBatchDiscountData、loadBatchVouchers 等只读快照。 | xhy_member, xhy_member_user, xhy_voucher | 人员循环所需的用户、单位、会籍、优惠、代金券数据一次性装入内存上下文 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L534-L552` |
+| 8 | 无条件（只读快照建立后执行） | calculateBatchUserFee 逐人调用 calPersonFees 计算票种与附加费，并用 dealVoucher 从券快照做独立抵扣，无票种人员返回零费用 VO。 | SingleUserSignFeeVo | 得到与请求人员下标一一对应的费用预览列表 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L492-L510` |
+| 9 | 无条件（算价完成后执行） | return ResponseUtil.ok(费用列表) 输出批量费用预览结果。 | SingleUserSignFeeVo | HTTP 200、业务码 0，data 为每人费用 VO 数组 | `xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L359-L360`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **transaction** `SignUpFeeServiceImpl.getBatchUserFee`：方法标注 @DataSource(DataSourceType.WRITE) 走写库数据源上下文，但仅执行只读算价，不产生真实写库（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L357`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 wx_user_openid → HTTP 200、业务码 443，提示缺少必填请求参数（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- openId 无对应登录记录，或 @RequestUser userId 与登录记录不一致 → HTTP 200、业务码 401（ResponseUtil.unauthorized）（`xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L353-L355`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L79-L81`）
+- login.getUserId() == 0（会员端登录态失效） → HTTP 200 异常响应，抛出 NeedLoginException 要求重新登录（`xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L356-L358`）
+- 上下文注入缺失（如 @RequestUser 解析抛 NoAuthorityException） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- dto 为空、shId/suId 缺失或 userId 非法 → HTTP 200、业务码 447，提示对应参数不能为空或未找到登录用户（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L377-L380`）
+- userFeeList 为空、signUpCount 非法或超 MAX_BATCH_USER_FEE_COUNT、multiRegister 未开启 → HTTP 200、业务码 447，提示报名人员/人数参数错误或未处于多人报名流程（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L382-L390`）
+- 登录用户不属于该协会、报名配置不存在或直接单位报名/代表单位校验不通过 → HTTP 200、业务码 447，提示对应校验失败原因（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L393-L398`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L441-L445`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L460-L468`）
+- 所选票种不属于当前报名事项、票种已删除或已下线 → HTTP 200、业务码 447（ValidateException 或 BizException）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L487-L488`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1263`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1266`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- calPersonFees、preloadBatch* 等方法切片被截断，具体 SQL 与字段映射细节未逐一确认。
+- MAX_BATCH_USER_FEE_COUNT 的具体取值未在静态事实中给出。
+- 优惠/代金券快照的匹配与每人独立抵扣计算细节位于被截断的方法内部。
+- 请求签名校验白名单与开发环境内网免登配置依赖运行环境，静态未完全确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -213,7 +251,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/101 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/103 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 

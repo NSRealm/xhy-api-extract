@@ -48,8 +48,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -82,7 +82,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：MMS 端问卷列表查询接口（GET /mms/questionnaire/list），Bearer 令牌认证、开发环境内网直连免登，受请求签名与慢 SQL 监控等横切约束。按 shId+type 分页查询 zp_questionnaire，publishStatus/title/publishTime 为可选过滤条件，并按发布时间/创建时间排序。isForImport=true 时再查 xhy_form_field，过滤掉含不支持导入必填字段的问卷；纯读接口，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 调用 PageHelper.startPage(page, rows) 设置分页，并按 shId、type、deleted=0 及可选 publishStatus/title/publishTime 构造 ZPExample 查询条件。 | zp_questionnaire | 得到分页条件与排序子句（publish_status desc, create_time desc；type 为 0/2/4/7 时前置 publish_time desc）。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L121-L156` |
+| 2 | 无条件（前置校验通过后执行） | 调用 questionnaireMapper.selectByExample(example) 查询 zp_questionnaire，返回当前页问卷列表。 | zp_questionnaire | 得到 TkQuestionnaire 列表，分页总数由 PageInfo 统计。 | `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L150` |
+| 3 | 仅在 L168 if (CollUtil.isNotEmpty(formIds)) 成立时触发 | isForImport=true 时调用 formService.getFieldsByFormIds，内部执行 fieldMapper.selectByExample(example) 查询 xhy_form_field 并过滤问卷。 | xhy_form_field | 含不支持上传的必填超链接字段的问卷被移除，仅保留可导入问卷。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2936`, `xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L158-L185` |
+| 4 | 无条件（前置校验通过后执行） | 将 list 与 PageInfo.of(list).getTotal() 装入 map，经 ResponseUtil.ok(map) 返回。 | zp_questionnaire | 返回 HTTP 200、业务码 0，data 含 list 与 total。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsQuestionnaireController.java#L45-L58`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId/page/limit → 返回 HTTP 200、业务码 443，提示缺少必填请求参数。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- page/limit/type/isForImport 参数类型转换失败 → 返回 HTTP 200、业务码 445，提示参数类型转换或校验失败。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- PageHelper 分页与总数统计由插件拦截实现，digest 未展开，实际 SQL 分页行为不确定。
+- title 模糊匹配大小写与排序依赖数据库 collation，未静态确定。
+- filterImportQuestionnaire 的 needHyperlink 判定依赖 FormFieldTypeEnum 实现，未在 digest 展示。
+- 微信端过期过滤仅在 isForWx=true 且 type 为 0/4/7 时生效，本接口固定传 true、type 默认 0。
+- type 传值超出 0~7 时的返回行为未在 digest 中说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

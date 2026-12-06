@@ -1,0 +1,176 @@
+{
+  "summary": "提交练习答案接口，会员端 /mina/** 匿名准入兼容 Bearer 令牌与开发环境内网免登，控制器标注 @Idempotent 并发防重。流程为读取考试校验刷题支持并回填 exerciseId、定位本人未结束记录、校验答案与判分，答错且带 examinationId 时写入或恢复 xhy_exercise_wrong_question，最后向 xhy_question_exercise 新增或更新本人作答并返回成功。无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入后执行）",
+      "action": "接收 POST JSON（@Idempotent 防重），调用 examinationService.getById → examinationMapper.selectByPrimaryKey(examinationId) 读取考试",
+      "targets": ["zp_examination"],
+      "outcome": "考试不存在或 exerciseId == -1 时抛 447“当前考试不支持刷题练习”；否则回填 exerciseId 继续",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxQuestionExerciseController.java#L98-L111",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85",
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 unfinishRecord 查询未结束记录：recordMapper.selectByExampleLimitOne(example)（userId+exerciseId+deleted=0+finishTime is null）",
+      "targets": ["xhy_exercise_record"],
+      "outcome": "为 null 时抛 447“未找到刷题记录！”；否则回填 recordId",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L85-L91",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L125-L132"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验答案非空：selectOption 与 otherOption 均为空时 throw new ValidateException(\"答案不能为空\")",
+      "targets": ["XhyQuestionExercise 请求体"],
+      "outcome": "答案为空抛 447“答案不能为空”，否则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L212-L215"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 recordId 读取练习记录：recordMapper.selectByPrimaryKey(exerciseQuestion.getRecordId())",
+      "targets": ["xhy_exercise_record"],
+      "outcome": "record.getFinishTime() 非空时抛 447“练习已结束，无法提交答案！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L216-L219"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "查询题目：questionsMapper.selectByPrimaryKey(questionId)，选择题比较 selectOption、非选择题比较 otherOption 判定 correct 并回填",
+      "targets": ["zp_questionnaire_questions"],
+      "outcome": "exerciseQuestion.correct 被设置为判分结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L220-L236",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L2124-L2127"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L239 if (!correct && exerciseQuestion.getExaminationId() != null) 成立时触发",
+      "action": "addWrongQuestion：wrongQuestionMapper.selectByExampleLimitOne(example) 按 userId+examinationId+questionId 查询已有错题",
+      "targets": ["xhy_exercise_wrong_question"],
+      "outcome": "得到已有错题记录 exist 或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L384-L390"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L393 if (exist != null) 成立时触发",
+      "action": "恢复并更新错题：wrongQuestionMapper.updateByPrimaryKeySelective(exist) 写 recordId、deleted=false、updateTime",
+      "targets": ["xhy_exercise_wrong_question"],
+      "outcome": "错题记录指向本次 record 并复活",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L393-L397"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L393 else !(exist != null) 成立时触发",
+      "action": "新增错题：SequenceUtils.getLongSequence() 生成主键并 wrongQuestionMapper.insertSelective(wrong)",
+      "targets": ["xhy_exercise_wrong_question"],
+      "outcome": "写入一条新的 xhy_exercise_wrong_question 记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L398-L409"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "查询同记录同题目已有作答：questionExerciseMapper.selectByExampleLimitOne(example)（shId+recordId+questionId+deleted=false）",
+      "targets": ["xhy_question_exercise"],
+      "outcome": "返回已有作答 exist 或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L268-L273"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L245 if (exist == null) 成立时触发",
+      "action": "SequenceUtils.getLongSequence() 生成主键并 questionExerciseMapper.insertSelective(exerciseQuestion) 新增作答",
+      "targets": ["xhy_question_exercise"],
+      "outcome": "新增一条作答记录，控制器返回 ResponseUtil.ok()",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L245-L247"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L245 else !(exist == null) 成立时触发",
+      "action": "回填 exist.getId() 后 questionExerciseMapper.updateByPrimaryKeySelective(exerciseQuestion) 更新作答",
+      "targets": ["xhy_question_exercise"],
+      "outcome": "更新已有作答记录，控制器返回 ResponseUtil.ok()",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L248-L250"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_question_exercise",
+      "detail": "exist 为空时 questionExerciseMapper.insertSelective(exerciseQuestion) 新增作答；否则 questionExerciseMapper.updateByPrimaryKeySelective(exerciseQuestion) 更新作答",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L247",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L250"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_exercise_wrong_question",
+      "detail": "答错且带 examinationId 时，已存在错题走 wrongQuestionMapper.updateByPrimaryKeySelective(exist) 恢复，否则 wrongQuestionMapper.insertSelective(wrong) 新增",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L397",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L409"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "examination 为 null 或 examination.getExerciseId() == -1",
+      "result": "返回 HTTP 200、业务码 447，message“当前考试不支持刷题练习”",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxQuestionExerciseController.java#L104-L107",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "当前用户对该 exerciseId 无未结束刷题记录（unfinishedRecord == null）",
+      "result": "返回 HTTP 200、业务码 447，message“未找到刷题记录！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L87-L88"
+      ]
+    },
+    {
+      "condition": "请求体 selectOption 与 otherOption 同时为空",
+      "result": "返回 HTTP 200、业务码 447，message“答案不能为空”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L213-L214"
+      ]
+    },
+    {
+      "condition": "recordId 对应练习记录已完成（record.getFinishTime() != null）",
+      "result": "返回 HTTP 200、业务码 447，message“练习已结束，无法提交答案！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L216-L218"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "请求体中的 userId/exerciseId/recordId/shId 由客户端传入，未校验其与登录用户及考试的归属一致性。",
+    "recordMapper.selectByPrimaryKey 返回值未判空，recordId 不存在时可能存在 NPE 风险。",
+    "findQuestionById 未按 shId 过滤且返回值未判空，题目不存在时可能存在 NPE 风险。",
+    "@Idempotent 幂等键构造与重复提交时的响应形态未在 digest 中展开。"
+  ]
+}

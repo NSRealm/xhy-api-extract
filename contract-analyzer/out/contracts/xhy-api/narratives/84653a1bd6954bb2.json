@@ -1,0 +1,133 @@
+{
+  "summary": "POST /mms/form/exportWordByAnswer 根据请求体中前端提交的答案直接导出 Word 并上传 COS。需 Bearer 令牌（Redis 会话），开发环境支持内网直连免登并按 shId 注入租户身份，另经请求体缓存、请求签名与 @Idempotent(ttlSeconds=600) 并发防重等横切校验；shId、formId 必填，formPages 为必填 JSON 请求体。流程为读 xhy_form 校验 docTemplate、读 xhy_form_page 补齐页面属性、按 formId 读 xhy_form_field 组装渲染数据（含多页与子表单处理），读 zp_chamber 取协会名，渲染模板并上传 COS 返回地址；仅读库（写库为空）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（Bearer 令牌、请求签名与 @Idempotent 幂等锁校验通过后执行）",
+      "action": "控制器 exportWordByAnswer 接收 shId、formId 与 @RequestBody List<FormPageBo> formPages，方法标注 @Idempotent(ttlSeconds = 600)，调用 formService.exportFormDoc(shId,formId,formPages)",
+      "targets": ["MmsFormController.exportWordByAnswer", "FormServiceImpl.exportFormDoc"],
+      "outcome": "进入服务层导出流程；重复提交在 ttl 内被幂等锁拦截",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L131-L136", "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定与幂等校验通过后执行）",
+      "action": "getForm(formId) 用 formMapper.selectByPrimaryKey 读 xhy_form；form 为空抛 447「未找到该表单信息！」，docTemplate 为空抛 447「生成失败，无找到模板！」",
+      "targets": ["xhy_form"],
+      "outcome": "得到 docTemplate 并进入后续生成流程，否则抛 447",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1792-L1804", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L324-L327"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（表单与模板校验通过后执行）",
+      "action": "fillDocPageBos 调用 getPageList：pageMapper.selectByExample 读 xhy_form_page（shId、formId、deleted=0，sort_order 排序），按 page id 补齐 docTemplate/multiAble/flag",
+      "targets": ["xhy_form_page"],
+      "outcome": "请求体中的 formPages 被补齐页面模板属性",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1927-L1941", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L989-L996"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在页面 pageFieldAnswers 非空且 formPage.safeMultiAble() 成立时触发",
+      "action": "dealMultiPageData 为多页 tab 组装行数据；page 无子模板时绑定 LoopRowTableRenderPolicy 并把多行数据写入 dataMap",
+      "targets": ["多页答案行数据"],
+      "outcome": "多页答案以循环行数据参与模板渲染",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1988-L1994", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2700-L2716"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（页面分组遍历时执行）",
+      "action": "按 formId 分组后 getFields(shId,formId,false) 用 fieldMapper.selectByExample 读 xhy_form_field，再由 dealDocxDataMap/dealSubFormData 组装 dataMap（refForm>0 走子表单数据）",
+      "targets": ["xhy_form_field"],
+      "outcome": "得到渲染数据 dataMap 与 allFields",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2048-L2090"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（渲染数据组装完成后执行）",
+      "action": "chamberService.getById(shId) 用 tkChamberMapper.selectByPrimaryKey 读 zp_chamber，将 chamberName 写入 dataMap",
+      "targets": ["zp_chamber"],
+      "outcome": "dataMap 增补协会名称",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（数据与模板准备完成后执行）",
+      "action": "getFileBytesFromUrl 取模板字节、XWPFTemplate 渲染、replaceSubDocPlaceholder 合并子模板、convertFile 按 WORD 原样输出、cosClientUtils.uploadFile 上传 COS 并返回文件地址；任一异常统一抛 447",
+      "targets": ["COS 模板文件", "COS 上传文件地址"],
+      "outcome": "成功返回文件地址；失败抛 ValidateException「文件生成失败，请联系系统管理员！」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2011-L2028"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（导出完成后执行）",
+      "action": "控制器用 ResponseUtil.ok(文件地址) 包装返回",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，返回 Word 文件地址",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsFormController.java#L135", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT:<fieldId>:<optionId>",
+      "detail": "getFields 后 fillOptionCounter 在字段 counterEnable 且有 option 时逐选项调用 redisUtil.get 读选项计数回填，异常静默吞掉；只读",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"]
+    },
+    {
+      "kind": "file",
+      "target": "COS 对象存储（cosClientUtils.uploadFile）",
+      "detail": "渲染生成的 docx 字节按 ExportTypeEnum.WORD 的 COS 目录与后缀上传，返回文件地址；模板经 getFileBytesFromUrl 从 COS 读取",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2025", "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2016"]
+    },
+    {
+      "kind": "cache",
+      "target": "@Idempotent 幂等锁（ttlSeconds=600）",
+      "detail": "并发防重：同一幂等键在 600 秒内重复提交被 IdempotentAspect 拦截，仅放行一次导出请求",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "formId 查不到 xhy_form 记录",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到该表单信息！」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1795"]
+    },
+    {
+      "condition": "表单 docTemplate 为空或空白",
+      "result": "返回 HTTP 200、业务码 447，提示「生成失败，无找到模板！」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1798"]
+    },
+    {
+      "condition": "模板读取/渲染/合并/上传过程中任何异常",
+      "result": "返回 HTTP 200、业务码 447，提示「文件生成失败，请联系系统管理员！」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2028"]
+    },
+    {
+      "condition": "仅在 L571 if (StringUtils.isBlank(filePath)) 成立时触发（COS 模板路径为空）",
+      "result": "返回 HTTP 200、业务码 447，提示「获取图片字节数组失败！」",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L572"]
+    },
+    {
+      "condition": "仅在 L2164 if (formPage.safeMultiAble() && StringUtils.isNotBlank(formPage.getDocTemplate())) 成立且合并子模板失败时",
+      "result": "返回 HTTP 200、业务码 447，提示「合并子模板失败，请联系系统管理员！」",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/poi/DocxMergeUtil.java#L112"]
+    },
+    {
+      "condition": "仅在 L47 if (docxFiles == null || docxFiles.isEmpty()) 成立时触发",
+      "result": "返回 HTTP 200、业务码 445（IllegalArgumentException: No docx files to merge）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/poi/DocxMergeUtil.java#L48"]
+    },
+    {
+      "condition": "shId 或 formId 缺失、formPages 请求体缺失/解析失败、参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 443（缺参）或 445（类型/绑定失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    }
+  ],
+  "uncertainties": [
+    "formPages 由请求体直接传入，服务端仅补齐 page 属性、不校验内部字段完整性（源码注释「不确定前端是否传了必要的字段」）。",
+    "@Idempotent 的幂等键构成与重复提交被拦截时的具体响应体未在 digest 中给出。",
+    "replaceSubDocPlaceholder、DocxMergeUtil、COSClientUtils.uploadFile 切片被截断，合并与上传细节无法静态确认。",
+    "fillOptionCounter 的 Redis 读取异常被静默吞掉，选项计数缺失不影响导出。",
+    "convertFile 对 WORD 原样返回，PDF 分支（PdfUtils.wordToPdf 可能抛 RuntimeException）在本接口不触发。"
+  ]
+}

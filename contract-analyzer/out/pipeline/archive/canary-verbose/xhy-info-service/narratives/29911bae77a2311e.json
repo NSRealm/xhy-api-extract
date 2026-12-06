@@ -1,0 +1,141 @@
+{
+  "summary": "管理端保存公众号菜单接口（POST /admin/${application.prefix}/wechatNews/saveMenu，解析后为 /admin/infoApp/wechatNews/saveMenu）：经 Bearer 令牌、管理端主体类型、请求签名、请求体缓存等全局横切校验后，先按 appId 删除表 xhy_wx_mp_menu 中该公众号的旧菜单，再重设主/子菜单字段并批量插入新菜单，随后组装 WxMenu 调用微信公众平台菜单创建接口同步，最后返回成功。主要副作用为 xhy_wx_mp_menu 的删除与批量插入，以及一次微信侧外部接口调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入 Controller 方法且管理端鉴权、验签、@RequestParam 绑定与 @Validated 请求体校验通过后执行）",
+      "action": "Controller 接收 @RequestBody @Validated List<XhyWxMpMenuBo> menu 与 @RequestParam String appId，调用 wxMaterialService.saveMenu(menu, appId)",
+      "targets": ["AdminWechatNewsController#saveMenu", "WxMaterialServiceImpl#saveMenu"],
+      "outcome": "进入 WxMaterialServiceImpl#saveMenu 处理流程",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L72-L75",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92",
+        "xhy-info-service/src/main/java/com/info/config/web/WebMvcConfig.java#L50",
+        "xhy-common/src/main/java/com/shy/common/interceptor/SignValidInterceptor.java#L29-L512",
+        "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L19-L80"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 saveMenu 后首先执行）",
+      "action": "调用 wxMpMenuDao.deleteMenuByMpAppId(mpAppId)：其以 LambdaQueryWrapper 的 eq(XhyWxMpMenu::getMpAppId, mpAppId) 构造条件并执行 this.remove(wrapper)，删除表 xhy_wx_mp_menu 中该公众号的原有菜单记录",
+      "targets": ["xhy_wx_mp_menu", "XhyWxMpMenuDao#deleteMenuByMpAppId", "this.remove(wrapper)"],
+      "outcome": "清空表 xhy_wx_mp_menu 中对应 mp_app_id 的历史菜单数据",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L645",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyWxMpMenuDaoImpl.java#L28-L33"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（删除旧菜单完成后执行）",
+      "action": "遍历主菜单执行 menu.forEach：e.setId(null)、e.setCreateTime(new Date())、e.setMpAppId(mpAppId)、e.setUpdateTime(new Date())、e.setParentNo(0)、e.setKey(mpAppId + \"menu_no:\" + e.getNo())；当 e.getSubMenu() != null 时遍历子菜单设置 subMenu.setNo(e.getNo() * 10 + i)、subMenu.setParentNo(e.getNo()) 及其 id/时间/mpAppId/key；随后将展开后的子菜单与主菜单合并为 subMenus",
+      "targets": ["XhyWxMpMenuBo", "subMenus"],
+      "outcome": "完成主/子菜单主键清空、公众号 appId 归属、父级编号与菜单 key 等字段装配",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L646-L668"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（菜单字段装配完成后执行）",
+      "action": "调用 wxMpMenuDao.batchInsert(subMenus) 向表 xhy_wx_mp_menu 批量插入全部主菜单与子菜单记录",
+      "targets": ["xhy_wx_mp_menu", "XhyWxMpMenuDao#batchInsert"],
+      "outcome": "新菜单记录持久化至表 xhy_wx_mp_menu",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L669"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（本地菜单落库完成后执行）",
+      "action": "通过 xhyWxOpenService.getWxOpenComponentService().getWxMpServiceByAppid(mpAppId).getMenuService() 获取微信公众号菜单服务 WxMpMenuService（XhyWxOpenService#getWxOpenComponentService 返回 new XhyWechatOpenComponentService(this)）",
+      "targets": ["XhyWxOpenService#getWxOpenComponentService", "WxMpMenuService"],
+      "outcome": "取得对应 mpAppId 的微信菜单服务实例",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L671-L672",
+        "xhy-common/src/main/java/com/shy/common/wechat/XhyWxOpenService.java#L35-L38"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（WxMpMenuService 获取完成后执行）",
+      "action": "遍历 subMenus 跳过 parentNo > 0 的子菜单，将 parentNo == 0 的主菜单组装为 WxMenuButton：有 subMenu 时通过 BeanUtils.copyProperties 生成子按钮列表 setSubButtons(subButtons) 并 setName(mpMenu.getName())，否则 BeanUtils.copyProperties(mpMenu, wxMenuButton)；最终 wxMenu.setButtons(mainButton) 后调用 menuService.menuCreate(wxMenu) 同步微信菜单",
+      "targets": ["WxMenu", "WxMenuButton", "menuService.menuCreate"],
+      "outcome": "调用微信公众平台菜单创建接口同步菜单；微信侧失败时抛出 WxErrorException",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L673-L695"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（saveMenu 正常执行完成且未抛出异常）",
+      "action": "Controller 返回 ResponseUtil.ok()",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 响应",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_wx_mp_menu",
+      "detail": "通过 deleteMenuByMpAppId 按 mpAppId 执行 this.remove(wrapper) 删除表 xhy_wx_mp_menu 中该公众号原有菜单记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L645",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyWxMpMenuDaoImpl.java#L29-L32"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_wx_mp_menu",
+      "detail": "通过 wxMpMenuDao.batchInsert(subMenus) 向表 xhy_wx_mp_menu 批量插入展开后的主菜单与子菜单记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L669"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "微信公众平台菜单创建接口 menuService.menuCreate（外部 HTTP 调用）",
+      "detail": "通过 xhyWxOpenService 取得 WxMpMenuService 后调用 menuService.menuCreate(wxMenu) 将菜单同步到微信侧",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L671-L672",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L695",
+        "xhy-common/src/main/java/com/shy/common/wechat/XhyWxOpenService.java#L35-L38"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 appId 时触发 MissingServletRequestParameterException",
+      "result": "由 GlobeExceptionHandler 处理，返回 HTTP 200、业务码 443 的 JSON 响应",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L74",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "获取 WxMpService 或调用 menuService.menuCreate(wxMenu) 失败时抛出 WxErrorException（Controller 方法签名显式声明 throws WxErrorException, UnsupportedEncodingException）",
+      "result": "异常向上抛出至 Controller；且切片中未见 @Transactional 注解，此前对表 xhy_wx_mp_menu 的删除与批量插入会先完成持久化，不随异常回滚",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L74",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L644",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L669",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L671-L672",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L695"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "wxMpMenuDao.batchInsert 的具体 Mapper/SQL 实现、XhyWxMpMenuBo 字段校验注解（@Validated）详情未在切片中展开。",
+    "XhyWechatOpenComponentService 与 WxMpMenuService#menuCreate 的底层实现，以及 WxErrorException/UnsupportedEncodingException 的全局异常映射业务码未在 digest responses 中明确标注。",
+    "切片中未见 @Transactional 注解，若存在代理层/父类事务配置则删除与插入的事务边界无法仅凭切片判定。",
+    "表 xhy_wx_mp_menu 的分表/分库路由在 keyCrosscutting 中仅提及 xhy_info_set 分表规则，本表是否参与 ShardingSphere 路由需结合配置确认。"
+  ]
+}

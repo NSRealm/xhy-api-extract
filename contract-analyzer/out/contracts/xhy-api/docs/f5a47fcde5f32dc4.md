@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -81,7 +81,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除申请职务接口（admin_required，Bearer 会话 + 管理端主体校验），POST 表单参数 jobId、showType。先按 jobId+登录租户读取 zp_job 确认归属（不存在 447），再按 id 复读并校验申请类型与该会员等级兼容（不兼容 447），最后把 canApply 置 0 并更新修改时间写回 zp_job 并返回 ok。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | deleteApplyJob 接收 @RequestShId shId 与 @RequestParam Integer jobId、showType（均必填），调用 jobService.deleteApplyJob(jobId, showType, shId)。 | POST /admin/job/deleteApplyJob | 缺参返回 443、类型错误返回 445；否则进入服务层 | `xhy-api/src/main/java/com/shy/admin/controller/AdminJobController.java#L124-L129`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66` |
+| 2 | 无条件（前置校验通过后执行） | jobMapper.selectByPrimaryKeyWithTenant(jobId, shId) 按 id 与登录租户读取 zp_job；记录为空抛 ValidateException(447：职务不存在！)。 | zp_job | 确认职务归属当前租户 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L727-L729` |
+| 3 | 无条件（前置校验通过后执行） | 调用重载 deleteApplyJob(jobId, showType)：jobMapper.selectByPrimaryKey(jobId) 再次读取 zp_job，为空时 AssertUtils.error 抛 447（会员等级不存在）。 | zp_job | 得到待关闭申请入口的职务记录 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L715-L716` |
+| 4 | 无条件（前置校验通过后执行） | assertApplyTypeCompatible(job, showType)：showType 为空或 memberType 为空/3（共用）时跳过；showType=3 要求 memberType 等于 MemberTypeEnum.COMPANY 值，否则要求与 showType 相等。 | TKJob.memberType, showType | 不兼容时抛 ValidateException(447：该会员等级不适用于当前申请类型) | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L737-L747` |
+| 5 | 无条件（前置校验通过后执行） | job.setCanApply(0)、job.setUpdateTime(new Date()) 后调用 jobMapper.updateByPrimaryKeySelective(job) 更新 zp_job，关闭该会员等级的申请入口。 | zp_job, jobMapper.updateByPrimaryKeySelective(job) | canApply 置 0 且 update_time 被刷新 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L718-L720` |
+| 6 | 无条件（前置校验通过后执行） | 控制器返回 ResponseUtil.ok()。 | 响应体 | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminJobController.java#L127-L128`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_job`：jobMapper.updateByPrimaryKeySelective(job) 更新 can_apply=0 与 update_time，关闭申请入口（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L720`）
+- **transaction** `JobServiceImpl.deleteApplyJob`：@Transactional(rollbackFor=Exception.class)：归属校验、类型兼容校验与更新同事务，异常回滚（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L724`）
+
+### 5.3 边界条件与异常分支
+
+- jobId 对应职务不存在或不属于当前登录租户（含已删除） → HTTP 200、业务码 447（职务不存在！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L729`）
+- 二次按 id 读取职务为空 → HTTP 200、业务码 447（会员等级不存在）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L716`）
+- 该会员等级不适用于传入的申请类型（showType=3 要求单位类型，其它要求与 showType 相等） → HTTP 200、业务码 447（该会员等级不适用于当前申请类型）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L747`）
+- 缺少必填请求参数 jobId 或 showType → HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- jobId/showType 参数类型转换失败（非整数） → HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（登录上下文异常） → HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的租户过滤 SQL 未在闭包中展开，仅按调用语义描述归属校验。
+- MemberTypeEnum.COMPANY 的具体数值未在切片中展示，按 L743 分支推断为单位类型。
+- showType=3 表示入驻（单位+共用），依据 assertApplyTypeCompatible 注释；其余取值按与 memberType 直接相等比较。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

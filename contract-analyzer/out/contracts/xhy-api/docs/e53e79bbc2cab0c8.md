@@ -301,7 +301,26 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：MMS 端获取列表可搜索字段（POST /mms/listColumnConfig/searchAbleFields），需 Bearer 令牌并经过请求签名与请求体缓存过滤器，开发环境内网直连免登。服务先按 listType/subType 读取静态列配置，再按 body.fieldIds 读取表单字段、读取全局表单配置以定位联络人表单页，随后过滤不支持搜索的字段、会员编号字段与联络人页字段，并把 searchAble 静态列与表单字段合并为 SearchFieldVo 列表返回。接口只读库，无写库与跨服务 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @RequestBody ListColumnSearchFieldsDto，调用 listColumnConfigService.searchAbleFields；服务先执行 getStaticListColumnConfigs，通过 staticListColumnConfigMapper.selectByExample(example) 查 xhy_static_list_column_config（deleted=0，按 sort_order）。 | xhy_static_list_column_config, ListColumnConfigServiceImpl.searchAbleFields | 得到基本列配置 defaultColumns | `xhy-api/src/main/java/com/shy/mms/controller/MmsListColumnConfigController.java#L57-L59`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L296` |
+| 2 | 无条件（前置校验通过后执行） | 按 body.fieldIds 批量读取表单字段：formService.getFieldByIds → fieldMapper.selectByExample(example) 查 xhy_form_field（id in fieldIds、deleted=0；fieldIds 为空时直接返回空 Map）。 | xhy_form_field, FormServiceImpl.getFieldByIds | 得到 fieldId→XhyFormField 的 fieldMap | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1481-L1487`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L298` |
+| 3 | 无条件（前置校验通过后执行） | 读取全局表单配置 formConfigMapper.selectByPrimaryKey(shId) 查 xhy_global_form_config，再按 companyMemberForm 读取表单页 pageMapper.selectByExample(example) 查 xhy_form_page，定位 flag=CONTACT_FIELD_FORM 的联络人页 id。 | xhy_global_form_config, xhy_form_page, FormServiceImpl.getContactPageId | 得到 contactPageId，可能为 null | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995` |
+| 4 | 无条件（前置校验通过后执行） | 组装表单可搜索字段：过滤 fieldMap 中不存在的字段、FormFieldTypeEnum.canSearch(paramType) 不支持的字段、fieldProperty=MEMBER_NO 的字段及 contactPageId 联络人页字段，转为 SearchFieldVo。 | SearchFieldVo, FormFieldTypeEnum.canSearch | 得到表单字段可搜索列表 fieldSearch | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L303-L316` |
+| 5 | 无条件（前置校验通过后执行） | 组装业务静态可搜索列：取 defaultColumns 中 searchAble=true 的列，填充 fieldType/fieldId/biz/fieldName/fieldProperty/options，并用 propertyFieldMap 补 formParamLimit；合并 fieldSearch 后返回 ResponseUtil.ok。 | XhyStaticListColumnConfig.searchAble, ResponseUtil.ok | 返回 HTTP 200、业务码 0 的 SearchFieldVo 列表 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/ListColumnConfigServiceImpl.java#L317-L333`, `xhy-api/src/main/java/com/shy/mms/controller/MmsListColumnConfigController.java#L57-L59` |
+
+### 5.4 静态不可判定 / 待核实项
+
+- fieldsDto 为 null 或 fieldIds 为 null 时 L298 直接解引用，源码未见空值校验，实际异常表现未在 responses 中给出。
+- formConfig 为 null（协会无全局表单配置）时 L301 取 companyMemberForm 可能 NPE，digest 未给出该分支异常映射。
+- 静态列 searchAble 与 FormFieldTypeEnum.canSearch 的枚举取值未在切片中展开。
+- L303-L309 的综合搜索过滤代码已被注释，最终只按 MEMBER_NO 与联络人页过滤。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

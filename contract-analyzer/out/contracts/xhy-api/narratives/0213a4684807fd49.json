@@ -1,0 +1,220 @@
+{
+  "summary": "POST /qr/verifyCode 为公开的短信验证码发送接口，位于安全链白名单（SecurityConfig.java#L197-L200，auth.ignore-path），完全跳过认证与主体校验，仅经请求体缓存、空白参数转 null 与慢 SQL 日志横切。流程：校验腾讯云滑块票据 → 可选按 chamberName 解析协会并排除管理员手机号 → 生成 4 位验证码发送短信 → 写 zp_sms_record、发送失败时扣减 zp_chamber 短信条数 → Redis 缓存验证码 300 秒后返回业务码 0。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "describeCaptchaResult.checkSlid(tcTicket, tcRandStr, term == null ? 1 : term) 校验腾讯云滑块票据；tcTicket 为空或票据校验失败抛 ValidateException。",
+      "targets": ["tcTicket", "tcRandStr", "term"],
+      "outcome": "校验通过后继续；失败返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L62",
+        "xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L146-L151",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L64 if (StringUtils.isNotBlank(chamberName)) 成立时触发",
+      "action": "chamberService.getByName(chamberName) 经 chamberMapper.selectByExampleLimitOne 查询 zp_chamber（name 且 deleted=0）；未命中返回 ResponseUtil.badArgumentValue()，命中则 shId = chamber.getId()。",
+      "targets": ["zp_chamber", "chamberName", "shId"],
+      "outcome": "未命中返回业务码 445；命中覆盖 shId。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L64-L69",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L342-L343"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L64 if (StringUtils.isNotBlank(chamberName)) 成立时触发",
+      "action": "adminService.getAdminByMobile(0, mobile, 2) 先按手机号查 xhy_user，再查 xhy_admin（isAdmin>=2）；命中管理员则 shId = null。",
+      "targets": ["xhy_user", "xhy_admin"],
+      "outcome": "admin 非空时 shId 置 null，避免按协会关联发送。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L70-L73",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L144"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "smsService.sendVerifyCode(mobile, shId, null) 生成 4 位随机数字验证码并组装 ZpSmsRecordForSend（type=VERIFY_CODE）。",
+      "targets": ["mobile", "shId"],
+      "outcome": "得到待发送验证码与短信记录。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L76",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L935-L943"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L945 if (shId != null) 成立时触发",
+      "action": "chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber；smsSign 等于 SMS_SIGN 时在短信内容后追加协会名称。",
+      "targets": ["zp_chamber"],
+      "outcome": "得到 TkChamber 或 null，决定短信签名内容。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L945-L952"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L409 else !(null != chamber) 成立时触发",
+      "action": "chamberMapper.selectCloseSmsByShId(recordDto.getShId()) 读取 zp_chamber 的 close_sms；命中当前模板类型时直接返回 0 不发送。",
+      "targets": ["zp_chamber", "close_sms"],
+      "outcome": "命中关闭配置则跳过发送并返回 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L412-L423",
+        "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L77-79"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "smsRecordMapper.insertSelective(smsRecord) 将待发短信记录写入 zp_sms_record（先置 result=0、id 取雪花序列）。",
+      "targets": ["zp_sms_record"],
+      "outcome": "短信记录落库，进入余额校验与发送。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L425-L431"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "协会短信余额小于消耗条数且模板非免发时抛 BizException；随后 SendSms.sendSms(phoneNumber, smsTemplateEnum, recordDto) 调用短信通道发送。",
+      "targets": ["SendSms.sendSms"],
+      "outcome": "发送返回 SMSResponse；余额不足抛业务异常（HTTP 200）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L433-L443",
+        "xhy-common/src/main/java/com/shy/common/util/SendSms.java#L30"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assembleSmsRecord 组装发送结果后 smsRecordMapper.updateByPrimaryKeySelective(smsRecord) 回写 zp_sms_record 的 result。",
+      "targets": ["zp_sms_record"],
+      "outcome": "回写发送结果；result=-1 时继续扣减。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L444-L445"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L446 if (smsRecord.getResult() == -1) 成立时触发",
+      "action": "chamberMapper.reduceChamberSmsNumber(recordDto.getShId(), recordDto.getCostCount()) 更新 zp_chamber 扣减短信条数。",
+      "targets": ["zp_chamber"],
+      "outcome": "发送失败时扣减协会短信余量。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L446-L447",
+        "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L64-66"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "redisUtil.set(Constants.VERIFY_CODE + mobile, code, 300) 缓存验证码 300 秒，并 return ResponseUtil.ok()。",
+      "targets": ["Redis VERIFY_CODE:{mobile}"],
+      "outcome": "HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L77-L79",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L186-L189"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_sms_record",
+      "detail": "smsRecordMapper.insertSelective(smsRecord) 插入、smsRecordMapper.updateByPrimaryKeySelective(smsRecord) 回写发送结果，写入 zp_sms_record。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L431",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L445"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.reduceChamberSmsNumber(recordDto.getShId(), recordDto.getCostCount()) 更新 zp_chamber 扣减短信条数，受 L446 if (smsRecord.getResult() == -1) 控制。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L446-L447",
+        "xhy-biz/xhy-biz-chamber/src/main/resources/com/shy/db/dao/TkChamberMapper.xml#L64-66"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "VERIFY_CODE:{mobile}",
+      "detail": "redisUtil.set(Constants.VERIFY_CODE + mobile, code, 300) 写入 300 秒短信验证码缓存。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L77",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L186-L189"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带必填参数 mobile",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 或 term 等非 String 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数绑定/校验失败）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "tcTicket 为空（未完成滑块验证）",
+      "result": "返回 HTTP 200、业务码 447，提示请刷新页面后重试。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L146-L147"
+      ]
+    },
+    {
+      "condition": "腾讯云滑块票据校验失败",
+      "result": "返回 HTTP 200、业务码 447，提示滑动验证失败。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/DescribeCaptchaResult.java#L150-L151"
+      ]
+    },
+    {
+      "condition": "chamberName 非空但查无对应协会",
+      "result": "返回 HTTP 200、业务码 445（badArgumentValue）。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/qr/controller/CommonController.java#L66-L68",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "协会短信余额小于消耗条数且模板要求必发",
+      "result": "返回 HTTP 200、抛出 BizException（短信余额不足，无独立业务码）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L434-L438"
+      ]
+    },
+    {
+      "condition": "短信内容为空导致发送失败",
+      "result": "返回 HTTP 200、业务码 447（短信发送失败）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SendSms.java#L29-L30"
+      ]
+    },
+    {
+      "condition": "生成雪花 ID 时检测到系统时钟回拨",
+      "result": "返回 HTTP 200、抛出 RuntimeException（Clock moved backwards）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "腾讯云滑块校验 checkTicketLogic/checkTicketMnp 的返回判定源码被截断，成功条件无法静态确认。",
+    "SendSms.sendSms 与短信通道配置被截断，实际发送结果与计费明细无法静态确认。",
+    "digest 未声明 zp_sms_record 与 zp_chamber 写入的事务边界，事务性未静态确认。",
+    "verifyCode 短信模板的 costCount 取值与签名规则未在 digest 中给出。"
+  ]
+}

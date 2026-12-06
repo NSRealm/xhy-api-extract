@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -333,7 +333,41 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mina/wx/message/receiptDetail 返回给当前用户展示的回执消息详情：按 receiptId 查回执记录并校验存在，补全用户/会员信息后替换正文变量，再查用户消息回填已读状态、回复、内容与跳转路径。接口属 /mina/** 匿名准入并受 Bearer/内网直连认证与签名校验横切；只读，无写库与 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器即执行） | 接收 GET /mina/wx/message/receiptDetail，绑定必填 receiptId 与可选 messageId，@RequestUser 解析注入 userId；/mina/** 匿名准入，叠加 Bearer/内网直连认证与请求签名校验。 | WxMessageController#receiptDetail, receiptId/messageId | 参数就绪后进入详情查询；缺参或类型错误由全局异常处理器转 443/445。 | `xhy-api/src/main/java/com/shy/wx/controller/WxMessageController.java#L55-L59`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置参数绑定通过后执行） | 调用 receiptMessageService.getDetailWithUser(receiptId,userId,messageId)，先执行 receiptMessageMapper.selectByPrimaryKey(receiptId) 查询 zp_receipt_message；为空抛 ValidateException(“未找到消息详情！”)。 | zp_receipt_message | 命中则继续补全用户信息；未命中返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L714-L743`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L716` |
+| 3 | 无条件（回执记录存在时执行） | memberUserSpi.getByIdWithMemberInfo(userId)：userMapper.selectByPrimaryKey(userId) 查询 xhy_user，setMemberInfos 再补会员、任职与职务信息。 | xhy_user, xhy_member, xhy_member_offer | 得到带会员/任职信息的 UserBo；用户不存在时返回 null。 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L66-L84`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 4 | 无条件（用户信息查询完成后执行） | replaceVarIfNecessary 解析正文 HTML 文本节点，替换公司名、职务、用户名、会员费等变量；user 为空时直接返回，正文不做替换。 | ZpReceiptMessage.content | 正文变量被替换为当前用户数据，未识别变量保持原样。 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L796-L851`, `xhy-common/src/main/java/com/shy/common/util/JsoupUtil.java#L35-L52` |
+| 5 | 仅在 L142 if (ReceiptResourceVarSpi.CODE_ACTIVITY_RESOURCE.equalsIgnoreCase(paramCode)) 成立时触发 | ReceiptResourceVarResolver 按 paramCode 分发到活动域，执行 zpActivityResourceUserMapper.getMsgVarInfo(shId,resourceId) 查询 zp_activity_resource，结果用于替换资源桌号类变量。 | zp_activity_resource | 得到活动资源变量映射；无贡献者返回空集合。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/activity/spi/ActivityResourceReadSpiImpl.java#L44`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptResourceVarResolver.java#L35-L46` |
+| 6 | 仅在 L145 if (ReceiptResourceVarSpi.CODE_MEETING_SEAT.equalsIgnoreCase(paramCode)) 成立时触发 | 执行 xhyMeetingSeatMapper.getMsgVarInfo(shId,activityId) 查询 xhy_meeting_seat 与 xhy_sign_up_user，并执行 xhyMeetingSeatLayoutMapper.selectByActivity(shId,activityId) 查询 xhy_meeting_seat_layout。 | xhy_meeting_seat, xhy_sign_up_user, xhy_meeting_seat_layout | 得到会议座位类变量映射与座位布局数据。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/activity/spi/ActivityResourceReadSpiImpl.java#L56`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/activity/spi/ActivityResourceReadSpiImpl.java#L74` |
+| 7 | 仅在 L724 if (messageId != null) 成立时触发 | messageService.getById(messageId) 执行 userMessageMapper.selectByPrimaryKey(messageId) 查询 xhy_user_message；若类型属 CONSOLE_ONLY_TYPES 抛 ValidateException。 | xhy_user_message | 得到指定用户消息；管理端专用类型返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L450-L458`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L452` |
+| 8 | 仅在 L724 else !(messageId != null) 成立时触发 | messageService.getByMessageAndUserId(receiptId,userId) 执行 userMessageMapper.selectByExampleLimitOne(example)，按 userId+receiptId+deleted=0 且排除管理端类型查询 xhy_user_message。 | xhy_user_message | 得到当前用户与该回执对应的消息。 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L333-L339`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L338` |
+| 9 | 无条件（用户消息查询完成后执行） | userMessage 为空抛 ValidateException(“未找到对应消息！”)；否则按 contentId/contentUrl 覆盖正文，回填 readStatus、reply、canDeal=1、msgId、pagePath 后 return ResponseUtil.ok(message)。 | ZpReceiptMessage | HTTP 200、业务码 0 返回回执详情；无消息时业务码 447。 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L714-L743`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- receiptId 缺失 → 返回 HTTP 200、业务码 443（缺少必填请求参数）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- receiptId/messageId 参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型/绑定校验失败）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 上下文注入缺失（@RequestUser 解析抛 NoAuthorityException） → 返回 HTTP 200、业务码 426。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- receiptId 对应回执记录不存在（L717 if (message == null)） → 返回 HTTP 200、业务码 447，提示未找到消息详情。（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L718`）
+- 按 messageId 或 receiptId+userId 均查不到用户消息（L729 if (userMessage == null)） → 返回 HTTP 200、业务码 447，提示未找到对应消息。（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L730`）
+- messageId 指向的消息类型属 CONSOLE_ONLY_TYPES（L454 判断成立） → 返回 HTTP 200、业务码 447，提示请在管理后台查看此提醒。（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L455`）
+- userId 对应用户不存在（getByIdWithMemberInfo 返回 null） → replaceVarIfNecessary 直接返回，正文变量不替换，接口仍返回业务码 0 的详情。（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberUserSpiImpl.java#L66-L84`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L796-L851`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- CONSOLE_ONLY_TYPES 常量内容未展开，无法确定被判定为管理端专用的消息类型集合。
+- receiptResourceVarResolver 的 SPI 贡献者由运行时装配决定，digest 仅包含活动域实现。
+- memberFeeReadSpi 的会员费计算实现被截断，MSG_VAR_MEMBER_FEE 的具体取值逻辑未知。
+- 活动域 getMsgVarInfo 的 XML 查询细节与返回结构未展开，仅有 xmlEvidence 行号。
+- userMessage.articleContent() 的正文组装逻辑未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

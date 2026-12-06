@@ -1,0 +1,159 @@
+{
+  "summary": "修改协会个人初始化密码：在事务内先以 id=shId、userPwd=明文 pwd 更新协会全局配置 xhy_global_config，再对 xhy_user 中该协会 deleted=0 且密码为空/空串的个人回填 AES 加密密文。接口需 @AdminPerm(\"userList.initialPassword\") 按钮权限且租户 shId 取自 @RequestShId；无跨服务调用，写 xhy_global_config、xhy_user 两张表并清理相关 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "Controller updateUserInitPwd 经 @AdminPerm(\"userList.initialPassword\") 校验按钮权限、@RequestShId 注入当前租户 shId，接收 @RequestParam String pwd 后调用 userService.updateInitPwd(shId, pwd)",
+      "targets": [
+        "AdminUserManageController"
+      ],
+      "outcome": "进入写库流程，成功后 return ResponseUtil.ok() 返回业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserManageController.java#L288-L294"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "UserWriteServiceImpl.updateInitPwd 以 @Transactional(rollbackFor=Exception.class) 开启事务并委托 UserPoolFormSupport：AESUtil.aesEncrypt(pwd) 生成密文，以 id=shId、userPwd=明文 pwd 构建 XhyGlobalConfig",
+      "targets": [
+        "XhyGlobalConfig"
+      ],
+      "outcome": "进入协会全局配置写库，事务覆盖后续配置更新与个人密码回填",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L139-L143",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L378-L383"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L192 if (updateArrearsDays) 成立时触发",
+      "action": "chamberConfigService.updateGlobalConfig 中先 validateMemberFeeArrearsDays 校验，再执行 globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig,Collections.singletonList(\"memberFeeArrearsDays\")) 强制写入 xhy_global_config",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "允许欠费时长被强制写入（含置空）；days<0 或 >3650 时抛 ValidateException",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L192-L195",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L210-L217"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L192 else !(updateArrearsDays) 成立时触发",
+      "action": "执行 globalConfigMapper.updateByPrimaryKeySelective(globalConfig) 更新 xhy_global_config 的 user_pwd 与 update_time",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "协会个人初始化密码（明文 user_pwd）落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L197"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L201 if (StrUtil.isNotBlank(globalConfig.getBranchColumnConfig()) || globalConfig.getApplyTypeConfig() != null) 成立时触发",
+      "action": "redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + globalConfig.getId() + \":\") 按前缀扫描并删除导航缓存",
+      "targets": [
+        "Redis PC_WEB_NAVIGATION 前缀"
+      ],
+      "outcome": "相关协会导航缓存被清理，后续请求回源重建",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L200-L204",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L130"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L205 if (globalConfig.getArticleNewFlag() != null) 成立时触发",
+      "action": "redisUtil.del(Constants.ARTICLE_NEW_FLAG + globalConfig.getId()) 删除文章新标缓存",
+      "targets": [
+        "Redis ARTICLE_NEW_FLAG 键"
+      ],
+      "outcome": "文章新标缓存被删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L205-L207",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L104"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构建 XhyUser 更新对象（password=加密密文），示例条件为 shId 等于当前租户、deleted=0 且 password 为 NULL 或空串，执行 userMapper.updateByExampleSelective(updateItem,example) 更新 xhy_user",
+      "targets": [
+        "xhy_user"
+      ],
+      "outcome": "该协会空密码个人被回填初始密码，已有密码的个人不重置；事务提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L385-L392"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_global_config",
+      "detail": "updateGlobalConfig 按 updateArrearsDays 分支执行 globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig,Collections.singletonList(\"memberFeeArrearsDays\"))（仅在 L192 if (updateArrearsDays)）或 globalConfigMapper.updateByPrimaryKeySelective(globalConfig)（仅在 L192 else），写入 user_pwd/update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L194",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L197"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user",
+      "detail": "userMapper.updateByExampleSelective(updateItem,example) 为本协会 deleted=0 且空密码的个人回填 AES 密文",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L392"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "UserWriteServiceImpl#updateInitPwd",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖协会全局配置写库与个人密码回填，任意异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L140"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "PC_WEB_NAVIGATION / ARTICLE_NEW_FLAG 缓存键",
+      "detail": "条件命中时通过 redisUtil.batchDel 扫描删除 PC_WEB_NAVIGATION 前缀缓存、通过 redisUtil.del 删除 ARTICLE_NEW_FLAG 键",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L201-L206"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 pwd",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法注入当前租户身份（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "memberFeeArrearsDaysSet=true 且允许欠费时长 days<0 或 days>3650",
+      "result": "抛 ValidateException(\"允许欠费时长须为 0 到 3650 的整数，留空表示不启用\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L214-L215"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "本接口构建的 XhyGlobalConfig 仅设置 id 与 userPwd，memberFeeArrearsDaysSet/branchColumnConfig/applyTypeConfig/articleNewFlag 均为空，if 分支与两个缓存清理分支通常不会触发。",
+    "AESUtil 的 KEY/ALGORITHM 常量未在 digest 展示，加密算法参数无法确认。",
+    "@AdminPerm 权限点 userList.initialPassword 与角色的映射关系、以及校验失败时的响应码未在 digest 给出。",
+    "事务提交与回滚细节、MyBatis 读写数据源路由由运行时配置决定，digest 未展开。"
+  ]
+}

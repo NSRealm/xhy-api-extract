@@ -1,0 +1,154 @@
+{
+  "summary": "会员端取消回帖点赞接口（GET /mina/wx/forum/reply/unlike），按回帖 id 与协会 shId 操作，鉴权为会员端匿名准入+Bearer 会话（mina_bearer_or_legacy）并叠加请求签名校验，@RequestUser 注入 userId。流程：先按 id+shId 校验回帖存在，再按 userId+targetId+targetType=2 查询 xhy_forum_like 点赞记录，命中则软删除该记录，删除成功后回帖点赞数自减，整体处于 @Transactional 事务内并返回 Boolean。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入控制器后执行）",
+      "action": "解析 @RequestParam id、shId 并注入 @RequestUser userId，直接调用 unlikeReply(id, userId, shId)，控制器无 try/catch",
+      "targets": [
+        "id",
+        "shId",
+        "userId"
+      ],
+      "outcome": "进入 ForumReplyPostServiceImpl.unlikeReply",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxForumReplyPostController.java#L189-L194"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "unlikeReply 内调用 requireReply(id, shId)，执行 xhyForumReplyPostMapper.selectByPrimaryKeyWithTenant(id,shId) 校验 xhy_forum_reply_post",
+      "targets": [
+        "xhy_forum_reply_post"
+      ],
+      "outcome": "回帖不存在或 deleted=true 时抛 BizException(回帖不存在)",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L109-L112"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（回帖校验通过后执行）",
+      "action": "调用 forumLikeService.unlike(userId, id, 2)，先执行 xhyForumLikeMapper.selectByExample(example) 查询未删除的点赞记录",
+      "targets": [
+        "xhy_forum_like"
+      ],
+      "outcome": "返回 existingLikes 列表，为空表示该用户未点赞",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L86-L93"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L66 if (!existingLikes.isEmpty()) 成立时触发",
+      "action": "将点赞记录 deleted 置 true 并执行 xhyForumLikeMapper.updateByPrimaryKeySelective(xhyForumLike) 软删除 xhy_forum_like 记录",
+      "targets": [
+        "xhy_forum_like"
+      ],
+      "outcome": "更新行数>0 返回 true，否则返回 false",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L66-L73"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L276 if (isSuc) 成立时触发",
+      "action": "取消点赞成功后执行 xhyForumReplyPostMapper.decrementLikeCount(id)，将 xhy_forum_reply_post 的点赞数自减",
+      "targets": [
+        "xhy_forum_reply_post"
+      ],
+      "outcome": "回帖点赞数减 1，方法返回 true",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L276-L278"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（异常未抛出时执行）",
+      "action": "返回 ApiResult.ok(Boolean)，即取消点赞是否成功",
+      "targets": [
+        "ApiResult"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为 true/false",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxForumReplyPostController.java#L194"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_forum_like",
+      "detail": "软删除点赞记录：xhyForumLikeMapper.updateByPrimaryKeySelective(xhyForumLike)，写 xhy_forum_like 的 deleted 与 update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L73"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_forum_reply_post",
+      "detail": "点赞数自减：xhyForumReplyPostMapper.decrementLikeCount(id)，UPDATE xhy_forum_reply_post",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L278"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "@Transactional 事务边界",
+      "detail": "ForumReplyPostServiceImpl.unlikeReply 与 ForumLikeServiceImpl.unlike 均标注 @Transactional，两次写库处于事务内",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L268",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L61"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 id 或 shId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id/shId 参数类型无法转换为 Long/Integer",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "L111 if (replyPost == null || deleted=true) 回帖不存在",
+      "result": "抛出 BizException(回帖不存在)，由全局异常处理器映射（业务码未在 digest 给出）",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumReplyPostServiceImpl.java#L112"
+      ]
+    },
+    {
+      "condition": "L66 existingLikes 为空（用户从未点赞或已取消）",
+      "result": "不更新点赞数与点赞记录，HTTP 200、业务码 0，data=false",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ForumLikeServiceImpl.java#L66-L75",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxForumReplyPostController.java#L194"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "BizException 经 GlobeExceptionHandler 映射的具体业务码 digest 未给出。",
+    "decrementLikeCount 的 XML 更新语句细节（是否防止计数为负）未展开。",
+    "重复取消点赞为幂等空操作（返回 false），未额外提示。",
+    "嵌套 @Transactional 的传播行为（REQUIRED）与回滚范围未在 digest 展开。",
+    "targetType=2 表示回帖的枚举含义来自方法注释，未在实体中核对。"
+  ]
+}

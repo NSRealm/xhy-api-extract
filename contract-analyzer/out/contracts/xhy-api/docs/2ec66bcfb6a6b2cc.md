@@ -55,8 +55,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -82,7 +82,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端按活动身份整理报名排序号接口（POST /admin/signUp/sortByTag），admin_required：需管理端 Bearer 令牌、管理端主体校验、请求签名、请求体缓存与 @RequestShId 租户注入。先按 suId+shId 校验报名配置（不存在抛 447），再按 suId+tagId 读 xhy_sign_up_user 与 xhy_sign_user_tag，从 minSort 起递增重设 sortOrder，列表非空时 batchUpdateSelective 批量更新 xhy_sign_up_user；无跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端鉴权与 @RequestShId 注入 shId 后绑定必填 suId、tagId、minSort，随后调用 signUpTenantGuard.requireSignUpInfo(suId, shId) | AdminSignUpController#sortByTag, suId/tagId/minSort | 绑定成功进入租户校验；缺参或类型错误映射为 443/445 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L528-L534`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | signUpInfoService.getSignUpInfoByIdAndShId 调 signUpInfoMapper.selectByPrimaryKeyWithTenant(id,shId) 读 xhy_sign_up_info 校验租户归属，为空抛 ValidateException | xhy_sign_up_info | 不存在或越租户返回 HTTP 200、业务码 447（报名信息不存在！） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L66-L74`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L70` |
+| 3 | 无条件（前置校验通过后执行） | signUpTagService.sortByTag 执行 signUpUserMapper.getBySuIdAndTagIdWithSort(suId,tagId) 读 xhy_sign_up_user 与 xhy_sign_user_tag 取得待排序列表 | xhy_sign_up_user, xhy_sign_user_tag | 得到该身份标签下报名用户列表（可能为空） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L63-L65`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L821-L832` |
+| 4 | 无条件（前置校验通过后执行） | 以 minSort 初始化 AtomicInteger，对列表逐条 setSortOrder(sort.getAndIncrement()) 重新分配连续排序号 | XhySignUpUser#sortOrder | 内存中 sortOrder 从 minSort 起连续递增 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L66-L67` |
+| 5 | 仅在 L68 if (!list.isEmpty()) 成立时触发 | 调用 signUpUserMapper.batchUpdateSelective(list) 批量更新 xhy_sign_up_user 的 sort_order | xhy_sign_up_user | 排序号批量落库；列表为空时不执行写库 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L68-L69` |
+| 6 | 无条件（前置校验通过后执行） | 控制器调用 ResponseUtil.ok() 返回成功（无响应体数据） | AdminSignUpController#sortByTag | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L532-L533`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_up_user`：signUpUserMapper.batchUpdateSelective(list) 批量更新报名用户 sort_order，仅在 L68 list 非空时执行（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L69`）
+
+### 5.3 边界条件与异常分支
+
+- suId 对应的报名配置不存在或不属于当前租户 → 返回 HTTP 200、业务码 447，提示报名信息不存在！（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L66-L74`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L72`）
+- 缺少必填参数 suId、tagId 或 minSort → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- suId、tagId 或 minSort 参数类型转换失败 → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 无法取得当前登录租户 shId → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- suId+tagId 未查到任何报名用户（列表为空） → 返回 HTTP 200、业务码 0，且不执行 batchUpdateSelective 批量更新（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpTagServiceImpl.java#L68-L70`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getBySuIdAndTagIdWithSort 的 XML 过滤与排序条件未完整展开，候选集范围不确定。
+- batchUpdateSelective 的批量 SQL 实现与失败原子性未展开，且该接口无事务声明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

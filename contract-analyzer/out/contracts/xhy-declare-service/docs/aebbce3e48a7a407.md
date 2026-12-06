@@ -49,8 +49,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -272,7 +272,7 @@
 
 - 根据 declareId 未查到申报记录，或 declaration.getShId() 与请求 shId 不相等时 → 抛出 ValidateException("项目申报不存在或无权限")，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 447。（`xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L857-L860`）
 - 缺少必填参数 shId 或 declareId 时 → 抛出 MissingServletRequestParameterException，返回 HTTP 200、businessCode 443。（`xhy-declare-service/src/main/java/com/declare/controller/MmsExpertGroupController.java#L75`）
-- shId 或 declareId 类型转换/参数绑定失败时 → 抛出 TypeMismatch/BindException，返回 HTTP 200、businessCode 445。（`xhy-declare-service/src/main/java/com/declare/controller/MmsExpertGroupController.java#L75`）
+- shId 或 declareId 类型转换/参数绑定失败时 → 抛出 MethodArgumentTypeMismatchException，返回 HTTP 200、businessCode 445。（`xhy-declare-service/src/main/java/com/declare/controller/MmsExpertGroupController.java#L75`）
 - @RequestUser 上下文用户 ID 注入缺失时 → 抛出 NoAuthorityException，返回 HTTP 200、businessCode 426。（`xhy-declare-service/src/main/java/com/declare/controller/MmsExpertGroupController.java#L75`）
 - 专家在该申报下无工作组记录，或某条记录 getGroupId() 为 null 时 → 使用 Comparator.nullsLast 避免排序空指针；无记录时返回空列表，响应 HTTP 200、businessCode 0。（`xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L861-L869`）
 

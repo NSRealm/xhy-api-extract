@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -81,7 +81,49 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端名片交换审核接口（POST /mina/wx/bizCard/exchangeAudit）：按当前登录 userId+messageId 定位交换记录，auditStatus=1 同意时异步推送答复通知并写入双方名片夹，非 1 时仅置审核状态 -1，最后统一更新交换记录。会员端 /mina/** 走匿名准入+签名校验，userId 由 @RequestUser 注入，开发环境内网直连可免登。写 xhy_biz_card_exchange、xhy_biz_card_holder、xhy_user_message 三表，并伴随 @Async 通知与 Redis 缓存读取。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收 @RequestParam messageId、auditStatus 与 @RequestUser 注入的 userId，调用 bizCardService.exchangeAudit(userId, messageId, auditStatus)，成功返回 ResponseUtil.ok() | bizCardService.exchangeAudit, ResponseUtil.ok() | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/wx/controller/WxBizCardController.java#L39-L47` |
+| 2 | 无条件（前置校验通过后执行） | 按 messageId、targetId=userId、deleted=0 调用 cardExchangeMapper.selectByExampleLimitOne(example) 查询 xhy_biz_card_exchange | xhy_biz_card_exchange, cardExchangeMapper.selectByExampleLimitOne | 返回唯一交换记录，未命中返回 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L173-L178` |
+| 3 | 仅在 L84 if (cardExchange == null) 成立时触发 | 抛出 ValidateException("未找到名片交换记录！") | ValidateException | HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L84-L86` |
+| 4 | 仅在 L88 else !(auditStatus != 1) 成立时触发 | 置 auditStatus=1，调用 userMapper.selectByPrimaryKey(targetId) 读取 xhy_user；用户为空则抛 ValidateException("用户不存在！") | xhy_user, userMapper.selectByPrimaryKey | 取得目标用户信息，否则 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L90-L95`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L42-L46` |
+| 5 | 仅在 L88 else !(auditStatus != 1) 成立时触发 | 构造 VarReplaceBo 后调用 subscribeTemplateService.push(shId, userId, null, BIZ_CARD_EXCHANGE_REPLY, ...) 异步发通知，再经 NoticeFutureAwaiter.await 有界等待并回写 replyMessageId | SubscribeTemplateServiceImpl.push, NoticeFutureAwaiter.await | 通知成功得到 messageId；超时/异常返回 null 按未通知成功处理 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L100-L106`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/notice/NoticeFutureAwaiter.java#L49-L66` |
+| 6 | 仅在 L151 if (messageType != null) 成立时触发 | 用 SequenceUtils.getLongSequence() 生成消息 ID 后调用 userMessageMapper.insertSelective(message) 写 xhy_user_message 站内消息 | xhy_user_message, userMessageMapper.insertSelective | 持久化一条站内消息并返回 messageId | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L151-L164` |
+| 7 | 仅在 L88 else !(auditStatus != 1) 成立时触发 | addBizCardHolder 中两次调用 bizCardHolderMapper.insertSelective(cardHolder) 向 xhy_biz_card_holder 插入双方名片夹记录（第二条交换 userId/targetId） | xhy_biz_card_holder, bizCardHolderMapper.insertSelective | 新增两条互相可见的名片夹记录 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L158-L171` |
+| 8 | 无条件（前置校验通过后执行） | 对内存中已赋 updateTime、auditStatus、replyMessageId 的既有记录调用 cardExchangeMapper.updateByPrimaryKeySelective(cardExchange) 更新 xhy_biz_card_exchange | xhy_biz_card_exchange, cardExchangeMapper.updateByPrimaryKeySelective | 审核结果落库：拒绝为 -1、同意为 1 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L107-L110` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_biz_card_exchange`：cardExchangeMapper.updateByPrimaryKeySelective(cardExchange) 更新审核状态、updateTime、replyMessageId（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L110`）
+- **db_write** `xhy_biz_card_holder`：bizCardHolderMapper.insertSelective(cardHolder) 两条插入，记录双方名片可见关系（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L163`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L170`）
+- **db_write** `xhy_user_message`：userMessageMapper.insertSelective(message) 写入站内消息（messageType 非空时）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164`）
+- **event** `SubscribeTemplateServiceImpl.push`：@Async 异步推送订阅通知，由 CompositeNoticeHandler 动态分发微信模板/短信渠道（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L91`）
+- **redis** `Redis（MINA_TOKEN 等键）`：通知链路解析二维码/令牌时通过 RedisUtil.get/set 读写缓存（`xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52`, `xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 messageId 或 auditStatus → HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- messageId/auditStatus 类型转换失败 → HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 注入的登录用户上下文缺失 → HTTP 200、业务码 426（NoAuthorityException 经 GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 按 messageId+userId 查不到未删除的交换记录 → HTTP 200、业务码 447，提示“未找到名片交换记录！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L85`）
+- 同意时按交换记录 targetId 查不到用户 → HTTP 200、业务码 447，提示“用户不存在！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L94`）
+- auditStatus != 1（拒绝分支） → HTTP 200、业务码 0，仅将 auditStatus 置 -1 并更新记录，不推送通知、不写名片夹（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/BizCardServiceImpl.java#L88-L89`）
+- 生成消息 ID 时系统时钟回拨（nowTime < lastStamp） → 抛出 RuntimeException("Clock moved backwards. Refusing to generate id")，经全局异常处理器兜底返回失败业务码（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+- 通知链路邮件发送失败 → HTTP 200、业务码 447（ValidateException“邮件发送失败!”）（`xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- NoticeFutureAwaiter 默认等待超时秒数未在切片给出，超时后 replyMessageId 置 null。
+- CompositeNoticeHandler.notice 源码被截断，微信模板/短信具体发送渠道与结果码无法静态确认。
+- WxOpenReadSpiImpl.getMpTemplateId 源码被截断，服务号模板 ID 的取法不明。
+- MyBatis 动态 SQL 与 Redis 缓存键的实际读写方未在闭包内展开。
+- auditStatus 仅以 !=1 判断同意，其他取值是否等同拒绝未在切片中约束取值域。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

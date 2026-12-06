@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -261,7 +261,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：单位会员信息补录表单（空表）查询接口（GET /mina/wx/memberSupplement/pageFields），会员端 /mina/** 匿名准入叠加 Bearer 令牌与请求签名校验，shId 由 @RequestParam 传入。流程：校验 shId→读取并筛选单位入会申请类型（读 xhy_member_apply_type、xhy_form）→读全局表单配置判断联络人旧表单分支→按分支读取表单页面/字段/答案组装空表页面→排序并过滤会员信息页后返回 formId 与 pages；无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入 pageFields 与 getCompanySupplementApplyPageFields 后首先执行） | 校验 shId：为空或 <=0 抛 ValidateException；参数缺失/类型错误由 GlobeExceptionHandler 统一映射 | shId | 校验通过；失败返回 HTTP 200 业务码 447（缺失 443、类型错误 445） | `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L145` |
+| 2 | 无条件（前置校验通过后执行） | userApplyConfigService.getApplyTypes(shId,true) 执行 memberApplyTypeMapper.selectByExample(example) 读 xhy_member_apply_type，并逐个 formMapper.selectByPrimaryKey(formId) 读 xhy_form 取 docTemplate；筛单位会员类型，为空抛 447 | xhy_member_apply_type, xhy_form | 得到单位入会申请表配置 formId；无配置时返回 HTTP 200 业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyConfigServiceImpl.java#L205`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L147-L150` |
+| 3 | 无条件（前置校验通过后执行） | formService.getPagesWithAnswer 先 getGlobalFormConfig(shId)，经 formConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_form_config，用于判断联络人旧表单兼容 | xhy_global_form_config | 得到 contactForm/companyMemberForm 等全局表单配置 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1603-L1607` |
+| 4 | 仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 成立时触发 | 调用 getBizFormAnswers 读取表单页面与答案：pageMapper.selectByExample 读 xhy_form_page、读 xhy_form_field 与 xhy_form_answer，并按 pageFlag 过滤后组装页面 | xhy_form_page, xhy_form_field, xhy_form_answer | 返回联络人表单页面列表；formId 为空时 getBizFormAnswers 抛 447（表单id不能为空！） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1607-L1614`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5229-L5232` |
+| 5 | 仅在 L1607 if (Objects.equals(formConfig.getContactForm(),formId)) 不成立（else 分支 L1616）时触发 | 调用 getPagesWithAnswer(shId,formId,null,true,false)：getPageListWithDefault→pageMapper.selectByExample 读 xhy_form_page；recordId 为 null 时 getAnsByRecordId 直接返回空 Map，dealPageFieldMap 读 xhy_form_field（isApply=false，不读 xhy_apply_field） | xhy_form_page, xhy_form_field | 按字段生成空答案页面列表并回填到 FormPageBo | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1616-L1632`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995` |
+| 6 | 无条件（前置校验通过后执行） | 断言 pages 非空（为空抛 447），按 sortOrder 以 nullsLast 升序排序，并 filter 掉 flag==MEMBER_FIELD_FORM 的会员信息页 | FormPageBo | 得到待返回页面列表；表单无任何页面时返回 HTTP 200 业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L152-L158` |
+| 7 | 无条件（前置校验通过后执行） | new CompanySupplementApplyFieldsDto，设置 memberApplyTypeId=0L、formId、pages，ResponseUtil.ok 包装返回 | CompanySupplementApplyFieldsDto | 返回 HTTP 200、业务码 0，data 为单位补录表单空表页面 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L160-L164`, `xhy-api/src/main/java/com/shy/wx/controller/WxMemberSupplementController.java#L21-L24` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 shId（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 参数类型转换或绑定失败（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- shId 为 null 或 <=0（含空白串经参数解析器转 null） → 返回 HTTP 200、业务码 447（shId不能为空！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L145`, `xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L44-L54`）
+- 单位入会申请类型未配置（applyType 为 null） → 返回 HTTP 200、业务码 447（未找到入会申请表单配置！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L149`）
+- 单位入会申请表单未配置任何页面 → 返回 HTTP 200、业务码 447（单位入会申请表单未配置任何页面！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L153`）
+- L1607 联络人旧表单分支下 getBizFormAnswers 的表单 id 为空 → 返回 HTTP 200、业务码 447（表单id不能为空！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227`）
+- 页面过滤后全部为会员信息页 flag → 不报错，返回 pages 为空列表（过滤发生在非空断言之后，不再二次断言）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSupplementServiceImpl.java#L156-L158`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- contactForm 是否等于 formId 取决于 xhy_global_form_config 数据，无法静态判定走哪条页面组装分支。
+- getPagesWithAnswer 5 参与 buildPageFieldAnswer、getBizFormAnswers 内部切片被截断，字段与答案填充细节未展开。
+- isApply=false，xhy_apply_field 过滤分支（L1654 if (isApply)）不会触发，该表仅出现在静态闭包 tablesRead。
+- xhy_form_answer 的 limitOne 读取（L5279 if page.flag==PERSON_FIELD_FORM）位于截断方法内，是否触发取决于页面 flag。
+- shId 缺失时 443、空白串经 CustomerBeanPostProcessor 转 null 后 447，最终以实际请求形态为准。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

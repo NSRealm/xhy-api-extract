@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -83,7 +83,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：获取专家申请工具栏权限：会员端 /mina 接口，匿名可入，按 Bearer/legacy 令牌注入可选 userId，并受开发环境内网免登、请求签名与慢 SQL 监控等横切规则影响。先按 shId 读取 zp_expert_apply_describe，再结合 onlyCompanyMember 与 applyUserType 计算 hasAuthority/toolbarPurview，必要时补查 xhy_user 及会员/任职相关表。全程只读，无写库、事务与跨服务调用，结果经 ResponseUtil.ok 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器解析必填 query 参数 shId，并由 @RequestUser(false) 注入可选 userId，调用 expertApplyService.getToolbarPurview(shId, userId) | WxHomeController#getToolbarPurview, shId, userId | 进入服务层计算权限，参数/鉴权异常由 GlobeExceptionHandler 统一映射 | `xhy-api/src/main/java/com/shy/wx/controller/WxHomeController.java#L141-L147` |
+| 2 | 无条件（前置校验通过后执行） | 初始化结果 Map（hasAuthority=true、toolbarPurview=0），调用 getApplyDescribeByShId -> expertApplyDescribeMapper.selectOneByExample 读取 zp_expert_apply_describe（shId 相等、deleted=0） | zp_expert_apply_describe, expertApplyDescribeMapper.selectOneByExample | 无未删除配置则直接返回初始结果 {hasAuthority:true, toolbarPurview:0} | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L109-L114`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L916-L927` |
+| 3 | 仅在 L928 if (Boolean.TRUE.equals(expertApplyDescribe.getOnlyCompanyMember())) 成立时触发 | onlyCompanyMember 为 true 时，userId 为空/<=0 则置 hasAuthority=false、toolbarPurview=1；否则调用 isCompanyMember -> memberUserSpi.getByIdWithMemberInfo 校验会籍，不满足则置 hasAuthority=false、toolbarPurview=4 并返回提示 | isCompanyMember, memberUserSpi.getByIdWithMemberInfo, toolbarPurview | 未登录返回 purview=1；非会员单位返回 purview=4 与 message="仅限会员单位推荐专家，请联系秘书处。" | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L928-L940`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L125-L135` |
+| 4 | 无条件（前置校验通过后执行） | 取 applyUserType 作为 toolbarPurview 写回结果；applyUserType 为 null 直接返回；toolbarPurview>=1 且 userId 为空/<=0 则置 hasAuthority=false、toolbarPurview=1 并返回 | applyUserType, toolbarPurview, hasAuthority | 得到待判定的权限值或提前返回未授权结果 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L941-L952` |
+| 5 | 仅在 L955 switch (toolbarPurview) 的 case 2 成立时触发 | case 2 调用 userService.getById -> userMapper.selectByPrimaryKey(userId) 读取 xhy_user，用户不存在或 username 为空时置 hasAuthority=false | xhy_user, userMapper.selectByPrimaryKey | case 2 下仅用户名有效才保留 hasAuthority=true | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L955-L962` |
+| 6 | 仅在 L965 if (!Boolean.TRUE.equals(expertApplyDescribe.getOnlyCompanyMember())) 成立时触发 | case 3 调用 memberUserSpi.getByIdWithMemberInfo 装配会员信息，链路读取 xhy_user、xhy_member_user、xhy_member、xhy_member_offer，并为任职补充分支名与职务（zp_chamber_branch、zp_job） | xhy_member_user, xhy_member_offer, memberUserSpi.getByIdWithMemberInfo | 用户不存在或 memberInfos 为空时置 hasAuthority=false；default 分支不做额外处理 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L37` |
+| 7 | 无条件（前置校验通过后执行） | 返回结果 Map，由 ResponseUtil.ok 包装为 HTTP 200、业务码 0 的 JSON | ResponseUtil.ok, Map<String,Object> | 响应体含 hasAuthority、toolbarPurview，部分分支含 message | `xhy-api/src/main/java/com/shy/wx/controller/WxHomeController.java#L145-L147`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 非整数导致参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestUser 上下文注入失败（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- shId 在 zp_expert_apply_describe 无未删除配置（expertApplyDescribe == null） → 返回 HTTP 200、业务码 0，hasAuthority=true、toolbarPurview=0（默认放行）（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L924-L927`）
+- onlyCompanyMember=true 且 userId 为空或 <=0 → 返回 HTTP 200、业务码 0，hasAuthority=false、toolbarPurview=1（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L928-L933`）
+- onlyCompanyMember=true 但 userId 不是本协会会员单位代表/联络人 → 返回 HTTP 200、业务码 0，hasAuthority=false、toolbarPurview=4，message 提示联系秘书处（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L934-L939`）
+- toolbarPurview=2 但 xhy_user 不存在或 username 为空 → 返回 HTTP 200、业务码 0，hasAuthority=false（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L957-L962`）
+- toolbarPurview=3 且非 onlyCompanyMember，但装配后 memberInfos 为空 → 返回 HTTP 200、业务码 0，hasAuthority=false（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyServiceImpl.java#L964-L970`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- toolbarPurview 各取值（1/2/3/4）的业务枚举含义未在包内说明，仅能从 onlyCompanyMember 与 applyUserType 的分支推断。
+- 会员信息装配（getByIdWithMemberInfo/setMemberInfos）涉及多表组合查询，部分下层代码被截断，关联字段与失效判断未逐一核对。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -45,7 +45,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（9 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -75,7 +75,51 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：公开白名单接口 POST /qr/qrStatus/{ticket}（旧 console 轮询扫码状态）：SecurityConfig 白名单跳过认证与主体校验。流程为 anti 校验、读取 Redis 票据并按 userId=0 返回 554、抢 loginLock 后删除票据消费；再查 xhy_user 与 zp_chamber 校验用户、协会与产品有效期，按 actionId 分控制台与普通用户两条链路组装身份、token、chamberInfo 与 z-token 返回。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入服务后首先执行） | AntiUtil.checkAnti(anti, redisUtil) 校验 anti 解密、格式与 Redis 时间戳防回退 | AntiUtil.checkAnti | 非法 anti 抛 ValidateException（业务码 447） | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L344-L345`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200` |
+| 2 | 无条件（anti 校验通过后执行） | redisUtil.hget(ticket, "userId")、hget(ticket, "actionId") 读取旧票；任一为 null 抛 BizException(456,"二维码已过期！")，否则解析 actionId 并用 getExpire(ticket) 取剩余 TTL | Redis ticket, RedisUtil.hget/getExpire | 票据缺失返回 456；否则得到 userId、actionId 与 TTL | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L346-L352`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L225-L231` |
+| 3 | 仅在 L353 if (Long.parseLong(uId.toString()) == 0L) 成立时触发 | 抛 BizException(554, String.valueOf(ttl))，用剩余 TTL 表示等待扫码的秒数 | QrLoginService.statusLegacy | HTTP 200、业务码 554，消息为二维码剩余 TTL | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L352-L355` |
+| 4 | 无条件（userId 非 0 后执行） | redisUtil.tryLock("loginLock:"+ticket, 60000) 抢登录锁，失败抛 456；成功后 hget 复查 userId，不一致则 del(lockKey) 并抛 456，一致则 del(ticket) 消费票据 | Redis loginLock, Redis ticket | 抢锁失败或并发改写返回 456；正常则票据被删除并继续 | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L357-L367`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L643` |
+| 5 | 无条件（票据消费成功后执行） | memberUserService.getByIdWithMemberInfo(userId) 查询 xhy_user 并填充成员、公司信息，用户为空抛 BizException(466,"用户不存在！") | xhy_user, xhy_member_user, xhy_member | 查无用户返回 466，正常得到 XhyUser | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L369-L372`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L127` |
+| 6 | 无条件（用户查询成功后执行） | chamberService.findById(user.getShId()) 读 zp_chamber，为空抛 BizException(456)；setSecret(null) 去掉密钥，expireTime 早于当前抛 ValidateException | zp_chamber, ChamberServiceImpl.findById | 协会缺失返回 456；产品已停用返回 447 | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L374-L381`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113` |
+| 7 | 仅在 L383 if (actionId == QrActionEnum.CONSOLE_LOGIN.getActionId()) 成立时触发 | adminService.getByUserId(userId) 读 xhy_admin，为空抛 BizException(567)；applyDefaultAdminIdentity 读取 xhy_admin_user_role、xhy_admin_role、zp_chamber_branch 组装身份列表，putBranchName 写 branchName | xhy_admin, xhy_admin_user_role, xhy_admin_role | 非管理员返回 567；成功则 res 写入管理端身份与 branchName | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L383-L389`, `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L63` |
+| 8 | 仅在 L269 if (normalizedBranchId > 0) 成立时触发 | 身份组装中 chamberBranchMapper.selectByPrimaryKey(id) 读取 zp_chamber_branch 明细，jobMapper.selectByExample 读取 zp_job 岗位信息 | zp_chamber_branch, zp_job | 按分支机构 ID 补全机构与岗位信息 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L269-L276`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L848` |
+| 9 | 仅在 L383 else !(actionId == QrActionEnum.CONSOLE_LOGIN.getActionId()) 成立时触发 | memberUserService.disposeJobNameForWxUserInfo(user) 补公司岗位名，tokenGenerator.getToken(user.getId(), PrincipalType.USER) 生成访问 token，res 写入 token 与 admin（用户） | TokenGenerator.getToken, res.token | 普通用户链路返回 token 与用户信息 | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L390-L394` |
+| 10 | 仅在 L44 switch (principalType) 成立时触发 | XhyPrincipalService.getPrincipal 按 principalType 分支调用 userMapper.getById、loginMapper.getById4Principal、companyMapper.getById 读取 xhy_user、zp_login、xhy_member、xhy_company 等主体信息 | xhy_user, zp_login, xhy_member | 返回对应 Principal；principal 为 null 抛 AuthenticationCredentialsNotFoundException | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L49`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L52` |
+| 11 | 无条件（分支处理完成后执行） | res.put("chamberInfo", chamber)、res.put("z-token", AESUtil.aesEncrypt(chamber.getId().toString()))，控制器以 ResponseUtil.ok(statusLegacy(ticket, anti)) 返回 | AESUtil.aesEncrypt, ResponseUtil.ok | HTTP 200、业务码 0，返回 token、admin 或管理端身份、chamberInfo 与 z-token | `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L396-L398`, `xhy-api/src/main/java/com/shy/qr/controller/AdminQrController.java#L49-L52` |
+
+### 5.2 副作用汇总
+
+- **redis** `Redis ticket 与 loginLock:{ticket}`：hget 读取 ticket 的 userId/actionId、getExpire 取 TTL；tryLock("loginLock:"+ticket, 60000) 抢占登录锁；成功后 del(ticket) 消费票据，并发不一致时 del(lockKey)（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L346-L367`）
+- **redis** `LAST_ANTI_TIME_KEY_PREFIX:{clientId}`：AntiUtil.checkAnti 读取上次 anti 时间戳，缺失时 redisUtil.set 写入（TEN_MINUTE_SECONDS）做防回退（`xhy-api/src/main/java/com/shy/qr/util/AntiUtil.java#L74-L84`）
+- **other** `数据源路由 @DataSource(DataSourceType.WRITE)`：XhyPrincipalService.getPrincipal 标注 @DataSource(DataSourceType.WRITE)，主体查询走写库数据源（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyPrincipalService.java#L41`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 anti（ticket 为路径变量） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- anti 为空或过短、解密失败、格式非法或时间戳不大于上次记录 → 返回 HTTP 200、业务码 447（非法请求-1/2/…-5）（`xhy-api/src/main/java/com/shy/qr/util/AntiUtil.java#L40-L41`, `xhy-api/src/main/java/com/shy/qr/util/AntiUtil.java#L81-L82`）
+- 票据 userId/actionId 缺失、抢锁失败或 userId 被并发改写 → 返回 HTTP 200、业务码 456（二维码已过期/请重新获取/已过期！！）（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L348-L349`, `xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L359-L365`）
+- userId 仍为 0（用户尚未扫码） → 返回 HTTP 200、业务码 554，消息为二维码剩余 TTL（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L353-L354`）
+- userId 对应用户不存在 → 返回 HTTP 200、业务码 466，“用户不存在！”（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L371-L372`）
+- 用户所属协会不存在 → 返回 HTTP 200、业务码 456，“未找到协会信息！”（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L375-L376`）
+- 协会 expireTime 早于当前时间（产品已停用） → 返回 HTTP 200、业务码 447，“无法登录，抱歉您的产品已停用！”（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L379-L380`）
+- console 登录类型但账号不是管理员 → 返回 HTTP 200、业务码 567，“当前账号非管理员，无法登陆！”（`xhy-api/src/main/java/com/shy/qr/service/QrLoginService.java#L385-L386`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 二维码有效期依赖 Redis ticket 的 TTL（QrV2Constants 常量未展示）与扫码方写入状态的时机，静态无法复算。
+- tryLock 使用 60000ms 过期但成功路径未显式释放 loginLock，锁的自动过期行为依赖 Redis 实现细节。
+- tokenGenerator.getToken 实现被截断，是否写 token 缓存及是否调用 getPrincipal 未完全展开。
+- XhyPrincipalService.getPrincipal 的 switch(principalType) 分支与各 XML 查询未全部展开（切片截断）。
+- memberUserService.getByIdWithMemberInfo 的底层查询与事务边界未完整展示。
+- AESUtil.aesEncrypt 使用的密钥与配置未在切片中展示，z-token 生成细节无法静态核实。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

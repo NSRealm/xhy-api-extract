@@ -1,0 +1,110 @@
+{
+  "summary": "管理端分页查询文件库列表（GET /admin/specialFile/list）：按 @RequestShId 注入的 shId 与可选 tagId/keyword 查询 zp_special_file（sort_order asc、create_time desc），读取 zp_article_interactive 浏览/点赞统计回填 viewCount，再查询 zp_role、xhy_tag 回填权限名称，返回 {total,list}；租户角色缺失时会以 shId=0 模板批量插入 zp_role。需管理端 Bearer 认证与请求签名校验，参数类型错误返回 445，上下文缺失返回 426。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（通过管理端鉴权与请求签名校验后执行）",
+      "action": "控制器 getList 接收 @RequestShId shId、page（默认 1）、size（默认 10）、可选 tagId 与 keyword，调用 specialFileService.getList 并返回 ResponseUtil.ok(map)。",
+      "targets": ["AdminSpecialFileController#getList", "specialFileService.getList"],
+      "outcome": "进入服务层分页查询流程，最终以统一响应体返回。",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminSpecialFileController.java#L35-L42"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务层后执行）",
+      "action": "构造 ZPExample（shId、deleted=false，可选 tagId、fileName like keyword，排序 sort_order asc/create_time desc），PageHelper.startPage(page,size) 后调用 specialFileMapper.selectByExample(example) 读取 zp_special_file。",
+      "targets": ["zp_special_file", "specialFileMapper.selectByExample(example)"],
+      "outcome": "得到当前分页的文件列表（含 total 分页信息）。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L68-L79"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 list.isEmpty() 成立时触发",
+      "action": "查询结果为空列表时直接返回空 Map，不再查询互动统计与权限数据。",
+      "targets": ["SpecialFileServiceImpl#getList"],
+      "outcome": "返回 HTTP 200、业务码 0，响应体不含 total/list 字段。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L80-L82"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（文件列表非空时执行）",
+      "action": "调用 articleInteractiveService.getDataByTypeAndArticleIds(shId,8,fileIds)，内部依次执行 getArticleInteractiveDataByTypeAndIds 与 getArticleInteractiveDifDataByTypeAndIds 两次查询 zp_article_interactive，按展示数减虚构数得到实际 views/likes 并回填 viewCount。",
+      "targets": ["zp_article_interactive", "articleInteractiveMapper.getArticleInteractiveDataByTypeAndIds", "articleInteractiveMapper.getArticleInteractiveDifDataByTypeAndIds"],
+      "outcome": "列表项的浏览数按实际统计值回填。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L264", "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L266"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（文件列表非空、进入权限回填时执行）",
+      "action": "setFilePermission 调用 roleService.getList(shId)，内部执行 getRolesByShId(shId) 并调用 roleMapper.selectByExample(example) 读取 zp_role（shId、deleted=0，order by role_code）构建角色名称映射。",
+      "targets": ["zp_role", "roleMapper.selectByExample(example)", "SpecialFileServiceImpl.setFilePermission"],
+      "outcome": "得到角色 code 与名称映射，供后续 permission 字段回填。",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L209-L214", "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L93-L96"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L36 if (roleList == null || roleList.isEmpty()) 成立时触发",
+      "action": "租户角色为空时读取 shId=0 的角色模板，改写 shId 后调用 roleMapper.batchInsertSelective(list) 批量插入 zp_role，再重新查询本租户角色列表。",
+      "targets": ["zp_role", "roleMapper.batchInsertSelective(list)"],
+      "outcome": "本租户角色被初始化为模板角色，后续按新角色列表继续回填。",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L43", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L33-L47"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 tagIds 非空时触发（为空时 getTagByIds 直接返回空列表、不查库）",
+      "action": "收集标签权限文件的 permissionTagId，调用 tagService.getTagByIds(tagIds)，内部执行 tagMapper.selectByExample(example) 读取 xhy_tag（deleted=0 且 id in tagIds），用于标签名称映射。",
+      "targets": ["xhy_tag", "tagMapper.selectByExample(example)"],
+      "outcome": "得到标签 id 与名称映射；无标签权限文件时跳过查询。",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L326", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L316-L319"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（数据查询完成后执行）",
+      "action": "按 roleCode<4 过滤角色名、按 shId 过滤标签名回填 permission（标签缺失回退“已删除”，等级缺失回退 VISITOR 描述），最后 map.put(total=PageInfo 总数, list) 并返回。",
+      "targets": ["SpecialFileServiceImpl.setFilePermission", "PageInfo"],
+      "outcome": "返回 HTTP 200、业务码 0，响应体含 total 与 list。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L103-L110", "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L88-L90"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_role",
+      "detail": "租户角色列表为空时，将 shId=0 的角色模板复制并改写 shId 后通过 roleMapper.batchInsertSelective(list) 批量插入 zp_role。",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L43", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L36"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "page/size/tagId 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入失败/缺失",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "按条件未匹配到任何文件（list 为空）",
+      "result": "返回 HTTP 200、业务码 0，但响应体为空 Map（无 total/list 字段）。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L80-L82", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    },
+    {
+      "condition": "租户在 zp_role 中没有任何角色记录",
+      "result": "自动以 shId=0 的角色模板批量插入 zp_role 并重新查询，接口正常返回。",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L33-L47"]
+    },
+    {
+      "condition": "标签权限文件引用的 permissionTagId 对应标签已删除或不属于本协会",
+      "result": "permission 回退为“已删除”，接口仍返回成功。",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L100-L106"]
+    }
+  ],
+  "uncertainties": [
+    "PageHelper.startPage 后的 total 依赖分页插件拦截 SQL，PageInfo.of(list).getTotal() 为静态推断。",
+    "zp_article_interactive 两条统计查询的 XML 动态 foreach 细节（xmlEvidence L51-69/L70-87）未完整展开。",
+    "shId=0 模板角色的具体内容与 batchInsertSelective 的实际 SQL 未在 digest 中给出。",
+    "keyword 参数未加 @RequestParam 注解，其查询参数绑定依赖 Spring 默认参数名解析。"
+  ]
+}

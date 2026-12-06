@@ -57,8 +57,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（8 处） |
 
@@ -84,7 +84,48 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：活动签退接口（POST /mina/wx/activity_user/signOut）：会员端 Bearer 令牌或开发环境内网租户身份准入，按 shId、activityId 与 @RequestUser 注入的 userId 校验活动有效性、报名与签到状态及活动开始时间，通过后将报名用户置为已签退并新增签退记录。核心副作用为更新 xhy_sign_up_user、新增 xhy_check_record，整体由 @Transactional(rollbackFor=Exception.class) 包裹；校验失败统一抛 ValidateException，返回业务码 447。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（参数绑定与鉴权通过后执行） | WxActivityUserController#checkOut 接收 @RequestParam shId、activityId 与 @RequestUser userId，转调 activityUserService.signOut(shId, activityId, userId)，成功后 ResponseUtil.ok() | WxActivityUserController#checkOut, activityUserService.signOut | 成功时返回 HTTP 200、业务码 0 的 JSON 响应 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityUserController.java#L232-L236` |
+| 2 | 无条件（前置校验通过后执行） | activityService.findById(activityId) 调 activityMapper.selectByPrimaryKey(activityId) 读取 xhy_activity，再 enrichActivity 装配报名配置；活动为空抛 ValidateException | xhy_activity, activityMapper.selectByPrimaryKey(activityId) | 活动存在则返回对象；为空时抛 ValidateException("未找到活动信息！") | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1848`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1849-L1851` |
+| 3 | 无条件（前置校验通过后执行） | getSignUpInfoBySubjectIdAndType 调 signUpInfoMapper.selectByExampleLimitOne(example) 读取 xhy_sign_up_info（subjectId+type）；未命中抛异常 | xhy_sign_up_info, signUpInfoMapper.selectByExampleLimitOne(example) | 取到报名配置则继续；为空时抛 ValidateException("参数错误-223") | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L82-L83` |
+| 4 | 仅在 L86 if (type == SignUpTypeEnum.ACTIVITY.getType()) 时触发 | 调用 ActivitySignUpReadSpiImpl.getSignUpInfo 以 activityMapper.selectByPrimaryKey 再次读取 xhy_activity 补 activityType/auditStatus，随后 mergeToActivity 合并报名字段 | xhy_activity, ActivitySignUpReadSpiImpl.getSignUpInfo | 活动类型与审核状态写入 XhySignUpInfo 并合并回活动对象 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivitySignUpReadSpiImpl.java#L38`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/support/LegacyMinaActivitySignUpAssembler.java#L28-L32` |
+| 5 | 无条件（前置校验通过后执行） | getSignUpInfoBySubjectIdAndShId 调 signUpInfoMapper.selectByExampleLimitOne(example) 按 subjectId+shId+deleted=0 读取 xhy_sign_up_info，缺失时 AssertUtils.error 抛异常 | xhy_sign_up_info, getSignUpInfoBySubjectIdAndShId | 返回报名配置；为空时抛 ValidateException("未找到报名配置！") | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L453` |
+| 6 | 无条件（前置校验通过后执行） | getEffectiveUser 调 signUpUserMapper.selectByExampleLimitOne(example) 读取 xhy_sign_up_user（shId+userId+suId+deleted=0+requestId>0，按 registration_time desc 取一条） | xhy_sign_up_user, signUpUserMapper.selectByExampleLimitOne(example) | 返回有效报名记录或 null，供后续报名/签到状态校验 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L120` |
+| 7 | 无条件（前置校验通过后执行） | 校验 activityUser 与 checkStatus：未报名/审核未通过、未签到、已签退三种情况分别抛 ValidateException | XhySignUpUser#registrationStatus, XhySignUpUser#checkStatus | 三种异常均返回 HTTP 200、业务码 447（文案分别为未报名、未签到、请勿重复签退） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1393-L1403` |
+| 8 | 无条件（前置校验通过后执行） | 比较当前时间与 activity.getActivityStartTime()，活动未开始或开始时间为空时抛 ValidateException | XhyActivity#activityStartTime | 活动已开始则继续；否则抛 ValidateException("活动未开始，无法签退")，业务码 447 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1406-L1410` |
+| 9 | 无条件（全部校验通过后执行） | 设置 checkStatus=2、checkOutTime=now 后调 signUpUserService.updateById(activityUser)，最终 signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 更新 xhy_sign_up_user | xhy_sign_up_user, signUpUserMapper.updateByPrimaryKeySelective(signUpUser) | 报名用户签到状态更新为已签退，Written 行数由写支持类返回（自动补 updateTime） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1414-L1416`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38` |
+| 10 | 无条件（状态更新成功后执行） | signUpUserService.addCheckRecord(activityUser, 2) 经 SignUpCheckServiceImpl 用 SequenceUtils.getLongSequence 生成主键后 checkRecordMapper.insertSelective(checkRecord) 新增 xhy_check_record | xhy_check_record, checkRecordMapper.insertSelective(checkRecord) | 新增一条 type=2 的签退记录，记录 shId 与 signUserId | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1418`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L129` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_up_user`：signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 按主键选择性更新报名用户 checkStatus=2 与 checkOutTime（SignUpUserWriteSupport 先补 updateTime）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L38`）
+- **db_write** `xhy_check_record`：checkRecordMapper.insertSelective(checkRecord) 新增签到/签退记录，type=2、id 由 SequenceUtils.getLongSequence 生成（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCheckServiceImpl.java#L129`）
+- **transaction** `com.shy.db.service.impl.ActivityUserServiceImpl#signOut`：@Transactional(rollbackFor=Exception.class) 事务包裹活动查询、报名校验、xhy_sign_up_user 更新与 xhy_check_record 插入（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1383`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query/form 参数 shId 或 activityId → 返回 HTTP 200、业务码 443（GlobeExceptionHandler 兜底 MissingServletRequestParameterException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/activityId 参数类型转换失败或绑定校验异常 → 返回 HTTP 200、业务码 445（GlobeExceptionHandler 兜底 MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- activityId 查不到活动（findById 返回空） → 返回 HTTP 200、业务码 447，提示“未找到活动信息！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1851`）
+- 活动不存在或活动 deleted==1 → 返回 HTTP 200、业务码 447，提示“活动异常！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1388`）
+- 报名用户为空或 registrationStatus<1（未报名/审核未通过） → 返回 HTTP 200、业务码 447，提示“您未报名或审核未通过，无法签退！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1394`）
+- checkStatus 为空或为未签到状态 → 返回 HTTP 200、业务码 447，提示“您未签到，无法签退！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1399`）
+- checkStatus 已是已签退状态（重复签退） → 返回 HTTP 200、业务码 447，提示“您已签退，请勿重复签退！”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1403`）
+- 活动开始时间为空或当前时间早于 activityStartTime → 返回 HTTP 200、业务码 447，提示“活动未开始，无法签退”（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityUserServiceImpl.java#L1410`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- enrichActivity 在 certId 非空时还会读取 zp_cert、zp_cert_page、zp_cert_page_content（L102/L259/L336 分支），属辅助数据装配，未在步骤中逐步展开。
+- 源码切片仅保留 24/41 个核心方法，findById 内 legacyMinaAssembler 的完整下层调用链未完全展示。
+- checkStatus 枚举取值与 checkType=2 的签退语义由 ActivityCheckStatusEnum 定义，切片未展示枚举全集。
+- 登录身份由 @RequestUser 解析器从会话注入，上下文缺失时按全局 426 映射处理，具体触发条件未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

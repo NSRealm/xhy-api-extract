@@ -1,0 +1,323 @@
+{
+  "summary": "管理端从预检缓存导入会员：以 Redis 锁（键 Constants.CONTRIBUTE_LOCK:MEMBER_IMPORT:<shId>，TTL 600 秒）防重复提交，抢锁失败返回 456；随后读取 filePath 预检缓存并校验行数与上限，按租户配置/职务/分支映射逐行判定新增或更新，批量写入 xhy_member、xhy_company、zp_company_content、xhy_form_answer、zp_login、zp_member_industry 与 zp_statistics_report_temporary，最后清理预检缓存。主流程在 @Transactional(rollbackFor=Exception.class) 内，校验失败统一为 447；受管理端令牌、签名校验与租户注入约束。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求到达控制器后执行）",
+      "action": "以 Constants.CONTRIBUTE_LOCK:MEMBER_IMPORT:<shId> 为 key 执行 redisUtil.tryLock(key,600000)；抢锁失败返回 456，成功则调用 memberDataImportService.fileImport(filePath, shId, branchId)，finally 中 redisUtil.del(key) 释放",
+      "targets": [
+        "AdminImportController#importUser",
+        "Redis 导入幂等锁"
+      ],
+      "outcome": "抢锁失败返回 HTTP 200、业务码 456；成功进入服务层",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L80-L96",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 redisUtil.get(filePath) 读预检缓存并 JSON.parseArray 解析为 MemberFullInfoDto 列表：缓存为空抛 447、解析 JSONException 抛 447、列表为空抛 447、超过 MAX_IMPORT_ROWS 抛 447",
+      "targets": [
+        "Redis 预检缓存 filePath",
+        "MemberFullInfoDto"
+      ],
+      "outcome": "得到导入数据列表；四类校验失败均返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L240-L259"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取 getGlobalConfig(shId) 的 xhy_global_config、按独立运营模式选 findByShId 的 zp_job、getBranchMap 的 zp_chamber_branch，并批量反查已有 xhy_member/单位/联系人，逐行组装 addMembers、updateMembers、offers、单位与行业集合",
+      "targets": [
+        "xhy_global_config",
+        "zp_job",
+        "xhy_member"
+      ],
+      "outcome": "得到新增/更新会员、单位、表单答案、登录与行业等批量集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L274-L345"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 memberMapper.batchInsertSelectiveWithoutGeneratedKeys(addMembers) 批量插入新增会员到 xhy_member",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "新增会员主记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L492"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L266 if (!toUpdate.isEmpty()) 成立时触发",
+      "action": "先 memberMapper.getJobMaxSortOrder(shId,branchId,jobId) 读当前最大排序，再执行 memberMapper.batchUpdateSelective(toUpdate.subList(from,to)) 批量更新 xhy_member 排序",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "已有会员的排序号按职务/分支批量重排后落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L270",
+        "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1830-L1832"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "写单位主数据：companyMapper、companyContentMapper 的 batchUpdateSelective 更新 xhy_company 与 zp_company_content，batchInsertSelectiveWithoutGeneratedKeys 插入同两表",
+      "targets": [
+        "xhy_company",
+        "zp_company_content"
+      ],
+      "outcome": "单位及其内容记录按已有/新增分支批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L146",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L181"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L504 if (!addOffers.isEmpty()) 成立时触发",
+      "action": "执行 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(xhyFormAnswers) 批量插入表单答案到 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "新增会员的表单答案落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L528 if (!updateOffers.isEmpty()) 成立时触发",
+      "action": "执行 answerMapper.batchUpdateSelective(updateList) 批量更新已有表单答案 xhy_form_answer",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "已有会员的表单答案按更新集合落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 loginMapper.batchUpdateSelective(loginList) 批量写 zp_login 登录账号信息",
+      "targets": [
+        "zp_login"
+      ],
+      "outcome": "用户登录账号与登录信息落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L288"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L71 if (!adds.isEmpty()) 成立时触发",
+      "action": "执行 memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 插入 zp_member_industry，并按需 memberIndustryMapper.updateByExampleSelective(memberIndustry,example) 更新该表",
+      "targets": [
+        "zp_member_industry"
+      ],
+      "outcome": "会员行业关联批量新增/更新落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L483 if (newMemberCount > 0) 成立时触发",
+      "action": "执行 statisticsReportTemporaryMapper.updateCountByShIdAndCount(shId,type,count,day) 更新 zp_statistics_report_temporary，无当日记录时 insertSelective(record) 插入",
+      "targets": [
+        "zp_statistics_report_temporary"
+      ],
+      "outcome": "当日新增会员统计临时表计数被更新或补插",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L64"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（主流程完成后执行）",
+      "action": "执行 redisUtil.del(filePath) 删除预检缓存；控制器 finally 中 redisUtil.del(key) 释放导入锁，并返回 ResponseUtil.ok(map)",
+      "targets": [
+        "Redis 预检缓存 filePath",
+        "Redis 导入锁"
+      ],
+      "outcome": "缓存与锁被清理，返回 HTTP 200、业务码 0 的导入结果 map",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L486",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L92-L95"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.batchInsertSelectiveWithoutGeneratedKeys(addMembers) 新增会员（L492），memberMapper.batchUpdateSelective(toUpdate.subList(from,to)) 更新排序（L270）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L492",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L270"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.batchUpdateSelective 更新已有单位（L146），companyMapper.batchInsertSelectiveWithoutGeneratedKeys 新增单位（L181）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L146",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L181"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "companyContentMapper.batchUpdateSelective 更新单位内容（L153），batchInsertSelectiveWithoutGeneratedKeys 新增单位内容（L182）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L153",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L182"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys 新增表单答案（L3456，仅 addOffers 非空），answerMapper.batchUpdateSelective 更新（L3572，仅 updateOffers 非空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "loginMapper.batchUpdateSelective(loginList) 批量更新登录账号",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 新增（L72，仅 adds 非空），updateByExampleSelective 更新（L288）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_statistics_report_temporary",
+      "detail": "newMemberCount>0 时 statisticsReportTemporaryMapper.updateCountByShIdAndCount 更新（L52），无记录时 insertSelective 插入（L64）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L52",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L64"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberDataImportServiceImpl#fileImport",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖导入主流程；单位批量更新/新增与表单答案批量 upsert 为内部事务方法",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L239",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L131",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3582"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.CONTRIBUTE_LOCK:MEMBER_IMPORT:<shId> / filePath 预检缓存 / Constants.MEMBER_COUNT:<shId> / Constants.STATISTICS_REPORT:<shId>",
+      "detail": "tryLock(600000ms) 抢锁并在 finally del 释放；get/del(filePath) 读取与清理预检缓存；del(MEMBER_COUNT+shId) 清会员数缓存；hIncr 统计计数",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L87",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L94",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L241",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L486",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryWriter.java#L48"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "StatisticsReportTemporaryServiceImpl#addStatisticsReportTemporaryByShIdAndCount",
+      "detail": "@Async 异步写统计临时表，与导入主事务解耦",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportTemporaryServiceImpl.java#L42"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一租户已有导入任务持锁（redisUtil.tryLock 返回 false）",
+      "result": "返回 HTTP 200、业务码 456（系统处理中，请稍后再试！）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminImportController.java#L84-L89"
+      ]
+    },
+    {
+      "condition": "filePath 对应的预检缓存不存在（redisUtil.get 返回 null）",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：请重新上传excel文件！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L241-L251"
+      ]
+    },
+    {
+      "condition": "预检缓存内容无法反序列化（旧缓存的 JSONException）",
+      "result": "返回 HTTP 200、业务码 447（导入预检数据已损坏，请重新上传文件后再导入！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L243-L248"
+      ]
+    },
+    {
+      "condition": "缓存解析后的导入数据为空列表",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：未识别到有效数据）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L253-L254"
+      ]
+    },
+    {
+      "condition": "导入数据条数超过 MAX_IMPORT_ROWS 单次上限",
+      "result": "返回 HTTP 200、业务码 447（单次最多导入 N 条会员数据，请拆分文件后导入）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L257-L258"
+      ]
+    },
+    {
+      "condition": "已有会员数据但未找到负责人信息（priId == null）",
+      "result": "返回 HTTP 200、业务码 447（导入失败，第 N 行为已有会员数据但未找到负责人信息）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L378-L379"
+      ]
+    },
+    {
+      "condition": "某行会员主体不存在系统且未填写会员等级",
+      "result": "返回 HTTP 200、业务码 447（第 N 行，会员主体不存在系统，请填写会员等级后导入！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDataImportServiceImpl.java#L815-L816"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 filePath",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "MAX_IMPORT_ROWS 的具体数值与预检缓存写入环节（上传/预览）不在本路由闭包内。",
+    "dealOffers、dealUser、dealMemberIndustry 等被截断方法的内部过滤条件未展开。",
+    "统计临时表 @Async 写入与主事务的时序、失败补偿未展开。",
+    "BizException（新增会员未设置会员等级）在 GlobeExceptionHandler 中的业务码映射未在 responses 中标注。",
+    "fileImport 内手机号/单位名去重与会员匹配键的具体 SQL 语义未展开。"
+  ]
+}

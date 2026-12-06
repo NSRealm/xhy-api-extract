@@ -1,0 +1,183 @@
+{
+  "summary": "会员端删除咨询接口：POST /mina/member/service/delete，必填 shId 与 id，当前登录用户 ID 由 @RequestUser 注入；走 /mina 匿名+Bearer 认证、签名与全局频控。服务层在 @Transactional 下读取咨询记录并校验归属，逻辑删除 zp_member_consult 后按服务窗口 formId 级联删除问卷答案（恢复 Redis 选项计数并批量更新 xhy_form_answer）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入服务层后执行）",
+      "action": "memberConsultMapper.selectByPrimaryKey(id) 读取 zp_member_consult 并校验记录存在",
+      "targets": ["zp_member_consult"],
+      "outcome": "记录为空时抛 ValidateException，返回业务码 447“未找到咨询记录！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L784-L786"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置存在性校验通过后执行）",
+      "action": "比对 @RequestUser 注入的 requestUser 与记录 userId，校验删除权限",
+      "targets": ["requestUser", "memberConsult.getUserId()"],
+      "outcome": "不相等时抛 ValidateException，返回业务码 447“无操作权限！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L788-L789"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置权限校验通过后执行）",
+      "action": "memberConsultMapper.logicDeleteById(id) 逻辑删除 zp_member_consult",
+      "targets": ["zp_member_consult"],
+      "outcome": "咨询记录逻辑删除（deleted 置位）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L791"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberServiceMapper.selectByPrimaryKey(memberConsult.getServiceId()) 读取 zp_member_service 获取 formId",
+      "targets": ["zp_member_service"],
+      "outcome": "读取服务窗口后以其 formId 调用 formService.deleteAnswer",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L792-L794"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "前置咨询删除后由 formService.deleteAnswer 触发",
+      "action": "formMapper.selectByPrimaryKey(formId) 读取 xhy_form，getFields 读取 xhy_form_field；表单为空直接返回",
+      "targets": ["xhy_form", "xhy_form_field"],
+      "outcome": "表单不存在时 deleteAnswer 直接返回，不更新答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1242-L1246",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "前置表单存在时执行",
+      "action": "getAnswerByFormIds 与 getAnsByRecordId 调用 answerMapper.selectByExample 读取 xhy_form_answer（含子表单答案）",
+      "targets": ["xhy_form_answer"],
+      "outcome": "答案列表为空时直接返回，不触发后续写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6704",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1267-L1272"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "前置答案列表非空且字段开启选项计数时执行",
+      "action": "recoverOptionCounter 计算选项数量差：diff<0 时 redisUtil.get 校验余量，必要时抛 447；diff!=0 时 redisUtil.incr 回补计数",
+      "targets": ["Redis 选项计数", "recoverOptionCounter"],
+      "outcome": "计数不足抛 447“选项：X，数量已满！”；否则完成 Redis 计数回补",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1305"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "前置答案列表非空时执行",
+      "action": "answerList 逐条置 deleted=true、清空 answers 后 answerMapper.batchUpdateSelective(answerList) 批量更新 xhy_form_answer",
+      "targets": ["xhy_form_answer"],
+      "outcome": "主表与子表单答案均被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1259-L1264"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_consult",
+      "detail": "memberConsultMapper.logicDeleteById(id) 逻辑删除咨询记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L791"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchUpdateSelective(answerList) 批量将主表单与子表单答案置 deleted=true",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1264"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberServiceServiceImpl.deleteConsult / FormServiceImpl.deleteAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务包裹咨询删除与答案删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L782",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1240"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 选项计数（Constants.FIELD_OPTION_COUNT）",
+      "detail": "dealOptionCounter 读取计数校验余量（diff<0）并对差值执行 incr 回补（diff!=0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "咨询记录不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“未找到咨询记录！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L786"
+      ]
+    },
+    {
+      "condition": "登录用户与咨询记录 userId 不一致",
+      "result": "返回 HTTP 200、业务码 447，提示“无操作权限！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L789"
+      ]
+    },
+    {
+      "condition": "选项计数余量不足（Redis 计数 + diff < 0）",
+      "result": "返回 HTTP 200、业务码 447，提示“选项：X，数量已满！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1296"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文缺失或无法解析登录用户",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 shId 或 id",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（如 id 非数字）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "服务窗口对应表单不存在（formMapper 查询为空）",
+      "result": "deleteAnswer 直接返回，仅删除咨询记录，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1242-L1244"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "memberConsultMapper.logicDeleteById 为 dao 方法名启发式判定，具体 SQL 与 deleted 字段更新方式未见 XML。",
+    "Redis 计数回补在 @Transactional 内执行，Redis 不受数据库事务回滚保护，异常时一致性语义无法静态确认。",
+    "getFields 4 参重载与 getFieldMap 的深层实现源码被截断，字段筛选细节无法完全确认。",
+    "requestUser 为 0 或上下文缺失时是否进入 426 分支依赖 @RequestUser 解析器，切片未完全展开。"
+  ]
+}

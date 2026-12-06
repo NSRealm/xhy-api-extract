@@ -1,0 +1,187 @@
+{
+  "summary": "POST /mms/examination/commitQuestion 供 MMS 端逐题保存考试答案：需 Bearer 令牌，@Idempotent 幂等锁与 @Validated 校验后由 @RequestUser 注入 userId；先读 xhy_user、zp_examination_result、zp_examination 及 xhy_exercise 校验用户/归属/考试类型/交卷状态与时限，再读 xhy_questionnaire_answer 定位题目并覆盖答案，最终 updateByPrimaryKeySelective 写回该表并返回 ok。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 @Idempotent 并发防重锁 + @RequestBody @Validated 校验 SingleQuestionCommitDto，@RequestUser 注入 userId 后调用 commitMmsQuestion。",
+      "targets": [
+        "@Idempotent",
+        "SingleQuestionCommitDto"
+      ],
+      "outcome": "通过幂等与参数校验后进入业务校验；参数不合法由全局异常处理器映射。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsTrainingController.java#L164-L169"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "validateMmsResultAccess 先 userService.getById 读 xhy_user，再 examinationResultMapper.selectByPrimaryKey 读 zp_examination_result，校验用户存在、记录未删除、userId/shId 归属。",
+      "targets": [
+        "xhy_user",
+        "zp_examination_result"
+      ],
+      "outcome": "任一校验失败抛 ValidateException，返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2553-L2559",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L42-L46"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExaminationById 读 zp_examination，校验考试同协会且 type 为 1 或 4，否则抛 447；考试不存在抛「未找到考试信息！」。",
+      "targets": [
+        "zp_examination",
+        "ExaminationServiceImpl#getExaminationById"
+      ],
+      "outcome": "得到考试配置（timeLimit/endTime/exerciseId 等）；不满足抛 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2560-L2563",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L259-L268"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L116 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发",
+      "action": "setExerciseInfo 调 exerciseService.getExercise，经 exerciseMapper.selectByPrimaryKey 读 xhy_exercise 并回填练习配置。",
+      "targets": [
+        "xhy_exercise",
+        "ExerciseServiceImpl#setExerciseInfo"
+      ],
+      "outcome": "考试对象补充练习开闭、题库与试卷配置。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L114-L123"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验考试参与记录 commited 标记，已提交时抛 447「考试已提交，不能继续答题！」。",
+      "targets": [
+        "zp_examination_result"
+      ],
+      "outcome": "已交卷返回 HTTP 200、业务码 447；未交卷继续答题提交。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2373-L2378"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "commitQuestion 内再次 selectByPrimaryKey 读 zp_examination_result，getEndTime 读 zp_examination 计算截止时间，超过 endTime+15s 抛 447。",
+      "targets": [
+        "zp_examination_result",
+        "ExaminationServiceImpl#getEndTime"
+      ],
+      "outcome": "未超时继续；超时返回 HTTP 200、业务码 447「提交失败，考试时间已到！」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2194-L2200",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2177-L2191"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getExamAnswers 读 xhy_questionnaire_answer（recordId+shId+recordType=EXAMINATION），答卷为空或 questionId 不在本场考试时抛 447。",
+      "targets": [
+        "xhy_questionnaire_answer",
+        "ExaminationServiceImpl#getExamAnswers"
+      ],
+      "outcome": "得到答卷答案列表并定位目标题目 index。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2202-L2206",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2966-L2970"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "用 commitDto.answers 构造 AnswerItemBo 覆盖该题答案后 questionnaireAnswerMapper.updateByPrimaryKeySelective(examAnswers) 写 xhy_questionnaire_answer，返回 ResponseUtil.ok()。",
+      "targets": [
+        "xhy_questionnaire_answer",
+        "UpdateByPrimaryKeySelectiveMapper"
+      ],
+      "outcome": "答案落库并返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2207-L2223",
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsTrainingController.java#L169-L170"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_questionnaire_answer",
+      "detail": "questionnaireAnswerMapper.updateByPrimaryKeySelective 覆盖单题答案（answer 列表整行更新）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2223"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "userService.getById(userId) 返回 null",
+      "result": "返回 HTTP 200、业务码 447（未找到个人信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2555"
+      ]
+    },
+    {
+      "condition": "zp_examination_result 不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447（未找到考试参与记录！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2557"
+      ]
+    },
+    {
+      "condition": "参与记录 userId 与当前用户不符或 shId 不属于当前协会",
+      "result": "返回 HTTP 200、业务码 447（无权操作该考试记录！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2558-L2559"
+      ]
+    },
+    {
+      "condition": "考试跨协会或 type 既非 1 也非 4",
+      "result": "返回 HTTP 200、业务码 447（当前考试不支持 MMS 操作！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2561-L2563"
+      ]
+    },
+    {
+      "condition": "考试参与记录已交卷（commited=true）",
+      "result": "返回 HTTP 200、业务码 447（考试已提交，不能继续答题！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2376"
+      ]
+    },
+    {
+      "condition": "examinationMapper.selectByPrimaryKey 查不到考试",
+      "result": "返回 HTTP 200、业务码 447（未找到考试信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L262-L263"
+      ]
+    },
+    {
+      "condition": "考试已到截止时间（endTime 加 15 秒早于当前时间）",
+      "result": "返回 HTTP 200、业务码 447（提交失败，考试时间已到！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2200"
+      ]
+    },
+    {
+      "condition": "答卷答案记录不存在，或提交的 questionId 不在本场考试题目列表中",
+      "result": "返回 HTTP 200、业务码 447（提交失败，考试题目不存在！/提交失败，题目不在本场考试中！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2203",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2206"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getEndTime 依赖考试 timeLimit 与 endTime 配置，实际截止时间由库中数据决定。",
+    "@Idempotent 的锁 key 生成与释放细节未在闭包切片中展开。",
+    "SingleQuestionCommitDto 的字段级校验约束未在切片中给出。"
+  ]
+}

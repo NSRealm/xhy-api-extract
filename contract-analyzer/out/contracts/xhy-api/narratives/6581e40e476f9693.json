@@ -1,0 +1,155 @@
+{
+  "summary": "管理端获取单位导入模板接口：注入租户 shId，读取租户全局表单配置（xhy_global_form_config）取 companyForm 表单 ID，再读该表单字段（xhy_form_field）构建表头，剔除超链接字段后用 EasyExcel 生成 xlsx 字节，最后上传到 COS 临时目录并返回下载地址。接口只读数据库，无写库与跨服务调用；Redis 仅用于字段选项计数回填。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "控制器 companyExcelTemplate(@RequestShId Integer shId) 注入当前租户 ID，并以 SubjectEnum.COMPANY_FIELD_FORM 调用 userService.getUserExcelTemplate 生成单位导入模板",
+      "targets": ["shId", "SubjectEnum.COMPANY_FIELD_FORM"],
+      "outcome": "进入模板生成流程；上下文注入缺失时映射为业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserManageController.java#L252-L257"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getGlobalFormConfig(shId) 经 FormQueryServiceImpl 调用 formConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_form_config，按 subjectType 取 getCompanyForm() 作为 formId",
+      "targets": ["xhy_global_form_config"],
+      "outcome": "得到单位池表单配置与 formId（租户未配置时 formConfig 可能为 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L291-L327"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（表单配置读取后执行）",
+      "action": "formService.getFields(shId, formId, true) 经 4 参重载以 formId、shId、deleted=0、onShow=1 排序 page_id,sort_order 调用 fieldMapper.selectByExample(example) 读取 xhy_form_field",
+      "targets": ["xhy_form_field"],
+      "outcome": "得到仅展示的表单字段列表（后续用于生成表头）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L47 if (e.getCounterEnable() && e.getOption() != null) 成立时触发",
+      "action": "fillOptionCounter 通过 redisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + \":\" + optionId) 读取选项计数并回填 XhyFormField.option.c",
+      "targets": ["Redis 选项计数键"],
+      "outcome": "字段选项计数被回填；Redis 读取异常被静默吞掉，不影响模板生成",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L41-L56"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（字段列表就绪后执行）",
+      "action": "fieldList.removeIf 剔除 needHyperlink 的超链接类字段，按 fieldName 构建表头：重复字段名第二个起写成“字段名-从业”，其余写字段名",
+      "targets": ["headers"],
+      "outcome": "得到二维表头集合 headers（每列一个表头名）",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L291-L327"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（表头构建完成后执行）",
+      "action": "ExcelUtils.writeExcel(Collections.emptyList(), sheetName, headers, null, CellWriteHandler) 用 EasyExcel 写入表头与样式，必填字段表头红色 14 号字，返回 xlsx 字节数组",
+      "targets": ["xlsx 字节流"],
+      "outcome": "得到模板文件的 byte[]（写入异常被 catch 时返回空数组）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L111-L148",
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L96-L98"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（xlsx 字节生成后执行）",
+      "action": "cosClientUtils.uploadTmpFile(bytes, CosFilePathEnum.EXCEL, FileSuffixEnum.XLSX) 生成 shy/tmp{yyyyMMdd}/excel/{时间戳}.xlsx 文件，经 uploadFile 执行 COS putObject 并 genKey 返回 CDN 地址",
+      "targets": ["COS 临时目录", "CDN 地址"],
+      "outcome": "返回模板文件 URL；putObject 抛 CosClientException 时返回空字符串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1158-L1169",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（模板上传完成后执行）",
+      "action": "return ResponseUtil.ok(excelTemplate) 以 JSON 返回模板下载地址（HTTP 200、业务码 0）",
+      "targets": ["HTTP 响应"],
+      "outcome": "返回单位导入模板的远程文件地址",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminUserManageController.java#L252-L257",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "FIELD_OPTION_COUNT 选项计数键",
+      "detail": "fillOptionCounter 在 L47 分支下 redisUtil.get 逐个读取启用计数选项的计数值并回填字段 option.c，异常被静默吞掉",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L41-L56",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 临时目录 shy/tmp{yyyyMMdd}/excel/*.xlsx",
+      "detail": "uploadTmpFile→uploadFile 将生成的模板字节 putObject 到对象存储并返回 CDN 地址（文件名含 nginx-sync/ 时设置 no-cache）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1158-L1169",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "ExcelUtils 内部 needHead 为真且 headers、clazz 同时为空",
+      "result": "返回 HTTP 200、业务码 447，提示“excel表头数据不能为空！”（本流程 headers 非空，正常不触发）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L114",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "租户未配置全局表单（formConfig 为 null）",
+      "result": "formConfig.getCompanyForm() 可能抛 NullPointerException，经全局异常处理返回错误",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L291-L327"
+      ]
+    },
+    {
+      "condition": "COS putObject 抛 CosClientException",
+      "result": "异常被 catch 仅记录日志，uploadFile 返回空字符串，接口仍返回 HTTP 200、业务码 0 但 data 为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    },
+    {
+      "condition": "Excel 写入过程抛异常",
+      "result": "异常被 catch 记录日志后返回空 byte[]，仍按空文件上传，接口不报错",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L111-L148"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "SubjectEnum.COMPANY_FIELD_FORM 与 formConfig.companyForm 的映射细节未在摘要中展示",
+    "ExcelUtils 的 cellStyle/customerStyle/getLongTextCellWriteHandler 源码被截断，样式细节不确定",
+    "COS bucket、CDN 前缀等对象存储配置来自外部配置，静态摘要未展示"
+  ]
+}

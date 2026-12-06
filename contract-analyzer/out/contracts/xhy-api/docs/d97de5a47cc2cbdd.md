@@ -111,6 +111,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -140,7 +141,39 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端证书列表查询接口（POST /admin/cert/searchMemberCerts），接收 CertSearchBo 请求体；需管理端 Bearer 令牌认证（/admin 主体校验），并经过请求签名、请求体缓存与 TenantShIdBody.shId 覆盖等横切规则。流程为按检索条件先查表单答案定位 recordId，再分页查询 zp_member_cert 并回填证书名、持有人、状态与表单答案，返回 list/total。只读接口，无写库与 Feign，仅在字段选项计数分支读取 Redis 缓存。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @Validated(Valid.Page) 请求体 CertSearchBo，调用 certService.searchMemberCerts 进入业务层 | AdminCertController#searchMemberCerts | 进入会员证书查询流程 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L453-L458`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | certSearchBo.checkSortField() 规整并校验排序字段，避免非法排序参数 | CertSearchBo.checkSortField | 排序字段就绪，继续处理检索条件 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L246-L248` |
+| 3 | 仅在 L250 if (CollUtil.isNotEmpty(certSearchBo.getSearchCondition())) 成立时触发 | certMapper.selectByPrimaryKey 读 zp_cert 取 formId；formService.searchRecord 经 getByConditions 查 xhy_form_answer 得 recordId；异常被 catch 后返回空 map | zp_cert, xhy_form_answer | certSearchBo.ids 被填充；无匹配时直接返回空 map | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L250-L258`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2525-L2531` |
+| 4 | 无条件（前置校验通过后执行） | PageHelper.startPage(page,size) 开启分页后 memberCertMapper.searchMemberCerts(certSearchBo) 按 XML 动态 SQL 分页查询 zp_member_cert 并关联 zp_cert | zp_member_cert | 得到会员证分页列表 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L261-L263`, `xhy-biz/xhy-biz-cert/src/main/resources/com/shy/db/dao/ZpMemberCertMapper.xml#L267-L317` |
+| 5 | 无条件（前置校验通过后执行） | setCertName 调 certTemplateService.getCertByIds 读 zp_cert 回填证书名/类型，并对手机号脱敏 | zp_cert, certTemplateService.getCertByIds | 证书名与脱敏手机号回填 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L481-L492`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L590-L598` |
+| 6 | 无条件（前置校验通过后执行） | setCertOwner 调 userService.getByIds 与 companyService.getByIds 回填证书持有人（单位名称或用户名） | userService.getByIds, companyService.getByIds | certOwn 字段填充 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L550-L568` |
+| 7 | 无条件（前置校验通过后执行） | setStatus 依据 invalid/online/awardStatus 计算状态文本：已作废、已下线、已颁发、未颁发 | ZpMemberCert.status | status 字段填充 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L495-L504` |
+| 8 | 仅在 L268 if (certSearchBo.getCertId() != null) 成立时触发 | 再次读 zp_cert；setListColumnFormAnswers 读 xhy_form_answer/xhy_form_field/xhy_global_form_config 回填表单答案；fillUnawardReason 调 getPermitList 补未颁发原因 | xhy_form_answer, certTemplateService.getPermitList | 列表回填字段答案与未颁发缺项原因 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L268-L272`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L513-L538` |
+| 9 | 无条件（前置校验通过后执行） | map 放入 list 与 total（PageInfo.of(list).getTotal()），经 ResponseUtil.ok 返回 | ResponseUtil.ok | HTTP 200、业务码 0，返回 {list,total} | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L275-L278`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.FIELD_OPTION_COUNT:<fieldId>:<optionId>`：getFields 内 fillOptionCounter 在 counterEnable 且有 option 的分支读取字段选项计数缓存，异常被静默忽略（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L41-L56`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L142`）
+
+### 5.3 边界条件与异常分支
+
+- searchCondition 非空但表单答案无匹配记录 → searchRecord 抛出 ValidateException("暂无数据！")，被 catch 捕获后返回空 map（HTTP 200、业务码 0，无 list/total）（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertQueryServiceImpl.java#L253-L257`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2528-L2529`）
+- certId 非空且 getPermitList 按主键查不到证书模板 → HTTP 200、业务码 447，提示“证书模板不存在”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L305-L307`）
+- 多模板链路 getLevelPermitField 按 certId+shId 查不到证书模板 → HTTP 200、业务码 447，提示“未找到证书模板！”（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L846-L849`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- searchMemberCerts 的 XML 动态 SQL 过滤条件由 choose/foreach/if 组合决定，未逐条展开
+- setCertOwner 依赖的 userService/companyService.getByIds 底层查询未在切片中展开
+- fillUnawardReason 调用的 getPermitList、getAnsByRecordIds 源码被预算截断，内部细节未完全展开
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

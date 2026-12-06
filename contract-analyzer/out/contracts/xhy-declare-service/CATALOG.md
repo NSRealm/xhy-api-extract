@@ -341,7 +341,7 @@
 | `GET` | `/admin/declaration/server/certFillInfo` | 项目申报发证预填信息 | `public_ignore_path` | `COMPLEX` | `xhy_project_declaration_result_type`, `xhy_project_declare_record` | [✨ LLM](docs/2776657bbd216069.md) |
 | `GET` | `/admin/declaration/server/recordDetail` | 申报详情 | `public_ignore_path` | `COMPLEX` | `xhy_project_declaration`, `xhy_project_declaration_type`, `xhy_project_declaration_type_page` ... | [✨ LLM](docs/c6dc01a226dab49e.md) |
 | `POST` | `/admin/declaration/server/getRecordInfo` | 获取record信息 | `public_ignore_path` | `SIMPLE_CRUD` | `xhy_project_declaration` | [✨ LLM](docs/e56cc6632325ab9d.md) |
-| `POST` | `/admin/declaration/server/getDeclareResultDisplayNamesByRecordIds` | 按申报记录批量取评审结果展示名（表决列表等） | `public_ignore_path` | `BRANCHED` | `xhy_project_declaration_result_log`, `xhy_project_declaration_result_type`, `xhy_project_declare_record` | [✨ LLM](docs/18b85f8f3f046361.md) |
+| `POST` | `/admin/declaration/server/getDeclareResultDisplayNamesByRecordIds` | 按申报记录批量取评审结果展示名（表决列表等） | `public_ignore_path` | `COMPLEX` | `xhy_project_declaration_result_log`, `xhy_project_declaration_result_type`, `xhy_project_declare_record` | [✨ LLM](docs/18b85f8f3f046361.md) |
 | `GET` | `/admin/declaration/server/getRecordById` | 获取record信息 | `public_ignore_path` | `SIMPLE_CRUD` | `xhy_project_declaration`, `xhy_project_declare_record` | [✨ LLM](docs/c34ca298e89c7df7.md) |
 | `POST` | `/admin/declaration/server/updatePay` | 修改支付信息 | `public_ignore_path` | `BRANCHED` | `xhy_project_declare_record` | [✨ LLM](docs/43e5a4a36ab3ef31.md) |
 | `GET` | `/admin/declaration/server/getDeclareFormId` |  | `public_ignore_path` | `BRANCHED` | `xhy_project_declaration` | [✨ LLM](docs/8a1a95edbd5e7708.md) |

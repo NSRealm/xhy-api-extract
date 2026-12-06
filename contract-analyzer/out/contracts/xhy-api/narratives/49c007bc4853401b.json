@@ -1,0 +1,170 @@
+{
+  "summary": "会员端将指定站内消息标记为已读（POST /mina/wx/message/{id}/read），接收路径参数 id 与查询参数 readStatus（默认 1）。/mina/** 走 Bearer/内网免登等准入并做请求签名校验；流程先按主键查 xhy_user_message（Console 专用类型抛 447），再更新其已读状态，最后在消息类型为服务窗口咨询且 readStatus=1 时把 zp_member_consult 状态更新为待处理。主要副作用为两次写库。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收路径参数 id 与查询参数 readStatus（默认 1），调用 messageService.readById(id, readStatus)",
+      "targets": [
+        "messageService.readById"
+      ],
+      "outcome": "进入消息已读处理流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMessageController.java#L31-L33"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "执行 userMessageMapper.selectByPrimaryKey(messageId) 按主键读取 xhy_user_message 消息实体",
+      "targets": [
+        "xhy_user_message",
+        "userMessageMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到消息实体 message，供类型校验与状态更新使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L450-L452"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L454 if (message != null && CONSOLE_ONLY_TYPES.contains(message.getType())) 成立时触发",
+      "action": "消息命中 CONSOLE_ONLY_TYPES 时抛出 ValidateException(\"请在管理后台查看此提醒！\")，终止已读流程",
+      "targets": [
+        "CONSOLE_ONLY_TYPES"
+      ],
+      "outcome": "抛出 ValidateException，由全局异常处理返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L453-L455"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "设置 message.readStatus=readStatus、updateTime=当前时间后执行 userMessageMapper.updateByPrimaryKeySelective(message) 更新 xhy_user_message",
+      "targets": [
+        "xhy_user_message",
+        "userMessageMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "消息已读状态与更新时间落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L118-L121"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L35 if (SystemMessageTypeEnum.MEMBER_SERVICE_NOTICE.getType() == message.getType() && readStatus == 1) 时触发",
+      "action": "调用 memberServiceService.updateConsultStatus(message.getLinkId(), 0) 把服务窗口咨询置为待处理",
+      "targets": [
+        "memberServiceService.updateConsultStatus"
+      ],
+      "outcome": "进入咨询状态同步流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMessageController.java#L34-L36"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L35 if (SystemMessageTypeEnum.MEMBER_SERVICE_NOTICE.getType() == message.getType() && readStatus == 1) 时触发",
+      "action": "执行 memberConsultMapper.selectByPrimaryKey(consultId) 按主键读取 zp_member_consult 咨询记录",
+      "targets": [
+        "zp_member_consult",
+        "memberConsultMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到 existing 记录，用于是否存在、是否已删除、是否已处理的状态判断",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L764-L766"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L35 if (SystemMessageTypeEnum.MEMBER_SERVICE_NOTICE.getType() == message.getType() && readStatus == 1) 时触发",
+      "action": "执行 memberConsultMapper.updateByExampleSelective(consult,example)，按 id+shId+deleted=false+原状态匹配把 zp_member_consult 状态更新为 0",
+      "targets": [
+        "zp_member_consult",
+        "memberConsultMapper.updateByExampleSelective"
+      ],
+      "outcome": "咨询记录被置为待处理；existing 为空/已删除/原状态为 1 时提前 return 不更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L772-L778"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（上述分支处理完成后执行）",
+      "action": "返回 ResponseUtil.ok()",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMessageController.java#L38"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.updateByPrimaryKeySelective(message) 更新消息 readStatus 与 updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L118-L121"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_consult",
+      "detail": "memberConsultMapper.updateByExampleSelective(consult,example) 在服务窗口咨询消息被读时把咨询状态改为待处理",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L772-L778"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberServiceServiceImpl.updateConsultStatus",
+      "detail": "@DataSource(DataSourceType.WRITE) 切换写数据源执行咨询状态更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L763-L765"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id/readStatus 参数类型转换失败（如 readStatus 非整数）",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "消息类型属于 CONSOLE_ONLY_TYPES",
+      "result": "返回 HTTP 200、业务码 447，提示“请在管理后台查看此提醒！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L454-L455",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "咨询记录不存在、已删除或状态已为 1",
+      "result": "不更新 zp_member_consult，仍返回 HTTP 200、业务码 0（仅消息已读）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L768-L771"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "id 不存在时 getById 返回 null，readById 随后直接调用 message.setReadStatus，异常映射未在 digest 中明确。",
+    "CONSOLE_ONLY_TYPES 包含哪些消息类型，digest 未给出具体集合。",
+    "消息表更新与咨询表更新是否处于同一事务，digest 未体现。",
+    "message.getLinkId() 为空时 updateConsultStatus 的主键查询行为未静态确认。"
+  ]
+}

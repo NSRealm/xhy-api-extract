@@ -1,0 +1,159 @@
+{
+  "summary": "管理端接口，更新指定会员的缴费截止日期：@RequestShId 注入租户 shId，memberId/payedTo 为必填参数，需管理端 Bearer 令牌并通过 @Idempotent 幂等防重。服务层先按 id+shId 查 xhy_member，不存在抛 ValidateException（业务码 447）；随后更新 xhy_member 的 payedTo/hasSync/updateTime，并 upsert 字段表单 xhy_form_answer 的缴费截止日期字段，全程受 @Transactional 保护。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 POST /admin/user/updatePayedTo，注入 shId 并绑定必填 memberId/payedTo，@Idempotent 防重后调用 memberService.updatePayedTo",
+      "targets": [
+        "AdminMemberController#updatePayedTo"
+      ],
+      "outcome": "进入服务层更新流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L505-L511",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L508"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 id+shId 查询会员：memberMapper.selectByPrimaryKeyWithTenant(memberId,shId)，避免跨协会修改",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "命中返回会员实体，未命中返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L817"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L818 if (member == null) 成立时触发",
+      "action": "会员不存在时抛出 ValidateException(\"会员不存在！\")",
+      "targets": [
+        "member"
+      ],
+      "outcome": "抛业务异常，经全局异常处理器返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L818-L819"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "覆盖 member.payedTo/hasSync=false/updateTime 后执行 memberMapper.updateByPrimaryKeySelective(member) 写库",
+      "targets": [
+        "xhy_member"
+      ],
+      "outcome": "会员缴费截止日期持久化",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L821-L824"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formService.getGlobalFormConfig(shId) 查 xhy_global_form_config，取会员字段池表单 formId",
+      "targets": [
+        "xhy_global_form_config"
+      ],
+      "outcome": "得到表单配置并解析 subjectPoolForm(MEMBER_FIELD_FORM)",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3645-L3646",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "answerMapper.upsertSingleFieldAnswer 将 payedTo 格式化为 yyyy-MM-dd 后 upsert 到 xhy_form_answer 的 PAYED_TO 字段",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "会员字段表单答案被新增或更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3647",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L22-25"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器返回 ResponseUtil.ok()",
+      "targets": [
+        "HTTP 响应"
+      ],
+      "outcome": "HTTP 200、业务码 0，无业务数据",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L510",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.updateByPrimaryKeySelective(member) 更新 payed_to/has_sync/update_time",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L824"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.upsertSingleFieldAnswer 按 shId+formId+recordId+PAYED_TO 字段 upsert 缴费截止日期答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3647"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberFeeServiceImpl#updatePayedTo",
+      "detail": "@Transactional(rollbackFor = Exception.class) 事务边界，会员更新或表单答案写入失败时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L814"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 memberId 或 payedTo",
+      "result": "返回 HTTP 200、业务码 443（参数缺失，MissingServletRequestParameterException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "memberId/payedTo 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（参数类型错误）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "shId 上下文注入失败（如 @RequestShId 解析异常）",
+      "result": "返回 HTTP 200、业务码 426（上下文/登录信息缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "仅在 L818 if (member == null) 成立时触发（会员不存在或不属于当前 shId）",
+      "result": "返回 HTTP 200、业务码 447，提示 会员不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L819",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "payedTo 为 java.util.Date 的 query/form 绑定格式依赖 Spring 默认转换规则，digest 未展开。",
+    "全局表单配置不存在或 subjectPoolForm 未配置 MEMBER_FIELD_FORM 时的行为未在切片中体现。",
+    "upsertSingleFieldAnswer 依赖的 XhyFormAnswerMapper 动态 SQL 仅给出片段，冲突键策略未完全展开。",
+    "会员不存在异常经 GlobeExceptionHandler 映射为 447 的具体方法未逐行展开。"
+  ]
+}

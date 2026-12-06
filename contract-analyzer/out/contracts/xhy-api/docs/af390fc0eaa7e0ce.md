@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -71,7 +71,32 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端 GET /mina/wx/activity/prize/receive 领取奖品接口，/mina/** 匿名可达并受 Bearer/内网鉴权与请求签名校验等横切规则约束。控制器接收必填 shId、prizeUserId 后调用 activityPrizeUserService.receivePrize，按主键选择性更新 zp_activity_prize_user 的领取时间与更新时间，最后返回统一成功响应；无事务、无 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器 receivePrizeNew(shId, prizeUserId) 绑定两个必填 query 参数并调用 activityPrizeUserService.receivePrize(shId, prizeUserId) | WxActivityController.receivePrizeNew, ActivityPrizeUserServiceImpl.receivePrize | 进入领取奖品业务逻辑 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityController.java#L263-L265`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L133` |
+| 2 | 无条件（前置校验通过后执行） | 构造 TkActivityPrizeUser，setId(prizeUserId)、setReceiveTime(new Date()) 与 setUpdateTime(new Date()) | TkActivityPrizeUser | 组装出仅含主键与时间字段的待更新实体 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L134-L137` |
+| 3 | 无条件（前置校验通过后执行） | 执行 activityPrizeUserMapper.updateByPrimaryKeySelective(prizeUser)，按主键选择性更新表 zp_activity_prize_user | zp_activity_prize_user | 领奖记录的 receive_time/update_time 被写库更新 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L138` |
+| 4 | 无条件（前置校验通过后执行） | 控制器调用 ResponseUtil.ok() 返回统一成功结构 | ResponseUtil.ok | HTTP 200、业务码 0，响应体不带业务数据 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityController.java#L264-L265`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_activity_prize_user`：activityPrizeUserMapper.updateByPrimaryKeySelective(prizeUser) 按主键选择性更新奖品领取记录的 receive_time 与 update_time（DML，无事务包裹）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityPrizeUserServiceImpl.java#L138`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId 或 prizeUserId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/prizeUserId 传入非整数导致类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- prizeUserId 对应记录不存在时 updateByPrimaryKeySelective 影响 0 行，接口仍返回成功，digest 未给出受影响行数校验逻辑。
+- 请求签名校验的开关、白名单与防重放窗口由 SignValidInterceptor 等横切实现决定，digest 未展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

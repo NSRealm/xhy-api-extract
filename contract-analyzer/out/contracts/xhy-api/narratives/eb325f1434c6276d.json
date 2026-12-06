@@ -1,0 +1,137 @@
+{
+  "summary": "会员端退出登录接口（POST /mina/wx/user/logout），属 /mina/** 匿名准入+Bearer 令牌（Redis 会话）认证体系，并受请求签名、请求体缓存等横切规则约束。入参 userId 先查 zp_login 未删除登录记录（loginMapper.selectByExample），再逐条把 userId 置 0（loginMapper.updateByPrimaryKeySelective），随后 tokenUtils.updatePrincipal(0L,0L,0L) 清空 Redis 令牌中的 userId/memberId/companyId，最后返回统一成功响应。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "接收并解析必填参数 userId（query 或 form）；缺失或类型错误由全局异常处理器返回 443/445",
+      "targets": ["userId", "GlobeExceptionHandler"],
+      "outcome": "参数合法后进入退出登录逻辑",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L270-L281",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 loginService.clearUserIdByUserId(userId)：userId 为空或 0 直接返回，否则 loginMapper.selectByExample(query) 查 zp_login（userId 等值、deleted=0）",
+      "targets": ["zp_login", "loginMapper.selectByExample(query)", "clearUserIdByUserId"],
+      "outcome": "得到该 userId 的未删除登录记录列表（设备数有限，约 5 条以内）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L326"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "循环对每条记录构造仅含 id 与 userId=0L 的 ZpLogin，执行 loginMapper.updateByPrimaryKeySelective(update) 更新 zp_login",
+      "targets": ["zp_login", "loginMapper.updateByPrimaryKeySelective(update)"],
+      "outcome": "登录记录保留但 userId 置 0，身份解绑；主键等值更新避免间隙锁",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L331"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 tokenUtils.updatePrincipal(0L,0L,0L)：取请求上下文并 getTokenKey 解析 Authorization 中的 Bearer token，再读 Redis 会话 Authentication 与 AccessToken",
+      "targets": ["TokenUtils.updatePrincipal", "getTokenKey", "XhyPrincipal"],
+      "outcome": "请求上下文缺失抛 ValidateException(447)；无 token 或 authentication 为 null 抛 AuthorityExpiredException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L81-L106",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L124-L138"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将 XhyPrincipal 的 userId/memberId/companyId 置 0，并 redisTokenStore.storeAccessToken(accessToken, tokenExpireTime) 写回 Redis 令牌会话",
+      "targets": ["redisTokenStore", "AccessToken"],
+      "outcome": "Redis 令牌中关联的用户/会员/企业身份被清空",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L81-L106"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件",
+      "action": "返回 ResponseUtil.ok() 统一成功响应",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0 的空成功体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L270-L281",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "clearUserIdByUserId 中 loginMapper.updateByPrimaryKeySelective(update) 将 zp_login 各登录记录的 user_id 置 0（记录保留、身份解绑）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L331"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "Redis 令牌会话 redisTokenStore",
+      "detail": "tokenUtils.updatePrincipal(0L,0L,0L) 修改 XhyPrincipal 后由 redisTokenStore.storeAccessToken 覆盖写回 Redis 访问令牌",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L81-L106"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带必填参数 userId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "userId 类型转换失败（非数字）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "请求上下文缺失，RequestContextUtil.getRequest() 返回 null",
+      "result": "抛出 ValidateException，返回 HTTP 200、业务码 447（未获取到请求信息！）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L90"
+      ]
+    },
+    {
+      "condition": "未携带 Bearer token（getTokenKey mustExist=true 且 token 为空白）",
+      "result": "抛出 AuthorityExpiredException，HTTP 200 业务失败（登录过期，客户端重登+重放）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L135"
+      ]
+    },
+    {
+      "condition": "Redis 会话已失效（readAuthentication 返回 null）",
+      "result": "抛出 AuthorityExpiredException，HTTP 200 业务失败（登录过期）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L96"
+      ]
+    },
+    {
+      "condition": "userId 为 null 或 0",
+      "result": "clearUserIdByUserId 直接返回，zp_login 不更新；但令牌更新仍会执行，成功后返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L317-L333"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "AuthorityExpiredException 的具体业务码未在 digest 中给出（仅给出 HTTP 200 与异常类型）。",
+    "redisTokenStore 的底层 Redis 键结构与 tokenExpireTime 取值由外部配置决定，未在包内展开。",
+    "updatePrincipal 中 accessToken 为空时未显式判空，可能存在 NPE，需运行期确认。"
+  ]
+}

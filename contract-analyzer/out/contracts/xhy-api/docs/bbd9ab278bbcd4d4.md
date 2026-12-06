@@ -52,8 +52,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `426` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（7 处） |
 
@@ -79,7 +79,48 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mms/specialFile/read 读取共享文件地址，需 Bearer 令牌（开发环境内网可免登）与请求签名校验，@LoginInfo 注入主体。服务层按 id 查 zp_special_file 校验租户/删除/发布态，再按会员标签（L298）或角色等级（L300）判定可读性，不可读清空 fileUrl 返回 426。有效用户可读时经 addInteractive 写 zp_article_interactive（必要时初始化 zp_role）并发布学习时长事件，整体在事务内。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 读出参 shId、id 后调 specialFileService.read；服务层 specialFileMapper.selectByPrimaryKey(id) 读 zp_special_file 校验状态 | zp_special_file, specialFileMapper.selectByPrimaryKey | 校验不通过抛 ValidateException，返回业务码 447 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSpecialFileController.java#L40-L44`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L290-L294` |
+| 2 | 仅在 L298 if (Objects.equals(file.getPermissionType(),ZpSpecialFile.PERMISSION_BY_MEMBER_TAG)) 成立时触发 | getReadableMemberTagIds 读取会员、用户、标签与员工权限链多张表（xhy_member_user、xhy_member、xhy_tag_subject、xhy_tag），计算可读标签并校验标签命中 | xhy_tag_subject, xhy_member, xhy_tag | 得到会员标签维度的 canRead 判定 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L113-L134`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L282` |
+| 3 | 仅在 L300 if (file.getPermissionType() == null \|\| file.getPermissionType() == ZpSpecialFile.PERMISSION_BY_ROLE) 成立时触发 | resourcePermissionSpi.getUserRoleCode 取用户角色等级并与 file.roleCode 比较；其它 permissionType 置 canRead=false | resourcePermissionSpi.getUserRoleCode, zp_role | 得到角色等级维度的 canRead 判定 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L300-L305`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/ResourcePermissionSpiImpl.java#L56-L59` |
+| 4 | 仅在 L306 if (!canRead) 成立时触发 | canRead=false 时执行 file.setFileUrl(null)，避免向无权限用户返回文件地址 | ZpSpecialFile.fileUrl | 控制器返回 noResource，业务码 426 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L306-L308` |
+| 5 | 无条件（前置校验通过后执行） | setFilePermission 调 roleService.getList(shId)，由 roleMapper.selectByExample 读 zp_role，构造 roleCode<4 的角色名映射 | zp_role, roleMapper.selectByExample | 得到角色名映射用于回填 permission | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L93-L96`, `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L213` |
+| 6 | 仅在 L36 if (roleList == null \|\| roleList.isEmpty()) 成立时触发 | RoleServiceImpl.getList 发现角色列表为空时初始化默认角色，执行 roleMapper.batchInsertSelective(list) 批量写入 zp_role | zp_role, roleMapper.batchInsertSelective | 协会默认角色被初始化 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L43` |
+| 7 | 仅在 L298 if (Objects.equals(file.getPermissionType(),ZpSpecialFile.PERMISSION_BY_MEMBER_TAG)) 成立时触发 | tagService.getTagByIds(tagIds) 读 xhy_tag，按 permissionType 用标签名或角色名回填 file.permission | xhy_tag, tagService.getTagByIds | permission 展示名被回填 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/TagServiceImpl.java#L326`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L97-L110` |
+| 8 | 仅在 L311 if (userId != null && userId > 0 && file.getFileUrl() != null) 成立时触发 | 构造 type=8、articleId=id 的 ZpArticleInteractive 记录，调用 articleInteractiveService.addInteractive(viewRecords) 进入互动写库流程 | zp_article_interactive, articleInteractiveService.addInteractive | 进入 addInteractive 的判重与写库流程 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L311-L317` |
+| 9 | 仅在 L120 if (record.getUserId() != null && record.getUserId() > 0) 成立时触发 | getInteractiveByUserId 执行 articleInteractiveMapper.selectByExampleLimitOne(example) 读 zp_article_interactive 判重 | zp_article_interactive | 得到 exist 记录用于后续更新或插入分支 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L168`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L120-L123` |
+| 10 | 仅在 L129 if (exist != null) 成立时触发 | 已有记录时回填 id、views=原值+1、updateTime，articleInteractiveMapper.updateByPrimaryKeySelective(record) 更新 zp_article_interactive | zp_article_interactive, articleInteractiveMapper.updateByPrimaryKeySelective | 浏览记录被更新、浏览数累加 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L129-L136` |
+| 11 | 仅在 L129 else !(exist != null) 成立时触发 | 无记录时用 SequenceUtils.getLongSequence() 生成 id，并 articleInteractiveMapper.insertSelective(record) 插入 zp_article_interactive | zp_article_interactive, articleInteractiveMapper.insertSelective | 新增一条阅读互动记录 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L138-L139` |
+| 12 | 仅在 L311 if (userId != null && userId > 0 && file.getFileUrl() != null) 成立时触发 | addInteractive 末尾按主键回读 zp_article_interactive，并由 publishStudyTimeChanged 调 eventPublisher.publishEvent 发布学习时长事件 | ApplicationEventPublisher.publishEvent, TrainingStudentChangedEvent.studyTime | 学习时长变更事件被发布 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L142`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L345` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_article_interactive`：articleInteractiveMapper.updateByPrimaryKeySelective(record)（L129 if exist 分支）与 articleInteractiveMapper.insertSelective(record)（L129 else 分支）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L136`, `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L139`）
+- **db_write** `zp_role`：roleMapper.batchInsertSelective(list) 在 L36 if (roleList == null || roleList.isEmpty()) 分支初始化默认角色（`xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/RoleServiceImpl.java#L43`）
+- **transaction** `SpecialFileServiceImpl.read 事务`：@Transactional(rollbackFor=Exception.class) 包裹读取、权限判定、角色初始化、互动写库与事件发布（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L288`）
+- **event** `TrainingStudentChangedEvent.studyTime`：eventPublisher.publishEvent 发布学习时长变更事件（L311 分支内），监听方与提交时机不在静态事实内（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L345`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId 或 id → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId/id 非整数或参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 文件不存在、shId 不一致、已删除或未发布 → 返回 HTTP 200、业务码 447（ValidateException 文件不存在或已失效！）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L292-L294`）
+- canRead=false（不满足会员标签或角色等级权限） → fileUrl 被置空，返回 HTTP 200、业务码 426（noResource）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SpecialFileServiceImpl.java#L306-L308`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- addInteractive 固定 type=8，课时（type=7）的课程匹配、学时重复等校验分支在本接口不触发。
+- UserPermissionServiceImpl 与 RoleServiceImpl.getList 源码被截断，角色等级比较与默认角色内容未静态确认。
+- xhy_tag 读取的 branch=L298 为静态闭包对本接口调用链的标记，setFilePermission 中该调用本身无显式条件。
+- 源码切片标记 SLICE_TRUNCATED（保留 24/54），部分下层方法体未展示，动态 SQL 以 XML 为准。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

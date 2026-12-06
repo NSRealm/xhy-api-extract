@@ -1,0 +1,96 @@
+{
+  "summary": "POST /mms/pay/freePay：MMS 登录主体发起 0 元支付。接口要求 Bearer 令牌并受 @Idempotent 幂等锁保护；先按 orderType 判定是否报名订单，报名订单（含历史别名 3/5/6/9/13）用主体身份覆盖 shId/userId/memberId，并经 requestMapper.selectByPrimaryKey 读 xhy_sign_up_request 校验 requestId 归属；随后 getPayHandler 取 AbstractPayHandler 并调用 freePay。静态闭包内无写库、无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@Validated 绑定 MinaPreOrderDto 请求体并注入 @LoginInfo principal，setMemberFeePricingV2Supported(true) 后调用 applySignUpOrderPrincipal(preOrderDto, principal)。",
+      "targets": ["MinaPreOrderDto", "XhyPrincipal"],
+      "outcome": "完成参数绑定与登录主体注入，进入报名订单判定。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L163-L165"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payHandlerContext.isSignUpOrderType(orderType) 判定是否报名订单；signType 非空但 orderType 非报名类型时 AssertUtils.error 拒绝。",
+      "targets": ["PayHandlerContext", "MinaPreOrderDto"],
+      "outcome": "得到 signUpOrder 标记；不匹配返回 HTTP 200 业务码 447「订单类型与报名类型不匹配！」。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L437-L438", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L55-L60"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 signUpOrder 为 true 时触发",
+      "action": "校验主体 shId/userId 与 requestId 非空，signUpRequestService.getRequestById → requestMapper.selectByPrimaryKey(requestId) 读 xhy_sign_up_request，并核对 deleted/shId/userId。",
+      "targets": ["xhy_sign_up_request"],
+      "outcome": "通过后用主体身份覆盖 order 的 shId/userId/memberId（空 memberId 归整为 0）；失败返回 447。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L442-L452", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L44-L49"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L166 if (!signUpOrder) 成立时触发",
+      "action": "非报名订单分支：requirePrincipalShId、userId>0 时写入主体 userId，normalizeMemberId 规整 memberId。",
+      "targets": ["MinaPreOrderDto", "XhyPrincipal"],
+      "outcome": "补全非报名订单身份字段；无 shId 返回业务码 447「未找到当前登录协会！」。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L166-L172", "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L359-L362"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 ZpLogin（shId/userId/memberId），调用 payHandlerContext.getPayHandler(orderType) 获取处理器。",
+      "targets": ["ZpLogin", "AbstractPayHandler"],
+      "outcome": "得到订单类型对应处理器；为 null 时返回 ResponseUtil.badArgument()（HTTP 200 业务码 443）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L173-L180", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-L49"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "payHandler.freePay(preOrderDto, login) 执行 0 元支付，随后 ResponseUtil.ok() 返回。",
+      "targets": ["AbstractPayHandler.freePay"],
+      "outcome": "HTTP 200 业务码 0；写库/通知等副作用由具体 PayHandler 实现完成，不在本接口静态闭包内。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L181-L182", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L473-L476"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "报名订单传入非空 signType 但 orderType 不属于报名类型",
+      "result": "返回 HTTP 200、业务码 447，提示「订单类型与报名类型不匹配！」。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L438"]
+    },
+    {
+      "condition": "报名订单未传 requestId",
+      "result": "返回 HTTP 200、业务码 447，提示「报名请求ID不能为空！」。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L444"]
+    },
+    {
+      "condition": "requestId 对应报名申请不存在、已删除或 shId/userId 与当前主体不符",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到当前用户的报名记录！」。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L446-L449"]
+    },
+    {
+      "condition": "登录主体为空或缺少 shId",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到当前登录协会！」。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L360"]
+    },
+    {
+      "condition": "报名订单主体无有效 userId（为空或小于等于 0）",
+      "result": "抛出 NeedLoginException，经全局异常处理返回 HTTP 200（登录态失效）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L365-L366"]
+    },
+    {
+      "condition": "orderType 未匹配到任何支付处理器",
+      "result": "返回 HTTP 200、业务码 443（ResponseUtil.badArgument）。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L178-L179", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "登录主体上下文注入失败（@LoginInfo 解析异常）",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    }
+  ],
+  "uncertainties": [
+    "报名别名到 SignUpPayHandler 的映射及其它订单类型处理器实现不在闭包内，freePay 实际写库/通知行为无法静态确认。",
+    "@Idempotent 幂等键的构成及本接口参数参与方式由通用切面与 IdempotentKeyUtil 决定，未在闭包内展开。",
+    "签名校验 SignValidInterceptor 的放行白名单与版本策略细节未展开，仅确认接口处于签名拦截链路。"
+  ]
+}

@@ -54,8 +54,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -270,7 +270,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端审批记录查询接口，按流程 ID 返回该流程的审批日志列表，供管理端展示审批轨迹。需管理端鉴权/内网免登与请求签名防重放，shId 由 @RequestShId 注入，processId 为必填 query 参数。数据流为经 ProcessLogSupport 调用 processLogMapper.findByProcessId(shId,processId,userId=null,null) 执行动态 SQL 查询，涉及 xhy_process_log、xhy_user、xhy_process_node、xhy_company，纯只读。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端鉴权（Bearer 令牌/内网免登、签名防重放）通过后进入 searchProcessLogs，@RequestShId 解析 shId、@RequestParam 绑定必填 processId，调用 processService.findByProcessId(shId,processId,null) | AdminProcessController.searchProcessLogs, processService.findByProcessId | 获得查询条件，进入审批日志查询链路 | `xhy-api/src/main/java/com/shy/admin/controller/AdminProcessController.java#L224-L227`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessServiceImpl.java#L146-L148` |
+| 2 | 无条件（前置校验通过后执行） | 经 ProcessLogServiceImpl 逐层透传到 processLogSupport.findByProcessId，执行 processLogMapper.findByProcessId(shId,processId,userId,null) | ProcessLogSupport.findByProcessId | 进入 Mapper 动态 SQL 查询 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessLogServiceImpl.java#L110-L112`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L74-L75` |
+| 3 | 无条件（前置校验通过后执行） | MyBatis 动态 SQL 按 shId、processId 及 if 条件联查审批日志及用户、节点、单位信息 | xhy_process_log 联查 xhy_user/xhy_process_node/xhy_company | 得到该流程的审批日志结果集 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L75`, `xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessLogMapper.xml#L67-84` |
+| 4 | 无条件（前置校验通过后执行） | 返回日志列表，控制器用 ResponseUtil.ok(...) 包装为统一响应 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 的审批记录列表 | `xhy-api/src/main/java/com/shy/admin/controller/AdminProcessController.java#L227`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 processId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- processId 参数类型转换失败（如传入非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 流程不存在或该流程无审批日志（查询结果为空） → 返回 HTTP 200、业务码 0，data 为空列表，不抛业务异常（`xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessLogSupport.java#L74-L75`, `xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessLogMapper.xml#L67-84`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- findByProcessId 的 XML 动态 SQL（if 条件、是否过滤已回滚日志、join 方式）未在摘要中完整展开。
+- userId 固定传 null 时 SQL 中的用户过滤分支行为不确定。
+- XhyProcessLog 的最终序列化字段未在摘要源码中完整展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

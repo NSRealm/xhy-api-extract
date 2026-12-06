@@ -1,0 +1,234 @@
+{
+  "summary": "接口 POST /server/election/project/invalidate 接收 shId、sourceBizType、sourceBizId 三个必填请求参数，位于安全链白名单（SecurityConfig L197-L200 跳过认证），异常统一映射 443/445/447。invalidateProjectElection 在 @Transactional(rollbackFor=Exception.class) 中按来源查找项目选举（不存在直接返回 false），确认 xhy_election_commit_record 无投票记录后逻辑删除 xhy_election 并清空 xhy_election_options/xhy_election_user/xhy_election_subject；存在关联任务时再逻辑删除 xhy_task 及其 xhy_task_executor，成功返回 true。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（接口入口，安全链白名单放行）",
+      "action": "接收 POST /invalidate 的 @RequestParam shId(Integer)、sourceBizType(String)、sourceBizId(Long)，调用 electionService.invalidateProjectElection(...)；方法标注 @Transactional(rollbackFor=Exception.class)",
+      "targets": [
+        "ProjectElectionServer#invalidate"
+      ],
+      "outcome": "进入事务方法；缺参返回 443，类型转换失败返回 445（均为 HTTP 200）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/ProjectElectionServer.java#L63-L67",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L936"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（事务开启后首先执行）",
+      "action": "findProjectElection 通过 electionMapper.selectByExampleLimitOne 读取 xhy_election（shId+sourceBizType+sourceBizId+deleted=false）；为空时直接 return false",
+      "targets": [
+        "xhy_election"
+      ],
+      "outcome": "无匹配选举返回 HTTP 200、data=false，不做任何写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L998",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L938-L941"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（选举存在时执行）",
+      "action": "electionCommitRecordMapper.selectCountByExample(recordExample) 统计 xhy_election_commit_record 中该 shId+electionId 未删除的提交记录数，并用 AssertUtils.error 断言为 0",
+      "targets": [
+        "xhy_election_commit_record"
+      ],
+      "outcome": "count > 0 抛 ValidateException（HTTP 200、业务码 447，文案“已有投票记录，不能重新发起”）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L944"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（投票记录校验通过后执行）",
+      "action": "taskService.findTaskByLink 通过 taskMapper.selectByExampleLimitOne 按 shId/linkType=ELECTION_NOTICE/linkId=electionId/sourceBizType=SOURCE_BIZ_PROJECT_DIFFERENCE_ELECTION/deleted=false 读取 xhy_task",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "得到关联任务或 null，供后续条件删除使用",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L888"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（查询到选举后执行）",
+      "action": "delete(electionId,shId) 先由 getElectionByIdAndShId 调用 electionMapper.selectByPrimaryKeyWithTenant(electionId,shId) 校验（为空或已删除则抛错），再调用 electionMapper.logicDeleteById(electionId) 逻辑删除 xhy_election",
+      "targets": [
+        "xhy_election"
+      ],
+      "outcome": "选举主记录被逻辑删除；校验失败抛 HTTP 200、业务码 447，文案“选举不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L183",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L456"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（选举逻辑删除后执行）",
+      "action": "依次执行 electionOptionsMapper.deleteByElectionId、electionUserMapper.deleteByElectionId、electionSubjectMapper.deleteByElectionId 清理选票分类、投票人与候选项目",
+      "targets": [
+        "xhy_election_options",
+        "xhy_election_user",
+        "xhy_election_subject"
+      ],
+      "outcome": "三张选举明细表按 electionId 删除（XML 为 DELETE 语句）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L457",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L459"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L948 if (task != null) 时触发",
+      "action": "taskService.deleteTask([taskId],shId)：先 taskMapper.selectByExample 按 id IN、shId、deleted=0 查询 xhy_task 得到有效任务 id，列表为空则直接返回",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "确定待删除任务范围；无有效任务则跳过后续删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L776",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L948-L950"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L948 if (task != null) 成立时触发（任务范围内有有效记录）",
+      "action": "taskMapper.updateByExampleSelective(record,example) 将 xhy_task 的 deleted 置 1、updateTime 置当前时间，再用 executionMapper.updateByExampleSelective(execUpd,ex) 对 xhy_task_executor 做同样逻辑删除",
+      "targets": [
+        "xhy_task",
+        "xhy_task_executor"
+      ],
+      "outcome": "任务及其执行人被逻辑删除（非物理删除），完成日期更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L795",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L802"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（删除流程完成后执行）",
+      "action": "invalidateProjectElection 返回 true，控制器将 Boolean 结果原样返回",
+      "targets": [
+        "ProjectElectionServer#invalidate"
+      ],
+      "outcome": "HTTP 200、body=true",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L951"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_election",
+      "detail": "electionMapper.logicDeleteById(electionId)：逻辑删除 xhy_election 主记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L456"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_options",
+      "detail": "electionOptionsMapper.deleteByElectionId(electionId)：按 electionId 删除 xhy_election_options",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L457",
+        "xhy-biz/xhy-biz-election/src/main/resources/com/shy/db/dao/XhyElectionOptionsMapper.xml#L18-20"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_user",
+      "detail": "electionUserMapper.deleteByElectionId(electionId)：按 electionId 删除 xhy_election_user",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L458",
+        "xhy-biz/xhy-biz-election/src/main/resources/com/shy/db/dao/XhyElectionUserMapper.xml#L19-21"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_subject",
+      "detail": "electionSubjectMapper.deleteByElectionId(electionId)：按 electionId 删除 xhy_election_subject",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L459",
+        "xhy-biz/xhy-biz-election/src/main/resources/com/shy/db/dao/XhyElectionSubjectMapper.xml#L16-18"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "taskMapper.updateByExampleSelective(record,example)：按 id IN 将 xhy_task 的 deleted 置 1、update_time 置当前时间；branch=L948 if (task != null)",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L795"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.updateByExampleSelective(execUpd,ex)：按 taskId IN 且 deleted=0 将 xhy_task_executor 逻辑删除；branch=L948 if (task != null)",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L802"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ElectionServiceImpl.invalidateProjectElection / delete / TaskServiceImpl.deleteTask",
+      "detail": "四段 @Transactional(rollbackFor=Exception.class)：选举删除与任务删除均在事务内，异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L936",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L769"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId、sourceBizType 或 sourceBizId",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "查询参数类型转换或绑定失败（如 shId 非数字）",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "该选举已存在未删除的 xhy_election_commit_record 投票记录",
+      "result": "HTTP 200、业务码 447，文案“已有投票记录，不能重新发起”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L944"
+      ]
+    },
+    {
+      "condition": "按 shId+sourceBizType+sourceBizId 未找到未删除的项目选举",
+      "result": "HTTP 200、data=false（直接返回 false，不做任何删除）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L938-L941"
+      ]
+    },
+    {
+      "condition": "删除阶段 getElectionByIdAndShId 返回 null（租户不符、并发已删除或已逻辑删除）",
+      "result": "HTTP 200、业务码 447，文案“选举不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L455"
+      ]
+    },
+    {
+      "condition": "未找到关联 ELECTION_NOTICE 任务",
+      "result": "HTTP 200、data=true，仅删除选举及其明细，任务与执行人保持不变",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L948-L950"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "logicDeleteById 与 deleteByElectionId 的 XML 未展开：xhy_election 为逻辑删除，三张明细表为 DELETE 语句，是否物理删除无法静态确认。",
+    "deleteTask(ids) 复用逻辑删除且不校验任务状态，进行中的任务也会被一并删除。",
+    "selectCountByExample 与后续删除之间无锁或唯一约束证据，高并发下可能重复发起。",
+    "接口在安全链白名单内，未校验调用方身份与协会数据权限。"
+  ]
+}

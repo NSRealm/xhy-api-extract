@@ -1,0 +1,205 @@
+{
+  "summary": "管理端审核供求/合作信息：管理端鉴权后按 id 读取 zp_supply_demand（不存在抛 447），回填 audit/online/publishTime 并 updateByPrimaryKeySelective 落库；随后异步推送站内消息（写 xhy_user_message）、发放 SUPPLY_DEMAND 积分（写 xhy_point），audit=true 时再写发布者参与记录 xhy_user_attend。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器前执行）",
+      "action": "管理端 Bearer 令牌与 /minaAdmin 主体类型校验通过后，绑定 query/form 参数 id、audit 并调用 supplyDemandService.audit(id, audit)，同时经过签名校验与频控过滤器。",
+      "targets": ["id", "audit"],
+      "outcome": "参数类型转换失败返回业务码 445；正常则进入审核逻辑。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaSupplyDemandController.java#L89-L94",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L92"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "audit(id, audit) 委托 audit(id, audit, null)，因 shId 为空执行 supplyDemandMapper.selectByPrimaryKey(id) 读取 zp_supply_demand。",
+      "targets": ["zp_supply_demand"],
+      "outcome": "记录为 null 时抛出 ValidateException（业务码 447：未找到供求详情！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L299",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L302"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（记录存在时执行）",
+      "action": "设置 supplyDemand.setAudit(audit ? 1 : -1)；audit 为 true 时同时置 online=true、publishTime=new Date()。",
+      "targets": ["audit", "online", "publishTime"],
+      "outcome": "得到待更新的供求实体。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L304-L308"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（状态回填后执行）",
+      "action": "执行 supplyDemandMapper.updateByPrimaryKeySelective(supplyDemand)，将审核结果写回 zp_supply_demand。",
+      "targets": ["zp_supply_demand"],
+      "outcome": "审核状态、上线状态与发布时间落库（未检查受影响行数）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L309"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（写库完成后执行）",
+      "action": "按 type 选择 SystemMessageTypeEnum（合作/供求审核成功或失败）构造 VarReplaceBo，调用 subscribeTemplateService.push(shId,userId,id,messageType,replaceBo,null) 异步推送通知（@Async）。",
+      "targets": ["SystemMessageTypeEnum", "subscribeTemplateService.push"],
+      "outcome": "异步任务被提交，本接口不等待其执行结果。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L311-L321",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L151 if (messageType != null) 成立时触发",
+      "action": "异步通知任务内执行 userMessageMapper.insertSelective(message) 写入 xhy_user_message 站内消息。",
+      "targets": ["xhy_user_message"],
+      "outcome": "站内消息记录落库；messageType 为空则跳过。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（写库完成后执行）",
+      "action": "调用 userPointAutoGrantService.addUserPoint(shId,memberId,userId,id,SUPPLY_DEMAND) 异步发放积分（@Async、写数据源）。",
+      "targets": ["userPointAutoGrantService.addUserPoint"],
+      "outcome": "异步任务被提交；userId 为空或积分配置/规则缺失时任务直接返回。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L322-L323",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointAutoGrantServiceImpl.java#L74-L75"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L104 if (score != 0) 成立时触发",
+      "action": "异步积分任务内执行 pointMapper.insertSelective(record) 写入 xhy_point 积分记录。",
+      "targets": ["xhy_point"],
+      "outcome": "积分记录落库；score 为 0 时不写。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 audit 为 true 且 L327 if (attendWriteSpi != null) 成立时触发",
+      "action": "通过 ObjectProvider 取得 UserAttendWriteSpi 后调用 addPublishedAttend，为发布者补记发布型参与记录。",
+      "targets": ["UserAttendWriteSpi.addPublishedAttend"],
+      "outcome": "进入参与记录写入流程；未注册该 SPI 时跳过。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L325-L331"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L327 if (attendWriteSpi != null) 成立时触发",
+      "action": "doAddPublishedAttend 生成 XhyUserAttend（type=2，含 attendTime/companyId），执行 userAttendMapper.insertSelective(attend) 写入 xhy_user_attend。",
+      "targets": ["xhy_user_attend"],
+      "outcome": "发布者参与记录落库；异常被 try/catch 吞掉仅记日志。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L283"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_supply_demand",
+      "detail": "supplyDemandMapper.updateByPrimaryKeySelective(supplyDemand) 更新审核状态、online、publishTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L309"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "异步通知内 userMessageMapper.insertSelective(message) 写入站内消息（branch L151 if (messageType != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point",
+      "detail": "异步积分内 pointMapper.insertSelective(record) 写入积分记录（branch L104 if (score != 0)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L106"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "audit=true 且 SPI 可用时 userAttendMapper.insertSelective(attend) 写发布型参与记录（branch L327 if (attendWriteSpi != null)）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L283"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "SupplyDemandServiceImpl.audit",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹审核主流程的查库与更新；异步消息/积分/参与记录在事务外执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "id 对应供求记录不存在（shId 为空分支）",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：未找到供求详情！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/SupplyDemandServiceImpl.java#L302"
+      ]
+    },
+    {
+      "condition": "id 或 audit 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "异步积分任务中规则 id 非空但规则不存在或不属于该协会",
+      "result": "异步线程抛出 ValidateException（业务码 447：规则不存在），不影响已返回的接口响应。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L164",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L166"
+      ]
+    },
+    {
+      "condition": "异步积分写入失败（addPoint 非忽略异常模式）",
+      "result": "抛出 ValidateException（业务码 447：添加积分失败）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L110"
+      ]
+    },
+    {
+      "condition": "积分链路中公司信息缺失（companyIds 为空）",
+      "result": "抛出 ValidateException（业务码 447：参数错误！）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L290"
+      ]
+    },
+    {
+      "condition": "雪花 ID 生成时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛出 RuntimeException（Clock moved backwards. Refusing to generate id），无业务码。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "subscribeTemplateService.push 与 addUserPoint 均标注 @Async，异步侧失败不回滚主审核事务，也不改变接口返回码。",
+    "通知/积分链路多数下层方法被截断，消息模板、短信发送等分支无法静态确认。",
+    "UserAttendWriteSpi 由 ObjectProvider 动态获取，运行时是否注册取决于部署模块。",
+    "updateByPrimaryKeySelective 的受影响行数未被检查，并发下审核结果可能被覆盖。",
+    "audit 参数非必填，若客户端不传导致 null，第 304 行三元表达式拆箱会抛 NullPointerException。",
+    "管理端入口 shId 恒为 null，审核时不按租户校验记录归属，仅按 id 操作。"
+  ]
+}

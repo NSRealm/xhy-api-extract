@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -335,7 +335,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端小程序获取继续教育课程详情（只读）。接口走 /mina/** 匿名准入与 Bearer 令牌或内网免登身份注入链路，并受请求签名校验。控制器委托 ContinueEducationServiceImpl#courseDetail 以 withFee=false 调用 getByIdWithFee，仅按主键查询 zp_training_course 后返回；报名费、报名单与证书查询位于 L514 if (withFee) 分支，本调用不会触发。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 解析必填参数 shId、courseId，调用 continueEducationService.courseDetail(shId, courseId) | /mina/wx/continueEducation/courseDetail | 进入 ContinueEducationServiceImpl#courseDetail | `xhy-api/src/main/java/com/shy/wx/controller/WxContinueEducationController.java#L79-L82`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 以 withFee=false 调用 trainingService.getByIdWithFee(courseId, false) | TrainingServiceImpl.getByIdWithFee | 进入共享课程查询方法，跳过费用补齐逻辑 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ContinueEducationServiceImpl.java#L466-L469` |
+| 3 | 无条件（前置校验通过后执行） | courseMapper.selectByPrimaryKey(id) 按主键查询 zp_training_course 并返回 course | zp_training_course | 得到课程实体（可能为 null） | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L511-L513`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L524-L525` |
+| 4 | 仅在 L514 if (withFee) 时触发 | 课程为空时抛 ValidateException("未找到课程信息！")，中断后续费用补齐 | zp_training_course | course 为 null 则返回业务码 447 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L514-L516` |
+| 5 | 仅在 L514 if (withFee) 时触发 | 调用 signUpInfoService.getSignUpFeeBySubjectIdAndType(id, 2)，内部 signUpInfoMapper.selectByExampleLimitOne(example) 查询 xhy_sign_up_info，为空抛 ValidateException("参数错误-223") | xhy_sign_up_info | 得到 type=2 的报名单，缺失则返回业务码 447 | `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L518`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L78-L83` |
+| 6 | 仅在 L90 if (type == SignUpTypeEnum.TRAINING.getType()) 时触发 | pointRelationMapper.selectByExampleLimitOne(example) 查询 xhy_point_relation（subjectType=ONLINE_CLASS_ROOM）并回填 pointRuleId | xhy_point_relation | 回填积分规则 ID，无记录则保持为空 | `xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L578-L584` |
+| 7 | 仅在 L102 if (signUpInfo.getCertId() != null) 时触发 | certMapper.selectByPrimaryKey(certId) 查询 zp_cert 并回填 certName，needCertId 同法回填 needCertName | zp_cert | 回填证书名称，证书不存在时为 null | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L249`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L102-L108` |
+| 8 | 仅在 L514 if (withFee) 时触发 | feeMapper.selectByExampleLimitOne(example) 按 suId、deleted=0 查询 xhy_sign_up_fee，回填 memberFee 与 noMemberFee | xhy_sign_up_fee | 课程对象携带会员价与非会员价 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpFeeQuerySupport.java#L45-L53`, `xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L519-L522` |
+| 9 | 无条件（前置校验通过后执行） | ResponseUtil.ok(course) 返回课程详情 JSON | ZpTrainingCourse | HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/wx/controller/WxContinueEducationController.java#L82`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 shId 或 courseId → HTTP 200、业务码 443（缺少必填请求参数统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- courseId 无法转换为 Long → HTTP 200、业务码 445（参数类型转换失败统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- withFee=true 且课程不存在（L515） → HTTP 200、业务码 447，提示“未找到课程信息！”（`xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L515-L516`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- withFee=true 且无 type=2 报名单（L82） → HTTP 200、业务码 447，提示“参数错误-223”（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L82-L83`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 本路由固定传 withFee=false，L514 if (withFee) 分支（报名单、费用、证书查询）实际不会执行，闭包记录的是共享方法潜在路径。
+- SignUpTypeEnum 中值 2 对应培训类型，枚举定义未在切片中展开。
+- 闭包中 L86（活动报名）与 L259/L336（证书内容）分支在本路由下不适用，未单独成步。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

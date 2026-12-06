@@ -52,8 +52,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（5 处） |
 
@@ -86,7 +86,44 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：POST /mms/activity_user/draw 为活动报名用户抽签，需 Bearer 令牌并经 @RequestUser 注入当前用户 ID。先读 xhy_sign_up_user 校验记录存在、操作人为报名人本人且未抽过签，再按报名总人数随机生成不重复抽签号（Redisson 分布式锁 + Redis Set 去重，号段用尽或重试超限抛 447），最后 updateByPrimaryKeySelective 写回 drawNo 与签到状态并返回抽签号。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | @RequestParam 接收必填 signUserId，@RequestUser 注入 requestUser（当前登录用户 ID） | signUserId, requestUser | 缺参返回 443，参数类型错误返回 445 | `xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L191-L193` |
+| 2 | 无条件（前置校验通过后执行） | 读取 xhy_sign_up_user：signUpUserMapper.selectByPrimaryKey(signUserId) | xhy_sign_up_user | 记录不存在抛 ValidateException（447，"参数错误-938"） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2212-L2214` |
+| 3 | 无条件（前置校验通过后执行） | 校验操作人：requestUser 为空或与 signUpUser.getUserId() 不等则拒绝 | requestUser, userId | 抛 ValidateException（447，"无权操作他人的报名记录！"） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2216-L2218` |
+| 4 | 无条件（前置校验通过后执行） | 校验未抽签：signUpUser.getDrawNo() > 0 则拒绝重复抽签 | drawNo | 抛 ValidateException（447，"您已抽签，请勿重复操作！"） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2220-L2221` |
+| 5 | 无条件（前置校验通过后执行） | 读取报名总人数 signUpUserMapper.getRegistrationNum(shId,suId)（xhy_sign_up_user），并比较 redisUtil.sGetSetSize(key) 与 registrationCount | xhy_sign_up_user, Redis Set ACTIVITY_DRAW | 已发号码数 >= 报名总人数时抛 ValidateException（447，"抽签号已用完！"） | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2226-L2228`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L926-933` |
+| 6 | 无条件（前置校验通过后执行） | 加锁去重：redisUtil.getLock(Constants.CONTRIBUTE_LOCK+key) 加 Redisson 锁，while sHasKey 重抽，randomTimes 超过 maxDrawTimes（registrationCount*registrationCount）则失败 | Redisson lock, Redis Set ACTIVITY_DRAW | 抛 ValidateException（447，"抽签失败，请稍后重试！"）或得到未被占用的 drawNo | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2235-L2245`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L651` |
+| 7 | 无条件（前置校验通过后执行） | redisUtil.sSet(key, drawNo) 将抽签号写入 Redis Set，finally 中 lock.unlock() 释放锁 | Redis Set ACTIVITY_DRAW | 抽签号在 Redis set 中占位，避免并发重复 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2246-L2250`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L435-L441` |
+| 8 | 无条件（前置校验通过后执行） | 更新 xhy_sign_up_user：signUpUserMapper.updateByPrimaryKeySelective(signUpUser) 写入 drawNo、updateTime、checkTime、checkStatus=1 后返回 drawNo | xhy_sign_up_user, drawNo | 返回 HTTP 200、业务码 0，data 为抽签号；数据库无事务包裹 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2252-L2258` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_up_user`：signUpUserMapper.updateByPrimaryKeySelective(signUpUser)（SignUpRegistrationServiceImpl#L2256）写 drawNo/updateTime/checkTime/checkStatus（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2256`）
+- **redis** `Redis: ACTIVITY_DRAW+suId（Set） / CONTRIBUTE_LOCK+key（Redisson 锁）`：sGetSetSize、sHasKey 判重，sSet(drawNo) 占位，getLock 加分布式锁，sGetSetSize 校验号段容量（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2227`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2247`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 signUserId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- signUserId 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- signUserId 对应报名记录不存在 → 返回 HTTP 200、业务码 447，消息"参数错误-938"（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2213-L2214`）
+- requestUser 为空或与报名记录 userId 不一致 → 返回 HTTP 200、业务码 447，消息"无权操作他人的报名记录！"（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2217-L2218`）
+- 该报名记录 drawNo 已大于 0（已抽签） → 返回 HTTP 200、业务码 447，消息"您已抽签，请勿重复操作！"（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2220-L2221`）
+- Redis Set 中已发抽签号数量 >= 报名总人数 → 返回 HTTP 200、业务码 447，消息"抽签号已用完！"（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2227-L2228`）
+- 重试次数 randomTimes 超过 registrationCount*registrationCount 仍未取到空号 → 返回 HTTP 200、业务码 447，消息"抽签失败，请稍后重试！"（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2242-L2243`）
+- @RequestUser 注入时登录上下文缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（上下文注入缺失映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 抽签号唯一性仅靠 Redis Set + Redisson 锁保证，数据库未见唯一约束，异常中断可能残留已占号
+- getRegistrationNum 的 SQL 统计口径依赖 XhySignUpUserMapper.xml，未展开逐行核对
+- 本方法未见 @Transactional，抽签号写入 Redis 与数据库更新之间的一致性未静态证实
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

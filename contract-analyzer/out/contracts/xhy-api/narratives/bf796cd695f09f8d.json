@@ -1,0 +1,183 @@
+{
+  "summary": "管理端地区排行：按当前租户 shId 与必填 examinationId 读取考试并校验地区排名编码 rankRegion，省级按省范围、市级按市范围计算地区编码区间与可选时间区间。随后动态 SQL 关联 zp_examination_result、xhy_user、zp_region_district 统计各地区参考人数/得分/人数，计算得分率与地区名，并在 periodStat 为 true 时回填新增人数。需管理端 Bearer 主体与请求签名等横切校验，纯读接口无写库副作用，异常统一 HTTP 200 + 业务码 443/445/426/447。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getExaminationById 执行 examinationMapper.selectByPrimaryKey(examinationId) 查询 zp_examination。",
+      "targets": [
+        "zp_examination"
+      ],
+      "outcome": "返回考试记录；不存在时抛出 ValidateException「未找到考试信息！」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L261"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L116 if (exerciseEnable.getExerciseId() != null && exerciseEnable.getExerciseId() > 0) 成立时触发",
+      "action": "setExerciseInfo 调用 exerciseMapper.selectByPrimaryKey(exerciseId) 查询 xhy_exercise，回填练习配置。",
+      "targets": [
+        "xhy_exercise"
+      ],
+      "outcome": "考试对象补充练习字段；未启用练习时不查询该表。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L100",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExerciseServiceImpl.java#L116"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（考试读取成功后执行）",
+      "action": "rankRegion 为 null 时返回 null；rankRegion % 100 != 0 时抛 ValidateException「地区排名设置错误」。",
+      "targets": [
+        "rankRegion"
+      ],
+      "outcome": "配置非 null 且按百分位对齐时继续；否则返回 null 或业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3348-L3350",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3352"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（地区编码校验通过后执行）",
+      "action": "rankRegion%10000==0 时 end=rankRegion+9999、isProvince=true，否则 end=rankRegion+99；并归一化 queryStart/queryEnd，仅有起始时 end=当天末尾。",
+      "targets": [
+        "end",
+        "isProvince",
+        "queryStart"
+      ],
+      "outcome": "得到地区编码上限、是否省级标志与按天对齐的查询时间。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3356-L3366"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（时间与地区范围确定后执行）",
+      "action": "examinationResultMapper.regionRank(shId,examinationId,examination.getRankRegion(),end,isProvince,queryStart,queryEnd)",
+      "targets": [
+        "zp_examination_result",
+        "xhy_user",
+        "zp_region_district"
+      ],
+      "outcome": "返回各地市/省份的参考人数、得分与人数；列表为空时返回 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3368",
+        "xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L204-247"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（排行列表非空时执行）",
+      "action": "计算 precision=score*100/(partakeNum*fullCredit)，用 RegionCache.getFullRegionName 解析地区名并回填 dailyNum/dailyScore/dailyUser。",
+      "targets": [
+        "precision",
+        "regionName",
+        "dailyNum"
+      ],
+      "outcome": "得到带得分率、地区名与日统计值的排行列表。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3374-L3384"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L3386 if (queryStart != null && queryEnd != null) 成立时触发",
+      "action": "examinationResultMapper.getIncreaseUser(shId,examinationId,queryStart,queryEnd,isProvince,examination.getRankRegion(),end)",
+      "targets": [
+        "zp_examination_result",
+        "xhy_user",
+        "zp_region_district"
+      ],
+      "outcome": "按 userRegion 映射地区新增人数并回填 increaseUser。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3387",
+        "xhy-biz/xhy-biz-training/src/main/resources/com/shy/db/dao/ZpExaminationResultMapper.xml#L268-297"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L3386 else 分支（queryStart 或 queryEnd 为空）时触发",
+      "action": "不调用 getIncreaseUser，直接将 increaseUser 置为 accountUser。",
+      "targets": [
+        "increaseUser"
+      ],
+      "outcome": "查全部时间时新增人数等同于人数。",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3391-L3393"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "other",
+      "target": "管理端鉴权与请求签名横切",
+      "detail": "进入接口前由 SecurityConfig 校验 Bearer 令牌与 admin 主体类型，并由 WebMvcConfig 注册的签名拦截器校验请求签名/防重放。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L46"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "examinationId 对应考试不存在",
+      "result": "返回 HTTP 200、业务码 447、提示「未找到考试信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L263"
+      ]
+    },
+    {
+      "condition": "考试未配置地区排名（rankRegion 为 null）",
+      "result": "返回 HTTP 200、业务码 0、data=null（服务直接返回 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3348-L3350"
+      ]
+    },
+    {
+      "condition": "rankRegion 未按地区编码规则设置（rankRegion % 100 != 0）",
+      "result": "返回 HTTP 200、业务码 447、提示「地区排名设置错误」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3351-L3352"
+      ]
+    },
+    {
+      "condition": "地区排行动态 SQL 查询结果为空",
+      "result": "返回 HTTP 200、业务码 0、data=null（服务直接返回 null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L3370-L3372"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 examinationId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "startTime/endTime 无法解析为 Date 导致类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 等上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/config/RequestShIdResolver.java#L17-L39"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "regionRank/getIncreaseUser 的 XML 动态 SQL（if 条件与关联字段）未逐行展开。",
+    "RegionCache 地区名解析的 split 下标依赖行政区划字典数据。",
+    "xhy_user 与考试结果地区关联字段的空值处理依赖 SQL 细节。"
+  ]
+}

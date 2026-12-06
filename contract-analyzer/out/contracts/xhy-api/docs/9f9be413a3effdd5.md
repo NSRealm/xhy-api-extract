@@ -46,8 +46,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -71,7 +71,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端会所设置接口（已标注 3.0.4 版本废弃）：GET /mina/wx/chamber/chamberSetting，必填 query 参数 shId。/mina/** 匿名准入叠加 Bearer 令牌认证与请求签名校验，开发环境内网直连可免登并按 shId 注入租户身份。控制器接收 shId 后直接返回 ResponseUtil.levelUp() 的版本升级提示响应，无数据库读写与跨服务调用副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | GET 请求经 /mina/** 匿名准入、Bearer 令牌与请求签名校验后进入 WxChamberController#chamberSetting，接收必填 query 参数 shId，方法标注 @ApiDeprecated(version=3.0.4) | WxChamberController#chamberSetting | 参数绑定成功，进入方法体 | `xhy-api/src/main/java/com/shy/wx/controller/WxChamberController.java#L93-L95`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（前置校验通过后执行） | 直接调用 ResponseUtil.levelUp() 生成客户端版本升级提示响应 | ResponseUtil.levelUp | 得到版本升级统一响应对象 | `xhy-api/src/main/java/com/shy/wx/controller/WxChamberController.java#L96` |
+| 3 | 无条件（前置校验通过后执行） | 将该响应写出为 HTTP 200 JSON 并结束方法 | HTTP 响应 | 返回 HTTP 200、JSON 响应体（digest 未标明业务码） | `xhy-api/src/main/java/com/shy/wx/controller/WxChamberController.java#L96-L97` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填 query 参数 shId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ResponseUtil.levelUp() 的具体业务码与提示文案未在 digest 中给出。
+- @ApiDeprecated 仅标注废弃，digest 未给出拦截或降级逻辑。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

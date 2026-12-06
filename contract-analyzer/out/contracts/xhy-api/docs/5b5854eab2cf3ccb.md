@@ -51,7 +51,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -308,7 +308,33 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取有底板的证书列表接口（GET /admin/cert/certListWithPageImg），用于批量出证；@RequestShId 注入租户 shId，可选 type；admin_required 鉴权、Bearer 令牌与请求签名等横切规则生效。先查 zp_cert，再查 zp_cert_page 并筛出首屏（sortOrder=1）模板图非空的证书返回；无写库与跨服务 Feign 调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | certListWithPageImg 注入 shId，接收可选 type，调用 certService.getCertWithPageImg(shId, type)，由 CertServiceImpl 转发 CertTemplateServiceImpl | shId, type | 进入有底板证书列表查询服务 | `xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L88-L93`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L64-L73` |
+| 2 | 无条件（前置校验通过后执行） | getCertByShId(shId, type, null) 转 certList 构造 ZPExample（shId、deleted=0，type 非空按 type）后 certMapper.selectByExample(example) 查询 zp_cert，按 create_time desc 排序 | zp_cert | 得到候选证书列表 certList | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L129`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L110-L125` |
+| 3 | certList 为空时触发 | 直接返回 null，不执行底板分页查询 | zp_cert | HTTP 200、业务码 0，data 为 null | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L130-L132` |
+| 4 | 仅在 certList 非空时触发 | getCertPages(certIds, shId) 构造 ZPExample（certId in、shId、deleted=0）后 certPageMapper.selectByExample(example) 读取 zp_cert_page | zp_cert_page | 得到候选证书的分页（底板）配置；为空则提前返回 null | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L853-L857`, `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L134` |
+| 5 | 仅在 pages 非空时触发 | 筛出 sortOrder==1 且 templateUrl 非空的分页取 certId 集合，过滤 certList 后经 ResponseUtil.ok 返回仅有底板的证书列表 | zp_cert_page, zp_cert | HTTP 200、业务码 0，data 为有底板证书列表 | `xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L138-L141`, `xhy-api/src/main/java/com/shy/admin/controller/AdminCertController.java#L91-L92` |
+
+### 5.3 边界条件与异常分支
+
+- 按 shId、type 查询到的证书列表为空 → 返回 HTTP 200、业务码 0，data 为 null（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L130-L132`）
+- 证书均无 zp_cert_page 记录（pages 为空） → 返回 HTTP 200、业务码 0，data 为 null（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L135-L137`）
+- 无 sortOrder==1 且 templateUrl 非空的分页记录 → 过滤后返回 HTTP 200、业务码 0，data 为空列表（`xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertTemplateServiceImpl.java#L138-L141`）
+- type 传入非整数（MethodArgumentTypeMismatchException） → 返回 HTTP 200、业务码 445，提示参数类型转换或校验失败（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- shId 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 未校验底板图片文件是否真实可访问，仅按 sortOrder=1 且 templateUrl 非空判定
+- 批量出证下游如何使用该列表不在本接口 digest 范围内
+- 最终返回顺序由 zp_cert 查询的 create_time desc 排序后经内存过滤得到，未再排序
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

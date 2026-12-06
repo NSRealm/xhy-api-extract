@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -267,7 +267,46 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：根据报名请求 ID 获取报名详情的只读聚合接口：GET /mms/signUp/getSignUpInfoByRequestId 由 MmsSignUpController 提供，需 Bearer 令牌（开发环境内网直连可免登）并经 @LoginInfo 注入 XhyPrincipal，同时受请求签名校验与慢 SQL 监控横切。流程为先校验登录协会/用户、按 requestId 读取 xhy_sign_up_request 并校验协会边界（发起人或该请求下任一报名人可访问），再读取 xhy_sign_up_user 列表并批量回填会员身份、票种费用、活动议程与表单答案，最终返回 SignUpRequestInfoVo；不写库、不调用 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入控制器后首先执行） | requirePrincipalShId/requirePrincipalUserId 校验 @LoginInfo 注入的 XhyPrincipal，取出当前协会 shId 与登录用户 userId | XhyPrincipal | 通过则得到 shId、userId；shId 缺失抛 ValidateException（447），userId 无效抛 NeedLoginException | `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L213-L220`, `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L444-L454` |
+| 2 | 无条件（登录主体校验通过后执行） | requireRequestParticipant 经 signUpRequestService.getRequestById → requestMapper.selectByPrimaryKey(requestId) 读取 xhy_sign_up_request，校验未删除且 shId 属于当前协会 | xhy_sign_up_request | 不满足抛 ValidateException（447，“未找到当前协会的报名记录！”） | `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L512-L514`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpRequestQuerySupport.java#L44-L49` |
+| 3 | 仅在 request.getUserId() 与当前登录用户不一致时触发（一致则直接放行） | signUpUserService.getListByRequestId 经 signUpUserMapper.selectByExample(example) 读取 xhy_sign_up_user（requestId 匹配、id desc），匹配未删除且 userId 相同的报名人 | xhy_sign_up_user | 未命中抛 ValidateException（447，“未找到当前用户的报名记录！”） | `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L515-L521`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L47-L56` |
+| 4 | 无条件（身份校验通过后执行） | signUpUserService.getSignUpInfoByRequestId 内 getListByRequestId 再次 signUpUserMapper.selectByExample 读取 xhy_sign_up_user 列表 | xhy_sign_up_user | 得到按 id 倒序的报名人列表，写入 SignUpRequestInfoVo.signUpUserList | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2522-L2526`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2534-L2535` |
+| 5 | 仅在 L2526 if (CollUtil.isNotEmpty(signUpUsers)) 成立时触发 | signUpInfoService.getSignUpInfoById 经 signUpInfoMapper.selectByPrimaryKey(id) 读取 xhy_sign_up_info，取得 subjectId/formId/shId 上下文 | xhy_sign_up_info | 得到报名配置，供议程与表单答案回填使用 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2527`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L59-L62` |
+| 6 | 仅在 L55 if (!users.isEmpty()) 成立时触发 | setMemberInfo 经 memberUserService.getByIdsWithMemberInfo 读取 xhy_member_user/xhy_member/xhy_member_offer、zp_chamber_branch、zp_job 等，回填 memberType/userType/isMember | xhy_member_user, xhy_member, xhy_member_offer | 回填报名人会员身份字段；userIds 为空时提前返回 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1282-L1298`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136` |
+| 7 | 仅在 L1295 if (withTagInfo) 成立时触发 | activityTagReadSpi.setTagInfo 读取 zp_activity_tag 与 xhy_sign_user_tag，批量回填报名人 tagIds/tagName | zp_activity_tag, xhy_sign_user_tag | 回填活动标签信息（setMemberInfo(list, true) 场景恒开启） | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/spi/activity/ActivityTagReadSpiImpl.java#L23-L26`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L314` |
+| 8 | 仅在 L2526 if (CollUtil.isNotEmpty(signUpUsers)) 成立时触发 | setMultiFees 调用 signUserFeeMapper.getFeeListBySignUserIds(shId, signUserIds) 读取 xhy_sign_user_fee/xhy_sign_up_fee（XML 动态 foreach/if），按 changeFee*buyNum 计算票种总价 | xhy_sign_user_fee, xhy_sign_up_fee | 按 signUserId 分组回填每位报名人的 multiFees；无费用时保持为空 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L3849-L3868`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUserFeeMapper.xml#L47-67` |
+| 9 | 仅在 L2526 if (CollUtil.isNotEmpty(signUpUsers)) 成立时触发 | setAgendaIds 经 activityAgendaReadSpi.getByActUserIdsAndActivityId 读取 zp_activity_agenda_user，按报名人回填 agendaIds | zp_activity_agenda_user | 回填每位报名人的活动议程 ID 列表 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L3836-L3847`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L366` |
+| 10 | 仅在 L2526 if (CollUtil.isNotEmpty(signUpUsers)) 成立时触发 | setFormAnswer 经 formService.getAnsByRecordIds 读取 xhy_global_form_config、xhy_form_field 并按 recordId 分批查询答案，子表单按 refForm 再次查询 | xhy_form_field, xhy_global_form_config | 为每位报名人回填 formAnswers 及子表单答案，并清空 answer/id 临时字段 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L3804-L3834`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6203-L6226` |
+| 11 | 无条件（聚合完成后执行） | requestInfoVo.setSignUpUserList(signUpUsers) 后经 ResponseUtil.ok 返回报名详情 | SignUpRequestInfoVo | 返回 HTTP 200、业务码 0，data 为含报名人列表与回填字段的报名详情 | `xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L217-L219`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L2534-L2535` |
+
+### 5.2 副作用汇总
+
+- **redis** `FIELD_OPTION_COUNT:{formFieldId}:{activityId}`：仅在表单字段开启计数且有选项时通过 redisUtil.get 只读选项计数缓存，不写入（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`）
+
+### 5.3 边界条件与异常分支
+
+- principal 为 null 或 principal.getShId() 为 null → 返回 HTTP 200、业务码 447，提示“未找到当前登录协会！”（`xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L445`）
+- principal 为 null、userId 为 null 或 userId <= 0 → 返回 HTTP 200、业务码 426（NeedLoginException 登录态缺失映射）（`xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L450-L452`）
+- 缺少必填查询参数 requestId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- requestId 参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 报名申请不存在、已删除或不属于当前协会 → 返回 HTTP 200、业务码 447，提示“未找到当前协会的报名记录！”（`xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L513-L514`）
+- 当前用户既非报名申请发起人，也不在该 request 的未删除报名人列表中 → 返回 HTTP 200、业务码 447，提示“未找到当前用户的报名记录！”（`xhy-api/src/main/java/com/shy/mms/controller/MmsSignUpController.java#L518-L521`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 会员/票种/表单答案等下层方法被截断，具体字段映射与内部异常细节无法完全静态确认。
+- getFeeListBySignUserIds 为动态 SQL（foreach/if），实际查询条件依赖 signUserIds 与 shId。
+- 报名人是否命中活动标签与议程取决于活动配置及报名数据，静态无法判定。
+- setFormAnswer 中子表单答案按引用表单递归查询，查询深度与次数取决于表单配置。
+- 447/426 异常响应体的具体字段与文案由全局异常处理器统一生成。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

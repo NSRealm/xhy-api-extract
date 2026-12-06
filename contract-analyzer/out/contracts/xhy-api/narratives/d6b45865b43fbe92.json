@@ -1,0 +1,172 @@
+{
+  "summary": "POST /server/company/insert 是公开白名单接口（SecurityConfig 跳过认证），请求体 CompanyBo 拷贝为 XhyCompany 后在 @Transactional(rollbackFor=Exception.class) 事务内完成公司新增。副作用包括插入 xhy_company 与 zp_company_content，密码为空时读 xhy_global_config 加密回写公司密码，industryIds 非 null 时增量维护 zp_member_industry，地址解析还会调用外部高德 HTTP 接口。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 @RequestBody CompanyBo，用 BeanUtils.copyProperties 拷贝为 XhyCompany 后调用 companyService.insert(company)",
+      "targets": ["CompanyServer.insert", "CompanyBo"],
+      "outcome": "请求体缺失或 JSON 非法由全局异常处理；正常进入写服务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/CompanyServer.java#L25-L30",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "CompanyServiceImpl.insert 转发 companyWriteService.insert(company)，目标方法以 @Transactional(rollbackFor=Exception.class) 开启事务",
+      "targets": ["CompanyServiceImpl.insert", "CompanyWriteServiceImpl.insert"],
+      "outcome": "进入事务写库流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L38-L41",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L75-L77"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行；内部仅当 workPlace 非空时调用高德解析）",
+      "action": "applyGeo(company,true)：workPlace 非空时调用 TencentGeoUtil.getGeoCodeByAddress 经高德 HTTP 解析并回填 lng/lat/regionCode，异常被 catch 返回空数组",
+      "targets": ["CompanyWriteServiceImpl.applyGeo", "TencentGeoUtil.getGeoCodeByAddress"],
+      "outcome": "公司记录带地址经纬度；解析失败时字段为 null 仍继续主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L78",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L350-L361"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "companyMapper.insertSelective(company) 插入公司主表 xhy_company",
+      "targets": ["xhy_company", "companyMapper.insertSelective"],
+      "outcome": "xhy_company 新增一条公司记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将公司属性拷贝到 ZpCompanyContent 后 companyContentMapper.insertSelective(companyContent) 插入 zp_company_content",
+      "targets": ["zp_company_content", "companyContentMapper.insertSelective"],
+      "outcome": "zp_company_content 新增一条公司内容记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L80-L82"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L83 if (StrUtil.isBlank(company.getPassword())) 成立时触发",
+      "action": "initCompanyPassword：globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，companyPwd 非空时 AES 加密后 companyMapper.updateByPrimaryKeySelective(company) 回写 xhy_company 密码",
+      "targets": ["xhy_global_config", "xhy_company", "CompanyPoolFormSupport.initCompanyPassword"],
+      "outcome": "公司初始密码落库；全局配置密码为空时直接 return 不更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L108-L117",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L86 if (company.getIndustryIds() != null) 成立时触发",
+      "action": "updateOrInsertUserIndustry 先由 getIndustryByCompanyId 用 memberIndustryMapper.selectByExample(example) 读取 zp_member_industry 现有行业（deleted=0）",
+      "targets": ["zp_member_industry", "memberIndustryMapper.selectByExample"],
+      "outcome": "得到 oldIds 用于与请求 industryIds 求差集",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L291-L295",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L52-L58"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L71 if (!adds.isEmpty()) 成立时触发",
+      "action": "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys(adds) 批量插入 zp_member_industry 新增行业行，行 id 由 SequenceUtils.getLongSequence 生成",
+      "targets": ["zp_member_industry", "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys"],
+      "outcome": "新增行业关联写入 zp_member_industry",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L60-L73"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L86 if (company.getIndustryIds() != null) 成立时触发",
+      "action": "deleteMemberIndustryByCompanyId：memberIndustryMapper.updateByExampleSelective(memberIndustry,example) 将需移除的 zp_member_industry 行置 deleted=1 软删除",
+      "targets": ["zp_member_industry", "memberIndustryMapper.updateByExampleSelective"],
+      "outcome": "多余行业关联被软删除，随事务一起提交或回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L280-L289"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_company",
+      "detail": "companyMapper.insertSelective(company) 插入公司主表；密码为空分支再用 companyMapper.updateByPrimaryKeySelective 回写加密初始密码",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L79",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L116"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_company_content",
+      "detail": "companyContentMapper.insertSelective(companyContent) 插入公司内容明细",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L82"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_industry",
+      "detail": "memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys 批量新增行业行，并用 memberIndustryMapper.updateByExampleSelective 将多余行业置 deleted=1",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "CompanyWriteServiceImpl.insert",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹整笔新增，公司表、公司内容表与行业关联表的写库同事务提交或回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L76"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "高德地理编码 HTTP 接口",
+      "detail": "workPlace 非空时经 TencentGeoUtil/GaoDeLocationUtil 发起外部 HTTP 地址解析获取经纬度；解析异常被吞掉只记日志",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L350-L361"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "SequenceUtils 生成 id 时发生时钟回拨（L102 if (nowTime < lastStamp)）",
+      "result": "抛出 java.lang.RuntimeException(\"Clock moved backwards. Refusing to generate id\")，经全局异常处理返回 HTTP 200 错误响应",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    },
+    {
+      "condition": "xhy_global_config 中该 shId 无配置记录（getGlobalConfig 返回 null）且 company.password 为空",
+      "result": "initCompanyPassword 未做 null 判断，L110 直接取 getCompanyPwd() 会抛空指针，导致整笔事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L109-L110"
+      ]
+    },
+    {
+      "condition": "workPlace 非空但高德地址解析抛异常",
+      "result": "TencentGeoUtil 捕获异常返回 new String[3]，lng/lat/regionCode 被置为 null 后仍继续插入公司记录",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TencentGeoUtil.java#L27-L33"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "XhyCompany.id 由请求体 CompanyBo 传入还是底层生成，切片未体现。",
+    "高德地理编码接口地址、超时与配额依赖 GaoDeLocationUtil 的外部配置，digest 未给出。",
+    "industryIds 的合法取值范围与 xhy_company 的行业关联语义未在 digest 说明。"
+  ]
+}

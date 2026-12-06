@@ -1,0 +1,160 @@
+{
+  "summary": "管理端删除报名请求接口（POST /admin/signUp/deleteSignRequest），需 admin 登录态、请求签名与 @RequestShId 租户身份，requestId 为必填参数。控制器先 requireRequest 按 id+shId 校验报名请求存在，再逻辑删除 xhy_sign_up_request、移除 Redis 中已抽签号并逻辑删除其下 xhy_sign_up_user 报名人；接口无事务注解。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "管理端 Bearer 登录态、请求签名与 @RequestShId 租户上下文均就绪时",
+      "action": "@RequestShId 注入 shId，绑定必填 @RequestParam requestId，调用 signUpTenantGuard.requireRequest(requestId, shId)",
+      "targets": [
+        "AdminSignUpController#deleteSignRequest",
+        "SignUpTenantGuard.requireRequest"
+      ],
+      "outcome": "进入报名请求租户归属校验",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L385-L391"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（控制器调用后执行）",
+      "action": "getByIdAndShId 执行 requestMapper.selectByPrimaryKeyWithTenant(requestId, shId) 查询 xhy_sign_up_request，为 null 时抛 ValidateException 报名请求不存在！",
+      "targets": [
+        "xhy_sign_up_request",
+        "requestMapper.selectByPrimaryKeyWithTenant"
+      ],
+      "outcome": "报名请求不存在时 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L39-L43",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L406-L412"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（归属校验通过后执行）",
+      "action": "deleteSignRequest 构造 id+deleted=true 请求体，经 updateRequest 执行 requestMapper.updateByPrimaryKeySelective(request) 逻辑删除 xhy_sign_up_request",
+      "targets": [
+        "xhy_sign_up_request",
+        "requestMapper.updateByPrimaryKeySelective"
+      ],
+      "outcome": "报名请求被软删除（deleted=true，补 updateTime）",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1300-L1305",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L966-L970"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（报名请求删除后执行）",
+      "action": "getListByRequestId 以 requestId 为条件执行 signUpUserMapper.selectByExample(example) 查询 xhy_sign_up_user，按 id desc 返回",
+      "targets": [
+        "xhy_sign_up_user",
+        "signUpUserMapper.selectByExample"
+      ],
+      "outcome": "得到该报名请求下的报名人列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1307",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpUserQuerySupport.java#L51-L55"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L1310 if (signUpUser.getDrawNo() > 0) 时触发",
+      "action": "redisUtil.setRemove(Constants.ACTIVITY_DRAW + signUpUser.getSuId(), signUpUser.getDrawNo()) 移除缓存中的已抽签号",
+      "targets": [
+        "Constants.ACTIVITY_DRAW",
+        "redisUtil.setRemove"
+      ],
+      "outcome": "该报名人的抽签号从活动抽签集合中移除，Redis 异常时返回 0 不阻断后续流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1308-L1313",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L508-L523"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（报名人列表加载后执行）",
+      "action": "deleteByRequestId → signUpUserWriteSupport.deleteByRequestId 以 requestId 为条件执行 signUpUserMapper.updateByExampleSelective(user,example)，将 xhy_sign_up_user.deleted 置 1",
+      "targets": [
+        "xhy_sign_up_user",
+        "signUpUserMapper.updateByExampleSelective"
+      ],
+      "outcome": "该报名请求下所有报名人被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1314",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L51-L56"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（删除完成后执行）",
+      "action": "控制器返回 ResponseUtil.ok() 空数据成功响应",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L389-L391"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request",
+      "detail": "requestMapper.updateByPrimaryKeySelective(request) 将报名请求 deleted 置 true 并更新 updateTime",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L966-L970"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByExampleSelective(user,example) 按 requestId 批量把报名人 deleted 置 1",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserWriteSupport.java#L51-L56"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.ACTIVITY_DRAW + suId（活动抽签集合）",
+      "detail": "redisUtil.setRemove 移除 drawNo>0 的报名人抽签号",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1311"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "仅在 L41 if (request == null) 成立时（id+shId 未查到报名请求）",
+      "result": "HTTP 200、业务码 447，提示 报名请求不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L42"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 requestId",
+      "result": "抛 MissingServletRequestParameterException，映射为 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "requestId 参数类型转换失败（非数字）",
+      "result": "映射为 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "上下文 shId 注入失败（@RequestShId 解析抛 NoAuthorityException）",
+      "result": "HTTP 200、业务码 426，由 GlobeExceptionHandler 统一包装",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "拆除请求删除与报名人删除无 @Transactional 包裹，中途异常时可能出现部分写库生效。",
+    "Constants.ACTIVITY_DRAW 的具体键前缀常量未在切片中展示。"
+  ]
+}

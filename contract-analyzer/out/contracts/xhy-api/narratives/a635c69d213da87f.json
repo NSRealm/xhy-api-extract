@@ -1,0 +1,206 @@
+{
+  "summary": "PcCertController#certPdf 为官网公开接口（安全链白名单），按 memberCertId 与域名映射租户获取或生成证书 PDF 地址。方法带 @DataSource(DataSourceType.WRITE) 走写库：先读 zp_member_cert 校验证书归属与电子图片，已有 PDF 直接返回；否则加 Redis 分布式锁，下载证书图片合成 PDF、上传 COS，并把 certPdf/updateTime 更新回 zp_member_cert。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 certPdf 调用 certService.getCertPdf(mappingShId, memberCertId)，CertServiceImpl 方法标注 @DataSource(DataSourceType.WRITE) 路由写库。",
+      "targets": [
+        "CertServiceImpl.getCertPdf"
+      ],
+      "outcome": "进入 PDF 获取服务方法，后续读写走写库数据源。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcCertController.java#L142-L147",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L675"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "memberCertService.getMemberCertByMcId 执行 memberCertMapper.selectByPrimaryKey(mcId) 读 zp_member_cert，并校验不存在/租户不符、certImg 为空。",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "校验失败抛 ValidateException（参数错误/尚未生成电子版证书图片），业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L151",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L422"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "cosClientUtils.getCosObjectContentLength(memberCert.getCertPdf()) 以 COS HEAD 查对象 Content-Length，大于 0 直接返回已有地址。",
+      "targets": [
+        "COS 证书 PDF 对象"
+      ],
+      "outcome": "已有可访问 PDF 时短路返回；否则进入生成流程。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L427",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1265-L1282"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "以 key=cert_pdf_gen:<memberCertId> 调用 redisUtil.getLock(key) 获取 Redisson 分布式锁并 lock.lock() 串行化生成。",
+      "targets": [
+        "Redis cert_pdf_gen"
+      ],
+      "outcome": "取得锁后进入临界区，避免并发重复生成同一证书 PDF。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L432",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L645-L652"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按逗号拆分 certImg 下载图片字节，调用 PdfUtils.imageBytesToPdf(bytes) 合成 PDF，结果为空数组时抛异常。",
+      "targets": [
+        "PDF 字节数组"
+      ],
+      "outcome": "成功得到 PDF 字节；为空抛 ValidateException「证书生成失败！」业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L440",
+        "xhy-common/src/main/java/com/shy/common/util/PdfUtils.java#L43-L110"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "cosClientUtils.uploadFile(pdf, shId, CosFilePathEnum.CERT, FileSuffixEnum.PDF) 上传 PDF 到 COS，返回 CDN 地址。",
+      "targets": [
+        "COS shy/<shId>/证书目录"
+      ],
+      "outcome": "得到新 PDF 访问地址；上传异常时底层可能返回空串。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "回填 certPdf 与 updateTime 后执行 memberCertMapper.updateByPrimaryKeySelective(memberCert) 更新 zp_member_cert。",
+      "targets": [
+        "zp_member_cert"
+      ],
+      "outcome": "证书 PDF 地址持久化到 zp_member_cert，后续请求可命中缓存地址。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L445"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "finally 中执行 lock.unlock() 释放分布式锁，返回 memberCert.getCertPdf() 并经 ResponseUtil.ok 包装。",
+      "targets": [
+        "certPdf"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为证书 PDF 地址。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L418-L451",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "memberCertMapper.updateByPrimaryKeySelective(memberCert) 回写生成的 certPdf 与 updateTime。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L445"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "数据源路由 @DataSource(DataSourceType.WRITE)",
+      "detail": "CertServiceImpl.getCertPdf 标注 @DataSource(DataSourceType.WRITE)，本方法读写在写库数据源上执行。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertServiceImpl.java#L675"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 分布式锁 cert_pdf_gen:<memberCertId>",
+      "detail": "redisUtil.getLock(key)+lock.lock() 串行化 PDF 生成，finally 中 lock.unlock() 释放。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L432",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L645-L652"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS 证书 PDF 文件",
+      "detail": "cosClientUtils.uploadFile(pdf, shId, CosFilePathEnum.CERT, FileSuffixEnum.PDF) 在 COS 生成 shy/<shId>/... 的 PDF 对象。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1112-L1121"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberCert 不存在或 memberCert.shId 与当前域名映射租户不一致",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「参数错误！」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L422"
+      ]
+    },
+    {
+      "condition": "memberCert.certImg 为空白（尚未生成电子版证书图片）",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「尚未生成电子版证书图片！」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L425"
+      ]
+    },
+    {
+      "condition": "图片合成 PDF 结果长度为 0",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「证书生成失败！」。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L440"
+      ]
+    },
+    {
+      "condition": "certPdf 为空、非本桶 /shy/ 资源或 COS HEAD 异常",
+      "result": "getCosObjectContentLength 返回 -1L（≤0），不短路而继续走生成流程。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1265-L1282"
+      ]
+    },
+    {
+      "condition": "已有可访问 PDF 对象（Content-Length>0）",
+      "result": "返回 HTTP 200、业务码 0 的既有 certPdf，不写库、不加锁。",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertImportExportServiceImpl.java#L418-L451"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 memberCertId",
+      "result": "返回 HTTP 200、业务码 443。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"
+      ]
+    },
+    {
+      "condition": "memberCertId 非数字导致类型转换失败",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "@DomainMapping 域名映射上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "COS HEAD/上传异常在 COSClientUtils 内被 try/catch 吞掉并返回 -1 或空串，其后续影响无法静态判定。",
+    "锁未设置过期与等待参数（lock() 无参为阻塞式），锁超时与重入策略未在切片体现。",
+    "uploadFile 异常时返回空串，仍会写库空 certPdf，该结果未做二次校验。",
+    "mappingShId 为 null 时 memberCert.getShId().equals(shId) 的比较结果无法静态判定。"
+  ]
+}

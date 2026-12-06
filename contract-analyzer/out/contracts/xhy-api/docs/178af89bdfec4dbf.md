@@ -69,6 +69,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（10 处） |
 
@@ -94,7 +95,50 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端表单配置接口，修改单个表单字段答案。要求管理端登录（/admin 主体校验 + Bearer 会话），并有 @Idempotent 幂等锁与 @OpLogAnnotation 操作日志；控制器按 fieldId+租户校验字段后，以固定参数 isUserEdit=false、outerModify=true 调用服务：在 @Transactional 内定位校验答案、处理选项计数（Redis）、得分、统计与跳题后回写 xhy_form_answer，并发布 MemberModifyEvent、按静态字段映射动态更新业务实体表。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 管理端入口：@Idempotent 防重、@OpLogAnnotation(UPDATE_MEMBER_FIELD) 记录操作日志，@RequestShId 注入 shId，@RequestBody @Validated 绑定 SingleFieldAnswer，调用 assertFieldTenant 校验字段归属。 | /admin/form/updateSingleFieldAns, formService.assertFieldTenant | 校验通过后进入答案更新；成功返回 ResponseUtil.ok()（HTTP 200、业务码 0，data 为空）。 | `xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L353-L362` |
+| 2 | 无条件（前置校验通过后执行） | 执行 fieldMapper.selectByPrimaryKeyWithTenant(fieldId,shId) 查询 xhy_form_field，fieldId 为空或字段不属于当前租户即抛 ValidateException「未找到字段信息！」。 | xhy_form_field, fieldMapper.selectByPrimaryKeyWithTenant | 不满足返回 HTTP 200、业务码 447；满足则继续。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L335-L338` |
+| 3 | 无条件（前置校验通过后执行） | 服务内以 getFieldById(fieldId,shId) → fieldMapper.selectByExampleLimitOne(example) 再取字段，为空抛「字段不存在」；outerModify=true 时若字段属业务/校验静态字段池则抛「调用错误！」。 | xhy_form_field, fieldMapper.selectByExampleLimitOne | 字段存在且不属于业务/校验字段池才继续；否则返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4716-L4720`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3473-L3481` |
+| 4 | 仅在 L4079 if (fieldAnswer.getAnswerId() != null) 成立时触发 | 进入 @Transactional 的 upsertSingleFieldAnswer，先用 FormAnswerUtils.normalizePresentAnswers 归一日期「至今」答案，再执行 answerMapper.selectByPrimaryKeyWithTenant(fieldAnswer.getAnswerId(),field.getShId()) 取答案。 | xhy_form_answer, answerMapper.selectByPrimaryKeyWithTenant | 答案为空抛 HTTP 200、业务码 447（未找到表单答案！）；否则进入后续处理。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4079-L4084` |
+| 5 | 仅在 L4079 else !(fieldAnswer.getAnswerId() != null) 成立时触发 | answerId 为空时按 formId+recordId 查答案（getAnsByRecordId → answerMapper.selectByExample(example)），为空则用 getRootField 回退引用字段再查；按页过滤后答案数≠1 抛「修改失败！」。 | xhy_form_answer, getAnsByRecordId | 找不到唯一答案时返回 HTTP 200、业务码 447（未找到表单答案！/修改失败！）。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4085-L4110`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1267-L1272` |
+| 6 | 无条件（前置校验通过后执行） | dealOptionCounter 用 redisUtil.get/redisUtil.incr 校验并调整选项计数（diff<0 且余量不足抛「数量已满！」），dealAnswerScore 计算得分异常则抛「保存失败，计算得分异常！」。 | Constants.FIELD_OPTION_COUNT + 字段id:选项id, dealOptionCounter, dealAnswerScore | 选项计数与得分写入 Redis/内存答案对象；失败返回 HTTP 200、业务码 447。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4119-L4124`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295-L1296` |
+| 7 | 无条件（前置校验通过后执行） | 调用 updateStatAns(field, fieldAnswer) 处理统计字段：按答案 id+租户读取 xhy_form_answer（answerMapper.selectByPrimaryKeyWithTenant），并回写统计答案（answerMapper.updateByPrimaryKeySelective）。 | xhy_form_answer, updateStatAns | 统计字段答案被回算更新。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4127`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4773-L4785` |
+| 8 | 无条件（前置校验通过后执行） | dealJump 清理被移除选项的跳题答案，随后把新答案写入 answer.answer 的字段 mapKey、置 updateTime，调用 answerMapper.updateByPrimaryKeySelective(answer) 更新 xhy_form_answer 主答案记录。 | xhy_form_answer, answerMapper.updateByPrimaryKeySelective | 答案记录落库，随后发布修改事件。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4129-L4134` |
+| 9 | 无条件（前置校验通过后执行） | 调用 SpringUtil.publishEvent 发布 MemberModifyEvent（携带 fieldAnswer），供会员资料变更日志等监听方消费。 | MemberModifyEvent, SpringUtil.publishEvent | 事件发布到 Spring 事件总线，由监听方异步处理。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136` |
+| 10 | 仅在 L4743 if (!StaticFieldPool.bizFields().contains(field.getFieldProperty())) 成立时触发 | 取字段静态映射 StaticFieldPool 与首个答案项的 bizValue/answer，执行 answerMapper.updateSingleColumnById(field.getShId(), staticField, fieldAnswer.getRecordId(), answer) 动态更新业务实体表；无映射或忽略字段时提前返回。 | 业务实体表（动态表名）, answerMapper.updateSingleColumnById | 业务表对应列被更新；自定义字段/忽略字段不写实体表。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4731-L4744`, `xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L34-36` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：answerMapper.updateByPrimaryKeySelective(answer) 回写字段答案（L4134）与统计字段回算结果（L4785）。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785`）
+- **db_write** `业务实体表（digest 标记 <unknown>，按 StaticFieldPool 动态解析）`：answerMapper.updateSingleColumnById(field.getShId(), staticField, fieldAnswer.getRecordId(), answer) 按字段池列名更新业务实体表，受 L4743 分支控制；目标表/列静态无法确定。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4744`, `xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L34-36`）
+- **transaction** `FormServiceImpl.upsertSingleFieldAnswer`：@Transactional(rollbackFor=Exception.class)：答案读取校验、选项计数、得分/统计/跳题处理与答案回写在同一事务，异常整体回滚。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4073-L4075`）
+- **event** `MemberModifyEvent`：SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build()) 发布会员资料修改事件。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136`）
+- **redis** `Constants.FIELD_OPTION_COUNT + 字段id:选项id`：选项计数缓存：diff<0 时 redisUtil.get 校验余量，diff!=0 时 redisUtil.incr 调整计数。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295-L1296`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1304-L1306`）
+
+### 5.3 边界条件与异常分支
+
+- fieldId 为空，或字段不存在/不属于当前协会 → 返回 HTTP 200、业务码 447（未找到字段信息！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L337`）
+- 服务内按租户再取字段为空 → 返回 HTTP 200、业务码 447（字段不存在）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4717`）
+- outerModify=true 且字段命中业务字段/校验字段静态池 → 返回 HTTP 200、业务码 447（调用错误！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4718-L4720`）
+- answerId 非空但答案不存在或不属于该租户 → 返回 HTTP 200、业务码 447（未找到表单答案！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4081-L4083`）
+- 按 formId+recordId 及回退引用字段均查不到答案，或按页过滤后答案数≠1 → 返回 HTTP 200、业务码 447（未找到表单答案！/修改失败！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4094-L4106`）
+- 选项计数余量不足（diff<0 且 Redis 计数不足以扣减） → 返回 HTTP 200、业务码 447（选项：xxx，数量已满！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296`）
+- 得分计算抛异常（如非数值答案参与评分） → 返回 HTTP 200、业务码 447（保存失败，计算得分异常！）（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4121-L4124`）
+- @RequestShId 上下文注入缺失，或 @RequestBody 校验/解析失败 → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateStatAns、dealJump、clearJumpAnswers、recalcStatisticsFields 切片被截断，统计回算与跳题清理的具体写库次数按静态事实推断。
+- updateSingleColumnById 的目标业务表与列由 StaticFieldPool 运行期映射决定，静态无法确定具体表名（digest 记 <unknown>）。
+- Redis 选项计数以既有缓存值为基数，计数未初始化时 count==null 会直接判定数量已满（依据 L1296）。
+- MemberModifyEvent 监听方（如 UserLogAsyncService）的异步落日志细节不在本接口切片内。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

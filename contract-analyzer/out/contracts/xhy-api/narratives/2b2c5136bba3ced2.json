@@ -1,0 +1,213 @@
+{
+  "summary": "接口 POST /server/election/project/create 接收 ProjectElectionCreateRequest，位于安全链白名单（SecurityConfig L197-L200 跳过认证），在 createProjectElection 的 @Transactional(rollbackFor=Exception.class) 内发起项目差额选举。先校验参数与来源，按 shId+sourceBizType+sourceBizId 幂等查重（已存在直接返回），再依次写入 xhy_election、选票分类/候选项目/投票人明细，并通过 createUserTask 写入 xhy_task 与 xhy_task_executor；事务提交后异步通知投票人（写 xhy_user_message、读写 Redis token），通知异常只记日志。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（接口入口，安全链白名单放行）",
+      "action": "接收 @RequestBody ProjectElectionCreateRequest 并调用 electionService.createProjectElection(request)，返回 ProjectElectionCreateResult；方法标注 @Transactional(rollbackFor=Exception.class)",
+      "targets": ["ProjectElectionServer#create", "ElectionServiceImpl#createProjectElection"],
+      "outcome": "进入事务方法；JSON 解析或参数绑定异常由 GlobeExceptionHandler 统一返回错误响应",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/server/ProjectElectionServer.java#L28-L31",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L646"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 service 方法后执行）",
+      "action": "validateProjectElectionRequest 校验 shId/sourceBizType/sourceBizId/title/endTime 必填、来源必须是项目差额选举、投票人/候选项目/选票分类非空且唯一、选票分类数量为正、总名额小于候选项目数",
+      "targets": ["ProjectElectionCreateRequest"],
+      "outcome": "任一不满足抛 ValidateException（HTTP 200、业务码 447，如“选举参数不完整”“不支持的项目选举来源”）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L967-L992"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（参数校验通过后执行）",
+      "action": "findProjectElection 通过 electionMapper.selectByExampleLimitOne 读取 xhy_election（shId+sourceBizType+sourceBizId+deleted=false）判断同来源选举是否已存在",
+      "targets": ["xhy_election"],
+      "outcome": "existing != null 时直接进入步骤 9 组装并返回已有结果，跳过全部写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L998",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L650-L652"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "当 existing == null（无同来源选举）时执行",
+      "action": "以 SequenceUtils.getLongSequence 生成 electionId，装配标题、起止时间、handSigned、isLimitUser=true、sourceBizType/sourceBizId 后调用 electionMapper.insertSelective(election)",
+      "targets": ["xhy_election"],
+      "outcome": "项目选举主记录写入 xhy_election",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L666"]
+    },
+    {
+      "order": 5,
+      "condition": "当 existing == null（无同来源选举）时执行",
+      "action": "依次批量写入：electionOptionsMapper.batchInsertSelectiveWithoutGeneratedKeys(options)（sortOrder 自增）、electionSubjectMapper.batchInsertSelectiveWithoutGeneratedKeys(subjects)、electionUserMapper.batchInsertSelectiveWithoutGeneratedKeys(users)（投票人去重）",
+      "targets": ["xhy_election_options", "xhy_election_subject", "xhy_election_user"],
+      "outcome": "选票分类、候选项目、投票人名单三类明细批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L680",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L705"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "当 existing == null（无同来源选举）时执行",
+      "action": "构造 XhyTask（linkType=ELECTION_NOTICE、linkId=electionId、sourceBizType=SOURCE_BIZ_PROJECT_DIFFERENCE_ELECTION、executeType=0）调用 taskService.createUserTask，内部 prepareTaskForInsert 后执行 taskMapper.insertSelective(task)",
+      "targets": ["xhy_task"],
+      "outcome": "投票任务主记录写入 xhy_task",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L107"]
+    },
+    {
+      "order": 7,
+      "condition": "当 existing == null（无同来源选举）时执行",
+      "action": "insertExecutors 将投票人映射为 TaskSubject(SUBJECT_TYPE_USER) 后调用 executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList)",
+      "targets": ["xhy_task_executor"],
+      "outcome": "任务执行人批量写入 xhy_task_executor",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L261"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L434 if (!messageList.isEmpty()) 成立时触发（事务提交后异步通知投票人；L282 分支决定同表更新或插入）",
+      "action": "voteNoticeSupport.notifyAfterCommit 注册 afterCommit 同步器，提交后经 CompletableFuture 异步执行 @Async 的 noticeBatch：写入 xhy_user_message（batchUpdateSelective 或 batchInsertSelectiveWithoutGeneratedKeys），并读写 Redis 微信 token 缓存",
+      "targets": ["xhy_user_message", "Redis MINA_TOKEN"],
+      "outcome": "站内/微信通知消息异步落库，发送失败仅 warn 日志，不影响发起结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/support/VoteNoticeSupport.java#L66-L73",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（写库与通知注册完成后执行）",
+      "action": "buildProjectCreateResult 通过 findTaskByLink 读 xhy_task、findOptions 读 xhy_election_options，组装 electionId/taskId/optionIds/candidateCount/voterCount/subjectIdByBizId 返回；existing 分支同样走该方法",
+      "targets": ["ProjectElectionCreateResult", "xhy_task", "xhy_election_options"],
+      "outcome": "HTTP 200，返回创建结果（task 缺失时 taskId 为 null）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L1010-L1025"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_election",
+      "detail": "electionMapper.insertSelective(election)：插入项目选举主记录（id、shId、标题、起止时间、handSigned、isLimitUser、sourceBizType、sourceBizId）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L666"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_options",
+      "detail": "electionOptionsMapper.batchInsertSelectiveWithoutGeneratedKeys(options)：批量插入选票分类及名额 electionNum、sortOrder",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L680"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_subject",
+      "detail": "electionSubjectMapper.batchInsertSelectiveWithoutGeneratedKeys(subjects)：批量插入候选项目（subjectId 为主键）",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L692"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_election_user",
+      "detail": "electionUserMapper.batchInsertSelectiveWithoutGeneratedKeys(users)：批量插入去重后的投票人名单",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L705"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task",
+      "detail": "taskMapper.insertSelective(task)：createUserTask 插入 ELECTION_NOTICE 投票任务，executeType=EXECUTE_TYPE_USER",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L107"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_task_executor",
+      "detail": "executionMapper.batchInsertSelectiveWithoutGeneratedKeys(executorList)：insertExecutors 批量插入任务执行人（投票人）",
+      "evidence": ["xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L261"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "异步通知：MessageServiceImpl.batchInsert 执行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList)（branch=L434 if (!messageList.isEmpty())）；SubscribeTemplateServiceImpl.batchPush 执行 userMessageMapper.batchUpdateSelective(messages)（branch=L282 if (messages.get(0).getId() != null)）或 batchInsertSelectiveWithoutGeneratedKeys(messages)（else 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ElectionServiceImpl.createProjectElection / TaskServiceImpl.createUserTask",
+      "detail": "外层 @Transactional(rollbackFor=Exception.class) 覆盖选举与任务写入；createUserTask 自身亦为 @Transactional，异常回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L646",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L102"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "SubscribeTemplateServiceImpl.batchPush (@Async noticeTaskExecutor)",
+      "detail": "事务提交后注册 afterCommit 同步器并以 CompletableFuture 触发 @Async(\"noticeTaskExecutor\") 异步通知，通知失败仅记录 warn 不影响发起",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L179",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L198"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MINA_TOKEN + appId",
+      "detail": "WxQrCodeUtil 先 redisUtil.get 读取微信 token 缓存，再 redisUtil.set(key,token,7000) 写入缓存",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId/sourceBizType/sourceBizId/title/endTime 缺失或为空",
+      "result": "HTTP 200、业务码 447，文案“选举参数不完整”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L968"]
+    },
+    {
+      "condition": "sourceBizType 不是项目差额选举来源",
+      "result": "HTTP 200、业务码 447，文案“不支持的项目选举来源”",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L971"]
+    },
+    {
+      "condition": "投票人/候选项目/选票分类为空、候选项目 ID 为空或重复、选票分类名称为空或重复、数量非正、总名额不小于候选项目数",
+      "result": "HTTP 200、业务码 447，文案如“投票人不能为空”“选票分类名称不能重复”“选票分类总名额必须小于候选项目数量”",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L973",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L991"
+      ]
+    },
+    {
+      "condition": "同一 shId+sourceBizType+sourceBizId 已存在未删除选举",
+      "result": "HTTP 200，直接返回已有 election 的创建结果，不重复写库",
+      "evidence": ["xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L650-L652"]
+    },
+    {
+      "condition": "createUserTask 的投票人为空或 insertExecutors 组装后执行人列表为空",
+      "result": "HTTP 200、业务码 447，文案“请选择任务执行人”/“创建任务失败，执行人为空”",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L104",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L260"
+      ]
+    },
+    {
+      "condition": "雪花 ID 生成时系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛 RuntimeException“Clock moved backwards.  Refusing to generate id”，创建失败",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"]
+    },
+    {
+      "condition": "异步通知链路中邮件发送失败",
+      "result": "抛 ValidateException（业务码 447，文案“邮件发送失败!”），但通知异常被 VoteNoticeSupport 捕获记日志，不回滚发起结果",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75"]
+    }
+  ],
+  "uncertainties": [
+    "异步通知与微信/邮件链路在 digest 中仅保留 24/81 个源码切片，接收人解析与消息模板细节无法静态确认。",
+    "existing != null 分支直接返回已有选举结果，未返回“已存在”标识，语义依赖调用方判断。",
+    "xhy_user_message 的更新/插入分支取决于 messages.get(0).getId() 是否为空，上游 batchPush 逻辑被截断。",
+    "xhy_task_executor 批量插入的 XML 与字段默认值未展开，executor 初始状态无法确认。"
+  ]
+}

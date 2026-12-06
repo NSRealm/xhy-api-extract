@@ -49,8 +49,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `456` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -74,7 +74,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：小程序表决详情接口（GET /mina/wx/vote/activityVotes，控制器标注 @ApiDeprecated(version=3.2.3)），受 mina_bearer_or_legacy 鉴权与请求签名等横切规则约束。按 userId 查询 zp_login 登录记录，未登录返回业务码 456；登录有效后按 shId、activityId、userId 联合查询 xhy_activity、xhy_vote_group、zp_vote、zp_vote_user 并返回表决列表。接口只读，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 前置校验通过后执行 | 绑定必填参数 activityId、shId、userId 后调用 loginService.getByUserId，经 LoginQuerySupport 以 userId 与 deleted=0 条件执行 loginMapper.selectByExampleLimitOne 查询 zp_login | zp_login | 返回登录记录；userId 为空或 0 时直接返回 null | `xhy-api/src/main/java/com/shy/wx/controller/WxVoteController.java#L53-L62`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L33-L43` |
+| 2 | 前置校验通过后执行 | 校验 login 为空或 login.userId == 0 时调用 ResponseUtil.fail 返回 456（请先登录！）并提前结束 | ResponseUtil.fail | HTTP 200、业务码 456、提示请先登录 | `xhy-api/src/main/java/com/shy/wx/controller/WxVoteController.java#L53-L62` |
+| 3 | 前置校验通过后执行 | voteService.getVoteListWithVoteInfo 调用 voteMapper.getVoteListWithVoteInfo(shId, activityId, userId) 联合查询 xhy_activity、xhy_vote_group、zp_vote、zp_vote_user | zp_vote, xhy_activity | 返回该活动下与用户相关的表决记录 List<ZpVote> | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L1704-L1707`, `xhy-biz/xhy-biz-election/src/main/resources/com/shy/db/dao/ZpVoteMapper.xml#L89-L114` |
+| 4 | 前置校验通过后执行 | 通过 ResponseUtil.ok(list) 返回表决列表 | ResponseUtil.ok | HTTP 200、业务码 0，data 为表决记录列表 | `xhy-api/src/main/java/com/shy/wx/controller/WxVoteController.java#L53-L62`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 activityId、shId 或 userId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 统一处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- activityId、shId 或 userId 传入无法转换的类型 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 分支）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 按 userId 查不到 zp_login 登录记录，或登录记录 userId 为 0 → 返回 HTTP 200、业务码 456（请先登录！）（`xhy-api/src/main/java/com/shy/wx/controller/WxVoteController.java#L53-L62`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getVoteListWithVoteInfo 的联表字段、过滤条件与投票状态标记由 ZpVoteMapper.xml 决定，静态未完全展开。
+- @ApiDeprecated(version=3.2.3) 仅标注废弃版本，实际下线或替代接口策略未在摘要中给出。
+- xhy_vote_group、zp_vote_user 等表在 SQL 中的实际关联与过滤条件无法从摘要中逐条确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

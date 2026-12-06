@@ -56,8 +56,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（4 处） |
 
@@ -83,7 +83,47 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端总会身份把阶段流实例回退到上一阶段：POST /admin/stage/instance/stage/rollback，回退说明必填且任务状态不重置。服务端校验总会身份、实例存在与租户归属、实例进行中以及当前阶段不是第一个阶段后，在同一事务内逐条更新当前阶段（回未开始并清空进入时间）、上一阶段（回进行中并清空结束时间）、实例当前阶段指针，并写入回退操作流水。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AssertUtils.notBlank(remark,"回退说明") 校验回退说明非空，为空抛 BizException | remark | 回退说明为空白时返回 HTTP 200、业务码 447 | `xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L39-L43` |
+| 2 | 无条件（前置校验通过后执行） | permissionChecker.currentPrincipal() 取登录主体，assertHq(principal) 校验仅总会身份可执行回退 | XhyPrincipal, adminBranch | 主体缺失或非总会身份抛 NoAuthorityException，返回 HTTP 200、业务码 426 | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L46-L55`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L84-L94` |
+| 3 | 无条件（前置校验通过后执行） | getInstance 内校验 instanceId/shId 非空，经 instanceMapper.selectByPrimaryKey(instanceId) 查实例，校验未删除且数据 shId 与登录 shId 一致 | xhy_stage_instance | instanceId 为空或实例不存在/已删除抛 ValidateException（HTTP 200、业务码 447）；跨租户抛 NoAuthorityException（426） | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1430`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1426-L1434` |
+| 4 | 无条件（前置校验通过后执行） | permissionChecker.assertInstanceRunning(instance.getState()) 校验实例处于进行中状态 | xhy_stage_instance.state | 实例非进行中（已归档）抛 BizException，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L123-L130` |
+| 5 | 无条件（前置校验通过后执行） | stageQuery.getInstanceStageSnapshots(shId,instanceId) 按 sort asc 查阶段快照列表，indexOfStage 定位当前阶段索引 | xhy_stage_instance_stage_snapshot | 得到当前阶段在快照列表中的下标与相邻上一阶段 | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StageQuerySupport.java#L154`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1473-L1480` |
+| 6 | 无条件（前置校验通过后执行） | AssertUtils.error(currentIndex <= 0,"已在第一个阶段，无法回退") 校验当前阶段不是第一个阶段 | currentIndex | 已在第一个阶段时抛 ValidateException，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L477` |
+| 7 | 无条件（前置校验通过后执行） | 把当前阶段快照状态置为未开始并清空 startTime，执行 instanceStageMapper.updateByPrimaryKeySelective(current) | xhy_stage_instance_stage_snapshot | 当前阶段快照行被更新（start_time 置空依赖 selective 更新落库） | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L486` |
+| 8 | 无条件（前置校验通过后执行） | 把上一阶段快照状态置为进行中并清空 endTime，执行 instanceStageMapper.updateByPrimaryKeySelective(previous) | xhy_stage_instance_stage_snapshot | 上一阶段快照行被更新为进行中 | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L491` |
+| 9 | 无条件（前置校验通过后执行） | instanceMapper.updateByPrimaryKeySelective(instance)：更新实例 currentStageId、currentSort 与 updateTime | xhy_stage_instance | 实例当前阶段指针回退到上一阶段 | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L496` |
+| 10 | 无条件（前置校验通过后执行） | insertLog 内 stageLogMapper.insertSelective(log) 写回退流水（action=ROLLBACK_STAGE，内容含当前阶段→上一阶段与回退说明），任务状态不重置 | xhy_stage_log | 写入流水后返回 HTTP 200、业务码 0（ResponseUtil.ok()） | `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1620` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_stage_instance_stage_snapshot`：instanceStageMapper.updateByPrimaryKeySelective(current) 与 updateByPrimaryKeySelective(previous) 分别把当前阶段置未开始并清 startTime、上一阶段置进行中并清 endTime（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L486`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L491`）
+- **db_write** `xhy_stage_instance`：instanceMapper.updateByPrimaryKeySelective(instance) 更新实例 current_stage_id、current_sort、update_time（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L496`）
+- **db_write** `xhy_stage_log`：stageLogMapper.insertSelective(log) 写入回退操作流水（ROLLBACK_STAGE，含回退说明、操作人、操作时间）（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1620`）
+- **transaction** `StageInstanceServiceImpl#rollbackStage`：@Transactional(rollbackFor=Exception.class)：阶段快照、实例、流水写入同一事务，任一失败整体回滚（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L467`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 instanceId/remark → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`）
+- 参数类型转换失败（如 instanceId 非数字） → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- @LoginInfo 登录主体缺失或非总会身份（adminBranch 非 HQ） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L46-L55`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L84-L94`）
+- remark 为空白串 → 返回 HTTP 200、BizException「回退说明不能为空」（业务码 447）（`xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L39-L43`）
+- 实例不存在、已逻辑删除，或登录 shId 与数据 shId 不一致 → 不存在/已删除返回 HTTP 200、业务码 447「阶段流实例不存在」；跨租户返回 HTTP 200、业务码 426（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L1431`, `xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L96-L104`）
+- 实例状态不是进行中（活动已归档） → 返回 HTTP 200、BizException「活动已归档，不可再提交表单或推进阶段」（业务码 447）（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/StagePermissionChecker.java#L123-L130`）
+- 当前阶段已是第一个阶段（currentIndex <= 0） → 返回 HTTP 200、业务码 447「已在第一个阶段，无法回退」（`xhy-biz/xhy-biz-stage/src/main/java/com/shy/db/service/impl/StageInstanceServiceImpl.java#L477`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 逐条 updateByPrimaryKeySelective 置空 start_time/end_time 依赖 selective 更新跳过 null 的语义，具体 Mapper SQL 未在切片中展开。
+- ResponseUtil.ok() 成功响应的 data 结构未在切片中体现，按通用响应封装推断为业务码 0。
+- Bearer 令牌的 Redis 会话有效期与签名/防重放校验细节未在 digest 中展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

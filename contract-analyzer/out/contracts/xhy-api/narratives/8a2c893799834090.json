@@ -1,0 +1,111 @@
+{
+  "summary": "管理端 GET /admin/eleInvoice/getRedirectUrl 获取电子发票第三方（诺诺/票税通）授权跳转地址。接口要求管理端登录态（Bearer 令牌与 /admin 主体校验、请求签名）并由 @RequestShId 注入当前租户 shId；先按 shId、openOn=1、deleted=0 查询 xhy_ele_invoice_info 并按 thirdType 选择处理器，票税通处理器在 token 过期时用 Redisson 单飞锁刷新并条件回写 xhy_ele_invoice_info，最终返回拼接好的跳转 URL。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "EleInvoiceHandlerContext.getHandler(shId) 内 eleInvoiceService.getByShId 执行 eleInvoiceMapper.selectByExampleLimitOne(example) 查询 xhy_ele_invoice_info（shId、openOn=1、deleted=0）",
+      "targets": ["xhy_ele_invoice_info"],
+      "outcome": "查到记录则按 thirdType 选择处理器；未查到走开通校验异常分支",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L43-L49", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L51-L58"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验 eleInvoiceInfo 是否为 null，为空抛 ValidateException(\"请先开通自动开票功能！\")；否则 map.get(eleInvoiceInfo.getThirdType()) 返回处理器",
+      "targets": ["处理器映射 map"],
+      "outcome": "配置缺失返回业务码 447；存在则进入具体处理器 getRedirectUrl",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L43-L49"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "分派处理器：NuoNuoEleInvoiceHandler.getRedirectUrl 调 NuoNuoEleInvoiceUtil.getAuthUrl(shId) 拼授权 URL；PstEleInvoiceHandler.getRedirectUrl 先 getEffectiveToken→getInvoiceData 再次 selectByExampleLimitOne 读 xhy_ele_invoice_info",
+      "targets": ["xhy_ele_invoice_info", "跳转 URL"],
+      "outcome": "票税通分支继续 token 有效期判断；配置不完整抛 447",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L302-L313", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/NuoNuoEleInvoiceHandler.java#L51-L54"]
+    },
+    {
+      "order": 4,
+      "condition": "当 eleInvoice.getExpireIn() 为空或早于当前时间时触发",
+      "action": "redisUtil.getLock(INVOICE_TOKEN_REFRESH_LOCK + shId) 取 Redisson 锁并 tryLock(5s)，重读配置后调用 PstEleInvoiceUtil.getTokenInfo(eleInvoice) 刷新 token",
+      "targets": ["INVOICE_TOKEN_REFRESH_LOCK", "票税通 token"],
+      "outcome": "刷新成功后内存对象 accessToken/refreshToken/expireIn(10 分钟) 更新；异常仅告警，finally 持锁则 unlock",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L84-L118", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L645-L652"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L106 if (expireIn == null || !expireIn.equals(eleInvoice.getExpireIn())) 成立时触发",
+      "action": "eleInvoiceService.updateById(eleInvoice) 内部执行 eleInvoiceMapper.updateByPrimaryKeySelective(eleInvoice)，把刷新后的 token 有效期限写回 xhy_ele_invoice_info",
+      "targets": ["xhy_ele_invoice_info"],
+      "outcome": "有效期发生变化才写库，无变化不写；随后返回更新后的配置对象",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L60-L63", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L105-L108"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "PstEleInvoiceHandler 用 StringJoiner 拼接 token/refreshToken/tenantId/taxNo/taxName 并拼 REDIRECT_URL；控制器 ResponseUtil.ok(url) 返回",
+      "targets": ["跳转 URL", "HTTP 响应体"],
+      "outcome": "返回 HTTP 200、业务码 0，data 为第三方授权跳转地址",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L60-L71", "xhy-api/src/main/java/com/shy/admin/controller/AdminEleInvoiceController.java#L48-L53"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_ele_invoice_info",
+      "detail": "eleInvoiceMapper.updateByPrimaryKeySelective(eleInvoice) 回写刷新后的 accessToken/refreshToken/expireIn，仅在 L106 有效期变化分支执行",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L60-L63"]
+    },
+    {
+      "kind": "redis",
+      "target": "INVOICE_TOKEN_REFRESH_LOCK+shId",
+      "detail": "redisUtil.getLock 经 redissonClient.getLock 获取分布式锁，tryLock(5s) 单飞刷新 token，finally 持锁则 unlock",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L92", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L651"]
+    },
+    {
+      "kind": "other",
+      "target": "票税通 /cube-auth/oauth/token",
+      "detail": "PstEleInvoiceUtil.sendRequest 以 POST 刷新/获取 token（refresh_token 或账号密码），网络异常转为 BizException(\"登录票税通…\")",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L833-L854"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "getByShId 未查到 shId 对应且 openOn=1、deleted=0 的 xhy_ele_invoice_info",
+      "result": "返回 HTTP 200、业务码 447，提示\"请先开通自动开票功能！\"",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L46"]
+    },
+    {
+      "condition": "票税通处理器 getInvoiceData 查询结果为 null 或 openOn=0",
+      "result": "返回 HTTP 200、业务码 447，提示\"抱歉，您还没有开启自动开票功能，请联系协会易进行开通\"",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L305-L310"]
+    },
+    {
+      "condition": "票税通配置 tenantId/eiUsername/eiPassword/taxNo 任一为空",
+      "result": "返回 HTTP 200、业务码 447，提示\"请先完善自动开票信息！\"",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L308-L310"]
+    },
+    {
+      "condition": "PST token 刷新与账号密码获取均失败且第三方返回响应体",
+      "result": "返回 HTTP 200、业务码 447，提示内容取响应体 error_description",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L155-L158"]
+    },
+    {
+      "condition": "PstEleInvoiceUtil.sendRequest 网络超时或连接异常",
+      "result": "返回 HTTP 200、业务码 447，提示\"登录票税通超时/失败，请稍后重试\"",
+      "evidence": ["xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L847-L852", "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L802-L807"]
+    },
+    {
+      "condition": "@RequestShId 无法注入当前租户上下文",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    }
+  ],
+  "uncertainties": [
+    "thirdType 到处理器 map 的完整映射及未知 thirdType 的兜底未在切片中展示。",
+    "诺诺/票税通第三方返回体结构与 token 刷新超时配置未展开，失败细节无法静态确定。",
+    "REDIRECT_URL、REDIRECT_URL_DEP、APP_KEY 等常量取值依赖外部配置，切片未给出。",
+    "开发环境内网免登（InnerAccessAuthFilter）的 IP 白名单触发条件未展开。"
+  ]
+}

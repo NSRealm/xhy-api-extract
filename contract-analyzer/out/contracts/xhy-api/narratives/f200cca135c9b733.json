@@ -1,0 +1,239 @@
+{
+  "summary": "管理端专家离库重新入库接口：POST /admin/expert/departRecover，按 @RequestParam id 将专家状态恢复为 NORMAL。需 admin_required 鉴权（Bearer 会话 + 管理端主体校验），@RequestShId 注入租户 shId，并受签名校验、请求体缓存、慢SQL 等横切规则约束；先经 expertDetail 按租户校验专家存在并读取表单答案，再在 NORMAL 分支校验同一用户是否已有正常专家（重复抛 447），随后更新 zp_expert_info 状态并插入排序位；共享方法 DEPART 分支的 zp_expert_guide 删除不触发，历史子表单答案补全会批量插入 xhy_form_answer。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "鉴权与参数绑定：admin_required 校验 Bearer 会话与管理端主体类型，@RequestShId 注入租户 shId，@RequestParam Long id 作为专家 id 必填。",
+      "targets": [
+        "POST /admin/expert/departRecover"
+      ],
+      "outcome": "鉴权或参数绑定失败时由全局异常处理器直接返回 426/443/445 等业务码，否则进入业务逻辑",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L288-L294",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 expertService.updateStatusById(id, ExpertStatusEnum.NORMAL, shId)，内部 expertDetail 先用 expertInfoMapper.selectByPrimaryKeyWithTenant 按租户读取 zp_expert_info 校验专家存在。",
+      "targets": [
+        "zp_expert_info"
+      ],
+      "outcome": "专家不存在或不属于本租户时抛 ValidateException，返回 HTTP 200、业务码 447；存在则继续",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertServiceImpl.java#L380-L384",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L76-L77"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "读取 xhy_global_form_config 取 expertForm，再经 formService.getBizFormAnswers 读取 xhy_form_page、xhy_form_field 与 xhy_form_answer 组装表单页字段答案。",
+      "targets": [
+        "xhy_global_form_config",
+        "xhy_form_page",
+        "xhy_form_answer"
+      ],
+      "outcome": "表单 id 为空抛 447“表单id不能为空！”；正常则得到页/字段/答案结构",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5228-L5232",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L36-L38"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L6722 if (!answerList.isEmpty()) 成立时触发",
+      "action": "对已审核通过申请（zp_expert_apply，applyStatus=1）覆盖的子表单，若专家答案为空则 copyFormAnswer → answerMapper.batchInsertSelectiveWithoutGeneratedKeys 向 xhy_form_answer 批量插入。",
+      "targets": [
+        "xhy_form_answer",
+        "zp_expert_apply"
+      ],
+      "outcome": "补写后重新加载表单页答案；无申请或无子表单字段时不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L523-L543",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6723"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L180 if (ExpertStatusEnum.NORMAL.equals(statusEnum)) 成立时触发",
+      "action": "statusEnum=NORMAL 时执行 expertInfoMapper.selectByPrimaryKey(expertId) 读取 zp_expert_info，记录不存在则提前返回 false。",
+      "targets": [
+        "zp_expert_info"
+      ],
+      "outcome": "记录存在则进入重复专家校验，不存在则接口返回 false",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L180-L184"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L180 if (ExpertStatusEnum.NORMAL.equals(statusEnum)) 成立时触发",
+      "action": "checkExpertExist 调 getByUserId → expertInfoMapper.selectByExampleLimitOne 按 userId+status=NORMAL 查 zp_expert_info，已有正常专家则抛异常。",
+      "targets": [
+        "zp_expert_info"
+      ],
+      "outcome": "重复则 HTTP 200、业务码 447“专家已存在!”；否则继续更新状态",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L327-L334"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "new ZpExpertInfo 仅设置 id 与 status=NORMAL，执行 expertInfoMapper.updateByPrimaryKeySelective(expertInfo) 更新 zp_expert_info。",
+      "targets": [
+        "zp_expert_info"
+      ],
+      "outcome": "更新行数大于 0（isSuc=true）继续排序处理，否则直接返回 false",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L187-L190"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L191 if (isSuc) 成立时触发",
+      "action": "重新执行 expertInfoMapper.selectByPrimaryKey(expertId) 读取 zp_expert_info，取 shId 与 sortOrder 供排序位重排。",
+      "targets": [
+        "zp_expert_info"
+      ],
+      "outcome": "得到该专家当前 shId、sortOrder",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L191-L192"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L193 switch (statusEnum) 成立时触发",
+      "action": "NORMAL 分支执行 expertInfoMapper.updateSortByAdd(expert.getShId(),expert.getSortOrder()) 在 zp_expert_info 插入排序位；DEPART 分支才改写的 zp_expert_guide 本次不触发。",
+      "targets": [
+        "zp_expert_info",
+        "zp_expert_guide"
+      ],
+      "outcome": "专家重新入库并按排序位插入；zp_expert_guide 无删除写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L193-L200"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "将 updateStatusById 返回的 boolean 结果封装为 ApiResult.ok(...) 返回。",
+      "targets": [
+        "ApiResult<Boolean>"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为 true（已恢复）/false（未更新）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminExpertController.java#L292-L294",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_expert_info",
+      "detail": "expertInfoMapper.updateByPrimaryKeySelective(expertInfo) 更新 status=NORMAL；NORMAL 分支 expertInfoMapper.updateSortByAdd(expert.getShId(),expert.getSortOrder()) 插入排序位（DEPART 分支的 updateSortByDelete 本接口不进入）",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L190",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L199"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_expert_guide",
+      "detail": "共享方法 switch 的 DEPART 分支才会调用 expertGuideService.deleteExpertGuideByExpertId → expertGuideMapper.updateSortByDelete / logicDeleteById 改写 zp_expert_guide；本接口 statusEnum=NORMAL 不进入该分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L232",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertGuideServiceImpl.java#L233"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "copyFormAnswer 内 answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 补写历史子表单答案",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6723"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ExpertCoreServiceImpl.updateStatusById / ExpertFormServiceImpl.expertDetail / ExpertGuideServiceImpl.guideDelete / FormServiceImpl.copyFormAnswer",
+      "detail": "@Transactional(rollbackFor=Exception.class) 事务边界，异常时回滚上述写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L178",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6708"
+      ]
+    },
+    {
+      "kind": "cache",
+      "target": "Redis 字段选项计数",
+      "detail": "读取字段选项计数缓存 redisUtil.get(Constants.FIELD_OPTION_COUNT + e.getId() + \":\" + a.getId())，仅在字段启用计数且配置选项时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "expertDetail(shId,expertId) 返回 null（专家不存在或不属于当前租户）",
+      "result": "HTTP 200、业务码 447，抛出 ValidateException“专家不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertServiceImpl.java#L382"
+      ]
+    },
+    {
+      "condition": "ExpertFormServiceImpl.expertDetail 中 selectByPrimaryKeyWithTenant 未查到专家",
+      "result": "HTTP 200、业务码 447，异常“未找到专家信息！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertFormServiceImpl.java#L76-L77"
+      ]
+    },
+    {
+      "condition": "仅在 L332 if (expertInfo != null) 成立时触发：同一 userId 已存在状态 NORMAL 的专家",
+      "result": "HTTP 200、业务码 447，异常“专家已存在!”，重新入库被拒绝",
+      "evidence": [
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L331-L334"
+      ]
+    },
+    {
+      "condition": "getBizFormAnswers 的 composite.getFormId() 为空（协会未配置专家表单）",
+      "result": "HTTP 200、业务码 447，异常“表单id不能为空！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5227"
+      ]
+    },
+    {
+      "condition": "请求缺少必填参数 id（MissingServletRequestParameterException）",
+      "result": "HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "id 参数类型转换失败（MethodArgumentTypeMismatchException）",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "切片仅保留 24/49 个方法，getAnsByRecordId、buildPageFieldAnswer、copyFormAnswer 的内部细节不可见。",
+    "NORMAL 分支的 checkExpertExist 依赖 userId，userId 为空时直接跳过校验，其实际数据分布未知。",
+    "共享方法静态闭包包含 DEPART 分支的 zp_expert_guide 写库，运行期是否触发取决于 statusEnum 入参。",
+    "Redis 字段选项计数键的取值与失效策略在切片外。"
+  ]
+}

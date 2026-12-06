@@ -45,8 +45,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -153,7 +153,30 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端申请可选的专家类型查询接口（GET /mina/wx/expertApply/applyTypes），按必填 shId 返回该商会已启用且未软删的专家类型列表。接口走 /mina/** 匿名准入并叠加 Bearer/内网免登、请求签名与全局 IP+URI 频控。数据流为控制器→ExpertApplyTypeServiceImpl#getEnabledList→selectList，最终 expertApplyTypeMapper.selectByExample 只读查询 xhy_expert_apply_type 并按 sort_order asc, id asc 排序；无写库、Feign、事务与事件副作用，成功返回 HTTP 200、业务码 0。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求到达控制器即执行） | 绑定 @RequestParam 必填参数 shId，并经过 /mina/** 匿名准入、Bearer/内网免登、请求签名与全局 IP+URI 频控横切。 | WxExpertApplyController#applyTypes, shId | 参数合法时进入业务逻辑；缺少 shId 映射业务码 443，类型转换失败映射 445。 | `xhy-api/src/main/java/com/shy/wx/controller/WxExpertApplyController.java#L75-L79` |
+| 2 | 无条件（前置校验通过后执行） | 控制器调用 expertApplyTypeService.getEnabledList(shId)，服务内转发 selectList(shId, Boolean.TRUE) 查启用类型。 | ExpertApplyTypeServiceImpl#getEnabledList, selectList | 以 enable=true 条件进入列表查询。 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L73-L76` |
+| 3 | 无条件（前置校验通过后执行） | selectList 构造 ZPExample：shId 相等、deleted=0、enable=true，排序 sort_order asc, id asc，执行 expertApplyTypeMapper.selectByExample(example) 读 xhy_expert_apply_type。 | xhy_expert_apply_type, expertApplyTypeMapper.selectByExample | 返回该商会已启用的专家类型列表；已软删或停用的类型被条件过滤。 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L351-L361` |
+| 4 | 无条件（前置校验通过后执行） | 查询结果 list 为 null 时转为空 ArrayList，控制器用 ResponseUtil.ok(...) 包装返回。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为专家类型列表（可能为空列表）。 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L359-L361`, `xhy-api/src/main/java/com/shy/wx/controller/WxExpertApplyController.java#L77-L78` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填查询参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- 参数类型转换失败（shId 传入非整数） → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- 该商会无已启用（enable=true）的专家类型 → 返回 HTTP 200、业务码 0，data 为空列表。（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L351-L361`）
+- 专家类型已软删（deleted=1）或未启用（enable≠true） → 该类型不出现在返回列表中（查询条件 deleted=0 且 enable=true）。（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertApplyTypeServiceImpl.java#L351-L358`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- 返回体 XhyExpertApplyType 的字段明细未在切片中展示，无法静态确认前端可用的完整字段集。
+- 接口未校验 shId 对应商会是否存在，未知 shId 预计仅返回空列表而非报错。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

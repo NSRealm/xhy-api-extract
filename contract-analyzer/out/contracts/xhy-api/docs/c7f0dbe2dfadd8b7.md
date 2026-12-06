@@ -114,8 +114,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -139,7 +139,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端添加或修改从业机构信息接口（当前实现为占位返回）：POST /mina/practitioner/updateCompanyInfo，请求体为 List<PractitionerInfo>，并必填 @RequestParam companyId 与 shId。请求经 /mina/** 匿名准入、Bearer 会话/开发环境内网免登、请求签名与全局 IP+URI 频控等横切规则后进入控制器。控制器方法体不调用任何 Service、不读写数据库、不发起 Feign 调用，直接返回 ResponseUtil.levelUp()，因此本接口无业务副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 接口进入后执行 | 完成 /mina/** 准入与签名、频控横切后绑定请求体 practitionerInfos 与必填参数 companyId、shId（缺失→443、类型错误→445） | practitionerInfos, companyId, shId | 参数绑定成功，请求进入方法体 | `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L420`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L66-L85` |
+| 2 | 参数绑定成功后执行 | 控制器方法体不做业务处理：不调用 Service、不读写数据库、不发起 Feign 调用 | WxPractitionerController.updateCompanyInfo | 无业务流转移与数据变更 | `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L418-L422` |
+| 3 | 方法体执行完毕 | 返回 ResponseUtil.levelUp() 统一响应 | ResponseUtil.levelUp | HTTP 200，统一 levelUp 响应（摘要未给出业务码） | `xhy-api/src/main/java/com/shy/wx/controller/WxPractitionerController.java#L421` |
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少必填参数 companyId 或 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- companyId 或 shId 无法转换为对应数值类型 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 经 GlobeExceptionHandler 映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- ResponseUtil.levelUp() 的具体返回体与业务码未在摘要中给出，无法判定其提示内容。
+- 方法体仅返回 levelUp，是否为待实现或已下线的占位接口无法从静态摘要判定。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

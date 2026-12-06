@@ -1,0 +1,226 @@
+{
+  "summary": "管理端更新商会管理员接口（POST /admin/chamber_admin/updateAdmin），需 admin 主体 Bearer 令牌与请求签名校验，租户 shId 由 @RequestShId 注入。服务层先校验操作人身份、目标管理员归属、超管代管资格与角色等级，再按是否取消管理员分流：取消时重置会员关联，正常时重建多身份角色关系，最后更新 xhy_admin；主要副作用为 xhy_admin、xhy_admin_user_role、xhy_member 写库。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器注入 @RequestShId shId、@LoginInfo principal 与请求体 XhyAdmin 后调用 chamberAdminService.updateAdmin；服务内校验 admin 与 userId 非空（否则 BizException 456）并以登录 shId 覆盖 admin.shId。",
+      "targets": ["chamberAdminService.updateAdmin", "XhyAdmin", "shId"],
+      "outcome": "进入权限校验。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberAdminController.java#L129-L133",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L48-L54"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminService.getByUserId 读取当前操作人、getByUserIdWithDeleted 读取目标管理员行（含软删），均查 xhy_admin；currentAdmin 为空或目标行 shId 与登录租户不一致抛 BizException 456。",
+      "targets": ["xhy_admin"],
+      "outcome": "确定操作人与目标管理员行；无权限时业务码 456。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L92-L100",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L76"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L103 if (superAdmin) 时触发",
+      "action": "chamberService.findById 读 zp_chamber，adminService.checkAdmin 校验超管代管资格（内部 techSupportChamberService.getByShId 读 xhy_tech_support_chamber）；商会为空或无权限抛 BizException 456。",
+      "targets": ["zp_chamber", "xhy_tech_support_chamber"],
+      "outcome": "超管代管资格通过后继续；否则业务码 456。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L103-L107",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在非超级管理员分支（L108 else）时触发",
+      "action": "校验 currentAdmin.shId 与 shId 一致且 principal.getIsAdmin()>=2，计算 seniorSelfUpdate；非自更新且目标管理员等级不低于操作人时抛 BizException 456。",
+      "targets": ["seniorSelfUpdate"],
+      "outcome": "确定是否高级管理员自更新；越权时业务码 456。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L108-L117"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminRoleService.getAllAdminRole(admin.getShId(), null) 经 AdminRoleQueryServiceImpl 读取 xhy_admin_role 列表，构造 id→角色 roleMap。",
+      "targets": ["xhy_admin_role"],
+      "outcome": "得到当前商会可用管理角色映射。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L119-L120",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleQueryServiceImpl.java#L22-L31"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L121 if (seniorSelfUpdate) 时触发",
+      "action": "checkSeniorSelfUpdate 用 adminUserRoleMapper.selectByExample 读 xhy_admin_user_role 当前身份，校验总会身份不可改、分支身份角色不可重复/不可选高级角色；不通过抛 BizException 456 后提前返回。",
+      "targets": ["xhy_admin_user_role"],
+      "outcome": "高级管理员仅可追加分支机构身份。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L121-L124",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L63"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "isAdmin==0 直接返回；否则校验 getSubmitAdminRoleIds 汇总的提交角色非空、角色存在、非超管角色等级不得 >= principal.getIsAdmin()，不通过分别抛 BizException 456。",
+      "targets": ["AdminIdentityVo", "adminRoleIds"],
+      "outcome": "角色权限校验通过后进入写库流程。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L126-L141"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "导出任务数处理：principal.getIsAdmin()<3 时 admin.setExportTaskLimit(null)，>=3 且提交值小于 1 抛 BizException 456；随后 chamberRoutingService.updateAdmin(admin) 进入写库流程。",
+      "targets": ["exportTaskLimit", "chamberRoutingService.updateAdmin"],
+      "outcome": "导出任务数按权限归一后进入路由层。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L57-L63"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L249 if (old == null) 时触发",
+      "action": "路由层 getByUserIdWithDeleted 查旧行，old 为空时调用 addAdmin，adminMapper.insertSelective(admin) 新增 xhy_admin 行后直接返回。",
+      "targets": ["xhy_admin"],
+      "outcome": "新增管理员行。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberRoutingServiceImpl.java#L247-L251",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L314-L318"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L260 if (admin.getIsAdmin() != null && admin.getIsAdmin() == 0) 时触发",
+      "action": "取消管理员：memberAdminResetSpi.resetAdminId(shId,userId) 调 memberMapper.updateByExampleSelective(member,example) 重置 xhy_member，随后 admin.setDeleted(true)。",
+      "targets": ["xhy_member"],
+      "outcome": "会员管理员标识重置，管理员行标记删除。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberRoutingServiceImpl.java#L259-L263",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberAdminResetSpiImpl.java#L18-L27"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L260 else !(admin.getIsAdmin() != null && admin.getIsAdmin() == 0) 时触发",
+      "action": "normalizeIdentities 归一身份后，setAdminLevel 与 updateAdminUserRoleByIdentities 通过 adminUserRoleMapper.batchInsertSelective(newAdminUserRoles)/batchUpdateSelective(adminUserRoles) 写 xhy_admin_user_role。",
+      "targets": ["xhy_admin_user_role"],
+      "outcome": "管理员多身份角色关系重建。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberRoutingServiceImpl.java#L263-L270",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L159"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过且 old 非空时执行）",
+      "action": "adminService.updateById(admin) 调 adminMapper.updateByPrimaryKeySelective(admin) 更新 xhy_admin 行，控制器返回 ResponseUtil.ok()。",
+      "targets": ["xhy_admin"],
+      "outcome": "更新落库，HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberRoutingServiceImpl.java#L271",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L258-L261"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_admin",
+      "detail": "adminMapper.updateByPrimaryKeySelective(admin) 更新；L249 if (old == null) 时 adminMapper.insertSelective(admin) 新增",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L260",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L317"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_admin_user_role",
+      "detail": "adminUserRoleMapper.batchInsertSelective(newAdminUserRoles) 与 batchUpdateSelective(adminUserRoles) 重建管理员身份角色",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L159",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L206"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "memberMapper.updateByExampleSelective(member,example) 重置会员管理员标识（L260 isAdmin==0 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/member/spi/MemberAdminResetSpiImpl.java#L26"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "ChamberAdminServiceImpl.updateAdmin / ChamberRoutingServiceImpl.updateAdmin",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹权限校验后的写库流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L48",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberRoutingServiceImpl.java#L246"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "admin 为空或 admin.getUserId() 为空",
+      "result": "返回 HTTP 200、业务码 456（BizException：参数错误！）",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L51"]
+    },
+    {
+      "condition": "currentAdmin 为空（操作人非管理员）或目标管理员行属于其它租户",
+      "result": "返回 HTTP 200、业务码 456（BizException：无访问权限！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L99"
+      ]
+    },
+    {
+      "condition": "超管代管校验失败：chamber 为空或 checkAdmin 不通过",
+      "result": "返回 HTTP 200、业务码 456；checkAdmin 内 admin.getShId()!=0 时抛 ValidateException（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L106",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L362"
+      ]
+    },
+    {
+      "condition": "非超管：租户不一致、isAdmin<2，或目标管理员等级不低于操作人",
+      "result": "返回 HTTP 200、业务码 456（BizException：无访问权限！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L110",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L115"
+      ]
+    },
+    {
+      "condition": "isAdmin>=3 且提交的 exportTaskLimit 小于 1",
+      "result": "返回 HTTP 200、业务码 456（导出任务数不能小于1！）",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L61"]
+    },
+    {
+      "condition": "提交角色为空、角色不存在或非超管设置越级角色",
+      "result": "返回 HTTP 200、业务码 456（请选择管理角色！/管理角色不存在！/无权设置该管理角色！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L131",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L136",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberAdminServiceImpl.java#L139"
+      ]
+    },
+    {
+      "condition": "路由层旧管理员行 shId 与目标租户不一致",
+      "result": "返回 HTTP 200、业务码 447（ValidateException：无权限操作该管理员！）",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/ChamberRoutingServiceImpl.java#L255"]
+    }
+  ],
+  "uncertainties": [
+    "addAdmin、normalizeIdentities、setAdminLevel、updateAdminUserRoleByIdentities 与 MemberAdminResetSpiImpl 源码被截断，内部身份归一与批量写库细节依据 staticFacts 归纳。",
+    "取消管理员时 xhy_member 重置的具体字段与 SQL 由 MemberAdminResetSpiImpl 内部实现决定，未在切片中展开。",
+    "签名校验、慢 SQL 日志等横切规则是否对本接口生效依赖全局配置，未在切片中完整呈现。"
+  ]
+}

@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -294,7 +294,34 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端选举详情查询接口（GET /admin/election/detail）。需 Bearer 令牌与 /admin 主体类型校验，@RequestShId 注入租户 shId；服务层按租户查询 xhy_election 并校验存在（否则 447），随后读取选项、题目、候选用户，若传入 recordId 还会补查该记录答案并回填题目作答，最终组装 ElectionVo 返回逻辑删除过滤后的详情。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 GET 请求，签名/防重放与令牌校验通过后注入租户 shId，绑定必填参数 id 与可选参数 recordId（均 Long）。 | shId, id, recordId | 取得租户标识、选举 id 及可选记录 id | `xhy-api/src/main/java/com/shy/admin/controller/AdminElectionController.java#L32-L36` |
+| 2 | 无条件（前置校验通过后执行） | 调用 getElectionByIdAndShId(electionId,shId)：electionId 或 shId 为空时直接返回 null，否则用 electionMapper.selectByPrimaryKeyWithTenant(electionId,shId) 查询 xhy_election，记录为空或 deleted=true 时返回 null。 | xhy_election | 得到未删除的选举记录或 null | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L178-L189` |
+| 3 | 无条件（前置校验通过后执行） | 执行 AssertUtils.error(election == null, "选举不存在！")，选举为空时抛出 ValidateException 终止请求。 | 选举记录 | 选举存在则继续，否则返回业务码 447「选举不存在！」 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L293` |
+| 4 | 无条件（前置校验通过后执行） | findOptions 调用 electionOptionsMapper.selectByExample(example) 查询 xhy_election_options（shId、electionId、deleted=false，按 sort_order asc 排序）。 | xhy_election_options | 得到该选举的选项列表 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L212-L217` |
+| 5 | 无条件（前置校验通过后执行） | findSubjects 调用 electionSubjectMapper.selectByExample(example) 查询 xhy_election_subject（shId、electionId、deleted=false）。 | xhy_election_subject | 得到该选举的题目列表 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L225-L229` |
+| 6 | 无条件（前置校验通过后执行） | findUsers 调用 electionUserMapper.findUsers(shId,electionId) 查询 xhy_election_user，用户 id 列表用于回填 ElectionVo.userIds。 | xhy_election_user | 得到该选举的候选用户集合 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L231-L233`, `xhy-biz/xhy-biz-election/src/main/resources/com/shy/db/dao/XhyElectionUserMapper.xml#L23-L30` |
+| 7 | 仅在 L304 if (recordId != null) 成立时触发 | findByRecordId 由 electionAnswerMapper.selectByExample(example) 查询 xhy_election_answer，构造 subjectId→optionId 映射并回填 subjects.answerId。 | xhy_election_answer | 题目带上该答题记录的选项 id | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L642`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L304-L310` |
+| 8 | 无条件（前置校验通过后执行） | 组装 ElectionVo（election、electionOptions、electionSubjects、userIds）并返回 ResponseUtil.ok(vo)，HTTP 200、业务码 0。 | 响应体, ElectionVo | 前端收到选举详情数据 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L313-L318`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 id → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id/recordId 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失或 shId 为空 → 返回 HTTP 200、业务码 426（shId 为空时 getElectionByIdAndShId 返回 null，同样落入 447 选举不存在）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 选举不存在、不属于当前租户或已被逻辑删除 → 返回 HTTP 200、业务码 447，提示「选举不存在！」（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/ElectionServiceImpl.java#L293`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- electionUserMapper.findUsers 的具体 SQL 仅知按 shId、electionId 查询，是否过滤 deleted 由 XML 实现决定。
+- recordId 对应的答案去重合并规则（toMap 冲突取前者）由切片可见，但答案 map 以 subjectId 为键的具体业务语义未完全说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

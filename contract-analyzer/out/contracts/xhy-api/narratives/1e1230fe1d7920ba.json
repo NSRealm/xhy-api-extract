@@ -1,0 +1,135 @@
+{
+  "summary": "管理端『设置当前届』接口（POST /admin/organization/setCurrentSession），admin_required：先经 Bearer 令牌与管理端主体校验，并由 @RequestShId 注入登录租户。服务层按 id+shId 读 xhy_org_session 校验届次未删除，经机构收口后按分会/总会分支校验换届状态，再把当前届指针写回 zp_chamber_branch 或 zp_chamber，全程处于 @Transactional 内。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件",
+      "action": "解析必填 @RequestParam sessionId 并注入 @RequestShId shId，调用 organizationService.setCurrentSession(shId, sessionId)",
+      "targets": ["AdminOrganizationController.setCurrentSession", "sessionId"],
+      "outcome": "参数就绪后进入服务层事务方法",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L132-L139"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 orgSessionMapper.selectByPrimaryKeyWithTenant(sessionId,shId) 按租户读取届次记录",
+      "targets": ["xhy_org_session"],
+      "outcome": "得到届次对象或 null",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L652"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（读取后立即校验）",
+      "action": "AssertUtils.error(session == null || Boolean.TRUE.equals(session.getDeleted()),\"届次不存在\")",
+      "targets": ["xhy_org_session"],
+      "outcome": "不满足则抛 ValidateException，返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L654"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "branchScopeGuard.assertBranch(branchId) 机构收口：分会管理员仅可操作本机构，null 视为总会",
+      "targets": ["MemberBranchScopeGuard.assertBranch"],
+      "outcome": "跨机构时抛 NoAuthorityException，返回业务码 426",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L86"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L658 if (branchId > 0) 成立时触发",
+      "action": "chamberBranchService.findByBranchIdAndShId(shId,branchId) 内执行 chamberBranchMapper.selectByPrimaryKey(branchId) 并校验分支机构存在及非换届中",
+      "targets": ["zp_chamber_branch"],
+      "outcome": "不存在或换届中均抛 ValidateException，返回业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L576",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L662"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L658 else !(branchId > 0) 成立时触发",
+      "action": "isHeadquartersChanging(shId) 内执行 chamberMapper.selectByPrimaryKey(shId) 读取总会换届状态",
+      "targets": ["zp_chamber"],
+      "outcome": "总会处于换届中则抛 ValidateException，返回业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L665"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1046 if (branchId != null && branchId > 0) 成立时触发",
+      "action": "chamberBranchService.updateCurrentSessionId(shId,branchId,sessionId) 内执行 chamberBranchMapper.updateByPrimaryKeySelective(update) 写分支机构当前届",
+      "targets": ["zp_chamber_branch", "current_session_id"],
+      "outcome": "分支机构当前届指针更新成功",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L846"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 TkChamber 后调用 chamberMapper.updateByPrimaryKeySelective(update) 写总会当前届",
+      "targets": ["zp_chamber", "current_session_id"],
+      "outcome": "总会指针更新，返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1054"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_branch",
+      "detail": "chamberBranchMapper.updateByPrimaryKeySelective(update) 更新 zp_chamber_branch 当前届与 update_time",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L846"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_chamber",
+      "detail": "chamberMapper.updateByPrimaryKeySelective(update) 更新 zp_chamber 当前届与 update_time",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L1054"]
+    },
+    {
+      "kind": "transaction",
+      "target": "OrganizationServiceImpl.setCurrentSession",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹校验与两处指针写入",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L650"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 sessionId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"]
+    },
+    {
+      "condition": "缺少或非法 Authorization、令牌在 Redis 会话中失效",
+      "result": "返回 HTTP 200、业务码 401（登录过期）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L136"]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "分会管理员操作其他机构",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L84"]
+    },
+    {
+      "condition": "届次不存在或已删除",
+      "result": "返回 HTTP 200、业务码 447（届次不存在）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L654"]
+    },
+    {
+      "condition": "分会分支下分支机构不存在",
+      "result": "返回 HTTP 200、业务码 447（分支机构不存在）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L660"]
+    },
+    {
+      "condition": "分支机构或总会处于换届中",
+      "result": "返回 HTTP 200、业务码 447（换届中不可设置当前届，请先取消换届）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L665"]
+    }
+  ],
+  "uncertainties": [
+    "分会换届状态取自 TkChamberBranch.changeoverStatus，与总会状态的数据一致性依赖业务写入保证。",
+    "chamberBranchMapper.selectByPrimaryKey 仅按主键查询，方法名中的 shId 只用于入参空值判断。",
+    "MemberBranchScopeGuard 在无请求上下文时按总会放行，鉴权强度取决于调用链。",
+    "切换当前届后是否触发缓存刷新或换届归档，digest 未见相关调用。"
+  ]
+}

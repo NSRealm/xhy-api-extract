@@ -51,8 +51,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -78,7 +78,42 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mms/pay/invoiceInfo：按支付单 pyId 查询该支付单关联的发票信息（含动态表单答案）。接口要求 Bearer 令牌并注入 @LoginInfo 主体；requireUserPayNotify 先读 zp_pay_notify 并校验归属，invoiceId 为空或 0 时直接返回空结果，否则 getByIdWithForm 读 zp_invoice_record 并装配 xhy_global_form_config、xhy_form_answer、xhy_form_field（含 Redis 选项计数回填），老数据兜底生成答案。静态闭包内无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 绑定 @RequestParam Integer pyId（必填）并注入 @LoginInfo principal。 | pyId, XhyPrincipal | 参数就绪；pyId 缺失返回 443、类型转换失败返回 445。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L230-L233`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97` |
+| 2 | 无条件（前置校验通过后执行） | requireUserPayNotify：requirePrincipalShId 与 requirePrincipalUserId 校验主体，payNotifyService.getById(pyId) → payNotifyMapper.selectByPrimaryKey 读 zp_pay_notify，并校验 deleted/shId/userId 归属。 | zp_pay_notify | 得到支付单；归属不符返回 447「未找到当前用户的支付单！」，无有效 userId 抛 NeedLoginException。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L316-L324`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L488-L491` |
+| 3 | 仅在 L235 if (notify.getInvoiceId() == null \|\| notify.getInvoiceId() == 0) 成立时触发 | 返回 ResponseUtil.ok()，不再查询发票。 | TkPayNotify | HTTP 200 业务码 0，data 为空（该支付单未开票）。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L235-L237` |
+| 4 | 无条件（前置校验通过后执行） | invoiceService.getByIdWithForm(invoiceId) → invoiceRecordMapper.selectByPrimaryKey(invoiceId) 读 zp_invoice_record。 | zp_invoice_record | 得到发票记录（可能为 null）。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L238`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L190-L194` |
+| 5 | 仅在 L195 if (record != null) 成立时触发 | formService.getGlobalFormConfig(record.shId) 读 xhy_global_form_config，按 getFormId 选表单；getAnsByRecordIdLimitOne 读 xhy_form_answer 与 xhy_form_field（含 shId=0 系统字段），回填选项计数 Redis。 | xhy_global_form_config, xhy_form_answer, xhy_form_field | 发票记录填充抬头与接收人答案；Redis 读取异常被静默吞掉。 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L195-L199`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L33-L38` |
+| 6 | 仅在 L201 if (record.getInvoiceHeaderAnswer() == null && record.getInvoiceReceiverAnswer() == null) 成立时触发 | genInvoiceFormAnswer 兼容老数据：再读 xhy_global_form_config，按表单读 xhy_form_field，反射 zp_invoice_record 字段生成抬头/接收人答案。 | xhy_form_field, ZpInvoiceRecord | 填充兼容答案；无字段配置时答案保持 null。 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L201-L223`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L94` |
+| 7 | 无条件（前置校验通过后执行） | ResponseUtil.ok(invoiceRecord) 返回发票信息。 | ZpInvoiceRecord | HTTP 200 业务码 0，data 为发票记录（记录不存在时为 null）。 | `xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L238`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.FIELD_OPTION_COUNT（表单选项计数）`：读取 Redis 缓存回填表单选项计数（RedisUtil.get，异常静默吞掉；只读不写）。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L55`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 pyId → 返回 HTTP 200、业务码 443。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- pyId 参数类型转换失败 → 返回 HTTP 200、业务码 445。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+- 登录主体为空或缺少 shId → 返回 HTTP 200、业务码 447，提示「未找到当前登录协会！」。（`xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L360`）
+- 登录主体无有效 userId（为空或小于等于 0） → 抛出 NeedLoginException，经全局异常处理返回 HTTP 200（登录态失效）。（`xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L365-L366`）
+- 支付单不存在、已删除或 shId/userId 与当前主体不符 → 返回 HTTP 200、业务码 447，提示「未找到当前用户的支付单！」。（`xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L320-L323`）
+- 支付单 invoiceId 为空或 0 → 返回 HTTP 200、业务码 0，data 为空（不开票）。（`xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L235-L237`）
+- invoiceId 对应发票记录不存在 → getByIdWithForm 返回 null，最终 HTTP 200、业务码 0，data 为 null。（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L192-L205`, `xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L238`）
+- Redis 读取选项计数异常 → 异常被静默捕获，选项计数保持 null，不影响发票信息返回。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L55`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getFormId 依赖 invoicingTo/specialTicket 与全局表单配置；xhy_global_form_config 缺失时直接解引用可能空指针，闭包未给出兜底。
+- formConfig.subjectPoolForm(formId) 的池表单映射规则未在切片展开，答案记录定位细节无法完全确认。
+- Redis 选项计数键由其它写接口维护，本接口只读，缓存内容与刷新时机不在闭包内。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

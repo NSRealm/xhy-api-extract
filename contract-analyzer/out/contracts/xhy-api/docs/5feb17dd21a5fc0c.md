@@ -111,6 +111,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -134,7 +135,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端整体替换报名人员的活动标签。接口要求 admin 主体鉴权，经签名校验，请求体 shId 由管理端登录租户覆盖；服务按 tagIds 是否为空分支：为空则逻辑删除该报名人全部 xhy_sign_user_tag，否则比对已有标签批量新增缺失项、逻辑删除多余项，并用 zp_activity_tag 中 sortOrder 最小的标签回填对象 tagId（仅回填内存，不落库）。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器以 @Validated(Valid.Update.class) 接收请求体 XhySignUpUser，TenantBodyShIdAdvice 用登录租户覆盖 shId 后交服务取 tagIds。 | XhySignUpUser | 得到入参记录与 tagIds；校验不通过按全局异常处理返回错误响应 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L164-L168`, `xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L86` |
+| 2 | 仅在 L270 if (tagIds == null \|\| tagIds.isEmpty()) 成立时触发 | deleteUserTagBySignUserId：按 signUserId 条件执行 userTagMapper.updateByExampleSelective(tag,example)，将 xhy_sign_user_tag.deleted 置 true。 | xhy_sign_user_tag | 该报名人全部标签关系被逻辑删除 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L345-L352`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L351` |
+| 3 | 仅在 L270 else !(tagIds == null \|\| tagIds.isEmpty()) 成立时触发 | getSignUserTagBySignUserId 执行 userTagMapper.selectByExample(example) 读取该报名人 deleted=0 的 xhy_sign_user_tag 作为已有标签集合。 | xhy_sign_user_tag | 得到已有标签关系 exist 与 existTagIds | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L339-L343`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L342` |
+| 4 | 仅在 L287 if (!addList.isEmpty()) 成立时触发 | 构造缺失标签关系（SequenceUtils.getLongSequence 生成主键）后 userTagMapper.batchInsertSelectiveWithoutGeneratedKeys(addList) 批量插入 xhy_sign_user_tag。 | xhy_sign_user_tag | 缺失的报名人-标签关系被批量插入 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L288`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L267-L305` |
+| 5 | 仅在 L293 if (!deleteIds.isEmpty()) 成立时触发 | 对入参已移除的标签关系按 id in 条件执行 userTagMapper.updateByExampleSelective(tag,example)，将 xhy_sign_user_tag.deleted 置 true 并更新 updateTime。 | xhy_sign_user_tag | 多余标签关系被逻辑删除 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L299`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L267-L305` |
+| 6 | 无条件（前置校验通过后执行） | getMinTagId 计算冗余标签：多标签时 tagMapper.selectByExample 读取 zp_activity_tag，取 sortOrder 最小者 id 回填 signUpUser.tagId。 | zp_activity_tag | 回填 tagId（未找到为 0）；该回填不写库 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L317-L337`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L331` |
+| 7 | 无条件（前置校验通过后执行） | 控制器调用服务后直接 ResponseUtil.ok() 返回，响应体不含业务数据。 | ResponseUtil.ok | HTTP 200、业务码 0，data 为空 | `xhy-api/src/main/java/com/shy/admin/controller/AdminActivityUserController.java#L164-L168`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_user_tag`：按 tagIds 差异写 xhy_sign_user_tag：batchInsertSelectiveWithoutGeneratedKeys 新增缺失关系；updateByExampleSelective 将删除项或全部标签逻辑删除（deleted=true）（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L288`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L299`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L351`）
+
+### 5.3 边界条件与异常分支
+
+- tagIds 为 null 或空列表 → 走删除分支，逻辑删除该报名人全部 xhy_sign_user_tag 后返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L345-L352`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L267-L305`）
+- tagIds 非空且与已有标签完全一致 → addList 与 deleteIds 均为空，仅执行查询不写库，返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L267-L305`）
+- tagIds 中含 null 元素 → 新增列表过滤 null；若过滤后为空则 getMinTagId 返回 0 并回填 tagId=0，仍返回成功（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L267-L305`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L317-L337`）
+- tagIds 中的 tagId 在 zp_activity_tag 中不存在 → xhy_sign_user_tag 关系仍被写入；getMinTagId 记录 error 日志并回填 tagId=0（`xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L331`, `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityTagServiceImpl.java#L288`）
+- SequenceUtils 发生时钟回拨（nowTime < lastStamp） → 抛 RuntimeException「Clock moved backwards. Refusing to generate id」，新增标签整体失败（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhySignUpUser 的 @Validated(Valid.Update.class) 具体约束未在 digest 中给出，id/shId 是否必填无法确认。
+- 回填的 signUpUser.tagId 是否被持久化或在返回中体现，切片未展示（本接口无 xhy_sign_up_user 写库）。
+- TenantBodyShIdAdvice 覆盖请求体 shId 的生效条件（是否要求实现 TenantShIdBody）未展开。
+- getMinTagId 中 zp_activity_tag.sortOrder 的排序语义与同值处理未在切片中说明。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

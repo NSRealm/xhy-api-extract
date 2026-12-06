@@ -1,0 +1,227 @@
+{
+  "summary": "管理端新增文章接口（POST /admin/infoApp/article/add），需管理员 Bearer 令牌，受 @Idempotent 防重与 @AdminOperateLog 审计约束。add 事务内 articleDao.save 写 xhy_article、batchInsert 写 xhy_article_category，按 ChamberClient.getProcessConfig 判断审核并 updateById 回写，按需启动流程，最后清理 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（安全链与参数校验通过后执行）",
+      "action": "以 @RequestShId 注入的 shId 覆盖请求体文章 shId，@Validated(Valid.Create) 校验后调 articleService.add(article,request,false)",
+      "targets": [
+        "XhyArticleBo",
+        "shId"
+      ],
+      "outcome": "进入新增文章服务逻辑",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleController.java#L167-L175",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（控制器校验通过后执行）",
+      "action": "tokenUtils.getPrincipal(request) 从 Bearer 令牌读 Redis 会话，authentication 为空抛 AuthorityExpiredException",
+      "targets": [
+        "Redis 令牌会话",
+        "XhyPrincipal"
+      ],
+      "outcome": "得到登录主体；凭证缺失或失效抛异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "article.initArticle() 并回填 commitUser，在 transactionTemplate 内执行 articleDao.save(article) 写入 xhy_article",
+      "targets": [
+        "xhy_article"
+      ],
+      "outcome": "生成文章主键，save 与栏目写入同事务",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L321-L344",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L329"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L50 if (CollUtil.isNotEmpty(categoryIds)) 成立时触发",
+      "action": "addArticleCategory 调 categoryDao.checkCategory 经 listByIds 读 xhy_category；栏目 isList==2 时抛 ValidateException「文章栏目不合法！」",
+      "targets": [
+        "xhy_category"
+      ],
+      "outcome": "栏目合法则继续，否则业务码 447",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L48-L56",
+        "xhy-info-service/src/main/java/com/info/entity/common/XhyBaseDaoImpl.java#L57-L61"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L359 if (articleCategoryList != null) 成立时触发",
+      "action": "过滤已存在栏目后 articleCategoryDao.batchInsert(articleCategoryList) 批量写入 xhy_article_category",
+      "targets": [
+        "xhy_article_category"
+      ],
+      "outcome": "文章栏目关联批量落库",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-L362",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L360"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L367 if (principal.getShId() > 0) 成立时触发",
+      "action": "startProcess 调 chamberClient.getProcessConfig(shId) 读审核配置，并按 mmsCommit/adminBranch 选流程模板 id",
+      "targets": [
+        "ChamberClient.getProcessConfig",
+        "/server/chamber/getProcessConfig"
+      ],
+      "outcome": "得到 processTemplateId，用于计算 needAudit",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L364-L403",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L369"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（流程配置读取后执行）",
+      "action": "回填 auditStatus/publishStatus 后 articleDao.updateById(article) 更新 xhy_article",
+      "targets": [
+        "xhy_article"
+      ],
+      "outcome": "文章审核与发布状态回写",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L386",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L364-L403"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L389 if (needAudit && publishStatus == 1 && processTemplateId > 0) 成立时触发",
+      "action": "构造 StartProcessRequest 调 processClient.start 启动审核流程，再 articleDao.updateById(updateItem) 回写 processId",
+      "targets": [
+        "ProcessClient.start",
+        "xhy_article"
+      ],
+      "outcome": "流程实例创建，文章记录 processId",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L396",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L401"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（文章保存与流程处理完成后执行）",
+      "action": "redisUtil.batchDel(Constants.PC_ARTICLE_IDS+shId) 删 PC 文章缓存，redisUtil.del(Constants.WX_HOME_NEWS+shId) 删微信首页新闻缓存",
+      "targets": [
+        "Redis PC_ARTICLE_IDS",
+        "Redis WX_HOME_NEWS"
+      ],
+      "outcome": "相关文章缓存被清理",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L340",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L106-L130"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_article",
+      "detail": "articleDao.save(article) 新增文章；articleDao.updateById(article) 回写审核/发布状态；articleDao.updateById(updateItem) 回写 processId",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L329",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L386",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L401"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_article_category",
+      "detail": "articleCategoryDao.batchInsert(articleCategoryList) 批量写入文章栏目关联",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L360"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ChamberClient.getProcessConfig (/server/chamber/getProcessConfig)",
+      "detail": "启动流程前按租户读取审核流程配置（xhy-api）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L369"
+      ]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "ProcessClient.start (/server/process/start)",
+      "detail": "需审核且发布时启动文章审核流程（xhy-api）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L396"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "transactionTemplate",
+      "detail": "articleDao.save 与栏目 batchInsert 在同一编程式事务内提交",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L321-L344"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.PC_ARTICLE_IDS / Constants.WX_HOME_NEWS",
+      "detail": "batchDel 按前缀删除 PC 文章缓存，del 删除微信首页新闻缓存",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L340",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L341"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "登录凭证缺失或 Redis 会话失效（authentication == null）",
+      "result": "抛 AuthorityExpiredException，由 GlobeExceptionHandler 返回 HTTP 200、业务码 401（登录过期），不写库",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L124-L138"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "categoryIds 对应栏目中存在 isList==2 的栏目",
+      "result": "抛 ValidateException，返回 HTTP 200、业务码 447，errmsg「文章栏目不合法！」",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L53",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "categoryIds 为空或未传",
+      "result": "addArticleCategory 直接返回，不读栏目、不写 xhy_article_category，仅写 xhy_article 后正常返回 articleId",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-L362"
+      ]
+    },
+    {
+      "condition": "principal.getShId() <= 0（L367 分支不成立）",
+      "result": "不调 ChamberClient.getProcessConfig，processTemplateId=0 使 needAudit=false，不调 ProcessClient.start，文章按无需审核回写",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L364-L403"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "xhy_article/xhy_article_category 的 ShardingSphere 分表规则未展开，物理表后缀未知。",
+    "articleDao.updateById 的字段更新范围由 MyBatis-Plus IService 生成，切片未展开。",
+    "@Idempotent 幂等键生成与锁释放细节（IdempotentKeyUtil）未在切片中展开。",
+    "transactionTemplate 仅包裹 save 与 batchInsert；startProcess 与缓存清理失败无补偿逻辑。",
+    "@AdminOperateLog(PUBLISH_NEWS) 的审计日志落库目标表不在静态事实中。",
+    "ChamberClient.getProcessConfig 返回值的字段取值与 xhy-api 侧行为不在闭包内。"
+  ]
+}

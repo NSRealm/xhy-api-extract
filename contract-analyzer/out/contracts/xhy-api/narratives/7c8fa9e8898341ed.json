@@ -1,0 +1,104 @@
+{
+  "summary": "管理端更新用户组（通知）接口，POST /admin/group/update，接收 ZpGroup 表单模型并需管理端令牌（/admin 主体校验）、请求签名与 @RequestShId 租户注入。流程为先校验分组归属与分组名唯一，再按是否逻辑删除走不同分支：删除分支更新 zp_group 并重排同租户排序，非删除分支在排序冲突时先交换排序再更新；无跨服务调用与显式事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "requireGroup 调用 groupMapper.selectByPrimaryKeyWithTenant(groupId,shId) 校验 zp_group 属于当前租户且未删除",
+      "targets": ["zp_group"],
+      "outcome": "校验通过返回分组；不存在或已删除抛 ValidateException（业务码 447）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L99-L101"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkGroupName 调用 groupMapper.selectByExampleLimitOne(example) 按 shId+groupName+deleted=0 查重，存在且 id 不同则抛 ValidateException（分组名称已存在）",
+      "targets": ["zp_group"],
+      "outcome": "重名时返回业务码 447，否则继续更新",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L108-L111"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L68 if (group.getDeleted() != null && group.getDeleted()) 成立时触发",
+      "action": "调用 groupMapper.updateByPrimaryKeySelective(group) 更新 zp_group 的组名、排序、删除标记等非空字段",
+      "targets": ["zp_group"],
+      "outcome": "分组被逻辑删除，其余字段按选择性更新",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L69"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L68 else !(group.getDeleted() != null && group.getDeleted()) 成立时触发",
+      "action": "调用 getGroupList 内的 groupMapper.selectByExample(example) 读取当前租户未删除分组，查找 sortOrder 相同的组",
+      "targets": ["zp_group"],
+      "outcome": "得到同排序旧组（可能为空）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L71-L73", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L49"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L74 if (oldSameSortGroup.isPresent() && !oldSameSortGroup.get().getId().equals(group.getId())) 成立时触发",
+      "action": "调用 groupMapper.updateGroupSortByIds(group.getId(),sameSortGroup.getId()) 交换 zp_group 排序，并 setSortOrder(null)",
+      "targets": ["zp_group"],
+      "outcome": "同排序旧组让位，本次后续更新不写排序字段",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L74-L77"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L68 else !(group.getDeleted() != null && group.getDeleted()) 成立时触发",
+      "action": "调用 groupMapper.updateByPrimaryKeySelective(group) 更新 zp_group 的组名、排序等字段",
+      "targets": ["zp_group"],
+      "outcome": "分组信息更新成功",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L79"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L81 if (group.getDeleted() != null && group.getDeleted()) 成立时触发",
+      "action": "调用 groupMapper.selectByPrimaryKey(group.getId()) 取旧记录后，再调用 groupMapper.updateSortByDelete(old.getShId(),old.getSortOrder()) 重排 zp_group 排序",
+      "targets": ["zp_group"],
+      "outcome": "删除后同租户分组排序顺延",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L82-L83"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器通过 ResponseUtil.ok() 返回空 data",
+      "targets": ["HTTP 响应"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminGroupController.java#L55-L56"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_group",
+      "detail": "删除分支 groupMapper.updateByPrimaryKeySelective 与 updateSortByDelete、非删除分支 updateGroupSortByIds 与 updateByPrimaryKeySelective 均写入 zp_group",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L69", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L76", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L79", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L83"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "requireGroup 查询为空或分组已逻辑删除（L100 if (group == null || Boolean.TRUE.equals(group.getDeleted()))）",
+      "result": "抛 ValidateException；HTTP 200、业务码 447，msg=分组不存在",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L101"]
+    },
+    {
+      "condition": "同租户下已存在同名未删除分组且 id 不同（L110 if (exist != null && !exist.getId().equals(id))）",
+      "result": "抛 ValidateException；HTTP 200、业务码 447，msg=分组名称已存在",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L111"]
+    },
+    {
+      "condition": "@RequestShId 无法取得登录租户上下文（未登录或会话失效）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "deleted 传空（null）时走非删除分支，且 sortOrder 与现有分组相同",
+      "result": "先执行 updateGroupSortByIds 交换排序再更新，业务码仍为 0",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/GroupServiceImpl.java#L68-L79"]
+    }
+  ],
+  "uncertainties": [
+    "updateGroupSortByIds/updateSortByDelete 的 XML SQL 仅给出映射行号，排序交换与顺延细节以其为准。",
+    "删除分支 groupMapper.selectByPrimaryKey(group.getId()) 未做空值判断，旧记录不存在时的行为未定义。",
+    "ZpGroup 上 @Validated(Valid.Update.class) 的具体约束未在 digest 中展开。"
+  ]
+}

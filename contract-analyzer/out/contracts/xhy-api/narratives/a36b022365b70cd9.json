@@ -1,0 +1,295 @@
+{
+  "summary": "管理端会员退会：shId 由 @RequestShId 注入并覆盖请求体租户，memberId 为空返回 443；在 @Transactional 中读取会员与负责人（无负责人抛 447），完成任职离任（xhy_member_offer、xhy_form_answer）、会籍届次（zp_member_session）、会员逻辑删除与退会记录/档案、解除用户关联与登录清理、删除默认绑定证书，并发布退会事件、清会员数缓存。需 admin 主体 Bearer 令牌与操作审计。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器以 shId 覆盖 departUser.shId；memberId 为空返回 badArgument，否则调用 memberService.userDepartAndBranch",
+      "targets": [
+        "userDepart"
+      ],
+      "outcome": "memberId 为空时 HTTP 200、业务码 443 提前返回",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L422-L428"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@Transactional(rollbackFor=Exception.class) 方法内 getMemberById 读会员，并以 userType=null 调 getByMemberIdAndUserType 汇总用户",
+      "targets": [
+        "userDepartAndBranch"
+      ],
+      "outcome": "得到会员与关联用户入口",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L496-L503"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L795 if (userType == null) 成立时触发",
+      "action": "getContactUsers(memberId) 读 xhy_member_user、xhy_user，getDelegateUser(memberId) 读 xhy_member、xhy_user，合并排序返回",
+      "targets": [
+        "xhy_member_user",
+        "xhy_member"
+      ],
+      "outcome": "得到联系人+负责人合并列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L796",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L797"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L802 if (userType == 1) 成立时触发",
+      "action": "getDelegateUser(memberId) 读 xhy_member、xhy_user，返回 Collections.singletonList 单元素列表",
+      "targets": [
+        "xhy_member",
+        "xhy_user"
+      ],
+      "outcome": "得到仅含负责人的列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L803"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L505 if (primary == null) 成立时触发",
+      "action": "负责人 primary 为空时抛出 ValidateException「退会失败，未找到负责人信息！」",
+      "targets": [
+        "ValidateException"
+      ],
+      "outcome": "HTTP 200、业务码 447，事务回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L506"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "findJobById 读 zp_job；collectMcIdsForDepart 读 xhy_member、xhy_member_offer 收集待删证书 mcId",
+      "targets": [
+        "zp_job",
+        "xhy_member_offer"
+      ],
+      "outcome": "得到原职务与待删会员证/任职证 mcId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberDepartOrchestrationSupport.java#L74-L89"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "batchDepartByMemberIds 读在任任职后 updateByPrimaryKeySelective 写 xhy_member_offer；upsertSingleFieldAnswer 写 xhy_form_answer",
+      "targets": [
+        "xhy_member_offer",
+        "xhy_form_answer"
+      ],
+      "outcome": "任职离任与表单到期时间落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L1034",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L276 if (sessionNum != null) 成立时触发",
+      "action": "sessionSettingMapper.selectByExampleLimitOne 读取 zp_chamber_session_setting 届次配置",
+      "targets": [
+        "zp_chamber_session_setting"
+      ],
+      "outcome": "得到会籍届次配置（可能为空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L166"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L256 if (session1 != null) 成立时触发",
+      "action": "addMembers 查得已有届次记录时 memberSessionMapper.updateByPrimaryKeySelective 更新 zp_member_session",
+      "targets": [
+        "zp_member_session"
+      ],
+      "outcome": "该会员届次记录被更新",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L258"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L256 else !(session1 != null) 成立时触发",
+      "action": "addMembers 未查得届次记录时 memberSessionMapper.insertSelective 新增 zp_member_session",
+      "targets": [
+        "zp_member_session"
+      ],
+      "outcome": "新增该会员届次记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L261"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "logicDeleteById 与 updateSortByDelete 写 xhy_member；insertSelective 写 zp_user_depart；@Async 写 zp_user_archives",
+      "targets": [
+        "xhy_member",
+        "zp_user_depart"
+      ],
+      "outcome": "会员逻辑删除、退会记录与退会档案落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L522-L531",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserArchivesServiceImpl.java#L42"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "deleteByMemberId 置 xhy_member_user.deleted；cleanMemberIdByUserId 写 zp_login；deleteDefaultBoundCerts 更新 zp_member_cert",
+      "targets": [
+        "xhy_member_user",
+        "zp_login",
+        "zp_member_cert"
+      ],
+      "outcome": "善后副作用完成，返回 ResponseUtil.ok()（业务码 0）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L533-L540",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L751"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member",
+      "detail": "logicDeleteById + updateSortByDelete 逻辑删除并重排",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L522-L523"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_user",
+      "detail": "updateByExampleSelective 置 deleted=true",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1078"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer",
+      "detail": "updateByPrimaryKeySelective 置 offerStatus=0 等离任字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L1034"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_session",
+      "detail": "updateByPrimaryKeySelective 更新或 insertSelective 新增届次记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L258",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L261"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_user_depart",
+      "detail": "insertSelective 写入退会记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserDepartServiceImpl.java#L33"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "updateByExampleSelective 清理 memberId",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L86"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "upsertSingleFieldAnswer 同步任职表单到期时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4070"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_user_archives",
+      "detail": "insertSelective 写入退会档案（@Async）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserArchivesServiceImpl.java#L42"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_member_cert",
+      "detail": "updateByExampleSelective 删除默认绑定证书",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/MemberCertServiceImpl.java#L751"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberWriteServiceImpl.userDepartAndBranch",
+      "detail": "@Transactional(rollbackFor=Exception.class) 主流程事务",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L497"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "MemberDeleteEvent, MemberModifyEvent, MemberCertDeleteEvent",
+      "detail": "publishEvent 退会/修改/证书删除事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L189-L194"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.MEMBER_COUNT + shId",
+      "detail": "redisUtil.del 删除协会会员数缓存",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteOrchestrationSupport.java#L174"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberId 为空，控制器直接返回 badArgument",
+      "result": "HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "L505 if (primary == null)：无 userType==1 的负责人",
+      "result": "HTTP 200、业务码 447（退会失败，未找到负责人信息！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberWriteServiceImpl.java#L506"
+      ]
+    },
+    {
+      "condition": "L283 if (session.getSessionNum() > sessionNum)：加入届次晚于当前届次",
+      "result": "HTTP 200、业务码 447（该用户在第 N 届才加入协会）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberSessionServiceImpl.java#L283-L284"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "ChamberSessionServiceImpl#L244-L263 源码被预算截断，会话成员分支与届次配置读取先后无法静态确认",
+    "SequenceUtils 时钟回拨 RuntimeException 的全局业务码未在 responses 中给出",
+    "deleteDefaultBoundCerts 内经证书模板的 zp_cert/zp_cert_page 条件读取未逐条展开",
+    "zp_user_archives 为 @Async 异步写入，实际时机与事务一致性未静态确认"
+  ]
+}

@@ -75,6 +75,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -98,7 +99,27 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端创建收纳盒分类接口（POST /admin/homeIcon/boxCategory/create）。需通过请求签名防重放、Bearer 令牌与 /admin 主体校验；请求体 ZpMinaBoxCategory 经 @Validated(Valid.Create.class) 分组校验，body 中 shId 由 TenantBodyShIdAdvice 覆盖为登录租户。服务层设置 create_time/update_time 后执行 categoryMapper.insertSelective(category) 插入 zp_mina_box_category，随后返回成功；无读库、无事务、无远程调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 POST /admin/homeIcon/boxCategory/create：签名与防重放、Bearer 令牌、/admin 主体校验通过后，绑定 @RequestBody 的 ZpMinaBoxCategory 并按 Valid.Create 分组校验，body 中 shId 被租户身份覆盖。 | category, shId | 得到已分组校验且 shId 为当前登录租户的待创建分类实体 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeIconController.java#L135-L140`, `xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28` |
+| 2 | 无条件（前置校验通过后执行） | 调用 createBoxCategory(category)：设置 createTime、updateTime 为当前时间，执行 categoryMapper.insertSelective(category) 向 zp_mina_box_category 插入一条记录。 | zp_mina_box_category | 新增的分类记录落库 | `xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/MinaBoxServiceImpl.java#L118-L123` |
+| 3 | 无条件（前置校验通过后执行） | 控制器调用 ResponseUtil.ok() 组装响应，无业务数据体。 | 响应体 | 返回 HTTP 200、业务码 0 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeIconController.java#L139`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_mina_box_category`：categoryMapper.insertSelective(category) 向 zp_mina_box_category 插入一条分类记录（create_time/update_time 由服务层写入）（`xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/MinaBoxServiceImpl.java#L122`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- insertSelective 的具体写入列与主键回填策略由 Mapper/XML 决定，切片未展示。
+- ZpMinaBoxCategory 是否实现 TenantShIdBody（shId 覆盖是否生效）未在切片展示。
+- Valid.Create 分组校验约束由实体注解决定，切片未展示。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -106,7 +106,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端编辑表决接口（POST /admin/vote/update），admin_required 主体并受 @Idempotent 幂等锁、请求体缓存与 TenantBodyShIdAdvice 租户注入约束。controller 以 @RequestBody 接收 ZpVote，由切面用登录租户覆盖 body.shId 后传入服务层；shId 非空时先按租户校验表决与分组的归属一致，再 voteMapper.updateByPrimaryKeySelective(vote) 选择性更新 zp_vote。主要副作用为 zp_vote 更新，无事务与远程调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | controller 以 @RequestBody ZpVote 接收请求（@Idempotent 并发防重），把 vote.getShId()（由 TenantBodyShIdAdvice 写入登录租户）传给 updateVote | ZpVote | 得到请求体 vote 与租户 shId | `xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L129-L136` |
+| 2 | 仅在 L190 if (shId != null) 成立时触发 | 调用 requireVote(vote.getId(),shId)：id 为空抛 ValidateException；否则 voteMapper.selectByPrimaryKeyWithTenant(id,shId)（shId 为空回退 selectByPrimaryKey）读取 zp_vote | zp_vote | 校验表决存在且属于当前租户，否则抛“表决不存在！”（447） | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L190-L192`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L131-L141` |
+| 3 | 仅在 L193 if (vote.getGroupId() != null) 成立时触发 | 调用 requireGroup(vote.getGroupId(),shId)：id 为空抛异常；否则 groupMapper.selectByPrimaryKeyWithTenant(id,shId)（shId 为空回退 selectByPrimaryKey）读取 xhy_vote_group | xhy_vote_group | 校验分组存在且属于当前租户，否则抛“表决分组不存在！”（447） | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L193-L195`, `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L146-L155` |
+| 4 | 仅在 L190 if (shId != null) 成立时触发 | 调用 vote.setShId(shId) 用登录租户覆盖请求体 shId，避免跨租户改写 | zp_vote | 待更新实体的 shId 固定为当前登录租户 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L196` |
+| 5 | 无条件（前置校验通过后执行） | 调用 voteMapper.updateByPrimaryKeySelective(vote) 按主键选择性更新 zp_vote 非空字段 | zp_vote | controller 返回 ResponseUtil.ok()，HTTP 200、业务码 0 | `xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L198`, `xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L134-L135` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_vote`：voteMapper.updateByPrimaryKeySelective(vote) 按主键选择性更新 zp_vote 记录（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L198`）
+
+### 5.3 边界条件与异常分支
+
+- shId 非空且请求体 vote.id 为空（L132 if (id == null)） → 返回 HTTP 200、业务码 447，抛出 ValidateException“表决不存在！”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L132-L133`）
+- shId 非空且表决不存在或已删除（含跨租户查不到） → 返回 HTTP 200、业务码 447，抛出 ValidateException“表决不存在！”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L137-L138`）
+- shId 非空、vote.groupId 非空但 groupId 为空值导致的分组缺失（L147 if (id == null)） → 返回 HTTP 200、业务码 447，抛出 ValidateException“表决分组不存在！”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L147-L148`）
+- shId 非空且变更后的分组不存在或已删除/不属于当前租户 → 返回 HTTP 200、业务码 447，抛出 ValidateException“表决分组不存在！”（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L152-L153`）
+- TenantBodyShIdAdvice 未注入 shId（如内部调用或 @KeepBodyShId 场景）使 shId 为空 → 跳过表决/分组租户校验与 shId 覆盖，直接按主键 updateByPrimaryKeySelective 更新（`xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L190-L198`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- TenantBodyShIdAdvice 的 shId 覆盖规则与 @KeepBodyShId 例外细节未在摘要中展开
+- @Idempotent 幂等键构成与锁过期时间未在摘要中给出，仅知为并发防重锁
+- ZpVote 实体字段与 updateByPrimaryKeySelective 实际生成的更新列无法静态判定
+- 缺少 @RequestBody 或 JSON 解析失败时的错误映射未在 responses 中给出
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

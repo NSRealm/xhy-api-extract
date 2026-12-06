@@ -1,0 +1,146 @@
+{
+  "summary": "从业机构查询接口（GET，公开白名单 public_ignore_path，跳过认证；受全局 IP+URI 频控、请求签名与官网域名映射租户注入约束）。按 companyName 查单位，单位不存在抛 447；再按单位主体经 xhy_actor_type_ref 反查已审核（auditStatus=1）的 xhy_practitioner 从业记录，为空抛 447；随后取从业类型列表（xhy_actor_type 左连 xhy_practitioner_type_config 并 join zp_cert）、xhy_global_form_config 与归属映射，逐条调用 practitionerDetail 装配表单字段答案（xhy_form_answer、xhy_form_field、xhy_dynamic_field_show 等），返回 PractitionerInfo 列表。只读接口，无写库、无 Feign；字段选项装配可能读 Redis 计数缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入即执行参数绑定与域名租户解析）",
+      "action": "绑定 @RequestParam 必填 companyName 与 @DomainMapping 注入的 shId",
+      "targets": ["/pcWeb/practitioner/searchCompanyPractitioner", "shId(pcWeb.domainShId)"],
+      "outcome": "完成参数绑定；缺参交由全局异常处理映射",
+      "evidence": ["xhy-api/src/main/java/com/shy/pcWeb/controller/PcPractitionerController.java#L85-L90"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定完成后立即执行）",
+      "action": "调用 companyService.getExistByCompanyName(shId, companyName) 查单位；company 为 null 时 AssertUtils.error 抛 ValidateException“暂无单位信息！”",
+      "targets": ["CompanyQueryService.getExistByCompanyName"],
+      "outcome": "得到单位实体；单位不存在返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L155-L159",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L73-L76"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（单位存在后执行）",
+      "action": "调用 getPractitionerInfos(shId, company.getId(), 1)：listActiveBySubject 按 shId、subjectId、deleted=0 读 xhy_actor_type_ref 取 refIds，再按 refIds+shId+deleted=0+auditStatus=1 读 xhy_practitioner；列表为空抛 ValidateException“暂无执业机构信息！”",
+      "targets": ["xhy_actor_type_ref", "xhy_practitioner"],
+      "outcome": "得到该单位下已审核从业记录；为空返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L942-L957",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L84-L94"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（从业记录存在后执行）",
+      "action": "调用 practitionerTypeService.getTypeList(shId, 2)，最终 configMapper.getTypeList 以 xhy_actor_type 左连 xhy_practitioner_type_config 并 join zp_cert，onlyRegistration=true 过滤出当前登记类型",
+      "targets": ["xhy_actor_type", "xhy_practitioner_type_config", "zp_cert"],
+      "outcome": "得到类型 id 到 ActorTypeResp 的映射 typeMap",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L67-L74",
+        "xhy-biz/xhy-biz-practitioner/src/main/resources/com/shy/db/dao/XhyPractitionerTypeConfigMapper.xml#L35-67"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（类型列表取得后执行）",
+      "action": "调用 formService.getGlobalFormConfig(shId) 读 xhy_global_form_config；再经 getActorTypeRefMap 用 BatchExecutor 分批读 xhy_actor_type_ref 建立从业记录到归属行的映射 refMap",
+      "targets": ["xhy_global_form_config", "xhy_actor_type_ref"],
+      "outcome": "得到全局表单配置与 refMap",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L45-L58"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L172-L173 refMap 命中且 typeMap 包含该记录 typeId 时逐条触发（其余记录被流 filter 排除）",
+      "action": "对每条命中记录调用 practitionerQueryService.practitionerDetail(shId, id, false)：读 xhy_practitioner，经关联行取 typeId 后读类型配置与 xhy_global_form_config，装配主体表单答案 xhy_form_answer 与表单字段 xhy_form_field",
+      "targets": ["xhy_practitioner", "xhy_form_answer", "xhy_form_field"],
+      "outcome": "得到含 formAnswers 的 PractitionerFormDto；从业人员或类型不存在分别抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L172-L176",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L116-L149"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（单条明细返回后执行）",
+      "action": "调用 dynamicFieldShowService.getShowFieldIds(shId, type.getFormId(), 1) 读 xhy_dynamic_field_show 取展示字段 id，过滤 formAnswers 组装 fieldValueMap，并填充 PractitionerInfo 的 id、typeName",
+      "targets": ["xhy_dynamic_field_show", "PractitionerInfo"],
+      "outcome": "得到展示字段受限的从业人员信息列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L177-L188",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L470-L474"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（列表装配完成后执行）",
+      "action": "控制器以 ResponseUtil.ok(practitionerInfos) 包装列表返回",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，data 为 PractitionerInfo 数组",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/pcWeb/controller/PcPractitionerController.java#L88-L89",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis FIELD_OPTION_COUNT 选项计数键",
+      "detail": "字段选项装配时若 counterEnable 且存在 option，经 RedisUtil.get 读取选项计数缓存（只读，不写缓存）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 companyName",
+      "result": "返回 HTTP 200、业务码 443（统一提示参数不对，不回显参数名）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "域名映射失败或上下文主体注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "按 companyName 查不到单位",
+      "result": "抛出 ValidateException“暂无单位信息！”，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L157-L158"]
+    },
+    {
+      "condition": "单位下无已审核从业记录（含主体关联为空）",
+      "result": "抛出 ValidateException“暂无执业机构信息！”，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerFormServiceImpl.java#L161-L162"]
+    },
+    {
+      "condition": "从业记录在明细查询时查不到（practitionerMapper.selectByPrimaryKey 返回 null）",
+      "result": "抛出 ValidateException“该从业人员不存在！”，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L119-L120"]
+    },
+    {
+      "condition": "关联行 typeId 对应的从业类型配置不存在",
+      "result": "抛出 ValidateException“从业类型不存在！”，返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerQueryServiceImpl.java#L124-L125"]
+    }
+  ],
+  "uncertainties": [
+    "xhy_company 的查询实现（CompanyQueryService 下游）在 digest 中被截断，未给出实体表与 SQL 证据。",
+    "practitionerDetail 以 includePendingAnswers=false 调用，待审答案覆盖分支（L135-L143）在本路由不触发。",
+    "getTypeList 中 onlyRegistration=true 的 SQL 过滤细节仅由 XML 证据概括，实际返回列未完整展示。",
+    "Redis 选项计数仅在 counterEnable 且存在 option 时读取，具体键值与维度未展开。",
+    "practitionerDetail 的表单字段装配与虚拟字段兜底实现被截断，展示字段口径无法完全静态确认。"
+  ]
+}

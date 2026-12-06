@@ -1,0 +1,252 @@
+{
+  "summary": "管理端编辑问卷接口（POST /admin/questionnaire/updateQuestionnaire）。需管理端 Bearer 令牌登录与 admin 主体校验（SecurityConfig.java#L86-L95、#L92），并叠加请求签名校验、@Idempotent 并发防重，租户由 @RequestShId 注入。流程为校验 id 与问卷归属后，在事务内读取原记录、按 pointRuleId 分支维护积分规则关联并回写问卷主记录，按时间变更条件同步参与时间，最后单独更新信息收集截止时间。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后首先校验主键）",
+      "action": "判断 record.getId() 是否为 null，为空直接返回 ResponseUtil.badArgument()",
+      "targets": [
+        "ResponseUtil.badArgument"
+      ],
+      "outcome": "id 为空时返回 HTTP 200、业务码 443；非空继续后续流程",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L140-L142"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（id 非空后执行租户归属校验）",
+      "action": "调用 questionnaireService.assertQuestionnaireTenant(record.getId(), shId) → getQuestionnaireDetail：先校验 shId 非空，再执行 questionnaireMapper.selectByPrimaryKeyWithTenant(id, shId) 查归属；通过后 record.setShId(shId)",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "以登录租户覆盖请求体 shId；shId 为空或问卷不属于当前租户抛 ValidateException（业务码 447）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L144-L145",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L251-L261"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（进入 @Transactional(rollbackFor=Exception.class) 的 updateQuestionnaireWithPointRuleId 后首先执行）",
+      "action": "执行 questionnaireMapper.selectByPrimaryKey(record.getId()) 读取 dbRecord，并调用 normalizeCoverSetting 归一化 cover（partakeRole==0 时强制 record.cover=false）",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "得到库中原记录 dbRecord，cover 设置完成归一化",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L208-L212",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L374-L381"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（调用本身不受分支控制，读取旧记录后执行）",
+      "action": "调用 userPointService.addPointRelation(record.getPointRuleId(), record.getId().longValue(), UserPointEnum.getByQuestionnaire(record.getType())) 分派积分规则关联维护，内部分支见后续步骤",
+      "targets": [
+        "xhy_point_relation"
+      ],
+      "outcome": "进入按 pointRuleId 是否为空的积分规则关联维护分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L213"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L596 if (userPointEnum != null) 成立时触发",
+      "action": "pointRuleId 为 null 时进入 clearPointRelation，执行 pointRelationMapper.clearPointRelation(subjectId, userPointEnum.getAutoType()) 清除该主体的积分关联",
+      "targets": [
+        "xhy_point_relation"
+      ],
+      "outcome": "该问卷主体原有积分规则关联被清除",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L594-L599",
+        "xhy-biz/xhy-biz-point/src/main/resources/com/shy/db/dao/XhyPointRelationMapper.xml#L17-23"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L603 else !(pointRuleId == null) 成立时触发",
+      "action": "pointRuleId 非空时执行 findBySubjectId：pointRelationMapper.selectByExampleLimitOne(example) 按 subjectId、subjectType 自动类型与 deleted=false 查询既有积分关联",
+      "targets": [
+        "xhy_point_relation"
+      ],
+      "outcome": "返回既有 XhyPointRelation 或 null，决定后续插入或更新分支",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L578-L584"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L607 if (relation == null) 成立时触发",
+      "action": "relation 为 null 时新建 XhyPointRelation（pointRuleId/subjectId/subjectType）并执行 pointRelationMapper.insertSelective(relation)",
+      "targets": [
+        "xhy_point_relation"
+      ],
+      "outcome": "新增一条积分规则关联记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L606-L612"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L613 if (!relation.getPointRuleId().equals(pointRuleId)) 成立时触发",
+      "action": "已存在关联且 pointRuleId 发生变化时，设置新 pointRuleId 并执行 pointRelationMapper.updateByPrimaryKeySelective(relation)",
+      "targets": [
+        "xhy_point_relation"
+      ],
+      "outcome": "积分规则关联被更新为新的 pointRuleId",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L613-L616"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（积分关联维护完成后执行）",
+      "action": "执行 questionnaireMapper.updateByPrimaryKeySelective(record) 更新问卷主记录，返回更新条数 count",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "问卷信息写回，count 作为接口最终返回的更新条数来源",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L214",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L233-L234"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L226 if (subjectType != null) 成立时触发",
+      "action": "startTime/endTime 非空且与 dbRecord 不一致时，按 dbRecord.type（0/2/4/6/7）映射 UserAttendSubjectTypeEnum，调用 userAttendWriteSpi.updateTime → userAttendMapper.updateTime(shId,subjectType,subjectId,startTime,endTime) 更新参与时间",
+      "targets": [
+        "xhy_user_attend"
+      ],
+      "outcome": "参与时间同步更新；updateTime 内异常被 catch 仅记录日志，不中断主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L216-L231",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L119-L126"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（updateQuestionnaireWithPointRuleId 返回后执行）",
+      "action": "调用 updateQuestionnaireEndTime(record)，在独立 @Transactional 中执行 questionnaireMapper.updateQuestionnaireEndTime(record.getId(), record.getEndTime())，随后返回 ResponseUtil.ok(result)",
+      "targets": [
+        "zp_questionnaire"
+      ],
+      "outcome": "信息收集截止时间被覆盖写入；HTTP 200、业务码 0 并返回更新条数",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L237-L244",
+        "xhy-biz/xhy-biz-questionnaire/src/main/resources/com/shy/db/dao/TkQuestionnaireMapper.xml#L37-43"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_questionnaire",
+      "detail": "两次写库：questionnaireMapper.updateByPrimaryKeySelective(record)（L214 更新问卷主记录）与 questionnaireMapper.updateQuestionnaireEndTime(record.getId(), record.getEndTime())（L243 更新信息收集截止时间）",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L214",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L243"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "三处条件写库：仅在 L596 if (userPointEnum != null) 成立时 pointRelationMapper.clearPointRelation(subjectId,userPointEnum.getAutoType())（L597）；仅在 L607 if (relation == null) 成立时 pointRelationMapper.insertSelective(relation)（L612）；仅在 L613 if (!relation.getPointRuleId().equals(pointRuleId)) 成立时 pointRelationMapper.updateByPrimaryKeySelective(relation)（L615）",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L612",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L615"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_attend",
+      "detail": "仅在 L226 if (subjectType != null) 成立时 userAttendMapper.updateTime(shId,subjectType,subjectId,startTime,endTime)（L122）更新参与时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L122",
+        "xhy-biz/xhy-db-kernel/src/main/resources/com/shy/db/dao/XhyUserAttendMapper.xml#L55-61"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "updateQuestionnaireWithPointRuleId / updateQuestionnaireEndTime",
+      "detail": "两个独立 @Transactional(rollbackFor=Exception.class) 事务：updateQuestionnaireWithPointRuleId（L209）与 updateQuestionnaireEndTime（L241），分两次提交",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L209",
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L241"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "record.id 为 null（控制器 L140 if (record.getId() == null)）",
+      "result": "返回 HTTP 200、业务码 443（ResponseUtil.badArgument），不执行任何写库",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L140-L142",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 为空（L253 if (shId == null)）",
+      "result": "返回 HTTP 200、业务码 447，提示 shId不能为空",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L253-L254",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "问卷不存在或不属于当前登录租户（L257 if (questionnaire == null)）",
+      "result": "返回 HTTP 200、业务码 447，提示 未找到问卷信息！",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L257-L258",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（无登录租户身份）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "重复或并发提交同一请求（@Idempotent 幂等锁未获取到）",
+      "result": "被 IdempotentAspect 并发防重拦截，不再执行更新逻辑（具体提示与业务码由切面实现决定）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64",
+        "xhy-common/src/main/java/com/shy/common/annotation/Idempotent.java#L28-L48"
+      ]
+    },
+    {
+      "condition": "userAttendMapper.updateTime 执行抛异常",
+      "result": "异常被 UserAttendWriteServiceImpl 的 try/catch 捕获并仅记录 error 日志，主流程与接口返回不受影响",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L120-L125"
+      ]
+    },
+    {
+      "condition": "问卷类型不在 0/2/4/6/7 之列（L218-L225 switch 未命中）",
+      "result": "subjectType 保持 null，L226 判断不成立，不更新 xhy_user_attend 参与时间",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L218-L226"
+      ]
+    },
+    {
+      "condition": "startTime 与 endTime 均未变化（L216-L217 判断不成立）",
+      "result": "跳过参与时间同步，仍正常更新问卷主记录并返回成功",
+      "evidence": [
+        "xhy-biz/xhy-biz-questionnaire/src/main/java/com/shy/db/service/impl/QuestionnaireServiceImpl.java#L216-L217"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "normalizeCoverSetting 仅在 partakeRole==0 时强制 cover=false，其他角色组合的 cover 语义未覆盖。",
+    "UserPointEnum.getByQuestionnaire(record.getType()) 的映射关系未给出，type 为空时可能抛 NPE。",
+    "两个服务方法各自 @Transactional，截止时间更新失败不会回滚问卷主记录与积分关联。",
+    "IdempotentKeyUtil 生成的幂等键维度与锁过期时间未展开，重复请求判定细节需运行期确认。",
+    "findBySubjectId 使用 selectByExampleLimitOne 仅取一条，存在多条关联时取值顺序不确定。"
+  ]
+}

@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -283,7 +283,31 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端查询入会申请流程节点列表接口（GET /minaAdmin/process/getMemberApplyNodes），要求管理端 Bearer 令牌与 /minaAdmin 主体校验，租户由 @RequestShId 注入；memberType 默认 1、applyType 必填。服务层先按租户读取全局流程配置 xhy_global_process_config，经 applyTemplate(applyType, memberType) 选定模板后查询该模板下的展示节点 xhy_process_node（onShow=true、sort_order 排序），并转换为 ProcessNodeBo 列表返回。接口只读，无写库与跨服务调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器注入 @RequestShId shId，绑定 memberType（默认 1）与必填 @RequestParam applyType，调用 processTemplateService.getMemberApplyNodes(shId, memberType, applyType) | shId, memberType, applyType | 缺少 applyType 或类型错误由全局异常处理拦截；否则进入节点查询 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminProcessController.java#L125-L129` |
+| 2 | 无条件（前置校验通过后执行） | getProcessConfig(shId) 调 processConfigMapper.selectByPrimaryKey(shId) 读取 xhy_global_process_config 全局流程配置 | xhy_global_process_config | 得到租户的 XhyGlobalProcessConfig（配置不存在时可为 null） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L715`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1039-L1041` |
+| 3 | 无条件（前置校验通过后执行） | 调用 processConfig.applyTemplate(applyType, memberType) 选定入会申请流程模板 id，再调 getNodesByTemplateId(shId, templateId, null) | applyTemplate, templateId | 得到按申请类型/会员类型选定的模板 id（选择规则在 digest 切片中未展开） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L713-L716` |
+| 4 | 无条件（前置校验通过后执行） | findNodesByTemplateId(shId, templateId, true, null) 构建 ZPExample（shId、deleted=false、templateId、onShow=true，sort_order 排序）并调 processNodeMapper.selectByExample(example) 读取 xhy_process_node | xhy_process_node | 得到该模板下的展示节点实体列表 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1434`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1362-L1374` |
+| 5 | 仅当查询到的节点集合非空时触发 | transNode 将 xhy_process_node 列表逐条转换为 ProcessNodeBo：复制属性并回填 id、passId、rejectId、审批人 approvers（operateUserId/operateUserType/operateUserName）及 operatorId 列表 | ProcessNodeBo | 得到可直接返回的流程节点业务对象列表 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1436-L1438`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1386-L1410` |
+| 6 | 无条件（前置校验通过后执行） | 控制器将节点列表经 ResponseUtil.ok(list) 包装返回 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为 ProcessNodeBo 列表（无节点时为空数组） | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminProcessController.java#L128-L129` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 applyType → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- memberType/applyType 类型转换失败或绑定校验失败 → 返回 HTTP 200、业务码 445（参数类型转换或校验失败）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 租户上下文注入缺失 → 返回 HTTP 200、业务码 426（上下文注入缺失）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- XhyGlobalProcessConfig.applyTemplate 的模板选择规则未在 digest 切片中展开
+- 全局流程配置不存在时直接调用 applyTemplate 可能抛空指针，具体错误码映射未在 digest 中给出
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

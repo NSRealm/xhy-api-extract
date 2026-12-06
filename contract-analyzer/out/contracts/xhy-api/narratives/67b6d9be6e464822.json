@@ -1,0 +1,239 @@
+{
+  "summary": "管理端单独通知某个任务接收人（POST /admin/task/noticeSingle），需 admin 主体鉴权并受 Bearer 令牌、签名防重放、内网免登等横切规则约束，租户 shId 由 @RequestShId 注入。先按 executorId+shId 查 xhy_task_executor、再按接收人的 taskId+shId 查 xhy_task 并校验未删除（否则业务码 447），再按接收人主体类型组装站内消息并写入 xhy_user_message，最后异步 batchPush 逐条推送，并按消息是否已有 id 分支批量更新或补插发送状态。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 executorId 与租户 shId 查询任务接收人：executionMapper.selectByPrimaryKeyWithTenant(executorId, shId)。",
+      "targets": [
+        "xhy_task_executor"
+      ],
+      "outcome": "得到 XhyTaskExecutor 记录，查不到时为 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L471"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验接收人有效：AssertUtils.error(executor == null || Boolean.TRUE.equals(executor.getDeleted()), \"任务接收人不存在\")。",
+      "targets": [
+        "xhy_task_executor"
+      ],
+      "outcome": "校验不通过抛 ValidateException，映射 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L472"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按接收人的 taskId 与租户 shId 查询任务：taskMapper.selectByPrimaryKeyWithTenant(executor.getTaskId(), shId)。",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "得到任务记录 XhyTask，查不到时为 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L473"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验任务有效：AssertUtils.error(task == null || Boolean.TRUE.equals(task.getDeleted()), \"任务不存在\")。",
+      "targets": [
+        "xhy_task"
+      ],
+      "outcome": "校验不通过抛 ValidateException，映射 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L474"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 buildSingleNoticeMessages 判定 subjectType 分支并解析接收人：USER 取 executor.getSubjectId()；OFFER 经 memberOfferService.getById 取 offer.getUserId()；其余经 memberUserService.getByMemberIdAndUserType 取用户。",
+      "targets": [
+        "xhy_member_offer",
+        "xhy_member_user",
+        "xhy_user"
+      ],
+      "outcome": "分支前置条件不满足（subjectId 为空、offer/userId 为空或查无用户）时返回空列表。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L639-L662"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "由 buildTaskMessage 逐条组装 XhyUserMessage：写入 shId、userId、SequenceUtils.getLongSequence() 生成的消息 id、TASK 类型与标题，linkId 取 executor.getId()。",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "得到待落库的通知消息列表 messageList。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L664-L673"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L476 if (messageList.isEmpty()) 成立时触发",
+      "action": "消息列表为空时直接 return，不写库也不推送。",
+      "targets": [
+        "messageList"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，无任何写库与推送副作用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L476-L478"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L434 if (!messageList.isEmpty()) 成立时触发",
+      "action": "经 messageService.batchInsert 执行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 批量插入 xhy_user_message。",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "xhy_user_message 新增本次通知消息记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L434-L436",
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L479"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 subscribeTemplateService.batchPush(shId, SystemMessageTypeEnum.TASK.getType(), messageList, 1) 推送；该重载标注 @Async(\"noticeTaskExecutor\")，内部查订阅模板、租户、用户与微信绑定关系后逐条 compositeNoticeHandler.notice 发送并回填 subStatus。",
+      "targets": [
+        "zp_subscribe_template",
+        "zp_chamber",
+        "xhy_user_message"
+      ],
+      "outcome": "推送在异步线程执行，单条发送异常仅记日志并把该条 subStatus 置为发送失败，不中断整批。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L481",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L179-L182"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L282 if (messages.get(0).getId() != null) 成立时触发",
+      "action": "消息已带 id 时按更新写回：userMessageMapper.batchUpdateSelective(messages) 更新 xhy_user_message 的发送状态。",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "调用处已写入的消息行被批量更新 subStatus。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L282-L283"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L282 else !(messages.get(0).getId() != null) 成立时触发",
+      "action": "消息无 id 时先 messages.forEach(e -> e.setId(SequenceUtils.getLongSequence())) 补 id，再 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages) 批量插入 xhy_user_message。",
+      "targets": [
+        "xhy_user_message"
+      ],
+      "outcome": "异步路径自行补齐消息 id 并落库发送状态。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L282-L286"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "messageService.batchInsert 经 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 插入通知消息（MessageServiceImpl）；异步 batchPush 内按 id 分支再用 userMessageMapper.batchUpdateSelective(messages) 更新发送状态，或补 id 后 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages) 插入。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L435",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L282-L286"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "noticeTaskExecutor 异步线程",
+      "detail": "subscribeTemplateService.batchPush 标注 @Async(\"noticeTaskExecutor\")，发送推送与发送状态回写均在异步线程执行。",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L179"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 键 Constants.MINA_TOKEN + appId",
+      "detail": "推送链路的 WxQrCodeUtil 先 redisUtil.get(Constants.MINA_TOKEN + appId) 读缓存，未命中时 redisUtil.set(Constants.MINA_TOKEN + appId, token, 7000) 写回。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "任务接收人不存在（executor 为 null 或已删除）",
+      "result": "返回 HTTP 200、业务码 447，原因“任务接收人不存在”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L472"
+      ]
+    },
+    {
+      "condition": "任务不存在（task 为 null 或已删除）",
+      "result": "返回 HTTP 200、业务码 447，原因“任务不存在”。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L473-L474"
+      ]
+    },
+    {
+      "condition": "messageList 为空（subjectId 为空、OFFER 无 userId 或 userType 查无联系人）",
+      "result": "返回 HTTP 200、业务码 0，直接返回，不写 xhy_user_message、不推送。",
+      "evidence": [
+        "xhy-biz/xhy-biz-task/src/main/java/com/shy/db/service/impl/TaskServiceImpl.java#L476-L478"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 executorId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "userType 等参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException -> GlobeExceptionHandler）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（无登录租户导致 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException -> GlobeExceptionHandler）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "邮件通道发送失败",
+      "result": "抛 ValidateException(\"邮件发送失败!\")，映射 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75"
+      ]
+    },
+    {
+      "condition": "生成消息序列号时检测到系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，HTTP 200 返回异常。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "batchPush 为 @Async 异步执行，主流程不等待其完成，异步线程与调用方事务的提交顺序无法从切片确证。",
+    "buildSingleNoticeMessages 中 SUBJECT_TYPE_* 等枚举常量的具体取值未在切片中展开。",
+    "compositeNoticeHandler.notice 内部渠道分发（站内/短信/公众号）与模板变量替换细节未展开。",
+    "getTemplateIdByScenarioId、chamberReadSpi.getById 等下层查询实现被截断，无法确认其 SQL 条件。",
+    "SequenceUtils.getLongSequence 源码被截断，雪花算法实现细节不确定。"
+  ]
+}

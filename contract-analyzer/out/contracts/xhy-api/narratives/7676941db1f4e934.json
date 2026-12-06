@@ -1,0 +1,102 @@
+{
+  "summary": "管理端添加历程接口（POST /admin/organization/addBranchProgress），需 Bearer 管理员令牌、请求签名校验与 @RequestShId 租户注入，请求体 XhyBranchProgress 按 AddBranchProgressGroup 分组校验。服务层用登录租户覆盖 shId 后，先经 branchScopeGuard.assertBranch 校验分会归属（越权抛 NoAuthorityException/426），再用 SequenceUtils.getLongSequence() 生成主键，最后 branchProgressMapper.insertSelective 写入 xhy_branch_progress。无读库、无事务、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addBranchProgress(@RequestShId Integer shId, @RequestBody @Validated(AddBranchProgressGroup) XhyBranchProgress) 解析分组校验后的请求体，并把登录租户写入 branchProgress.shId，随后调用组织服务。",
+      "targets": ["POST /admin/organization/addBranchProgress"],
+      "outcome": "请求体就绪，租户恒为登录租户；分组校验失败在进入服务层前被拦截",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L98-L103"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "外层 addBranchProgress(branchProgress, shId) 覆盖 shId 后调用 addBranchProgress(branchProgress)，先执行 branchScopeGuard.assertBranch(branchProgress.getBranchId()) 校验分会归属。",
+      "targets": ["MemberBranchScopeGuard.assertBranch"],
+      "outcome": "总会放行；分会管理员传入非本机构 branchId 时抛 NoAuthorityException",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L687-L689",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L86"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 SequenceUtils.getLongSequence() 生成雪花式主键并 set 到 branchProgress.id；系统时钟回拨时抛 RuntimeException。",
+      "targets": ["SequenceUtils.getLongSequence"],
+      "outcome": "branchProgress 获得唯一 Long 主键",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L690",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 branchProgressMapper.insertSelective(branchProgress) 写入 xhy_branch_progress。",
+      "targets": ["xhy_branch_progress"],
+      "outcome": "历程记录落库（使用步骤 3 生成的主键）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L691"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（服务方法返回后执行）",
+      "action": "控制器通过 ResponseUtil.ok() 返回空成功体。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0，无业务数据",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L104",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_branch_progress",
+      "detail": "调用 branchProgressMapper.insertSelective(branchProgress) 新增历程记录（id 由 SequenceUtils.getLongSequence() 预先生成）；callSite=xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L691",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L690-L691"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "分会管理员传入非本机构 branchId（null 视为总会 0）",
+      "result": "HTTP 200、业务码 426（NoAuthorityException），不写库",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L82-L84"]
+    },
+    {
+      "condition": "无请求上下文（ThreadLocal 取不到 HttpServletRequest）",
+      "result": "抛 BizException「系统异常，未获取到请求」，HTTP 200",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L37-L38"]
+    },
+    {
+      "condition": "未携带 Authorization、token 失效或已过期",
+      "result": "抛 AuthorityExpiredException，HTTP 200；源码注释说明映射 errno 401「登录过期！」（业务码未在闭包响应分支中列出）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L44-L45",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L135"
+      ]
+    },
+    {
+      "condition": "系统时钟回拨（nowTime < lastStamp）",
+      "result": "抛 RuntimeException「Clock moved backwards. Refusing to generate id」，HTTP 200，不写库",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L103"]
+    },
+    {
+      "condition": "请求体伪造 shId 指向其它协会",
+      "result": "控制器与服务层均用登录租户覆盖 shId，落库租户恒为登录租户",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminOrganizationController.java#L102",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OrganizationServiceImpl.java#L697"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "xhy_branch_progress 的表结构与唯一约束未在闭包中给出，重复历程是否校验未证实。",
+    "getLongSequence 依赖 appId/START_STAMP 等静态配置，具体取值未在切片中展开。",
+    "请求体分组校验（@Validated AddBranchProgressGroup）失败的 HTTP/业务码映射未在闭包响应分支中给出。",
+    "assertBranch 在取不到登录主体时按总会放行（源码 catch 兜底），该静默放行的影响未在切片中体现。",
+    "分支初始化 staticFacts 显示 tablesRead 为空，历程是否依赖其它表校验未在切片中体现。"
+  ]
+}

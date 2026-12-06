@@ -1,0 +1,169 @@
+{
+  "summary": "管理端导出执业登记记录（GET /admin/practitioner/exportRegistrations），需管理端登录并经过请求签名等横切拦截；控制器经 @RequestShId 注入租户 shId，接收 practitionerType、registrationType、keyword 与默认 1 的 auditStatus。服务层用 registrationMapper.getRegistrations 动态联表查询登记记录，并按类型补全类型名与登记类型名（读 xhy_actor_type、xhy_practitioner_type_config、zp_cert、xhy_form_field），结果为空抛 447；随后生成「执业登记记录列表」Excel 并上传 COS 返回下载地址。接口只读，无写库与跨服务 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入接口后执行）",
+      "action": "控制器注入 @RequestShId shId，接收 practitionerType、registrationType、keyword 与 @RequestParam(defaultValue=\"1\") auditStatus，调用 practitionerService.exportRegistrations(...)",
+      "targets": [],
+      "outcome": "进入服务层，返回值为 Excel 文件地址字符串",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPractitionerController.java#L195-L200",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务层后执行）",
+      "action": "registrationMapper.getRegistrations(shId，practitionerType，registrationType，keyword，auditStatus) 联表读取 xhy_practitioner_registration、xhy_practitioner、xhy_actor_type_ref、xhy_user、xhy_company 等 6 张表",
+      "targets": [
+        "xhy_practitioner_registration",
+        "xhy_practitioner",
+        "xhy_actor_type_ref"
+      ],
+      "outcome": "返回 PractitionerRegistrationVo 列表，供后续补全类型名",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L161"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L162 if (practitionerType == null) 时触发",
+      "action": "按 registration.practitionerType 分组，逐组调用 setRegistrationTypeName 补全类型名与登记类型名",
+      "targets": [],
+      "outcome": "多类型登记记录的名称为逐一补齐；某类型异常时整体中断",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L159-L169"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L162 else !(practitionerType == null) 时触发",
+      "action": "setRegistrationTypeName：practitionerTypeService.getTypeInfo 经 configMapper.getTypeInfo 读 xhy_actor_type、xhy_practitioner_type_config、zp_cert，getFieldByProperty 读 xhy_form_field 选项后回填名称",
+      "targets": [
+        "xhy_actor_type",
+        "xhy_practitioner_type_config",
+        "xhy_form_field"
+      ],
+      "outcome": "类型不存在抛 447；field 或 option 为空时提前 return，类型名不回填",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L182-L194",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L98"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（记录查询与名称补全后执行）",
+      "action": "CollUtil.isEmpty(registrations) 为真时 throw new ValidateException(“暂无数据导出！”)",
+      "targets": [],
+      "outcome": "HTTP 200、业务码 447，提示暂无数据导出！",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L175"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（数据非空时执行）",
+      "action": "registrations.stream().map(PractitionerRegistrationExportVo::new) 转换为导出 VO 列表",
+      "targets": [],
+      "outcome": "导出 VO 列表 exportVos 就绪",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L171-L180"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（导出 VO 就绪后执行）",
+      "action": "ExcelUtils.writeExcel(exportVos，“执业登记记录列表”，null，PractitionerRegistrationExportVo.class) 生成 xlsx；表头与类型均为空时抛 447",
+      "targets": [],
+      "outcome": "返回 xlsx 字节数组，导出异常时返回空数组",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L96-L98",
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L114"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（Excel 生成后执行）",
+      "action": "cosClientUtils.uploadFile(bytes，shId，“执业登记记录列表”，CosFilePathEnum.EXCEL，FileSuffixEnum.XLSX) 上传 COS，控制器把返回地址经 ResponseUtil.ok 返回",
+      "targets": [
+        "COS 对象（CosFilePathEnum.EXCEL）"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为 COS/CDN 下载地址；上传异常时为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "file",
+      "target": "COS 对象（CosFilePathEnum.EXCEL，shy/{shId}/...xlsx）",
+      "detail": "cosClientUtils.uploadFile 将导出的 xlsx 上传腾讯云 COS 并返回 CDN 地址；putObject 失败仅记录日志并返回空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1145-L1156",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "getRegistrations 返回空列表",
+      "result": "HTTP 200、业务码 447，提示 暂无数据导出！",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L175"
+      ]
+    },
+    {
+      "condition": "仅在 L162 else !(practitionerType == null) 时触发，getTypeInfo 返回 null",
+      "result": "HTTP 200、业务码 447，提示 未找到该类型！",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerRegistrationServiceImpl.java#L184"
+      ]
+    },
+    {
+      "condition": "仅在 L94 if (shId != null) 时触发，loadActorType 校验 typeId/shId 为空或类型不存在",
+      "result": "HTTP 200、业务码 447，提示 类型 id 不能为空！/协会 id 不能为空！/类型不存在！",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L315",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L319"
+      ]
+    },
+    {
+      "condition": "Excel 表头数据为空（needHead 且 headers 与 clazz 均为 null）",
+      "result": "HTTP 200、业务码 447，提示 excel表头数据不能为空！",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/export/excel/ExcelUtils.java#L114"
+      ]
+    },
+    {
+      "condition": "practitionerType、registrationType、auditStatus 等 query 参数类型转换或绑定失败",
+      "result": "HTTP 200、业务码 445，由 MethodArgumentTypeMismatchException 统一返回",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426，由 GlobeExceptionHandler 统一返回",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "COS putObject 抛 CosClientException",
+      "result": "异常被捕获仅记日志，接口返回 HTTP 200、业务码 0，data 为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "静态闭包中 actorTypeMapper.selectByPrimaryKeyWithTenant 受 L94 if (shId != null) 控制，导出链路是否命中该分支未确认。",
+    "PractitionerRegistrationExportVo 的 @ExcelProperty 表头定义未入包，导出列名与顺序无法确认。",
+    "setRegistrationTypeName 在 field 为 null 或无 option 时直接 return，类型名不会回填。",
+    "分组分支逐类型补全时若某类型缺失会整体中断导出，未做容错。"
+  ]
+}

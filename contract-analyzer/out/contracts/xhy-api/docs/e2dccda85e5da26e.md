@@ -73,6 +73,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
@@ -103,7 +104,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端会员入会申请（applyType=13）列表查询接口，只读。需 Bearer 令牌 + /admin 主体校验，shId、userId 由 @RequestShId/@RequestUser 注入，分会管理员经 MemberBranchScopeGuard 只能查本机构。流程为查管理员信息、统计待审核数、按条件分页查 xhy_member_apply 并补充流程/职务/支付信息，返回 list、count、notAuditCount。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（接口入口先执行） | 控制器注入 shId 与 userId，将 applyUserDto 的 shId 置为登录租户、applyType 固定为 13，调用 userApplyService.getList(applyUserDto,userId) | AdminMemberOfferController#applyList | 进入申请列表查询；@RequestShId/@RequestUser 注入失败返回 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberOfferController.java#L223-L226` |
+| 2 | 无条件（前置校验通过后执行） | adminService.getByUserId(userId) 执行 adminMapper.selectByExampleLimitOne(example) 按 userId+deleted=false 查 xhy_admin，再 userMapper.selectByPrimaryKey(userId) 补用户名手机号 | xhy_admin, xhy_user | admin 为空时抛 447「未找到管理员信息！」；否则得到登录管理员 | `xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L66-L74`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46` |
+| 3 | 无条件（前置校验通过后执行） | branchScopeGuard.scopeBranch(branchId) 按登录主体 adminBranch 收口机构：总会原样放行，分会管理员未传取本机构、传其他机构抛 NoAuthorityException | applyUserDto.branchId | 得到受限的 branchId，并回写 applyUserDto；越权返回 HTTP 200、业务码 426 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L60-L71` |
+| 4 | 无条件（前置校验通过后执行） | getNotAuditCount(shId,13,branchId) 执行 memberApplyMapper.selectCountByExample(example) 统计 xhy_member_apply 中 auditStatus=0 记录；branchId 为 null/0 时追加 applyStatus in 待确认支付/待审核/待投票/通过待支付 | xhy_member_apply | 得到 notAuditCount 放入返回 map | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L183-L196` |
+| 5 | 无条件（前置校验通过后执行） | getMemberApplies 组装 xhy_member_apply 条件（shId、applyType=13、deleted=0，branchId 同时匹配 branchId/offerBranch，memberType、auditTime 区间、auditStatus），needPage 时 PageHelper.startPage 后按 create_time desc 执行 memberApplyMapper.selectByExample(example) | xhy_member_apply | 得到申请列表 list，并按 needPage 决定是否分页与回填 count | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L222-L238`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L264-L269` |
+| 6 | 仅在 L247 if (applyUserDto.getNodeId() != null) 成立时触发 | processService.getProcessIdByNodeId 执行 processMapper.selectByExample(example) 按 shId+nodeId+deleted=false 查 xhy_process 得流程 id 集合，并追加 processId in 条件 | xhy_process | 流程 id 为空时抛 ValidateException，返回 HTTP 200、业务码 447（暂无记录） | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessInstanceServiceImpl.java#L111-L114`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L248-L250` |
+| 7 | 仅在 L255 if (StringUtils.isNotBlank(applyUserDto.getKeyword())) 成立时触发 | getSearchSubjectIds(shId,memberType,keyword) 按姓名/单位名解析主体 id，并追加 subjectId in 条件 | xhy_member_apply | subjectIds 为空时抛 ValidateException，返回 HTTP 200、业务码 447（暂无记录） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L256-L262` |
+| 8 | 仅在 L383 if (queryUsers) 成立时触发 | userService.getIdsByUsername → userQueryService 执行 userMapper.selectByExample(example) 按 shId+username 模糊匹配个人用户 id | xhy_user | 匹配到的用户 id 加入 subjectIds；无匹配则由步骤 7 的判空抛 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L378-L385`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L191` |
+| 9 | 无条件（前置校验通过后执行） | 查询结果交给 setOtherInfo(shId,list,13) 批量补充分支名、职务、流程当前处理人与支付通知（xhy_process、xhy_process_log、xhy_process_node、zp_job、zp_pay_notify） | xhy_process, xhy_process_log, xhy_process_node | 列表项补齐展示字段；具体批量查询由被截断的 setOtherInfo 实现决定 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L271`, `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L120` |
+| 10 | 无条件（前置校验通过后执行） | 组装 map：list、needPage 时 count=PageInfo.of(list).getTotal()、notAuditCount，由控制器 ResponseUtil.ok(map) 返回 | ResponseUtil.ok | 返回 HTTP 200、业务码 0 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L211-L218` |
+
+### 5.3 边界条件与异常分支
+
+- 当前登录用户没有对应管理员记录（xhy_admin 查不到） → 返回 HTTP 200、业务码 447（未找到管理员信息！）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L202`）
+- 分会管理员传入非本机构的 branchId → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L68-L69`）
+- 按 nodeId 过滤但 xhy_process 无匹配流程 → 返回 HTTP 200、业务码 447（暂无记录）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L249-L250`）
+- 按 keyword 过滤但解析不到任何主体 id → 返回 HTTP 200、业务码 447（暂无记录）（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L259-L260`）
+- 登录态缺失（TokenUtils.getPrincipal 取不到请求或 Redis 会话认证为空） → 抛 BizException「系统异常，未获取到请求」或 AuthorityExpiredException，HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L37-L45`）
+- @RequestShId / @RequestUser 上下文注入缺失（NoAuthorityException） → 返回 HTTP 200、业务码 426（无访问权限！）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- setOtherInfo 源码被截断，补充分支/职务/流程节点/支付信息的具体查询与字段映射未完全展开。
+- ApplyUserDto 的 needPage、page、limit 默认值来自请求参数，具体默认值未在切片中给出。
+- xhy_process_log 查询通过 foreach 动态拼接 processIds，实际 SQL 与筛选口径见 mapper XML。
+- getSearchSubjectIds 中单位与单位管理员查询依赖 CompanyQueryService，其下层表未在 dbOps 中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

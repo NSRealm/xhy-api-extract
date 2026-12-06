@@ -1,0 +1,141 @@
+{
+  "summary": "管理端统计报表查询接口（POST /admin/form/getFormStat）：需管理员 Bearer 令牌与请求签名校验，开发环境内网直连可免登注入租户，租户 shId 仅取登录态并覆盖请求体 shId。流程先按 formStatId+shId 读 xhy_form_stat 配置（缺失抛业务码 447），再组装筛选条件并按需读 xhy_form_field 补字段属性，随后查询 xhy_form_answer 主统计并合并联合统计，最后按 secondStatConfig 计算环比/增量返回。全程只读，无写库、无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "@RequestShId 注入登录租户 shId，searchBo.setShId(shId) 覆盖请求体 shId 后调用 formService.getFormStat(searchBo)。",
+      "targets": [
+        "FormStatSearchBo.shId",
+        "formService.getFormStat"
+      ],
+      "outcome": "进入统计查询，租户条件以登录态为准",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminFormController.java#L523-L526",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "formStatMapper.selectByPrimaryKeyWithTenant(searchBo.getFormStatId(), searchBo.getShId()) 读 xhy_form_stat；formStat 为 null 时抛 ValidateException（业务码 447，未找到统计报表！）。",
+      "targets": [
+        "xhy_form_stat"
+      ],
+      "outcome": "取得统计配置，或中断抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4530-L4533"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "合并请求体 searchBo.searchCondition 与 formStat.searchFields，组装 searchConditions 筛选条件列表。",
+      "targets": [
+        "searchConditions"
+      ],
+      "outcome": "得到待执行的筛选条件集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4534-L4541"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L4542 if (CollUtil.isNotEmpty(searchConditions)) 成立时触发",
+      "action": "setStaticFieldId(searchConditions) 经 getFieldByIds 执行 fieldMapper.selectByExample(example) 读 xhy_form_field，补齐 staticFieldId、canVague、region、option 等属性。",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "筛选条件具备字段级查询属性",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4542-L4544",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1485-L1487"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "answerMapper.getFormStat(searchBo.getShId(), formStat, searchConditions) 执行 xhy_form_answer 动态统计 SQL（foreach/if/trim）得到主结果 list。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "得到主统计结果行",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4545",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L143-L191"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "主结果 list 非空且 formStat.unionStatConfig 非空时（mergeUnionStat 内判断）",
+      "action": "mergeUnionStat 按 unionStatConfig 逐项调用 answerMapper.getUnionStat 查 xhy_form_answer，按分组字段拼 key 把联合统计结果列回填主结果行。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "联合统计列合并进主结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4622-L4638",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormAnswerMapper.xml#L198-L229"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "主结果 list 非空且 formStat.secondStatConfig 非空时（L4550 判断）",
+      "action": "按 sortConfig 首个 orderBy 判定 asc/desc，逐行计算 qoq 环比或 incr 增量并以 BigDecimal 保留 2 位写回 resultField，最后 ResponseUtil.ok(list) 返回。",
+      "targets": [
+        "list[*].resultField",
+        "HTTP 响应"
+      ],
+      "outcome": "补环比/增量列后返回 HTTP 200、code=0",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4550-L4558",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4560-L4596"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "formStatMapper.selectByPrimaryKeyWithTenant 返回 null（报表不存在或不属于当前租户）",
+      "result": "返回 HTTP 200、业务码 447，异常信息“未找到统计报表！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4531-L4532"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "联合统计项 statType 不在 UNION_AGG_FUNC_MAP 白名单，或 fieldIds 为空、resultField 为空白",
+      "result": "跳过该联合统计列（continue），接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4628-L4631"
+      ]
+    },
+    {
+      "condition": "联合统计 resultField 不匹配 [A-Za-z0-9_]+",
+      "result": "跳过该联合统计列，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4634-L4636"
+      ]
+    },
+    {
+      "condition": "主查询结果 list 为空",
+      "result": "mergeUnionStat 直接返回、跳过环比计算，返回 HTTP 200、业务码 0 及空数组",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4622-L4623"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "UNION_AGG_FUNC_MAP 白名单常量内容未在 digest 中给出，statType 的可接受取值无法静态确认。",
+    "answerMapper.getFormStat/getUnionStat 为 XML 动态 SQL，实际列与筛选取决于 formStat 数据库配置。",
+    "formStat 的 searchFields/unionStatConfig/secondStatConfig 等配置字段的 JSON 解析逻辑未包含在切片中。",
+    "secondStatConfig 中 statType 非 qoq/incr 时不写结果列，是否属预期行为无法确认。"
+  ]
+}

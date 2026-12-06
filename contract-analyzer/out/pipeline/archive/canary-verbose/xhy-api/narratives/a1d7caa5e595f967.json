@@ -1,0 +1,226 @@
+{
+  "summary": "企业微信第三方应用授权回调接口（ANY /wechatWork/auth），命中安全链 ignore-path 白名单，完全跳过认证与主体校验，仅受全局 IP+URI 频控、请求体缓存与 MyBatis 慢 SQL 监控约束。接口以可选 query 参数 auth_code/state 调用 wechatWorkService.auth：先经 WechatWorkUtil.getPermanentCode 换取企业永久授权码（内部 getSuiteToken 优先读 Redis 的 suite_access_token，缺失时用 Redis 中的 suite_ticket 调微信接口换取并写回 Redis），响应含 access_token 时缓存企业 access_token、解析 agentId，并按 corpId 查询 zp_wechat_work：不存在则生成序列 ID 后 insertSelective 插入，已存在则 updateByPrimaryKeySelective 更新永久授权码；controller 最终固定返回 \"授权成功\"（HTTP 200、text/plain）。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入 Spring MVC 业务方法前的安全过滤器链执行）",
+      "action": "安全链白名单放行：/wechatWork/auth 命中 SecurityConfig 的 ignore-path 配置，完全跳过认证与主体校验。",
+      "targets": ["安全过滤器链", "public_ignore_path 白名单"],
+      "outcome": "authLevel=public_ignore_path，无需登录态即可进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L291"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 controller 前的过滤器链执行）",
+      "action": "全局横切规则生效：全局 IP+URI 频控与官网关闭开关过滤器对请求计数/限流，RequestBodyFilter 缓存请求体，MyBatis 慢 SQL 监控记录耗时超过 1000ms 的 SQL。",
+      "targets": ["RateLimitConfig 频控过滤器", "RequestBodyFilter", "SlowSqlInterceptor"],
+      "outcome": "频控命中时由过滤器直接处理；正常请求继续进入 controller。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48",
+        "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L20-L21",
+        "xhy-common/src/main/java/com/shy/common/mybatis/config/MybatisConfig.java#L29-L36",
+        "xhy-common/src/main/java/com/shy/common/mybatis/aspect/SlowSqlInterceptor.java#L31-L118"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（接口被调用后首先执行）",
+      "action": "controller auth 以可选 query 参数 String auth_code、String state 接收请求，调用 wechatWorkService.auth(auth_code, state)。",
+      "targets": ["WechatWorkController#auth", "auth_code", "state"],
+      "outcome": "进入服务层授权流程。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L148-L157"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（getPermanentCode 内部先获取第三方凭证）",
+      "action": "调用 wechatWorkUtil.getSuiteToken() 获取 suite_access_token：redisUtil.hasKey(REDIS_KEY_SUITE_TOKEN) 为 true 时直接 redisUtil.get 读取；否则 getSuiteTicket() 从 Redis 读取 REDIS_KEY_SUITE_TICKET（不存在返回空串），POST https://qyapi.weixin.qq.com/cgi-bin/service/get_suite_token（suite_id/suite_secret/suite_ticket），响应含 suite_access_token 时写入 Redis 并返回该 token。",
+      "targets": ["WechatWorkUtil.getSuiteToken", "REDIS_KEY_SUITE_TOKEN", "REDIS_KEY_SUITE_TICKET"],
+      "outcome": "返回第三方凭证 suite_access_token（获取失败时可能返回空串）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L111-L133",
+        "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L208-L210",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L68-L82",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-L146"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（getSuiteToken 返回后执行）",
+      "action": "调用 wechatWorkUtil.getPermanentCode(auth_code)：以 https://qyapi.weixin.qq.com/cgi-bin/service/get_permanent_code?suite_access_token= 加 suite token 拼接 URL，POST JSON {\"auth_code\": authCode} 获取企业永久授权码响应体。",
+      "targets": ["WechatWorkUtil.getPermanentCode", "RestHttpUtil.sendPostRequestJson"],
+      "outcome": "返回微信接口响应字符串 res（可能为业务错误 JSON）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L196-L206",
+        "xhy-common/src/main/java/com/shy/common/util/RestHttpUtil.java#L62-L70"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（获取响应后首先解析判断）",
+      "action": "执行 JSON.parseObject(res) 得到 resObj，并判断 resObj.containsKey(\"access_token\")；仅当包含 access_token 时进入企业授权信息落库流程，否则 auth 方法结束。",
+      "targets": ["JSONObject resObj", "access_token"],
+      "outcome": "响应不含 access_token 时不做任何缓存与数据库操作，controller 仍返回 \"授权成功\"。",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L140-L192"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L144 if (resObj.containsKey(\"access_token\")) 成立时触发",
+      "action": "读取 accessToken=resObj.access_token、corpInfo=resObj.auth_corp_info、authInfo=resObj.auth_info、corpId=corpInfo.corpid，并调用 redisUtil.set(WechatWorkUtil.REDIS_KEY_CROP_TOKEN + corpId, accessToken, resObj.getInteger(\"expires_in\")) 缓存企业 access_token。",
+      "targets": ["REDIS_KEY_CROP_TOKEN + corpId", "redisUtil.set"],
+      "outcome": "企业 access_token 以 expires_in 秒 TTL 写入 Redis（RedisUtil.set 在 time>0 分支带 TTL）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L149",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L140-L192",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L144 if (resObj.containsKey(\"access_token\")) 成立时触发",
+      "action": "解析 agentId：初始 agentId=0，读取 authInfo.agent 数组；size==1 时取唯一项的 agentid；size>1 时遍历选择 name 为 \"协会易\" 的 agentid；未命中保持 0。",
+      "targets": ["authInfo.agent", "agentId"],
+      "outcome": "得到应用 agentId，供后续插入记录使用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L140-L192"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L144 if (resObj.containsKey(\"access_token\")) 成立时触发",
+      "action": "调用 findByCorpId(corpId)：构造 ZPExample（corpId 等于入参且 deleted=false），执行 zpWechatWorkMapper.selectByExampleLimitOne(example) 查询 zp_wechat_work。",
+      "targets": ["zp_wechat_work", "zpWechatWorkMapper.selectByExampleLimitOne(example)"],
+      "outcome": "返回已存在的企业微信授权记录；不存在时返回 null。",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L77-L82",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L81"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L167 if (wechatWork == null) 成立时触发",
+      "action": "新建 ZpWechatWork 并填充 corpId、corpType、name、logo、permanentCode、createTime、updateTime、id=SequenceUtils.getLongSequence()、agentId；state 非空时 Integer.parseInt(state) 写入 shId；随后调用 insertWechatWork(wechatWork)，内部执行 zpWechatWorkMapper.insertSelective(wechatWork) 插入 zp_wechat_work。",
+      "targets": ["zp_wechat_work", "zpWechatWorkMapper.insertSelective(wechatWork)", "SequenceUtils.getLongSequence()"],
+      "outcome": "新增一条企业微信授权记录；生成 ID 时若检测到时钟回拨会抛 RuntimeException，插入中断。",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L140-L192",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L84-L87",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "仅在 L167 else !(wechatWork == null) 成立时触发",
+      "action": "已存在记录时构造 ZpWechatWork updateItem（id=已存在记录 id、updateTime、permanentCode=resObj.permanent_code），并在已查询出的 wechatWork 对象上 setAgentId(agentId)；随后调用 updateWechatWork(updateItem)，内部执行 zpWechatWorkMapper.updateByPrimaryKeySelective(updateItem) 更新 zp_wechat_work。",
+      "targets": ["zp_wechat_work", "zpWechatWorkMapper.updateByPrimaryKeySelective(updateItem)"],
+      "outcome": "已存在记录更新 updateTime 与永久授权码；agentId 仅设置在本地 wechatWork 对象上，未包含在 updateItem 中。",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L140-L192",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L89-L92"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（service 方法返回后执行）",
+      "action": "controller 返回固定字符串 \"授权成功\"（方法返回值类型 String，未声明 produces）。",
+      "targets": ["WechatWorkController#auth 返回值", "HTTP 200"],
+      "outcome": "返回 HTTP 200、响应体 \"授权成功\"（digest 记录 bodyKind=text、mediaType=text/plain）。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L148-L157"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_wechat_work",
+      "detail": "企业不存在本地记录时，insertWechatWork 执行 zpWechatWorkMapper.insertSelective(wechatWork) 插入 zp_wechat_work（仅在 L167 if (wechatWork == null) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L86",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L84-L87"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_wechat_work",
+      "detail": "企业已存在本地记录时，updateWechatWork 执行 zpWechatWorkMapper.updateByPrimaryKeySelective(updateItem) 更新 zp_wechat_work 的 update_time/permanent_code（仅在 L167 else !(wechatWork == null) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L91",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L89-L92"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "WechatWorkUtil.REDIS_KEY_CROP_TOKEN + corpId 企业 access_token 缓存",
+      "detail": "redisUtil.set(REDIS_KEY_CROP_TOKEN + corpId, accessToken, expires_in) 写入带 TTL 的企业 access_token（仅在 L144 if (resObj.containsKey(\"access_token\")) 时触发）",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L149",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "WechatWorkUtil.REDIS_KEY_SUITE_TOKEN / REDIS_KEY_SUITE_TICKET 第三方凭证缓存",
+      "detail": "getSuiteToken 先 hasKey+get 读取 REDIS_KEY_SUITE_TOKEN，缺失时读取 REDIS_KEY_SUITE_TICKET 并调用微信 get_suite_token，响应含 suite_access_token 时 redisUtil.set(REDIS_KEY_SUITE_TOKEN, token, expires_in) 写回缓存",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L111-L133",
+        "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L208-L210",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L68-L82"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "微信 get_permanent_code 响应中不含 access_token（授权失败/返回业务错误 JSON）",
+      "result": "不写 Redis、不查询/写入 zp_wechat_work；auth 方法静默结束，接口仍返回 HTTP 200、响应体 \"授权成功\"。",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L140-L192",
+        "xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L148-L157"
+      ]
+    },
+    {
+      "condition": "插入分支中 SequenceUtils.getLongSequence() 检测到时钟回拨（nowTime < lastStamp）",
+      "result": "抛 RuntimeException(\"Clock moved backwards. Refusing to generate id\")；digest 记录该异常分支 HTTP 状态为 200，插入 zp_wechat_work 的流程中断。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125"
+      ]
+    },
+    {
+      "condition": "Redis 不可用：hasKey 查询抛异常",
+      "result": "RedisUtil.hasKey 内部 catch 后返回 false，流程继续走\"换取 suite_access_token\"分支；suite ticket 读取返回空串参与换取。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L68-L82"
+      ]
+    },
+    {
+      "condition": "Redis 写入异常（企业 access_token 或 suite token 写入失败）",
+      "result": "RedisUtil.set 内部 catch 记录日志并返回 false，不向调用方抛异常，后续数据库写入流程不受影响。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L176-L198"
+      ]
+    },
+    {
+      "condition": "state 参数非空且写入 shId 时 Integer.parseInt(state) 解析失败",
+      "result": "属插入分支内的转换异常（NumberFormatException），digest 未给出该异常的映射；事务性上此时尚未执行 insertSelective，zp_wechat_work 不会写入本次记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/service/impl/WechatWorkServiceImpl.java#L140-L192"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "state 非数字时 Integer.parseInt(state) 抛出的 NumberFormatException 未被捕获，其统一异常映射（GlobeExceptionHandler）未在 digest 的 responses/businessThrows 中给出，HTTP 状态与业务码无法静态确认。",
+    "JSON.parseObject(res) 在 res 为 null/空串时可能得到 null，随后 resObj.containsKey 可能抛 NPE；RestTemplate 网络异常/超时行为未在 digest 覆盖。",
+    "已存在记录的更新分支中 agentId 被设置到已查询出的 wechatWork 对象，而 updateItem 仅包含 id/updateTime/permanentCode，agentId 是否落库无法静态确认（按切片看未包含在更新实体中）；同理 corpType/name/logo/shId 等字段是否更新也无法确认。",
+    "SequenceUtils.getLongSequence 的序列实现细节（START_STAMP、appId、位宽等）未在 digest 中展开，除时钟回拨异常外的 ID 生成行为无法静态确认。",
+    "微信 get_suite_token 与 get_permanent_code 的外部 HTTP 调用（RestHttpUtil/RestTemplate 超时、重试、失败响应）不在 digest 静态范围内。",
+    "插入/更新 SQL 执行失败（主键冲突、字段超长、连接异常等）的异常映射未在 digest 给出，实际响应无法静态确认。",
+    "controller 固定返回 \"授权成功\"：即使 service 内部因响应不含 access_token 或部分写库失败而实际未完成授权，HTTP 响应也不体现差异。"
+  ]
+}

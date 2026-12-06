@@ -53,8 +53,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（1 处） |
 
@@ -80,7 +80,37 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端删除会员服务窗口接口（POST /admin/member/service/delete），要求管理端 Bearer 会话、请求签名校验，并由 @RequestShId 注入登录租户 shId。delete 在 @Transactional 内先按 shId 是否为空选择 selectByPrimaryKey 或 selectByPrimaryKeyWithTenant 查 zp_member_service，断言存在且未删除（业务码 447），随后 logicDeleteById 逻辑删除并对同租户剩余服务 updateSortByDelete 重排，最后返回空数据成功响应。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 解析 @RequestShId 租户 shId 与 @RequestParam 必填 id，管理端 Bearer 会话与请求签名校验通过后调用 memberServiceService.delete(id, shId) | AdminMemberServiceController#delete, MemberServiceServiceImpl#delete | 参数与鉴权通过则进入删除流程；缺 id 返回 443、类型错误 445、注入失败 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L123-L128`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L89` |
+| 2 | 无条件（前置校验通过后执行） | 按 shId 分支查询 zp_member_service：shId 为 null 时 memberServiceMapper.selectByPrimaryKey(id)，否则 memberServiceMapper.selectByPrimaryKeyWithTenant(id, shId) | zp_member_service, memberServiceMapper.selectByPrimaryKeyWithTenant(id,shId) | 取出待删除服务记录（含 shId、sortOrder、deleted） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L276-L279` |
+| 3 | 无条件（前置校验通过后执行） | AssertUtils.error(service == null \|\| Boolean.TRUE.equals(service.getDeleted()), "服务窗口不存在！") 校验服务存在且未被逻辑删除 | AssertUtils#error | 校验不通过抛 ValidateException，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L280`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84` |
+| 4 | 无条件（前置校验通过后执行） | 执行 memberServiceMapper.logicDeleteById(id) 对 zp_member_service 做逻辑删除 | zp_member_service, memberServiceMapper.logicDeleteById(id) | 目标服务标记为已删除 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L281` |
+| 5 | 无条件（前置校验通过后执行） | 执行 memberServiceMapper.updateSortByDelete(service.getShId(), service.getSortOrder()) 更新 zp_member_service 排序（XML updateSortByDelete） | zp_member_service, memberServiceMapper.updateSortByDelete(service.getShId(),service.getSortOrder()) | 删除后剩余服务排序号重新整理 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L282`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/ZpMemberServiceMapper.xml#L36-38` |
+| 6 | 无条件（前置校验通过后执行） | 事务提交后 ResponseUtil.ok() 返回空数据 | ResponseUtil.ok() | 返回 HTTP 200、业务码 0，data 为空 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberServiceController.java#L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_service`：memberServiceMapper.logicDeleteById(id) 逻辑删除目标服务，并 memberServiceMapper.updateSortByDelete(service.getShId(),service.getSortOrder()) 重排同租户服务排序（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L281`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L282`）
+- **transaction** `MemberServiceServiceImpl#delete`：@Transactional(rollbackFor=Exception.class) 包裹查询、逻辑删除与排序更新（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L275`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 id（MissingServletRequestParameterException） → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- id 参数类型转换失败或绑定异常 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（抛 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 服务记录不存在（含租户不匹配）或已逻辑删除 → 抛 ValidateException("服务窗口不存在！")，返回 HTTP 200、业务码 447（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceServiceImpl.java#L280`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- logicDeleteById 与 updateSortByDelete 的具体 SQL（deleted 置位、排序回退规则）在 XML 中未完整展开。
+- shId 为空时退化为 selectByPrimaryKey 的跨租户查询是否在业务上可行，取决于调用链上游。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

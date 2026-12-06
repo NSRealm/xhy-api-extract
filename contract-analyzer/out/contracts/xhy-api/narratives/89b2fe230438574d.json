@@ -1,0 +1,148 @@
+{
+  "summary": "会员端提交商会入驻审核接口（WxChamberAuditController#createChamberAudit，POST /mina/wx/chamberAudit/createChamberAudit）。/mina/** 匿名准入叠加 Bearer/内网直连租户注入、请求签名与 @Idempotent 幂等横切。核心数据流：先查 zp_chamber_audit 与 zp_chamber_branch 校验重复提交和已入驻，按审核状态分支更新或插入 zp_chamber_audit，再异步通知管理员并经 SubscribeTemplateService.push 写 xhy_user_message，最终返回业务码 0。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（通过请求签名校验与幂等锁后执行）",
+      "action": "控制器接收 @RequestBody ZpChamberAudit，经 @Idempotent 幂等锁与请求签名横切后调用 auditService.insertChamberAudit(audit)",
+      "targets": ["ZpChamberAudit 请求体", "WxChamberAuditController"],
+      "outcome": "进入业务校验流程，尚未落库",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxChamberAuditController.java#L25-L31"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务方法后首先执行）",
+      "action": "调用 auditMapper.selectByExampleLimitOne(chamberAudit) 按 shId+chamberName+deleted=0 查询 zp_chamber_audit 是否已有审核记录",
+      "targets": ["zp_chamber_audit"],
+      "outcome": "返回已有审核记录 exist 或 null",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L369-L374"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L64 if (exist != null && exist.getAudit().equals(ChamberAuditEnum.NOT_AUDIT.getType())) 成立时触发",
+      "action": "已存在未审核记录时抛出 ValidateException，提示“您已经提交审核了！请等待审核结果”，阻止重复提交",
+      "targets": ["zp_chamber_audit", "重复提交校验"],
+      "outcome": "HTTP 200、业务码 447，流程终止",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L64-L66"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（重复提交校验未中断后执行）",
+      "action": "调用 chamberBranchMapper.selectByExampleLimitOne(branchExample) 查询 zp_chamber_branch 中同 shId、同 branchName 且 branchType=SETTLED_IN 的分会记录",
+      "targets": ["zp_chamber_branch"],
+      "outcome": "返回已入驻分会记录 existBranch 或 null",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L376-L381"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L68 if (existBranch != null) 成立时触发",
+      "action": "该商会名称已作为入驻分会存在时抛出 ValidateException，提示“该商会已经入驻进来了！”",
+      "targets": ["zp_chamber_branch", "已入驻校验"],
+      "outcome": "HTTP 200、业务码 447，流程终止",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L67-L70"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L72 if (exist != null && exist.getAudit().equals(ChamberAuditEnum.NOT_PASS.getType())) 成立时触发",
+      "action": "原审核记录为未通过时把审核状态重置为未审核并写回，调用 auditMapper.updateByPrimaryKeySelective(exist) 更新 zp_chamber_audit",
+      "targets": ["zp_chamber_audit"],
+      "outcome": "原未通过记录被更新为待审核，不新增行",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L72-L76"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L72 else !(exist != null && exist.getAudit().equals(ChamberAuditEnum.NOT_PASS.getType())) 成立时触发",
+      "action": "SequenceUtils.getLongSequence() 生成主键并设置创建/更新时间，调用 auditMapper.insertSelective(audit) 插入 zp_chamber_audit",
+      "targets": ["zp_chamber_audit"],
+      "outcome": "新增一条待审核记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L77-L81",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（写库分支完成后必然调用）",
+      "action": "调用 @Async settleNotificationService.sendSettleToAdmin(audit)，经 adminService.getAdminList 读取 xhy_admin 管理员（isAdmin>=1、deleted=false）后逐个 subscribeTemplateService.push(...)",
+      "targets": ["xhy_admin", "异步通知"],
+      "outcome": "异步线程发送 SETTLE_AUDIT 类型通知，不阻塞主流程",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/SettleNotificationServiceImpl.java#L29-L41",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L120-L132"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L151 if (messageType != null) 成立时触发",
+      "action": "push 内组装 NoticeParam 并调用 userMessageMapper.insertSelective(message) 写 xhy_user_message 站内消息（同时读取 xhy_user、zp_chamber、zp_login、zp_subscribe_template、zp_wx_mp_authorize 等）",
+      "targets": ["xhy_user_message"],
+      "outcome": "每个符合条件的管理员各写一条站内消息记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L148-L165",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L108-L126"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（异步通知触发后返回）",
+      "action": "控制器返回 ResponseUtil.ok()，不返回业务数据",
+      "targets": ["响应体"],
+      "outcome": "HTTP 200、业务码 0",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_chamber_audit",
+      "detail": "按 L72 分支写入：auditMapper.updateByPrimaryKeySelective(exist) 更新原未通过记录，或 auditMapper.insertSelective(audit) 新增审核记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L76",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L81"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_user_message",
+      "detail": "userMessageMapper.insertSelective(message) 在每个管理员的异步 push 中写入站内消息（L151 messageType != null 分支）",
+      "evidence": ["xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"]
+    },
+    {
+      "kind": "event",
+      "target": "异步通知 SettleNotificationService.sendSettleToAdmin / SubscribeTemplateService.push",
+      "detail": "@Async 异步线程发送审核通知并写站内消息，主流程不等待结果",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/SettleNotificationServiceImpl.java#L29",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "已存在同 shId 同 chamberName 且审核状态为未审核的记录（L64 分支）",
+      "result": "HTTP 200、业务码 447，提示“您已经提交审核了！请等待审核结果”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L64-L66"]
+    },
+    {
+      "condition": "同名分会已以 SETTLED_IN 类型入驻（L68 分支）",
+      "result": "HTTP 200、业务码 447，提示“该商会已经入驻进来了！”",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberAuditServiceImpl.java#L67-L70"]
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence 中 nowTime < lastStamp（时钟回拨）",
+      "result": "抛出 RuntimeException(“Clock moved backwards. Refusing to generate id”)，由全局异常处理返回非 0 错误",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104"]
+    },
+    {
+      "condition": "通知链路邮件发送失败（MailUtil 抛出 ValidateException）",
+      "result": "HTTP 200、业务码 447，提示“邮件发送失败!”",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75"]
+    }
+  ],
+  "uncertainties": [
+    "digest 标注 SLICE_TRUNCATED（仅保留 24/43 个方法），通知链路的微信模板与短信发送细节未完整展开。",
+    "@Idempotent 幂等锁重复请求时返回的具体 HTTP 状态与业务码未在 digest 中给出。",
+    "异步线程内管理员过滤（receiveSms 为 1/3 且 mobile 非空）后的 push 异常是否影响主流程未静态判定。",
+    "邮件发送是否在本接口通知链路必然触发无法静态确认。"
+  ]
+}

@@ -1,0 +1,148 @@
+{
+  "summary": "GET /mms/sign/qr/status 轮询签名二维码票据状态：需 Bearer 令牌认证，@RequestUser 注入 userId，ticket 须匹配固定正则（开发环境内网直连可按 shId 免登注入租户）。服务层先校验 Redis 票据存在性与归属，再读 Hash 的 status/signUrl 与 TTL，返回 status、signUrl、expireSeconds；全程只读 Redis，无写库与跨服务调用，票据不存在返回 EXPIRED，非法或归属不符抛 BizException。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（Bearer 令牌认证通过后执行）",
+      "action": "接收 GET /mms/sign/qr/status，绑定 @RequestParam shId、ticket 与 @RequestUser userId，调用 signQrService.status(ticket, shId, userId) 并用 ResponseUtil.ok 包装",
+      "targets": [
+        "MmsSignQrController#status",
+        "signQrService.status"
+      ],
+      "outcome": "进入二维码状态查询服务",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsSignQrController.java#L33-L37"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（参数绑定完成后先做票据格式校验）",
+      "action": "requireTicketKey(ticket)：ticket 为空白或不匹配 TICKET_PATTERN 时抛 BizException（二维码已过期，请重新生成），否则由 ticketKey 拼出 Redis Hash 键",
+      "targets": [
+        "requireTicketKey(ticket)",
+        "ticketKey(ticket)"
+      ],
+      "outcome": "得到票据 Redis key；非法票据中断请求",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L215-L220",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L222-L224"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（票据键拼接完成后查询 Redis）",
+      "action": "redisUtil.hasKey(key) 判断票据键是否存在；不存在时经 statusResult 返回 STATUS_EXPIRED、signUrl=null、expireSeconds=0",
+      "targets": [
+        "redisUtil.hasKey(key)",
+        "statusResult"
+      ],
+      "outcome": "票据不存在时直接返回 code 0 与 EXPIRED 状态",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L106-L108",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L260-L266"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（票据键存在后校验归属）",
+      "action": "assertTicketOwner：用 hget 读取票据 Hash 的 shId、userId，与入参 shId、登录 userId 比对，任一为空或不一致抛 BizException（该二维码不属于当前账号）",
+      "targets": [
+        "assertTicketOwner",
+        "hget(key,field)"
+      ],
+      "outcome": "归属校验通过继续读取状态，否则业务异常",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L226-L233",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L268-L271"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（归属校验通过后执行）",
+      "action": "hgetString 读取 status、signUrl，redisUtil.getExpire 取剩余 TTL；status 为空默认 STATUS_WAIT，expire 取 Math.max(getExpire,0) 后组装 statusResult 返回",
+      "targets": [
+        "hgetString(key,status)",
+        "redisUtil.getExpire(key)",
+        "statusResult"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回 status、signUrl、expireSeconds",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L110-L114",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L60-L65"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "签名二维码票据 Hash（SignQrConstants.TICKET_KEY_PREFIX + ticket）",
+      "detail": "仅通过 RedisUtil.hasKey/getExpire/hget 只读查询票据 Hash 的状态与 TTL，不写入、不修改、不删除键",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L107",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L113",
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L269"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "ticket 为空白或不符合 TICKET_PATTERN",
+      "result": "HTTP 200，业务异常提示“二维码已过期，请重新生成”（BizException 经全局异常处理返回）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L216-L218"
+      ]
+    },
+    {
+      "condition": "Redis 中票据 key 不存在（hasKey 返回 false）",
+      "result": "HTTP 200、业务码 0，data.status=EXPIRED、signUrl=null、expireSeconds=0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L107-L108"
+      ]
+    },
+    {
+      "condition": "票据记录的 shId 或 userId 与入参/当前登录用户不一致",
+      "result": "HTTP 200，业务异常提示“该二维码不属于当前账号”（BizException）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L229-L232"
+      ]
+    },
+    {
+      "condition": "缺少必填 query 参数 shId 或 ticket",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId 传入非整数导致类型转换失败",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException 全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 登录用户上下文缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426（上下文注入缺失全局映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "Redis 访问异常（RedisUtil.hasKey 捕获异常）",
+      "result": "hasKey 吞异常返回 false，按票据不存在处理并返回 EXPIRED",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L74-L82"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "BizException 的具体业务码与响应体结构取决于 GlobeExceptionHandler 对 BizException 的处理，digest 未给出该映射。",
+    "TICKET_PATTERN 正则以及 SignQrConstants 的 TICKET_KEY_PREFIX/STATUS_WAIT/STATUS_EXPIRED 常量值未在切片中给出。",
+    "开发环境内网直连免登（InnerAccessAuthFilter/IpUtil）的启用环境与 IP 白名单配置未在 digest 中展开。",
+    "签名二维码票据的写入接口与 TTL 设置未在 digest 中体现，本接口仅做只读轮询。",
+    "redisUtil.getExpire 返回 -1（永久）/ -2（不存在）时被 Math.max 归零，前端如何解释该 0 值未在 digest 说明。"
+  ]
+}

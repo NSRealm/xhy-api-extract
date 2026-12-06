@@ -1,0 +1,110 @@
+{
+  "summary": "管理端短信批次列表（手动群发记录）查询接口，GET /admin/sms/batch_list，需管理端登录态（Bearer Redis 会话 + /admin 主体类型校验）并由 @RequestShId 注入当前租户。先由 PageHelper 分页，再按协会、未删除、群发时间范围倒序查 zp_sms_batch，然后按当页批次 id 一次性聚合 zp_sms_record 的成功/失败/状态不明条数，组装 SmsBatchVo 返回 count 与 list。只读接口，无写库、无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "接收 page（默认 1）、limit（默认 10）、可选 startTime/endTime，调用 PageHelper.startPage(page, limit) 开启分页；管理端鉴权与 @RequestShId 注入发生在本步之前",
+      "targets": [
+        "page/limit/startTime/endTime",
+        "PageHelper.startPage"
+      ],
+      "outcome": "分页参数生效，后续批次查询按页返回",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSmsController.java#L145-L150",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L237-L239"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "selectBatchList 构建 ZPExample：shId=当前租户、deleted=false，startTime/endTime 非空时追加 createTime 范围，order by create_time desc；执行 smsBatchMapper.selectByExample(example) 读 zp_sms_batch",
+      "targets": [
+        "zp_sms_batch"
+      ],
+      "outcome": "得到当页批次实体列表 TkSmsBatch",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L314-L324"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "取当页批次 id 列表后，一次调用 smsRecordMapper.countResultByBatchIds(shId,batchIds) 聚合 zp_sms_record 各批次的 result 条数（foreach 批量 in）",
+      "targets": [
+        "zp_sms_record"
+      ],
+      "outcome": "得到 Map<批次id, Map<发送状态, 条数>>，不按批次循环查库",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L382-L390",
+        "xhy-biz/xhy-biz-message/src/main/resources/com/shy/db/dao/TkSmsRecordMapper.xml#L42-L52"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "toBatchVoList 复制批次属性生成 SmsBatchVo，按 SmsTemplateEnum 取 typeName，并从聚合 Map 回填 successCount/failCount/pendingCount（-1/0/1 状态，缺省 0）",
+      "targets": [
+        "SmsBatchVo",
+        "successCount/failCount/pendingCount"
+      ],
+      "outcome": "得到当页批次的 VO 列表",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L358-L380"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "map.put count=PageInfo.of(batchList).getTotal()、list=VO 列表，controller 用 ResponseUtil.ok(...) 包装返回",
+      "targets": [
+        "ResponseUtil.ok",
+        "{count,list}"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为 {count,list}",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L240-L243",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "page/limit/startTime/endTime 参数类型转换或日期格式解析失败",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 统一包装）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法取到当前租户（登录上下文缺失，抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（由 GlobeExceptionHandler 统一包装）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "startTime/endTime 为空",
+      "result": "不追加 create_time 范围条件，返回该协会全部未删除批次（仍按页、按 create_time desc）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L317-L322"
+      ]
+    },
+    {
+      "condition": "该租户无批次数据（或请求页超出总页数）",
+      "result": "返回 HTTP 200、业务码 0，count=0、list=[]（PageInfo 总数为 0，空列表直接返回空 VO 列表）",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L240-L242",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsServiceImpl.java#L364-L366"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "batch.type 未匹配到 SmsTemplateEnum 时 getEnumByType 返回 null，L372 直接调用 getTypeName 可能空指针，枚举覆盖范围未在 digest 中展开。",
+    "PageHelper 分页在非 Web 线程或非主数据源下的行为未在 digest 中体现，page/limit 取值范围未做业务校验。",
+    "TkSmsRecordMapper.countResultByBatchIds 的过滤条件（deleted 等）未在摘要中完整展开，-1/0/1 状态语义来自源码常量命名。"
+  ]
+}

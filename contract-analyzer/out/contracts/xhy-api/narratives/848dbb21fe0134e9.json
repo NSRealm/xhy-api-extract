@@ -1,0 +1,217 @@
+{
+  "summary": "会员端 GET /mina/wx/signUp/companyPre/pendingPool 查询单位待报名池：先校验当前用户为单位管理员并定位单位，再读取 xhy_sign_up_request_pre 中待提交的预报名记录，补齐报名人员会员信息、已占用代金券、表单答案、活动议程与费用行，汇总 count/list/totalFee 返回。接口属 /mina/** 匿名准入+Bearer 令牌，@RequestUser 注入登录 userId；控制器标注 @DesensitizationData 做响应脱敏，只读接口无事务、无写库。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（进入控制器后执行）",
+      "action": "@RequestParam 绑定必填 xh_id(Integer)、suId(Long) 与可选 companyId，@RequestUser 注入当前 login userId，再调用 signUpRequestPreService.listPendingPool(shId, suId, companyId, userId)。",
+      "targets": [
+        "xh_id",
+        "suId",
+        "companyId"
+      ],
+      "outcome": "参数与上下文齐全进入服务层；缺参返回 443、类型错误返回 445、上下文缺失返回 426。",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L286-L294"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入服务层后先执行）",
+      "action": "assertCompanyAdmin 经 memberUserMapper.getUsersByCompanyId(shId,companyId) 与 companyMapper.selectByPrimaryKey(companyId) 取单位管理员列表，再 companyService.findById 校验单位存在且 shId 一致；非管理员抛 447 无操作权限！，单位不存在抛 447 单位不存在！。",
+      "targets": [
+        "xhy_company"
+      ],
+      "outcome": "返回单位信息继续；校验失败返回 HTTP 200、业务码 447。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L591-L601",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L457-L465"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（权限校验通过后执行）",
+      "action": "requestPreMapper.listPendingPool(shId, suId, adminCompany.getId()) 读 xhy_sign_up_request_pre；preList 为空时直接返回 count=0、totalFee=0 的 CompanyPrePendingPoolVo。",
+      "targets": [
+        "xhy_sign_up_request_pre"
+      ],
+      "outcome": "得到待提交预报名列表；为空则提前返回（HTTP 200、业务码 0）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L306-L368",
+        "xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpRequestPreMapper.xml#L49-58"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（待提交预报名列表非空时执行）",
+      "action": "signUpUserService.getByIds 经 signUpUserMapper.selectByExample 读 xhy_sign_up_user；setMemberInfo 补会员/会员用户/会员权益信息（读 xhy_member、xhy_member_user、xhy_member_offer 等）。",
+      "targets": [
+        "xhy_sign_up_user",
+        "xhy_member"
+      ],
+      "outcome": "报名人员带上会员信息，供后续费用与回显使用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L100",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1277-L1280"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（报名人员读取成功后执行）",
+      "action": "fillHeldVouchers 经 voucherSpi.queryHeldRecords 读 xhy_voucher_record，按 signUpUserId 把当前占用的券（voucherId/voucherRecordInfo）补回报名人员。",
+      "targets": [
+        "xhy_voucher_record"
+      ],
+      "outcome": "报名人员带上已占用券信息，供费用金额回显。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L569-L589",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/VoucherServiceImpl.java#L434"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（报名人员处理完成后执行）",
+      "action": "signUpInfoService.getSignUpInfoById(suId) 经 signUpInfoMapper.selectByPrimaryKey 读 xhy_sign_up_info，取得 formId/subjectId/type 等报名配置。",
+      "targets": [
+        "xhy_sign_up_info"
+      ],
+      "outcome": "得到报名配置，决定后续表单答案与议程是否补齐。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L61"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L326 if (signUpInfo != null && signUpInfo.getFormId() != null) 成立时触发",
+      "action": "逐人 formService.getAnsByRecordIdLimitOne 读 xhy_global_form_config、xhy_form_answer（create_time 倒序取一条）与 xhy_form_field，并读 Redis 选项计数缓存 Constants.FIELD_OPTION_COUNT 补全答案。",
+      "targets": [
+        "xhy_form_answer",
+        "xhy_form_field",
+        "xhy_global_form_config"
+      ],
+      "outcome": "报名人员带上表单答案（含选项计数）；条件不命中时跳过。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L41-L57",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L331 if (signUpInfo != null && signUpInfo.getSubjectId() != null && Objects.equals(signUpInfo.getType(),1)) 成立时触发",
+      "action": "fillAgendaIdsForActivitySignUp 经 activityAgendaUserMapper.selectByExample 读 zp_activity_agenda_user，并向活动域取标签信息（zp_activity_tag/xhy_sign_user_tag）补全议程 ID。",
+      "targets": [
+        "zp_activity_agenda_user"
+      ],
+      "outcome": "报名人员带上活动议程 ID；条件不命中时跳过。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L4018-L4024",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityAgendaServiceImpl.java#L366"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（人员信息组装完成后执行）",
+      "action": "getFeeListBySignUserIds 读 xhy_sign_user_fee/xhy_sign_up_fee 费用行并转 MultiFeeDto；按 signUser.cost 优先、否则费用行合计算 itemTotal 并累加 totalFee。",
+      "targets": [
+        "xhy_sign_user_fee",
+        "xhy_sign_up_fee"
+      ],
+      "outcome": "生成 CompanyPrePendingItemVo 列表与总费用 totalFee。",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2178",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L306-L368"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（组装完成后执行）",
+      "action": "控制器以 ResponseUtil.ok(CompanyPrePendingPoolVo) 返回 count/list/totalFee，响应字段按 @DesensitizationData 脱敏。",
+      "targets": [
+        "CompanyPrePendingPoolVo"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxSignUpController.java#L286-L294"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT",
+      "detail": "表单选项计数通过 redisUtil.get(Constants.FIELD_OPTION_COUNT + fieldId + \":\" + optionId) 读取，只读不写",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 xh_id 或 suId",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数，由 GlobeExceptionHandler 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "query 参数类型不匹配（xh_id 非整数、suId/companyId 非数字）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或绑定失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（无有效登录会话）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失，由 NoAuthorityException 映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "当前用户不在单位管理员列表中（含公司 adminId 补入后仍不含该用户）",
+      "result": "返回 HTTP 200、业务码 447，提示“无操作权限！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L594"
+      ]
+    },
+    {
+      "condition": "单位不存在或单位 shId 与入参 xh_id 不匹配",
+      "result": "返回 HTTP 200、业务码 447，提示“单位不存在！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L598"
+      ]
+    },
+    {
+      "condition": "companyId 对应单位不存在时，getAdminIds 在 companyMapper.selectByPrimaryKey 返回 null 后仍调用 company.getAdminId()",
+      "result": "可能抛出 NullPointerException（digest 的 responses 未给出该场景的映射）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L457-L465"
+      ]
+    },
+    {
+      "condition": "待报名池为空（preList 为空集合）",
+      "result": "直接返回 HTTP 200、业务码 0，count=0 且 totalFee=0，不查询人员/费用等后续数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L306-L368"
+      ]
+    },
+    {
+      "condition": "预报名记录对应的报名人员不存在（userMap 取不到 signUser）",
+      "result": "该条预报名被跳过（continue），返回的 count 可能小于预报名记录数，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestPreServiceImpl.java#L306-L368"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "setMemberInfo 及被截断的会员/权益/职位查询（xhy_member_offer、zp_chamber_branch、zp_job）细节未展开，仅按 dbOps 记为读取。",
+    "companyId 不存在时 getAdminIds 先取 company.getAdminId()，可能空指针且 digest 的 responses 未映射该场景。",
+    "fillHeldVouchers 依赖 queryHeldRecordsBySignUpUserIds 的排序规则（核销时间倒序取首条），具体 SQL 未展开。",
+    "表单答案依赖 xhy_global_form_config.subjectPoolForm(formId) 的映射规则，未在切片中展开。",
+    "预报名池为只读接口，未发现写库与 Feign 跨服务调用。"
+  ]
+}

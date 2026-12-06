@@ -1,0 +1,146 @@
+{
+  "summary": "管理端异步导出题目列表接口（admin_required）。Bearer 令牌+Redis 会话与 @RequestShId 租户注入完成鉴权，@Idempotent(uniqSufIdx={1}) 防并发重复提交。控制器用登录租户覆盖导出 DTO 的 shId 并补默认导出标题，调用 exportTaskService.addTask 将参数 JSON 落 xhy_export_task（WAIT_DEAL）；addTask 读 xhy_admin、xhy_user 计算个人导出上限，做 Redis 锁与同参/未完成数校验，最后对非定时任务触发即时处理器并返回空成功。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "SecurityConfig 与 InnerAccessAuthFilter 校验管理端 Bearer 主体，RequestShIdResolver 注入登录租户 shId，@Idempotent(uniqSufIdx = {1}) 对同一提交做并发防重。",
+      "targets": ["登录租户 shId", "@Idempotent 幂等锁"],
+      "outcome": "鉴权、租户注入与幂等校验通过后进入控制器方法",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95", "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L222-L233"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "exportQuestions 以登录租户覆盖 exportDto.shId；导出标题为空时取 TaskTypeEnum.QUESTION_LIST_EXPORT.getTypeName()，随后调用 exportTaskService.addTask 提交导出任务。",
+      "targets": ["QuestionListExportDto", "exportTaskService.addTask"],
+      "outcome": "导出参数以 JSON 形式提交 addTask，方法本身返回前不落库",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L225-L232"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addTask 调用 tokenUtils.getPrincipal(request) 从 Redis TokenStore 读取 XhyPrincipal 并取 userId；会话读取为空时抛 AuthorityExpiredException。",
+      "targets": ["TokenUtils.getPrincipal", "Redis TokenStore"],
+      "outcome": "认证为空抛 AuthorityExpiredException，否则得到操作人 userId",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L104-L108", "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L112 if (TaskTypeEnum.ALL_DATA_BACKUP.getType().equals(taskType)) 与 L135 if (TaskTypeEnum.MEMBER_PROFILE_BATCH_EXPORT.getType().equals(taskType)) 均不成立时触发",
+      "action": "addTask 按 taskType 分发：QUESTION_LIST_EXPORT 不进入全量备份、会员信息表批量导出两个专用分支，直接进入通用导出名额判定。",
+      "targets": ["TaskTypeEnum 分支分发"],
+      "outcome": "进入通用名额/并发校验流程",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L110-L153"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "计算个人导出上限：exportTaskLimitSpi.getLimitByUserId(userId) 查管理员导出上限；管理员不存在返回 null，上限为空或小于 1 时归一为 1。",
+      "targets": ["exportTaskLimitSpi.getLimitByUserId", "个人导出上限 limit"],
+      "outcome": "得到 limit（可能为 null，表示不限名额）",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/spi/export/ExportTaskLimitSpiImpl.java#L19-L27", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L153"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getLimitByUserId 内部执行 adminMapper.selectByExampleLimitOne(example) 读 xhy_admin，并经 applyUserInfo 调用 userQueryService.getById→userMapper.selectByPrimaryKey 读 xhy_user。",
+      "targets": ["xhy_admin", "xhy_user"],
+      "outcome": "返回管理员及其用户信息，供上限计算使用",
+      "evidence": ["xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L76", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L154 else !(limit == null) 成立时触发",
+      "action": "存在个人导出上限时用 redisUtil.tryLock(\"EXPORT_TASK_SUBMIT:\" + userId, 5000) 抢占串行锁，抢锁失败抛 447「您有导出任务正在处理中，请耐心等待」。",
+      "targets": ["EXPORT_TASK_SUBMIT 锁", "redisUtil.tryLock"],
+      "outcome": "抢锁成功进入后续校验，失败返回 HTTP 200、业务码 447",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L156-L159", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L628-L643"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L154 else !(limit == null) 成立时触发",
+      "action": "调用 hasSameUnfinishedTask：taskMapper.selectCountByExample(example) 统计 xhy_export_task 中同用户、同租户、同类型、同 reqParams 且未完成的记录，存在则抛 447。",
+      "targets": ["xhy_export_task", "hasSameUnfinishedTask"],
+      "outcome": "存在相同未完成任务返回 HTTP 200、业务码 447「相同导出任务正在处理中」",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L161-L162", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L194-L206"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L154 else !(limit == null) 成立时触发",
+      "action": "调用 countUnfinished：taskMapper.selectCountByExample(example) 统计 xhy_export_task 中该用户未完成且排除定时调度类型的任务数，达到 limit 时抛 447。",
+      "targets": ["xhy_export_task", "countUnfinished"],
+      "outcome": "未完成数达到个人上限返回 HTTP 200、业务码 447「您有导出任务正在处理中」",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L164", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L179-L191"]
+    },
+    {
+      "order": 10,
+      "condition": "仅在前置校验通过后触发（limit 为空，或 limit 非空且加锁与同参/未完成数校验均通过）",
+      "action": "insertTask 组装任务：SequenceUtils.getLongSequence() 生成主键，设置 reqParams、type、exportTitle、shId、WAIT_DEAL 状态与 userId 后执行 taskMapper.insertSelective(task) 写入 xhy_export_task。",
+      "targets": ["xhy_export_task", "taskMapper.insertSelective(task)"],
+      "outcome": "导出任务以 WAIT_DEAL 状态新增一条记录",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L209-L219"]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "addTask 末尾对非定时调度类任务调用 taskHandler.beginDealTask() 触发即时导出处理；控制器最后 return ResponseUtil.ok() 返回空成功体。",
+      "targets": ["taskHandler.beginDealTask", "ResponseUtil.ok"],
+      "outcome": "返回 HTTP 200、业务码 0，导出任务进入异步处理",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L171-L176", "xhy-api/src/main/java/com/shy/admin/controller/AdminQuestionnaireController.java#L232"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_export_task",
+      "detail": "insertTask 中 taskMapper.insertSelective(task) 新增一条 WAIT_DEAL 状态的导出任务记录",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L218", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L209-L219"]
+    },
+    {
+      "kind": "redis",
+      "target": "EXPORT_TASK_SUBMIT:/ALL_DATA_BACKUP_SUBMIT:/MEMBER_PROFILE_BATCH_SUBMIT: 分布式锁",
+      "detail": "redisUtil.getLock/tryLock 加锁、finally 中 redisUtil.del 释放，用于导出任务提交串行化",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L159", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L167"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未携带或已失效的 Bearer 令牌导致 getPrincipal 读不到 Redis 会话",
+      "result": "抛 AuthorityExpiredException，返回 HTTP 200、业务码 426（上下文注入/认证缺失由 GlobeExceptionHandler 统一映射）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"]
+    },
+    {
+      "condition": "同一用户并发提交且已有导出任务正在处理（L154 else 分支抢锁失败）",
+      "result": "返回 HTTP 200、业务码 447，提示「您有导出任务正在处理中，请耐心等待」",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L159", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "存在相同用户、租户、类型与 reqParams 的未完成导出任务",
+      "result": "返回 HTTP 200、业务码 447，提示「相同导出任务正在处理中，请耐心等待」",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L162", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L206"]
+    },
+    {
+      "condition": "未完成即时导出任务数已达到/超过个人导出上限 limit",
+      "result": "返回 HTTP 200、业务码 447，提示「您有导出任务正在处理中，请耐心等待」",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L164", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L191"]
+    },
+    {
+      "condition": "taskType 命中 L112 全量备份分支但取不到操作人 userId",
+      "result": "AssertUtils.notNull 抛业务码 447「全量导出操作人」，响应 HTTP 200",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L113"]
+    },
+    {
+      "condition": "taskType 命中 L135 会员信息表批量导出分支且抢锁失败或已有未完成任务",
+      "result": "返回 HTTP 200、业务码 447（「会员信息表导出正在提交，请稍后再试」或「您已有一条会员信息表批量导出任务未完成」）",
+      "evidence": ["xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L138", "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ExportTaskServiceImp.java#L144"]
+    }
+  ],
+  "uncertainties": [
+    "taskHandler.beginDealTask() 之后的异步导出消费链路被截断，无法确认实际数据处理与文件生成行为。",
+    "exportTaskLimitSpi 的上限配置来源（如 xhy_admin.export_task_limit）及归一细节由下层实现决定。",
+    "SequenceUtils.getLongSequence 的雪花 ID 生成实现被截断，仅知可能因时钟回拨抛 RuntimeException。",
+    "Redisson RLock 与 Redis setIfAbsent 锁的租约、超时及释放异常行为依赖 Redis 运行时。",
+    "全量备份/会员批量专用分支的锁语义不适用于 QUESTION_LIST_EXPORT，仅在对应 taskType 下才可能触发。"
+  ]
+}

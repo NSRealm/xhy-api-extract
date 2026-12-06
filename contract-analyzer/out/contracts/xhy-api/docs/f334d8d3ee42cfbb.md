@@ -63,6 +63,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -86,7 +87,35 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端意见反馈提交接口：POST /mina/suggest/commit，以 @Validated 绑定 modelAttribute 形式的 ZpMemberSuggest；/mina/** 会员端匿名/租户鉴权、全局 IP+URI 频控与请求签名等横切规则生效。服务层用 SequenceUtils 生成全局唯一 ID，补齐 createTime/updateTime 后 insertSelective 写入 zp_member_suggest，全程无读库、无远程调用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（请求进入控制器后执行） | 以 modelAttribute 方式绑定并 @Validated 校验 ZpMemberSuggest 参数 | POST /mina/suggest/commit, ZpMemberSuggest | 参数进入服务层 | `xhy-api/src/main/java/com/shy/wx/controller/WxMemberSuggestController.java#L25-L29` |
+| 2 | 无条件（前置校验通过后执行） | 设置 suggest.createTime 与 suggest.updateTime 为当前时间 | ZpMemberSuggest.createTime/updateTime | 反馈记录时间字段就绪 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSuggestServiceImpl.java#L41-L47` |
+| 3 | 无条件（前置校验通过后执行） | SequenceUtils.getLongSequence() 生成雪花风格全局唯一 ID 并覆盖 suggest.id；系统时钟回拨时抛 RuntimeException | SequenceUtils.getLongSequence, ZpMemberSuggest.id | 得到唯一 long 型 ID；时钟回拨（nowTime < lastStamp）时抛出 Clock moved backwards 异常 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSuggestServiceImpl.java#L41-L47`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125` |
+| 4 | 无条件（前置校验通过后执行） | memberSuggestMapper.insertSelective(suggest) 写入 zp_member_suggest | zp_member_suggest | 反馈记录落库；insertSelective 返回值未校验，失败时抛持久层异常 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSuggestServiceImpl.java#L46` |
+| 5 | 无条件（请求流程末尾执行） | 返回 ResponseUtil.ok() | HTTP 响应 | 返回 HTTP 200、业务码 0 | `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_member_suggest`：memberSuggestMapper.insertSelective(suggest) 插入一条会员意见反馈，id 由 SequenceUtils.getLongSequence() 生成（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSuggestServiceImpl.java#L46`）
+
+### 5.3 边界条件与异常分支
+
+- 系统时钟回拨导致 nowTime < lastStamp → 抛出 RuntimeException“Clock moved backwards. Refusing to generate id”，接口失败（digest responses 未给出该分支业务码）（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103`）
+- 客户端在参数中传入 id → id 被服务端生成的 ID 覆盖后写入，客户端传入值不生效（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSuggestServiceImpl.java#L41-L47`）
+- 同一毫秒内并发获取 ID，序列号已用尽 → getNextMill 自旋等待到下一毫秒后再生成，请求被短暂阻塞（`xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L95-L125`, `xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L161-L167`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- @Validated 未指定校验分组，ZpMemberSuggest 的校验注解与校验失败响应码未在 digest responses 中给出
+- insertSelective 返回值未校验，落库失败时的异常映射未静态确认
+- 若请求以 JSON body 提交，modelAttribute 绑定依赖 RequestBodyFilter 细节，未展开核验
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -61,6 +61,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（28 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -85,7 +86,62 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端编辑入会申请业务字段答案。POST /minaAdmin/apply_user/updateMemberApplyFieldAnswer 需 Bearer 令牌管理端认证、请求签名与 @Idempotent 幂等锁；事务内先校验 xhy_form_field 与 xhy_member_apply，再按 answerId 或 formId+recordId 定位并更新 xhy_form_answer，处理选项计数/得分/跳题并发布 MemberModifyEvent。会员字段回写 xhy_member_apply，引用字段级联同步个人/单位/联络人字段池（xhy_user、xhy_member、xhy_company、xhy_member_offer、zp_member_industry、zp_member_committee 等）。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | @Idempotent 幂等锁与 Bearer/管理端认证通过后，@RequestBody @Validated 绑定 SingleFieldAnswer 并调用 userApplyService.updateMemberApplyFieldAnswer | SingleFieldAnswer | 重复请求被幂等锁拦截，参数校验失败不进入业务层 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaAdminMemberApplyController.java#L49-L55`, `xhy-common/src/main/java/com/shy/common/mybatis/aspect/IdempotentAspect.java#L41-L64` |
+| 2 | 无条件（前置校验通过后执行） | getFieldById 经 fieldMapper.selectByPrimaryKey 查 xhy_form_field，getById 经 memberApplyMapper.selectByPrimaryKey 查 xhy_member_apply，任一为空分别抛字段不存在/未找到申请信息！ | xhy_form_field, xhy_member_apply | 校验通过继续；否则 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1033-L1041`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1215-L1218` |
+| 3 | 仅在 L4079 if (fieldAnswer.getAnswerId() != null) 成立时触发 | answerMapper.selectByPrimaryKeyWithTenant(answerId, field.shId) 按答案 id+租户查 xhy_form_answer，为空抛 ValidateException 未找到表单答案！ | xhy_form_answer | 命中答案继续；否则 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4079-L4084` |
+| 4 | 仅在 L4079 else !(fieldAnswer.getAnswerId() != null) 成立时触发 | 按 formId+recordId 用 answerMapper.selectByExample 查 xhy_form_answer；为空再取引用根字段重查，仍空抛 447；同页答案数≠1 抛修改失败！ | xhy_form_answer | 定位到唯一答案继续；否则 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4090-L4106`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1267-L1272` |
+| 5 | 无条件（前置校验通过后执行） | normalizePresentAnswers 归一化日期“至今”，dealOptionCounter 用 redisUtil.get/incr 维护选项计数，dealAnswerScore 计算得分（异常抛 447） | xhy_form_field, redis | 答案与选项计数就绪；得分计算异常时 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4114-L4124`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295-L1305` |
+| 6 | 仅在 L4743 if (!StaticFieldPool.bizFields().contains(field.getFieldProperty())) 成立时触发 | updateStatAns 中 answerMapper.updateSingleColumnById 与 updateByPrimaryKeySelective 回写统计字段到 xhy_form_answer | xhy_form_answer | 统计字段落库；目标列无法静态绑定（<unknown>） | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4743-L4744`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4785` |
+| 7 | 无条件（前置校验通过后执行） | dealJump 处理跳题后 answer.getAnswer().put(...) 并设置 updateTime，answerMapper.updateByPrimaryKeySelective 更新 xhy_form_answer，随后 publishEvent 发布 MemberModifyEvent | xhy_form_answer, MemberModifyEvent | 答案保存成功并发布会员修改事件 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4129-L4136` |
+| 8 | 仅在 L1055 if (formField.getFieldProperty().equals(APPLY_JOB.getFieldProperty())) 成立时触发 | 会员字段 APPLY_JOB/OFFER_JOB/COMMITTEES 写回 memberApply 后调用 update(memberApply)，memberApplyMapper.updateByPrimaryKeySelective 更新 xhy_member_apply | xhy_member_apply | 仅会员字段页命中对应属性时更新申请表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1052-L1066`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L687-L690` |
+| 9 | 无条件（前置校验通过后执行） | syncApplyFieldToPool 构造字段池答案（fieldId=refId）调用 memberService.updateBizFieldAnswer(poolFieldAnswer, false) 进入字段池同步 | xhy_form_field, xhy_member_apply | 页 flag 为个人/单位/联络人池且字段为引用字段时进入级联写入，否则直接返回 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1076-L1097`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L322-L325` |
+| 10 | 仅在 L1126 if (user == null) 成立时触发 | 用户池未命中时 userMapper.insertSelective 新建并 updateByPrimaryKeySelective 回写 xhy_user，answerMapper.batchInsertSelectiveWithoutGeneratedKeys 写 xhy_form_answer | xhy_user, xhy_form_answer | 补建用户与答案记录后继续后续字段池更新 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456` |
+| 11 | 仅在 L113 if (subjectEnum == SubjectEnum.PERSON_FIELD_FORM) 成立时触发 | 个人字段池按字段类型分表写入 xhy_user、xhy_member、xhy_member_offer、zp_member_industry，委员同步 zp_member_committee 与 zp_member_committee_log | xhy_user, xhy_member, xhy_member_offer | 个人字段按类型持久化到对应字段池表 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332` |
+| 12 | 仅在 L113 else !(subjectEnum == SubjectEnum.PERSON_FIELD_FORM) 成立时触发 | 单位字段池由 companyMapper.updateByPrimaryKeySelective 写 xhy_company、companyContentMapper 写 zp_company_content，并经 updateStaffCompanyName/updateRegistrationCompanyName 同步 xhy_user、xhy_form_answer | xhy_company, zp_company_content | 单位名称等字段级联同步到用户表与答案表 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L103-L116`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L181-L183` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：answerMapper.updateByPrimaryKeySelective(answer) 保存字段答案、updateStatAns 的 updateSingleColumnById/updateByPrimaryKeySelective 回写统计字段（目标表未静态绑定，<unknown>）、新建用户时 batchInsertSelectiveWithoutGeneratedKeys 补答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4134`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4744`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`）
+- **db_write** `xhy_member_apply`：memberApplyMapper.updateByPrimaryKeySelective(updateItem) 回写 APPLY_JOB/OFFER_JOB/COMMITTEES 等会员字段（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L690`）
+- **db_write** `xhy_user`：userMapper.insertSelective(user) 新建用户、userMapper.updateByPrimaryKeySelective(user) 回写手机号等个人字段，companyMapper.updateStaffCompanyName 同步单位名（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L252`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L577`）
+- **db_write** `xhy_member`：memberMapper.updateByPrimaryKeySelective(member) 回写会员编号、会员等级等字段（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberSortServiceImpl.java#L52`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberRowWriteSupport.java#L61`）
+- **db_write** `xhy_member_offer`：memberOfferMapper.updateByPrimaryKeySelective(offer) 与 updateMemberNo(shId, offerId, memberNo) 更新任职编号（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferWriteServiceImpl.java#L58`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferWriteServiceImpl.java#L67`）
+- **db_write** `xhy_company`：companyMapper.updateByPrimaryKeySelective(company) 更新单位名称、工作地点等字段（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L62`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116`）
+- **db_write** `zp_company_content`：companyContentMapper.insertSelective/updateByPrimaryKeySelective 写入单位简介内容（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L114`）
+- **db_write** `zp_member_industry`：memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys/updateByExampleSelective 维护会员行业关联（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288`）
+- **db_write** `zp_member_committee`：memberCommitteeMapper.updateByExampleSelective(remove, removeExample) 删旧、batchInsertSelectiveWithoutGeneratedKeys(addList) 批量新增会员委员（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L116`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L130`）
+- **db_write** `zp_member_committee_log`：memberCommitteeLogMapper.batchInsertSelectiveWithoutGeneratedKeys(logs) 写委员变更日志（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberCommitteeServiceImpl.java#L332`）
+- **transaction** `updateMemberApplyFieldAnswer`：@Transactional(rollbackFor=Exception.class) 覆盖 updateMemberApplyFieldAnswer、upsertSingleFieldAnswer 与字段池更新调用（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1025`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4074`）
+- **event** `MemberModifyEvent`：SpringUtil.publishEvent(MemberModifyEvent.builder().answer(fieldAnswer).build()) 发布会员字段修改事件（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4136`）
+- **redis** `Constants.FIELD_OPTION_COUNT 键`：dealOptionCounter 通过 redisUtil.get 读取、redisUtil.incr 累加选项已选数量（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1295`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1305`）
+
+### 5.3 边界条件与异常分支
+
+- 字段不存在（formService.getFieldById 返回 null） → HTTP 200、业务码 447，提示“字段不存在”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1036`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- 入会申请记录不存在（按 recordId 查 xhy_member_apply 返回 null） → HTTP 200、业务码 447，提示“未找到申请信息！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L1041`, `xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84`）
+- answerId 非空但按 id+租户查不到表单答案 → HTTP 200、业务码 447，提示“未找到表单答案！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4081-L4083`）
+- answerId 为空且按 formId 与引用根字段都查不到答案 → HTTP 200、业务码 447，提示“未找到表单答案！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4091-L4096`）
+- 答案列表按 pageId 过滤后条数不等于 1 → HTTP 200、业务码 447，提示“修改失败！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4102-L4105`）
+- 得分计算抛出异常 → HTTP 200、业务码 447，提示“保存失败，计算得分异常！”（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L4121-L4124`）
+- 字段池手机号字段校验失败（仅在 L105 if (formField.getFieldProperty().equals(MOBILE.getFieldProperty())) 成立时触发） → HTTP 200、业务码 447，提示“手机号码格式错误，仅支持大陆及港澳台！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormFieldSideEffectHandlerImpl.java#L105-L107`）
+- 字段池单位名称重复（仅在 L118 if (exist != null && !exist.getId().equals(fieldAnswer.getRecordId())) 成立时触发） → HTTP 200、业务码 447，提示“单位名称已存在！”（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormFieldSideEffectHandlerImpl.java#L118-L119`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- updateSingleColumnById 目标表无法静态绑定（<unknown>），实际写入表与列未确认
+- dealOptionCounter/dealAnswerScore/updateStatAns/dealJump 源码被预算截断，内部细节未完全展开
+- 字段池处理按字段类型策略分发，MemberFormServiceImpl 下游各 handler 完整分支未展开
+- 字段池同步以页 flag 与字段 refId 为前提，虚拟页（pageId=0）取不到页对象时整体跳过
+- @Idempotent 锁 key 与过期时间由 IdempotentKeyUtil 生成，具体规则未展开
+- Redis 选项计数按 xhy_form_field.counterEnable/option 配置生效，配置来自数据库
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

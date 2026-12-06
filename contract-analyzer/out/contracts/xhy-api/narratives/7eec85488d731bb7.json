@@ -1,0 +1,128 @@
+{
+  "summary": "管理端培训报名人员分页列表接口：POST /admin/training/trainingUsers，请求体 TrainingSignUserSearchDto，按 courseId 取培训报名配置并校验登录协会归属，按证书/学时条件预筛候选人后分页查询报名用户，再回填学时、剩余有效天数、考试分数、费用与表单答案，响应经 @DesensitizationData 脱敏。接口受 admin_required、Bearer 会话、请求签名防重放、请求体缓存合并与租户 shId 覆盖等横切约束；全程只读，无写库、Feign 与事务副作用，仅读取表单选项计数的 Redis 缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "前置校验通过后执行：admin 鉴权、Bearer 会话、请求签名防重放、请求体缓存与租户 shId 覆盖均已完成",
+      "action": "trainingUsers(@Validated @RequestBody TrainingSignUserSearchDto dto) 绑定分页查询条件，方法标注 @DesensitizationData，调用 trainingService.getTrainingUsers(dto)",
+      "targets": ["AdminTrainingCourseController.trainingUsers", "TrainingSignUserSearchDto"],
+      "outcome": "返回 ResponseUtil.ok 包装的 {list,total} 分页结果，HTTP 200 业务码 0",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminTrainingCourseController.java#L103-L108", "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L45"]
+    },
+    {
+      "order": 2,
+      "condition": "前置校验通过后执行：请求体已绑定",
+      "action": "getTrainingSignUpInfo(dto)：signUpInfoMapper.selectByExampleLimitOne 按 subjectId=courseId、type=培训 读取 xhy_sign_up_info；为空则抛异常，再断言 dto.shId 与 signUpInfo.shId 一致",
+      "targets": ["xhy_sign_up_info", "SignUpInfoServiceImpl.getSignUpInfoBySubjectIdAndType"],
+      "outcome": "报名配置不存在返回 447「参数错误-223」；协会不一致返回 447「未找到课程报名信息！」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L593-L598", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81-L83"]
+    },
+    {
+      "order": 3,
+      "condition": "前置校验通过后执行：培训报名配置已取得且协会校验通过",
+      "action": "校验学时下限不得大于上限；仅当 certAward 或学时上下限存在时调用 trainingSignUserService.getTrainingUserIds 预筛候选人，否则 candidateIds 置 null",
+      "targets": ["classHoursMin", "classHoursMax", "certAward"],
+      "outcome": "学时下限大于上限返回 447「学时下限不能大于学时上限」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L600-L612"]
+    },
+    {
+      "order": 4,
+      "condition": "前置校验通过后执行：需要按证书或学时预筛候选人",
+      "action": "getTrainingUserIds 先 trainingSignUpMapper.getSignUpUsersBySuId(shId,suId,certAward) 读取 xhy_sign_up_user 报名用户；无学时筛选时直接返回用户 id 列表",
+      "targets": ["xhy_sign_up_user", "trainingSignUpMapper.getSignUpUsersBySuId"],
+      "outcome": "查询结果为空时返回空候选人列表，后续走空分页短路",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingSignUserServiceImpl.java#L52-L62"]
+    },
+    {
+      "order": 5,
+      "condition": "前置校验通过后执行：需要按学时区间筛选",
+      "action": "courseContentResolver.resolve(shId,courseId) 解析内容源课程后 getClassroomIdsByCourseId 读 zp_online_classroom；仅在 L74 if (!userIds.isEmpty()) 成立时触发 trainingSignUpMapper.getPartakeHoursByClassroomIds 读 xhy_member_class_hour 并按学时区间过滤",
+      "targets": ["zp_online_classroom", "xhy_member_class_hour"],
+      "outcome": "内容源课程不存在返回 447「未找到课程！」；命中候选的用户 id 进入后续列表查询",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingSignUserServiceImpl.java#L63-L89", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingSignUserServiceImpl.java#L76"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L582 if (candidateIds != null && candidateIds.isEmpty()) 成立时触发",
+      "action": "候选人 id 列表为空时直接 emptySignUserPage() 返回 {list:空数组,total:0}，跳过报名列表查询与字段回填",
+      "targets": ["list", "total"],
+      "outcome": "返回 HTTP 200 业务码 0 的空分页",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L581-L584", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L643-L648"]
+    },
+    {
+      "order": 7,
+      "condition": "前置校验通过后执行：候选人未短路或无需预筛",
+      "action": "buildTrainingSignUpSearchBo 组装 shId/suId/formId/keyword/actUserIds/分页（page 默认 1、size 默认 10）与排序（sortField 仅 createTime，sortType 非 asc 即 desc），再调用 signUpNonActivityListService.getNonActivitySignUpList 查询报名用户",
+      "targets": ["SignUpSearchBo", "SignUpNonActivityListServiceImpl.getNonActivitySignUpList"],
+      "outcome": "排序字段非 createTime 返回 447「排序条件不合法！」；列表为空直接返回空列表与 total",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L614-L634", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpNonActivityListServiceImpl.java#L74-L95"]
+    },
+    {
+      "order": 8,
+      "condition": "前置校验通过后执行：报名用户列表非空",
+      "action": "getNonActivitySignUpList 内依次 disposeJobName、setFeeInfo（signUserFeeMapper.getSignUserFeeNameBySignUserIds 读费用表）、setListColumnFormAnswers（读 xhy_form_answer/xhy_form_field）、checkListCover 回填列表字段",
+      "targets": ["xhy_sign_user_fee", "xhy_form_answer", "xhy_form_field"],
+      "outcome": "列表行带上岗位名、费用名、表单列答案与封面检查结果；表单答案为空且要求抛错时 447「暂无数据！」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpNonActivityListServiceImpl.java#L84-L90", "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L2229"]
+    },
+    {
+      "order": 9,
+      "condition": "前置校验通过后执行：报名用户列表已取得",
+      "action": "fillTrainingSignUserFields 用 courseMapper.getPartakeHours(shId,courseId,userIds) 读 xhy_member_class_hour 得学时，按 expireTime 计算 validDays，并调用 examinationService.setExaminationScoreForSignUpUsers 回填考试分数",
+      "targets": ["xhy_member_class_hour", "zp_examination_result"],
+      "outcome": "每行回填 classHours/validDays/考试分数后返回 {list,total}，HTTP 200 业务码 0",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L650-L667", "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/ExaminationServiceImpl.java#L2076"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis 表单选项计数缓存（Constants.FIELD_OPTION_COUNT + 字段id + ':' + 选项id）",
+      "detail": "表单答案回填时按 counterEnable 且 option 非空读取选项计数缓存：redisUtil.get(...) 经 RedisTemplate.opsForValue 访问并在 finally 解绑连接",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49", "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "courseId 无对应培训（type=2）报名配置记录",
+      "result": "返回 HTTP 200、业务码 447，提示「参数错误-223」",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L83", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "请求 dto.shId 与报名配置 shId 不一致",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到课程报名信息！」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L596"]
+    },
+    {
+      "condition": "学时下限 classHoursMin 大于学时上限 classHoursMax",
+      "result": "返回 HTTP 200、业务码 447，提示「学时下限不能大于学时上限」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L601"]
+    },
+    {
+      "condition": "学时预筛解析内容源课程时课程不存在",
+      "result": "返回 HTTP 200、业务码 447，提示「未找到课程！」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L36"]
+    },
+    {
+      "condition": "排序字段 sortField 不等于 createTime",
+      "result": "返回 HTTP 200、业务码 447，提示「排序条件不合法！」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L630"]
+    },
+    {
+      "condition": "表单答案查询要求抛错但结果为空（throwException && formAnswers.isEmpty()）",
+      "result": "返回 HTTP 200、业务码 447，提示「暂无数据！」",
+      "evidence": ["xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2529"]
+    },
+    {
+      "condition": "内容源课程自身又引用了其他课程（非一级引用）",
+      "result": "返回 HTTP 200、业务码 447，提示「被引用的课程不能再引用其他课程」",
+      "evidence": ["xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L61"]
+    }
+  ],
+  "uncertainties": [
+    "selectList 与 getNonActivitySignUpList 部分内部实现（动态 SQL、封面检查）被截断，具体过滤条件未完全展开。",
+    "setFeeInfo/setListColumnFormAnswers/setExaminationScoreForSignUpUsers 源码被截断，内部读表范围依据静态事实概括。",
+    "响应脱敏字段由 @DesensitizationData 与拦截器决定，具体脱敏字段未在 digest 展示。",
+    "@Validated 校验失败的业务码未在 responses 中给出，实际映射可能另有分支。"
+  ]
+}

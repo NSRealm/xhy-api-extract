@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminHomeController#statTodayData(java.lang.Integer)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L230-L253` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：19） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：20） |
 
 ## 2. 安全与横切策略链
 
@@ -136,7 +136,40 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端首页今日数据看板接口，按当前登录租户汇总当天会员、用户、单位、活跃、报名、缴费与文章阅读量。位于 /admin 前缀下需管理端管理员鉴权（Bearer 令牌 + 主体类型校验，开发环境内网可免登直连），shId 由 @RequestShId 注入。数据流为多次只读统计查询后组装 StatBoardDataVo 返回，覆盖今天时叠加 Redis 当天文章阅读累计，无写库、无 Feign、无事务。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（管理端鉴权通过且 @RequestShId 注入 shId 后执行） | 初始化 StatBoardDataVo，并取 statDate = 当天 yyyy-MM-dd 作为所有统计的起止日期 | StatBoardDataVo | 得到统计日期 statDate | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L233-L234` |
+| 2 | 无条件（前置初始化完成后执行） | 调用 memberMapper.statMemberData(shId,startDate,endDate) 统计今日会员数 | xhy_member | 返回今日会员数 memberNum | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStatServiceImpl.java#L129-L132`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberMapper.xml#L1365-L1372` |
+| 3 | 无条件（前置初始化完成后执行） | 调用 userMapper.statUserData(shId,startDate,endDate) 统计今日用户数 | xhy_user | 返回今日用户数 userNum | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L294-L297`, `xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyUserMapper.xml#L346-L353` |
+| 4 | 无条件（前置初始化完成后执行） | 调用 companyService.statCompanyData(shId,statDate,statDate) 统计今日单位数 | companyNum | 返回今日单位数 companyNum | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L237`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L158-L161` |
+| 5 | 无条件（前置初始化完成后执行） | 调用 loginMapper.statLoginData(shId,startDate,endDate) 统计今日活跃登录数 | zp_login | 返回今日活跃数 activeNum | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L301-L304`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/ZpLoginMapper.xml#L19-L23` |
+| 6 | 无条件（前置初始化完成后执行） | 调用 signUpUserMapper.statSignUpData(shId,startDate,endDate) 统计今日报名数 | xhy_sign_up_user | 返回今日报名数 signUpNum | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L744-L747`, `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L1090-L1094` |
+| 7 | 无条件（前置初始化完成后执行） | 调用 payNotifyMapper.statFeeData(shId,startDate,endDate,payType) 两次：payType=null 取今日总费用，MINA_PAY 取小程序支付费用 | zp_pay_notify | 返回总费用 totalFee 与小程序支付费用 minaPayFee | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1403-L1406`, `xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/TkPayNotifyMapper.xml#L189-L203` |
+| 8 | 无条件（前置初始化完成后执行） | 调用 statisticsReportTemporaryMapper.selectByExample(example) 按 shId、createTime 区间与 ARTICLE_VIEW 类型查询临时报表并累加 count | zp_statistics_report_temporary | 返回表中区间文章阅读合计（多行按 SUM(count) 累加） | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L138-L142`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L219-L228` |
+| 9 | 仅在 L179 if (isCoverToday(endDate)) 成立时触发 | 调用 redisUtil.hget(Constants.STATISTICS_REPORT + shId, ARTICLE_VIEW type) 读取尚未落库的当天文章阅读累计并叠加到 total | RedisUtil.hget | total 叠加当天 Redis 累计；取到的值非 Number 时按 0 处理 | `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L241-L248`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L225-L231` |
+| 10 | 无条件（全部统计完成后执行） | 把 memberNum、userNum、companyNum、activeNum、totalFee、minaPayFee、signUpNum、articleInteractiveNum 设入 StatBoardDataVo 并经 ResponseUtil.ok 返回 | StatBoardDataVo | 返回 HTTP 200、业务码 0 的看板数据 | `xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L244-L252` |
+
+### 5.2 副作用汇总
+
+- **redis** `Constants.STATISTICS_REPORT + shId（Hash，field 为 ARTICLE_VIEW 类型值）`：仅在区间覆盖今天时通过 redisUtil.hget 只读获取当天尚未落库的文章阅读累计（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L244-L247`, `xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L225-L231`）
+
+### 5.3 边界条件与异常分支
+
+- @RequestShId 上下文注入缺失（未登录或解析抛 NoAuthorityException） → 由 GlobeExceptionHandler 统一包装为 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 区间覆盖今天但 Redis Hash 中 ARTICLE_VIEW 字段不存在或值非 Number → currentArticleView 按 0L 处理，接口仍返回 HTTP 200、业务码 0（`xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L244-L247`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- companyService.statCompanyData 读取的单位统计表未出现在 tablesRead/dbOps 中，单位数口径无法静态确认。
+- zp_pay_notify 的 statFeeData SQL 含动态 if 标签，费用统计口径随 payType 变化，摘要未展开完整 SQL。
+- 文章阅读临时报表的 type 取值来自 StatisticsReportTypeEnum.ARTICLE_VIEW，枚举值未在摘要中给出。
+- 临时报表按 createTime 当日区间查询，跨天数据依赖 StatTask 次日 04:00 落库，落库时点未静态展开。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -159,6 +192,7 @@
 - `[L1 service]` `com.shy.db.service.impl.CompanyServiceImpl#statCompanyData(java.lang.Integer,java.lang.String,java.lang.String)` → `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/CompanyServiceImpl.java#L158-L161`
 - `[L1 service]` `com.shy.db.service.impl.LoginServiceImpl#statLoginData(java.lang.Integer,java.lang.String,java.lang.String)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L301-L304`
 - `[L1 service]` `com.shy.db.service.impl.SignUpUserServiceImpl#statSignUpData(java.lang.Integer,java.lang.String,java.lang.String)` → `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserServiceImpl.java#L363-L366`
+- `[L1 service]` `com.shy.db.service.impl.PayNotifyServiceImpl#statFeeData(java.lang.Integer,java.lang.String,java.lang.String,java.lang.Integer)` → `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1403-L1406`
 - `[L1 service]` `com.shy.db.service.impl.PayNotifyServiceImpl#statFeeData(java.lang.Integer,java.lang.String,java.lang.String,java.lang.Integer)` → `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1403-L1406`
 - `[L1 service]` `com.shy.db.service.impl.StatisticsReportServiceImpl#getArticleViewTotal(java.lang.Integer,java.lang.String,java.lang.String)` → `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/StatisticsReportServiceImpl.java#L175-L183`
 - `[L2 service]` `com.shy.db.service.impl.MemberStatServiceImpl#statMemberData(java.lang.Integer,java.lang.String,java.lang.String)` → `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStatServiceImpl.java#L129-L132`

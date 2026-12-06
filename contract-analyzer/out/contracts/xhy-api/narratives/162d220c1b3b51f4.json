@@ -1,0 +1,228 @@
+{
+  "summary": "MmsInteractiveController 的 POST /mms/interactive/add 上报文章/课时互动记录（含课时观看进度），身份取登录主体并覆盖请求体 userId。接口需 Bearer 令牌（Redis 会话，开发环境内网直连可免登注入租户身份），并受请求体缓存、签名防重放、@RequestUser 注入与慢 SQL 监控约束；controller 缺参返回业务码 443。课时类互动（type=7）依次校验课时、courseId、课程归属与用户有效报名，服务端以课时所属协会/课程回填后按 exist 分支 update 或 insert zp_article_interactive，并发布学习时长事件；非课时互动直接写入。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器绑定请求体 ZpArticleInteractive 与 @RequestUser loginUserId；articleId/type/loginUserId 任一为空返回 ResponseUtil.badArgument()，否则 setUserId(loginUserId)",
+      "targets": [
+        "ZpArticleInteractive"
+      ],
+      "outcome": "缺参返回 HTTP 200、业务码 443；正常则调用 trainingService.addLessonInteractive",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsInteractiveController.java#L21-L32"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "TrainingServiceImpl.addLessonInteractive 断言 record/articleId/type 非空（「参数错误」），并开启 @Transactional(rollbackFor=Exception.class)",
+      "targets": [
+        "ZpArticleInteractive"
+      ],
+      "outcome": "参数缺失返回 HTTP 200、业务码 447「参数错误」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L841",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L843"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L845 if (!Objects.equals(7,record.getType())) 成立时触发",
+      "action": "非课时互动直接调用 articleInteractiveService.addInteractive(record) 写入互动记录并 return，不做课程与报名校验",
+      "targets": [
+        "zp_article_interactive"
+      ],
+      "outcome": "互动记录写入后返回，控制器返回 ResponseUtil.ok(records.getId())",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L840-L876"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "onlineClassroomService.getById(articleId) → onlineClassroomMapper.selectByPrimaryKey 读取课时；lesson 为空或 record.courseId 为空均抛「课程与课时不匹配」",
+      "targets": [
+        "zp_online_classroom"
+      ],
+      "outcome": "课时存在且 courseId 非空，否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/OnlineClassroomServiceImpl.java#L292",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L851"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L854 if (courseId == 0L) 成立时触发",
+      "action": "校验 lesson.getCourseId() 等于 0，回填 record.setShId(lesson.getShId())、setCourseId(0L) 后调用 addInteractive(record) 并 return",
+      "targets": [
+        "zp_article_interactive"
+      ],
+      "outcome": "在线课堂独立课时进度写入后返回；课程不匹配则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L856"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "courseContentResolver.getCourse → courseMapper.selectByExampleLimitOne 读课程；course 为空或 resolve 后的内容课程与 lesson.courseId 不一致抛「课程与课时不匹配」",
+      "targets": [
+        "zp_training_course"
+      ],
+      "outcome": "课程存在且归属一致（仅允许一级引用），否则 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L122",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L866"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getSignUpInfoBySubjectIdAndType(courseId,2) → signUpInfoMapper.selectByExampleLimitOne 读报名；getEffectiveUser 读 sign_up_user 并校验 registrationStatus 属于 1/6",
+      "targets": [
+        "xhy_sign_up_info",
+        "xhy_sign_up_user"
+      ],
+      "outcome": "无有效报名返回 HTTP 200、业务码 447「请先报名该课程」或「参数错误-223」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L81",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L120"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L129 if (exist != null) 成立时触发",
+      "action": "按 userId/openId 判重命中后回填 id、views+1 并 articleInteractiveMapper.updateByPrimaryKeySelective(record) 更新 zp_article_interactive；重复学时抛「请勿重复添加学时！」",
+      "targets": [
+        "zp_article_interactive"
+      ],
+      "outcome": "已存在记录被更新；重复添加学时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L131",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L136"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L129 else !(exist != null) 成立时触发",
+      "action": "SequenceUtils.getLongSequence() 生成主键 id 后 articleInteractiveMapper.insertSelective(record) 插入 zp_article_interactive",
+      "targets": [
+        "zp_article_interactive"
+      ],
+      "outcome": "新的互动/学习进度记录落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L139"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "仅在 L845 if (!Objects.equals(7,record.getType())) 成立时触发",
+      "action": "articleInteractiveMapper.selectByPrimaryKey(record.getId()) 回读最终行后 publishStudyTimeChanged 发布 TrainingStudentChangedEvent 学习时长事件",
+      "targets": [
+        "zp_article_interactive",
+        "TrainingStudentChangedEvent"
+      ],
+      "outcome": "学习时长变更事件发布给监听器",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L142",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L345"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_article_interactive",
+      "detail": "exist 非空时 articleInteractiveMapper.updateByPrimaryKeySelective(record) 更新；exist 为空时 SequenceUtils.getLongSequence() 生成 id 后 articleInteractiveMapper.insertSelective(record) 插入，均写 zp_article_interactive",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L136",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L139"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "TrainingServiceImpl#addLessonInteractive",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹课时互动写入，异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L841"
+      ]
+    },
+    {
+      "kind": "event",
+      "target": "TrainingStudentChangedEvent",
+      "detail": "publishStudyTimeChanged → eventPublisher.publishEvent(TrainingStudentChangedEvent.studyTime(shId,userId,studyTime)) 发布学习时长事件",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L345"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "articleId/type/loginUserId 任一为空（控制器层）",
+      "result": "返回 ResponseUtil.badArgument()，HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsInteractiveController.java#L21-L32",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "record 为空或 articleId/type 为空（服务层断言）",
+      "result": "返回 HTTP 200、业务码 447「参数错误」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L843"
+      ]
+    },
+    {
+      "condition": "type=7 且 articleId 对应课时不存在",
+      "result": "返回 HTTP 200、业务码 447「课程与课时不匹配」（更深层为「课时不存在」）",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L851"
+      ]
+    },
+    {
+      "condition": "type=7 且请求体 courseId 为空",
+      "result": "返回 HTTP 200、业务码 447「课程与课时不匹配」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L853"
+      ]
+    },
+    {
+      "condition": "courseId=0 但课时所属 courseId 不为 0",
+      "result": "返回 HTTP 200、业务码 447「课程与课时不匹配」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L856"
+      ]
+    },
+    {
+      "condition": "课程不存在、内容课程归属不一致，或被引用课程再次引用其它课程",
+      "result": "返回 HTTP 200、业务码 447「课程与课时不匹配」或「被引用的课程不能再引用其他课程」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L863",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/support/CourseContentResolver.java#L61"
+      ]
+    },
+    {
+      "condition": "用户未报名该课程，或报名状态不在 1/6 内",
+      "result": "返回 HTTP 200、业务码 447「请先报名该课程」",
+      "evidence": [
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L869",
+        "xhy-biz/xhy-biz-training/src/main/java/com/shy/db/service/impl/TrainingServiceImpl.java#L871"
+      ]
+    },
+    {
+      "condition": "已存在记录且其 hoursAdd 与本次 hoursAdd 均为 true",
+      "result": "返回 HTTP 200、业务码 447，ValidateException「请勿重复添加学时！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/ArticleInteractiveServiceImpl.java#L131"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "报名信息补充读取（xhy_activity、xhy_point_relation、zp_cert/zp_cert_page 等）依据 dbOps 静态事实列出，其分支细节在切片中被截断。",
+    "getInteractiveByUserId/getInteractiveByOpenId 源码被截断，判重字段组合（课程+课时+用户/开放 id）仅能依据 dbOps 推断。",
+    "publishStudyTimeChanged 的监听器与学时落库明细被截断，事件下游副作用未在闭包中。",
+    "客户端传入的 shId/courseId 会被服务端按课时拥有协会与课程归属覆盖，具体覆盖路径依调用分支而定。",
+    "SequenceUtils.getLongSequence 依赖时间戳，时钟回拨时抛 RuntimeException（源码证据 L103）。"
+  ]
+}

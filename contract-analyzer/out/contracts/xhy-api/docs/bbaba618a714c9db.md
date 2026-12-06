@@ -58,8 +58,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -340,7 +340,38 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端 GET /admin/user/findMemberUsers，按关键字查询人员或单位会员；属 admin_required（Bearer 令牌、管理端主体校验、请求签名），@RequestShId 注入租户 shId。type!=2 时按 type 对 xhy_user 做 username/mobile/companyName 模糊查询，再批量装配 xhy_member_user、xhy_member、xhy_member_offer、zp_chamber_branch、zp_job 的会员与任职信息；type==2 时改走 companyMapper.getCompanyMembers 联查 xhy_company 等返回单位列表。仅读库，无写库、无 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AdminMemberController.findMemberUsers 绑定必填 type、searchText 与 limit（默认 20），由 @RequestShId 注入租户 shId 后进入 type 分支判断 | AdminMemberController.findMemberUsers, tenant.shId | 完成参数绑定与租户上下文注入；type/searchText 缺失或类型错误交由全局异常处理器返回 443/445 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L262-L267` |
+| 2 | 仅在 L267 if (type != 2) 时触发 | 调用 MemberUserService.searchUserWithJobName → UserQueryServiceImpl.searchUser：按 type 拼 username/mobile/companyName 的 LIKE 条件，PageHelper.startPage(1,limit) 后 userMapper.selectByExample(example) 查询 xhy_user | xhy_user | 返回当前租户的 XhyUser 列表（最多 limit 条） | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L196-L210`, `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L267-L269` |
+| 3 | 仅在 L207 if (!users.isEmpty()) 时触发 | memberUserMapper.getMemberInfoByUserIds(userIds) 联查 xhy_member_user 与 xhy_member，再以 memberMapper.selectByExample(example) 查询 xhy_member 组成 userMemberMap | xhy_member_user, xhy_member | 得到 userId 到 List<XhyMember> 的映射 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L134-L140`, `xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L224-239` |
+| 4 | 仅在 L207 if (!users.isEmpty()) 时触发 | memberOfferMapper.selectByExample(example) 查询 xhy_member_offer（userId in、offerStatus=1、deleted=0）取得用户有效任职 | xhy_member_offer | 得到 userId 到 List<XhyMemberOffer> 的映射 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferQuerySupport.java#L43-L51` |
+| 5 | 仅在 L207 if (!users.isEmpty()) 时触发 | MemberOfferJobNameSupport.fillJobName 由 chamberBranchMapper.selectByExample 查 zp_chamber_branch 分支名、jobMapper.selectByExample 查 zp_job 职务名并拼接 jobName | zp_chamber_branch, zp_job | 每条任职记录回填 jobName | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/MemberOfferJobNameSupport.java#L35-L45`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L841-L848` |
+| 6 | 仅在 L207 if (!users.isEmpty()) 时触发 | 装配每个 XhyUser 的 memberInfos/offers/userType/memberId/jobName/memberNo；无会员时 memberId=0、jobName 与 userType 取 GUEST_OTHER | XhyUser, xhy_member | 返回带回填会员与任职信息的用户对象 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L103-L122` |
+| 7 | 仅在 L267 else !(type != 2) 时触发 | 调用 MemberCompanyService.getCompanyMembers(shId,searchText,null) 转发 4 参重载（includeNonMember=false），PageHelper.startPage(1,10) 后 companyMapper.getCompanyMembers 联查 xhy_company、xhy_member、zp_organization_job | xhy_company, xhy_member, zp_organization_job | 返回单位会员 XhyCompany 列表（固定第 1 页 10 条） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L271-L274`, `xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyCompanyMapper.xml#L209-225` |
+| 8 | 无条件（各分支查询完成后执行） | ResponseUtil.ok(users) 或 ResponseUtil.ok(companyList) 包装为统一响应体返回 | ResponseUtil | 返回 HTTP 200、业务码 0，data 为用户列表或单位列表 | `xhy-api/src/main/java/com/shy/admin/controller/AdminMemberController.java#L268-L273`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 type 或 searchText → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- type 或 limit 传入非整型导致参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 无法取得当前租户上下文 → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- type 为 1/3/0/4 之外的取值（如 5、6） → 不追加任何 LIKE 条件，仅按 shId 与 deleted=0 返回前 limit 个用户（HTTP 200、业务码 0）（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L198-L208`）
+- 用户查询结果为空 → 跳过会员与任职装配，HTTP 200、业务码 0 返回空列表（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L205-L210`）
+- type==2 的单位会员查询分支 → 不使用 limit 与 withJobName，固定取第 1 页 10 条（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyQueryServiceImpl.java#L271-L274`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- withJobName 参数在控制器签名中声明但方法体未使用，对返回结果无影响
+- type 传空白串时经非 String 空串转 null 解析器后与 int 比较，null 拆箱结果未静态确认
+- xhy_company 与 xhy_member 联查 SQL 为动态 XML（if 标签），实际拼接条件依赖 includeNonMember/orgId 运行值
+- PageHelper 分页上限与 total 计算依赖运行时配置
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

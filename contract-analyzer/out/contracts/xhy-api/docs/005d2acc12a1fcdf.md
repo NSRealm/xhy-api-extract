@@ -61,6 +61,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
+| `binding` | 200 | `443` | `application/json` | `json` | 参数绑定或 @Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（3 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -85,7 +86,53 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端回执消息发送接口（POST /admin/receiptMessage/send）：需 Bearer 令牌、/admin 主体校验与请求签名，并用 @Idempotent(ttlSeconds=600) 防并发重复提交。服务层按 id+登录租户读取 zp_receipt_message 校验后去重收件人、校验短信余额，事务外渲染并并发上传每人正文到 COS，事务内更新 zp_receipt_message 并批量写 xhy_user_message，提交后异步推送通知。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | Controller 接收 @RequestBody @Validated ReceiptSendDto，经 @Idempotent(ttlSeconds=600) 幂等锁拦截重复提交后调用 receiptMessageService.sendToMembers(receiptDto)，最后 return ResponseUtil.ok() | /admin/receiptMessage/send, receiptMessageService.sendToMembers | 返回 HTTP 200、业务码 0；并发重复提交被幂等锁拦下 | `xhy-api/src/main/java/com/shy/admin/controller/AdminReceiptMessageController.java#L176-L185` |
+| 2 | 无条件（进入 sendToMembers 后先执行） | receiptMessageMapper.selectByPrimaryKeyWithTenant(dto.getId(),dto.getShId()) 按请求 id+登录租户读取 zp_receipt_message；dto.shId 已由 TenantBodyShIdAdvice 用登录令牌覆盖 | zp_receipt_message, receiptMessageMapper.selectByPrimaryKeyWithTenant | message 为空或 deleted=true 时抛 ValidateException，返回 HTTP 200、业务码 447（消息不存在！） | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L316`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L317-L318` |
+| 3 | 无条件（消息读取通过后执行） | countDistinctRecipients(dto.getReceiptUsers()) 按 (memberId,userId) 去重计数；recipientCount==0 时直接 return，不写任何库、不发通知 | ReceiptSendDto.receiptUsers | 无收件人时返回 HTTP 200、业务码 0（空操作），否则进入短信余额校验 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L320-L325` |
+| 4 | 仅在 sendType 不等于纯微信（ReceiptSendTypeEnum.WX）时触发 | assertSmsNumberEnough 内 chamberService.findById(shId) → chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，比较 recipientCount 与 chamber.getSmsNumber() | zp_chamber, chamberMapper.selectByPrimaryKey | 余额不足抛 BizException(456)，返回 HTTP 200、业务码 456；纯微信发送跳过该校验 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L356-L364`, `xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113` |
+| 5 | 仅在 dto.getBatchId() 非空时触发 | buildExcelContents 按 batchId 从 SmsImportBatchStore（Redis）getUserList 取导入批次行，用 message.articleContent() 模板为本次收件人渲染 #{列名} 正文；批次缺失抛 ValidateException | SmsImportBatchStore.getUserList, Redis 导入批次 | 返回 userId→正文映射；批次数据为空/过期抛 ValidateException，返回 HTTP 200、业务码 447 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L377-L382`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/support/SmsImportBatchStore.java#L73` |
+| 6 | 仅在渲染结果非空时触发 | messageService.uploadExcelContents 对每人正文并发 cosClientUtils.uploadContent(content,shId) 上传 COS，逐个 awaitUpload 汇总 contentUrlMap；失败整体抛错 | COSClientUtils.uploadContent, contentUrlMap | 返回 userId→contentUrl；上传返回空串抛 BizException（消息正文上传失败）或中断异常，此时尚未进事务 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L177-L181`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L194-L196` |
+| 7 | 无条件（余额校验与外链上传完成后执行） | transactionTemplate.execute 内 message.setSendTime(new Date()) 后 receiptMessageMapper.updateByPrimaryKeySelective(message) 更新 zp_receipt_message 标记已发送 | zp_receipt_message, receiptMessageMapper.updateByPrimaryKeySelective | send_time 更新随短事务提交；与收件人行写入同事务，失败一起回滚 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L333-L337` |
+| 8 | 无条件（与步骤 7 同一事务内执行） | saveReceiptMessagesToMembers 按 (memberId,userId) 去重构造 XhyUserMessage，userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList) 批量写 xhy_user_message | xhy_user_message, saveReceiptMessagesToMembers | 返回已落库收件人行 savedMessages 供提交后推送复用 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L225-L244`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L293` |
+| 9 | 无条件（事务提交后执行） | messageService.pushReceiptMessages 调 subscribeTemplateService.batchPush(shId,type,messages,sendType,null,message,MANUAL)，batchPush 标注 @Async(noticeTaskExecutor) 异步投递，异常只记日志 | SubscribeTemplateServiceImpl.batchPush, noticeTaskExecutor | 通知异步投递；投递失败不回滚业务，仅 error 日志待后台补投 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L247-L262`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L197-L198` |
+| 10 | 仅在 L282 if (messages.get(0).getId() != null) 成立时触发 | 异步 batchPush 内 userMessageMapper.batchUpdateSelective(messages) 更新已有 xhy_user_message 行的消息内容与参数 | xhy_user_message, userMessageMapper.batchUpdateSelective | 已有消息行被更新，用于本次投递 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L282-L283` |
+| 11 | 仅在 L282 else !(messages.get(0).getId() != null) 成立时触发 | 异步 batchPush 内 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messages) 批量插入 xhy_user_message 行 | xhy_user_message, userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys | 新消息行写入 xhy_user_message 后继续投递 | `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286` |
+
+### 5.2 副作用汇总
+
+- **db_write** `zp_receipt_message`：receiptMessageMapper.updateByPrimaryKeySelective(message) 更新 send_time 等非空列，标记回执消息已发送（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L335`）
+- **db_write** `xhy_user_message`：收件人行 userMessageMapper.batchInsertSelectiveWithoutGeneratedKeys(messageList)；异步推送分支 batchUpdateSelective（if messages.get(0).getId() != null）或 batchInsertSelectiveWithoutGeneratedKeys（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L293`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L283`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L286`）
+- **transaction** `transactionTemplate（sendToMembers 本地写事务）`：更新 zp_receipt_message 与写 xhy_user_message 放在同一短事务；saveReceiptMessagesToMembers 上 @Transactional(rollbackFor=Exception.class) 兜底（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L333-L337`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L226`）
+- **redis** `SmsImportBatchStore KEY_PREFIX+shId:batchId`：buildExcelContents 通过 redisUtil.get(key(shId,batchId)) 读取导入批次名单；本发送链路只读该键，不写入（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/support/SmsImportBatchStore.java#L73`, `xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/support/SmsImportBatchStore.java#L98-L100`）
+- **file** `COS 对象存储（每人一份正文）`：uploadExcelContents 并发 cosClientUtils.uploadContent(content, shId) 上传渲染后正文，返回空串或异常即整体失败（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L177-L181`, `xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1171-L1181`）
+
+### 5.3 边界条件与异常分支
+
+- message == null 或 message.deleted == true → 返回 HTTP 200、业务码 447，提示消息不存在！（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L317-L318`）
+- receiptUsers 按 (memberId,userId) 去重后 recipientCount == 0 → 返回 HTTP 200、业务码 0，直接返回，不写库不发通知（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L322-L324`）
+- sendType 非纯微信且 recipientCount > chamber.getSmsNumber() → 返回 HTTP 200、业务码 456，提示短信余额不足，请先充值或改用纯微信发送（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L360-L362`）
+- dto.batchId 非空但 SmsImportBatchStore 中批次数据为空或已过期 → 返回 HTTP 200、业务码 447（SmsImportBatchStore.MISSING_HINT，需重新上传名单）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ReceiptMessageServiceImpl.java#L380-L382`）
+- COS 上传返回空 contentUrl 或上传任务抛异常 → 整体抛 BizException（消息正文上传失败，请稍后重试！），此时尚未进入事务、未落库（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L177-L181`）
+- 等待上传任务时线程被中断 → 恢复中断标记后抛 BizException（消息正文上传被中断，请稍后重试！）（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L194-L196`）
+- 事务提交后 pushReceiptMessages 投递通知抛异常 → 仅记录 error 日志，接口仍返回成功（业务码 0），已落库数据不回滚，由后台重新发送通知补投（`xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/MessageServiceImpl.java#L256-L261`）
+- 同一管理员并发重复提交（双击、弱网重试） → 被 @Idempotent(ttlSeconds=600) 幂等锁拦截，仅一次放行（拦截响应由 IdempotentAspect 决定）（`xhy-api/src/main/java/com/shy/admin/controller/AdminReceiptMessageController.java#L178-L180`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- buildAndSaveReceiptMessages 构造 XhyUserMessage 各字段及 insert 细节被切片截断，仅能确认写入 xhy_user_message。
+- batchPush 异步线程内消息内容组装与投递渠道选择被截断，只能确认分支写 xhy_user_message。
+- SmsImportBatchStore.TTL_SECONDS 的具体秒数未在 digest 中给出。
+- COS 上传并发度与超时配置 MessageContentUploadConfig 不在闭包中，失败耗时不确定。
+- 幂等锁拦截时的 HTTP 状态与业务码由 IdempotentAspect 决定，digest 未给出。
+- 短信/微信实际发送渠道调用位于被截断的下层方法，不在本闭包静态事实中。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

@@ -1,0 +1,168 @@
+{
+  "summary": "导入任职候选接口（POST /admin/memberOffer/candidate/import），管理端 Bearer 鉴权 + @RequestShId 租户注入，@Idempotent(ttlSeconds=600) 防重复提交；事务内先做分会机构收口与分支机构校验，用 EasyExcel 解析上传文件为 OfferCandidateImportDto 行，构建职务名映射后逐行按手机号匹配人员、按职务名匹配职务，跳过已存在候选并 insertSelective 写入 xhy_member_offer_candidate。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "先 branchScopeGuard.assertBranch(branchId) 做分会收口，再 assertBranch(shId,branchId)：branchId=0 直接放行，否则必须为已存在的分支机构",
+      "targets": [
+        "MemberBranchScopeGuard",
+        "zp_chamber_branch"
+      ],
+      "outcome": "跨机构操作抛 NoAuthorityException（426）；branchId 非法/机构不存在抛 ValidateException（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L216-L217",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L420-L426"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "EasyExcel.read(file.getInputStream()).head(OfferCandidateImportDto.class).sheet().doReadSync() 解析上传 Excel，异常包装为 ValidateException，并断言解析结果非空",
+      "targets": [
+        "OfferCandidateImportDto"
+      ],
+      "outcome": "解析失败或 rows 为空抛 ValidateException（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L218-L227"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "buildJobNameMap(shId,branchId) 先取分支类型（branchId=0 时 getBranchType，否则读分支机构），再 jobService.findByShId(shId,null,2) 查任职职务，按职务名 trim 建 name→id 映射",
+      "targets": [
+        "zp_chamber_branch",
+        "zp_job"
+      ],
+      "outcome": "得到职务名映射表，供逐行匹配职务",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L228",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L465-L485"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（逐行执行）",
+      "action": "importOneRow 校验行手机号非空，userQueryService.getOneByMobileWithoutMemberInfo 按 shId+手机号查人员，再从 jobNameMap 取职务 id",
+      "targets": [
+        "xhy_user",
+        "zp_job"
+      ],
+      "outcome": "手机号为空/人员不存在/职务不存在抛 ValidateException，含“第N行”定位（HTTP 200、业务码 447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L302-L312",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L111-L118"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（逐行通过校验后执行）",
+      "action": "findPending 以 shId+branchId+候选状态 PENDING+deleted=false 再按 userId 调 candidateMapper.selectByExampleLimitOne(example) 查是否已有候选",
+      "targets": [
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "已存在候选中记录时跳过该行，不重复插入",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L313-L315",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L390-L393"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（逐行未存在候选时执行）",
+      "action": "insertCandidate 用 SequenceUtils.getLongSequence() 生成 id、nextSort 统计候选数后 +1 定排序、sourceType=IMPORT，candidateMapper.insertSelective(candidate) 落库",
+      "targets": [
+        "xhy_member_offer_candidate"
+      ],
+      "outcome": "新增一条候选中记录，控制器返回 ResponseUtil.ok()",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L332-L349",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L353-L355"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_member_offer_candidate",
+      "detail": "candidateMapper.insertSelective(candidate) 按行插入候选中记录（PENDING、sourceType=IMPORT、sortOrder 递增）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L332-L349"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "MemberOfferCandidateServiceImpl.importCandidates",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹解析与逐行插入，任一行异常整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L214"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "上传文件无法被 EasyExcel 解析（格式错误、流读取异常等）",
+      "result": "返回 HTTP 200、业务码 447，提示“Excel解析失败：”加底层异常信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L219-L225"
+      ]
+    },
+    {
+      "condition": "Excel 解析结果为空集合",
+      "result": "返回 HTTP 200、业务码 447，提示“导入数据为空”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L227"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 branchId 或 file（@RequestParam/@RequestPart）",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 统一映射）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "branchId 为空/为负，或分支机构在当前协会不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“请选择分支机构”或“分支机构不存在”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L420-L426"
+      ]
+    },
+    {
+      "condition": "Excel 中某行手机号为空",
+      "result": "返回 HTTP 200、业务码 447，提示“第N行手机号不能为空”（整批回滚）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L304-L305"
+      ]
+    },
+    {
+      "condition": "某行手机号在当前协会找不到对应用户",
+      "result": "返回 HTTP 200、业务码 447，提示“第N行未找到手机号对应人员”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L309"
+      ]
+    },
+    {
+      "condition": "某行职务名在职务名映射中不存在",
+      "result": "返回 HTTP 200、业务码 447，提示“第N行职务不存在：职务名”",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferCandidateServiceImpl.java#L312"
+      ]
+    },
+    {
+      "condition": "分会管理员向非本机构 branchId 导入",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/util/MemberBranchScopeGuard.java#L77-L85"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "Excel 列头与字段映射依赖 OfferCandidateImportDto 的注解定义，切片未展开。",
+    "rowIndex 从 1 初始化后先自增，首行数据报错时提示的行号可能为“第2行”。",
+    "职务名仅按 trim 后精确匹配，重名或大小写差异时的取舍静态不可判定。",
+    "EasyExcel 解析异常的 message 透传给前端的最终文案依赖底层库。"
+  ]
+}

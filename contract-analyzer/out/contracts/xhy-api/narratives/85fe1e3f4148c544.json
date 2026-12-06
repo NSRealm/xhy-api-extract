@@ -1,0 +1,239 @@
+{
+  "summary": "会员端小程序「我的」基础信息接口（GET /mina/wx/my/userInfo），/mina/** 匿名准入叠加 Bearer/内网免登与请求签名拦截，@RequestUser 注入 userId。先按 userId 读 zp_login，login 为空抛 AuthorityExpiredException；再读 xhy_user 校验删除状态，读 xhy_admin 标记管理员并批量装配会员/任职；healIdentity=true 时自愈悬空登录身份并 updateByExampleSelective 回写 zp_login；随后按会员/专家/单位员工分支读 xhy_member、xhy_point、zp_expert_info 等组装身份串、角色与缴费入口，统一 map 返回，无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 userInfo(@RequestParam Integer shId, @RequestUser Long userId) 调用 wxMyInfoService.getUserInfo(shId, userId)",
+      "targets": [
+        "WxMyInfoController#userInfo",
+        "getUserInfo"
+      ],
+      "outcome": "进入用户信息组装流程，userId 取自登录上下文",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L205-L208"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loginService.getByUserId(userId) -> loginQuerySupport 用 loginMapper.selectByExampleLimitOne(example) 读 zp_login（userId + deleted=0）",
+      "targets": [
+        "zp_login",
+        "loginMapper.selectByExampleLimitOne"
+      ],
+      "outcome": "userId 为空或 0 时返回 null，否则得到未删除登录记录（含 userId/memberId）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L314-L315",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L36-L42"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L316 if (login == null) 成立时触发",
+      "action": "throw new AuthorityExpiredException() 终止流程",
+      "targets": [
+        "AuthorityExpiredException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 426（登录态失效）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L316-L318",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userService.getById(userId) -> userQueryService 用 userMapper.selectByPrimaryKey(userId) 读 xhy_user",
+      "targets": [
+        "xhy_user",
+        "userMapper.selectByPrimaryKey"
+      ],
+      "outcome": "得到用户实体（含 deleted/companyId 等）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L326",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L328 if (user == null || user.getDeleted()) 成立时触发",
+      "action": "throw new NeedLoginException() 要求重新登录",
+      "targets": [
+        "NeedLoginException"
+      ],
+      "outcome": "返回 HTTP 200、业务码 426（用户不存在或已删除）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L328-L330",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "adminService.getByUserId(userId) 经 adminMapper.selectByExampleLimitOne 读 xhy_admin 设置 isAdmin/canMinaConsole；setMemberInfos + disposeJobNameForWxUserInfo 批量装配会员/任职",
+      "targets": [
+        "xhy_admin",
+        "adminMapper.selectByExampleLimitOne",
+        "setMemberInfos"
+      ],
+      "outcome": "用户对象带上管理员标记、会员信息与任职信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L64-L70",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L331-L338"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L340 if (healIdentity) 成立时触发",
+      "action": "memberId = healInvalidLoginIdentity(shId,userId,memberId,user) 自愈悬空登录身份，内部 loginMapper.updateByExampleSelective(login,example) 回写 zp_login",
+      "targets": [
+        "zp_login",
+        "loginMapper.updateByExampleSelective"
+      ],
+      "outcome": "登录身份被修正并回写，后续 member/roleCode/roleResources 按修复后的 memberId 组装",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L99",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L340-L346"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L352 if (member != null) 成立时触发",
+      "action": "userPointService.sumPointByYear(shId,userId,year,1) 与 sumPointByYear(shId,memberId,year,2) 经 pointMapper.getValidPointSum 读 xhy_point，写 activeDegree/contribution",
+      "targets": [
+        "xhy_point",
+        "pointMapper.getValidPointSum"
+      ],
+      "outcome": "会员对象补本年度活跃度与贡献积分",
+      "evidence": [
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L439-L441",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L351-L358"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L363 if (member == null && offer == null && user.getCompanyId() != null && user.getCompanyId() != 0L) 成立时触发",
+      "action": "memberService.getByCompanyId(user.getCompanyId()) 读 xhy_member 判定单位员工，命中写 companyMemberId/companyMemberJobName 并置 isStaff=true",
+      "targets": [
+        "xhy_member",
+        "getByCompanyId"
+      ],
+      "outcome": "非会员单位员工身份被识别并打标",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L360-L371",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L154"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "expertService.getByUserId(user.getId()) 读 zp_expert_info，map 写入 isExpert/expertId/offer/offerName",
+      "targets": [
+        "zp_expert_info",
+        "expertService.getByUserId"
+      ],
+      "outcome": "返回体带专家身份标记与合并后的任职名",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L373-L380",
+        "xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertCoreServiceImpl.java#L76"
+      ]
+    },
+    {
+      "order": 11,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按会员/专家/单位员工/普通用户优先级拼 identity，读 roleCode（memberRoleService.getRoleCode）、可访问资源 roleResourceMapper.selectByExample，解析管理员单位与会员缴费入口标记",
+      "targets": [
+        "identity",
+        "roleCode",
+        "roleResourceMapper.selectByExample"
+      ],
+      "outcome": "map 写入 identity/roleCode/showMemberFeeEntry/canPayCompanyMemberFee/adminCompany",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L388-L433",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L175"
+      ]
+    },
+    {
+      "order": 12,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "ResponseUtil.ok(map) 统一封装返回",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 为用户基础信息/身份/角色/缴费标记集合",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L207-L208",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "zp_login",
+      "detail": "自愈登录身份时 loginMapper.updateByExampleSelective(login,example) 回写 zp_login（仅 healIdentity=true 且身份悬空）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginWriteServiceImpl.java#L99",
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L340-L346"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "仅 L316 if (login == null) 成立（userId 无未删除登录记录）",
+      "result": "抛 AuthorityExpiredException，返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L316-L318",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "仅 L328 if (user == null || user.getDeleted()) 成立",
+      "result": "抛 NeedLoginException，返回 HTTP 200、业务码 426（需重新登录）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/wx/service/WxMyInfoService.java#L328-L330",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "缺少必填参数 shId",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L206"
+      ]
+    },
+    {
+      "condition": "shId 参数类型无法转换为 Integer",
+      "result": "返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-api/src/main/java/com/shy/wx/controller/WxMyInfoController.java#L206"
+      ]
+    },
+    {
+      "condition": "仅在 L37 if (request == null) 成立（TokenUtils 取不到当前请求）",
+      "result": "抛 BizException(\"系统异常，未获取到请求\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L35-L38",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "仅在 L340 if (healIdentity) 分支内 AssertUtils.error 校验请求信息失败",
+      "result": "抛 ValidateException(\"未获取到请求信息！\")，返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L88-L90",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "源码切片仅保留 24/108 个核心方法，healInvalidLoginIdentity/getRoleCode/resolveManagedCompany 等方法体未展开，自愈判定与角色回退细节无法静态确认。",
+    "深层读取（xhy_member_offer、xhy_org_session、zp_chamber、zp_chamber_branch、xhy_global_config）来自静态闭包（L1055/L1056/L1110/L1141 等分支），触发语义未完整展开。",
+    "zp_login 具体回写字段由 LoginWriteServiceImpl 内部组装，digest 仅给出 updateByExampleSelective 调用点。",
+    "canShowMemberFeeEntry/canPayCompanyMemberFee 的资格规则未展开，仅知返回布尔标记。",
+    "principal 类型判断依赖 Redis 会话，TokenUtils.getPrincipal 方法体被截断。"
+  ]
+}

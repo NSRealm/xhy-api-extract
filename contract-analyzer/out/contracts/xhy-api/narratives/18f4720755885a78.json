@@ -1,0 +1,133 @@
+{
+  "summary": "公开白名单接口（SecurityConfig 忽略路径，完全跳过鉴权与主体校验），按 shId/formId/originRecordId/recordId 把原调查记录的表单答案复制到新记录。流程先读取原记录答案与表单字段（含子表单答案与 Redis 选项计数），重写主键、recordId 与时间戳后批量写入 xhy_form_answer；整体在事务中执行，无跨服务 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAnsByRecordId(formId, originRecordId) 构造示例并执行 answerMapper.selectByExample(example)，读取 xhy_form_answer 中原记录未删除的答案。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "得到原记录答案列表 answerList，作为复制基础。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1271",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L200"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getFields(shId, formId, false) 经 FormQueryService 执行 fieldMapper.selectByExample(example) 读取 xhy_form_field，并由 FormFieldReadSupport 回填 Redis 选项计数。",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "得到表单字段列表 fields，用于筛选子表单引用。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "筛选 paramType=SUB_FORM 字段的 refForm 后调用 getAnswerByFormIds，执行 answerMapper.selectByExample(example) 读取 xhy_form_answer 子表单答案，按 idx asc,id asc 排序。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "得到子表单答案 subFormAns；refFormIds 为空时返回空集合。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6704",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6714"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "合并子表单答案后遍历 answerList：setId(SequenceUtils.getLongSequence())、setRecordId(recordId)、重设 createTime 与 updateTime。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "所有待复制答案改为新主键并归属新记录 recordId，时间戳刷新为当前时间。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6715-L6721",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L124"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L6722 if (!answerList.isEmpty()) 成立时触发",
+      "action": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 批量插入复制出的答案到 xhy_form_answer。",
+      "targets": [
+        "xhy_form_answer"
+      ],
+      "outcome": "新记录下生成与原记录对应的答案行；answerList 为空则跳过写入，接口仍返回 true。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6723"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_form_answer",
+      "detail": "answerMapper.batchInsertSelectiveWithoutGeneratedKeys(answerList) 批量插入复制出的答案行，使用新主键与新 recordId。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6722-L6723"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "FormServiceImpl#copyFormAnswer 事务",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹整体复制流程，异常时回滚 xhy_form_answer 写入。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6708"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis FIELD_OPTION_COUNT 键",
+      "detail": "FormFieldReadSupport.fillOptionCounter 通过 redisUtil.get 读取字段选项计数，读取异常被静默忽略。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 shId/formId/originRecordId/recordId 之一",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 经 GlobeExceptionHandler 统一包装）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "请求参数类型转换失败，如 shId 传非整数",
+      "result": "返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 统一包装）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "生成新主键时检测到系统时钟回拨（nowTime < lastStamp）",
+      "result": "SequenceUtils 抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，事务回滚，由全局异常处理器返回错误响应。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ]
+    },
+    {
+      "condition": "原记录无答案且无子表单答案，answerList 为空",
+      "result": "跳过批量写入，不产生库写入，接口仍返回 HTTP 200 与 true。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6722-L6725"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "answerMapper 对应 MyBatis XML 的批量插入字段与动态 SQL 细节未在切片中展开。",
+    "子表单答案按 idx asc,id asc 排序，历史脏数据的实际展示顺序无法静态确认。",
+    "Redis 选项计数读取依赖运行期缓存数据且异常被吞掉，无法判定计数是否完整。"
+  ]
+}

@@ -50,8 +50,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -190,7 +190,28 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：GET /mms/apply/template/applyEnableTemplates 查询当前登录用户可发起的申请中心模板列表，要求 Bearer 令牌登录并通过 @LoginInfo 注入 XhyPrincipal、必填 query 参数 shId。服务按 shId、deleted=0、online=1 构造查询条件：管理员按 applyBranch 白名单（-1/-2/当前管理分支，adminBranch<=0 时为 -1/0）且 applyRole=2 过滤，非管理员按 isMember 取 applyRole=1 或 0。仅读取 xhy_apply_template 一张表，无写库、无跨服务调用，返回 ResponseUtil.ok(列表)。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器绑定 @RequestParam Integer shId 与 @LoginInfo XhyPrincipal principal，随后调用 applyTemplateService.applyEnableTemplates(shId, principal) | MmsApplyTemplateController.applyEnableTemplates, XhyPrincipal | 参数与登录态就绪后进入服务；缺 shId 走 443、类型错误走 445、上下文缺失走 426 | `xhy-api/src/main/java/com/shy/mms/controller/MmsApplyTemplateController.java#L30-L34` |
+| 2 | 无条件（前置校验通过后执行） | 构造 ZPExample：shId、deleted=0、online=1；principalType 为 ADMIN 时按 adminBranch 追加 applyBranch in 列表且 applyRole=2，否则按 isMember 设 applyRole=1/0 | xhy_apply_template, XhyPrincipal.principalType | 得到按租户、上架状态与发起人身份过滤的查询条件 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ApplyTemplateServiceImpl.java#L302-L311` |
+| 3 | 无条件（前置校验通过后执行） | applyTemplateMapper.selectByExample(example) 从 xhy_apply_template 查询符合条件的模板，再由 ResponseUtil.ok 包装返回 | xhy_apply_template | 返回 HTTP 200、业务码 0 与模板列表 JSON；无匹配时返回空列表 | `xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ApplyTemplateServiceImpl.java#L312`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.3 边界条件与异常分支
+
+- 请求缺少必填参数 shId → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException → badArgument）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- shId 不是合法整数 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException → badArgumentValue）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @LoginInfo 登录上下文缺失（无法解析 XhyPrincipal） → 返回 HTTP 200、业务码 426（NoAuthorityException → noResource）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- principal.getPrincipalType() 与 isMember() 的取值语义由登录主体构建逻辑决定，本接口闭包内未展示。
+- 查询未分页也未显式排序，返回列表顺序依赖数据库默认行为，无法静态确定。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

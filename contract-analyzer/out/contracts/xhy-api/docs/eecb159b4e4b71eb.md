@@ -55,8 +55,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -82,7 +82,36 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端标记/取消回避：POST /admin/expertExtract/markAvoided，需管理端登录态并由 @RequestShId 注入租户 shId。先按租户校验 resultId 对应抽签结果存在（否则抛 447 记录不存在），再按 avoided 分支把 status 置为 -2 并记录回避原因（同时清空已抽取的 formal_type/draw_party）或恢复为 0，最后 updateByPrimaryKey 写回 xhy_expert_extract_result。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | AdminExpertExtractController#markAvoided 接收 @RequestParam resultId(必填)、avoided(必填)、avoidReason(可选) 与 @RequestShId shId，调用 expertExtractService.markAvoided(resultId,avoided,avoidReason,shId) 后返回 ResponseUtil.ok() | /admin/expertExtract/markAvoided | HTTP 200、业务码 0（无业务数据体） | `xhy-api/src/main/java/com/shy/admin/controller/AdminExpertExtractController.java#L98-L102` |
+| 2 | 无条件（前置校验通过后执行） | 服务入口 markAvoided(resultId,avoided,avoidReason,shId) 先调用 requireResult(resultId,shId)，执行 expertExtractResultMapper.selectByPrimaryKeyWithTenant(resultId,shId) 按登录租户校验记录 | xhy_expert_extract_result | 记录存在则继续；为 null 时 AssertUtils.error 抛 447「记录不存在」 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L472-L475`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L227-L230` |
+| 3 | 无条件（前置校验通过后执行） | 进入内层 markAvoided 后再次执行 expertExtractResultMapper.selectByPrimaryKey(resultId) 读取记录，为 null 时 AssertUtils.error 抛 447「记录不存在」 | xhy_expert_extract_result | 取得待更新记录；不存在则返回 447 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L453-L456` |
+| 4 | 仅在 avoided 为 true 时触发 | 设置 result.status=-2 与 avoidReason；若 formalType 或 drawParty 非空则一并置 null（把已被抽取的专家从抽签结果中移除） | status, avoid_reason, formal_type, draw_party | 内存中记录被标记为回避态 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L457-L464` |
+| 5 | 仅在 avoided 为 false 时触发 | 设置 result.status=0 并把 avoidReason 置 null，取消回避 | status, avoid_reason | 内存中记录恢复为待处理态 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L465-L468` |
+| 6 | 无条件（前置校验通过后执行） | 分支赋值完成后执行 expertExtractResultMapper.updateByPrimaryKey(result) 全字段写回 xhy_expert_extract_result | xhy_expert_extract_result | 数据库记录更新，接口返回业务码 0 | `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L469` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_expert_extract_result`：expertExtractResultMapper.updateByPrimaryKey(result) 更新回避状态（status=-2 或 0、avoid_reason，并可能清空 formal_type/draw_party）（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L469`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L453-L470`）
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填请求参数 resultId 或 avoided → 返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 统一映射）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- resultId 非数字、avoided 非布尔值等参数类型转换失败 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 无法解析登录租户 shId（上下文注入缺失） → 返回 HTTP 200、业务码 426（NoAuthorityException）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 租户内查不到 resultId 对应记录，或内层按主键二次查询为空 → 返回 HTTP 200、业务码 447，提示「记录不存在」（`xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L228-L229`, `xhy-biz/xhy-biz-expert/src/main/java/com/shy/db/service/impl/ExpertExtractServiceImpl.java#L455-L456`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- selectByPrimaryKeyWithTenant 的 XML 未在切片中，租户过滤字段的具体细节无法静态确认。
+- 两次读取之间记录被并发删除时仍抛 447，与首次租户校验失败在响应上不可区分。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

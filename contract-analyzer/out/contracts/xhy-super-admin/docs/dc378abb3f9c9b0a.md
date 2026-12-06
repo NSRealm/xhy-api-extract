@@ -47,8 +47,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -96,7 +96,7 @@
 ### 5.3 边界条件与异常分支
 
 - 缺少必填请求参数 page 或 size → 触发 MissingServletRequestParameterException，由 GlobeExceptionHandler 处理返回 HTTP 200、业务码 443（`xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminController.java#L51`）
-- 请求参数 page、size 或 type 类型转换/绑定失败 → 触发 TypeMismatch/BindException，由 GlobeExceptionHandler 处理返回 HTTP 200、业务码 445（`xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminController.java#L51`）
+- 请求参数 page、size 或 type 类型转换/绑定失败 → 触发 MethodArgumentTypeMismatchException，由 GlobeExceptionHandler 处理返回 HTTP 200、业务码 445（`xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminController.java#L51`）
 - 按条件未查询到任何管理员记录（adminRows.isEmpty()） → 直接返回空 ArrayList，不再执行 setUserInfo 及后续用户查询（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L97-L99`）
 - 未匹配到对应 XhyUser 记录（user == null） → 将管理员对象的 username 和 mobile 字段设为 null（`xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L111-L115`）
 

@@ -1,0 +1,145 @@
+{
+  "summary": "创建扫码签名码接口，POST /mms/sign/qr/create，需 Bearer 令牌、@RequestUser 注入 userId 并通过签名校验等横切规则。服务先校验用户与 shId 租户一致、用户级每分钟限流和小程序版本门禁，再读 zp_chamber 校验小程序配置，用随机 ticket 在 Redis 写票据 hash 并设 TTL，调用微信接口生成小程序码并上传 COS，返回 ticket/qrUrl/expireSeconds；失败时删除票据并抛 BizException。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertUserTenant(shId,userId)：任一为空抛 BizException“参数错误”；userService.getById → userMapper.selectByPrimaryKey(userId) 读 xhy_user 并校验 shId 一致，否则抛 BizException“协会信息不匹配”",
+      "targets": ["xhy_user"],
+      "outcome": "租户一致则继续；否则返回 HTTP 200 的 BizException",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L179-L184"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "checkCreateRate：redisUtil.incr(RATE_KEY_PREFIX+userId,1) 计数，首次 expire 60 秒；count > CREATE_LIMIT_PER_MINUTE 抛 BizException“签名码生成过于频繁，请稍后再试”",
+      "targets": ["Redis 限流计数键 RATE_KEY_PREFIX+userId"],
+      "outcome": "未超限则继续；超限返回 HTTP 200 的 BizException",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L190-L196"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertMinaVersion 读取 Redis 版本快照 releaseVersion，用 MinaReleaseVersionUtil.isVersionAtLeast 判断是否达到 MIN_MINA_VERSION；生产环境未达标抛 BizException“当前小程序版本过低...请升级后再使用扫码签名”",
+      "targets": ["MINA_RELEASE_VERSION 版本快照"],
+      "outcome": "版本达标或非生产环境继续；否则返回 HTTP 200 的 BizException",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L208-L211"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L204 if (StringUtils.isBlank(releaseVersion)) 成立时触发",
+      "action": "版本快照为空时回源版本表：chamberService.getVersion → chamberVersionMapper.selectByExampleLimitOne(example) 读取 zp_chamber_version.releaseVersion",
+      "targets": ["zp_chamber_version"],
+      "outcome": "得到兜底版本号后继续版本门禁判断",
+      "evidence": ["xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L357"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberService.findById → chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber；chamber 为 null 或 appid/secret 为空抛 BizException“协会小程序信息未配置，暂不能使用扫码签名”",
+      "targets": ["zp_chamber"],
+      "outcome": "配置完整则继续；否则返回 HTTP 200 的 BizException",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L56-L57", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L112"]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "nextTicket 生成 16 位随机 UUID 片段（最多重试 10 次，redisUtil.hasKey 判重），随后 hset 写入 shId/userId/status/createAt，dto 非空时写 bizType/bizId/fieldId/recordId，并 expire 票据 TTL",
+      "targets": ["Redis 票据 hash TICKET_KEY_PREFIX+ticket"],
+      "outcome": "票据占位成功，有效期字段 expireSeconds 与 TTL 一致",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L60-L78"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "wxQrCodeUtil.getWxaCodeUnLimitChecked：getAccessToken 先取 Redis 缓存 MINA_TOKEN+appId，缺失则请求微信 stable_token 接口并缓存 7000 秒；再 getQrCodeUnLimit 生成小程序码、checkWxImageBytes 校验图片、cosClientUtils.uploadFile 上传 COS 返回 qrUrl",
+      "targets": ["微信小程序接口", "COS 图片存储"],
+      "outcome": "得到小程序码图片 URL",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L83-L84", "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L223-L229"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L85 微信调用抛出 BizException/Exception 或 L92 if (StringUtils.isBlank(qrUrl)) 成立时触发",
+      "action": "redisUtil.del(ticket 票据 key) 删除已写入的票据，并抛出原 BizException 或 BizException“二维码生成失败，请重试”",
+      "targets": ["Redis 票据 hash TICKET_KEY_PREFIX+ticket"],
+      "outcome": "票据被清理，返回 HTTP 200 的 BizException",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L86-L94"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 Map 返回 ticket、qrUrl、expireSeconds，controller 经 ResponseUtil.ok 包装",
+      "targets": ["MmsSignQrController#create"],
+      "outcome": "返回 HTTP 200、业务码 0 与签名码信息",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L97-L101"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "TICKET_KEY_PREFIX+ticket 票据 hash、RATE_KEY_PREFIX+userId 限流键、MINA_TOKEN+appId 令牌缓存",
+      "detail": "hset 写入 shId/userId/status/createAt/业务字段并 expire TTL，失败 del 清理；限流 incr+expire 60s；accessToken set 7000s",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L62-L78", "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L86"]
+    },
+    {
+      "kind": "file",
+      "target": "COS 小程序码图片（CosFilePathEnum.QR_CODE，JPG）",
+      "detail": "cosClientUtils.uploadFile(bytes, shId, QR_CODE, JPG) 上传微信返回的二维码图片并返回访问 URL",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L229"]
+    },
+    {
+      "kind": "other",
+      "target": "微信小程序 HTTP 接口 https://api.weixin.qq.com",
+      "detail": "RestTemplate 调用 /cgi-bin/stable_token 获取 accessToken，并调用小程序码生成接口",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "shId 或 @RequestUser 注入的 userId 为空",
+      "result": "返回 HTTP 200 的 BizException，消息“参数错误”",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L180"]
+    },
+    {
+      "condition": "xhy_user 不存在或 user.getShId() 与请求 shId 不一致",
+      "result": "返回 HTTP 200 的 BizException，消息“协会信息不匹配”",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L184"]
+    },
+    {
+      "condition": "同一 userId 一分钟内创建次数超过 CREATE_LIMIT_PER_MINUTE",
+      "result": "返回 HTTP 200 的 BizException，消息“签名码生成过于频繁，请稍后再试”",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L196"]
+    },
+    {
+      "condition": "生产环境小程序线上版本低于 MIN_MINA_VERSION（5.10）",
+      "result": "返回 HTTP 200 的 BizException，提示当前小程序版本过低需升级",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L210-L211"]
+    },
+    {
+      "condition": "zp_chamber 不存在或 appid/secret 为空",
+      "result": "返回 HTTP 200 的 BizException，消息“协会小程序信息未配置，暂不能使用扫码签名”",
+      "evidence": ["xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L57"]
+    },
+    {
+      "condition": "微信 accessToken 获取失败、二维码字节为空或生成接口返回异常",
+      "result": "返回 HTTP 200 的 BizException（“获取小程序令牌失败”/“微信未返回二维码”/“二维码生成失败，请重试”），票据被删除",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L225", "xhy-api/src/main/java/com/shy/signqr/service/impl/SignQrServiceImpl.java#L90"]
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失（NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "缺少必填请求参数 shId 或参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 443（缺少参数）或 445（类型转换失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    }
+  ],
+  "uncertainties": [
+    "nextTicket 10 次均命中已存在票据时的失败路径未在事件/DB 事实中列明。",
+    "BizException 的业务码映射未在 digest 给出，仅能确定 HTTP 200 与异常消息。",
+    "getQrCodeUnLimit/checkWxImageBytes/uploadFile 源码被截断，微信响应解析与 COS 上传细节按调用点概括。",
+    "CREATE_LIMIT_PER_MINUTE、TICKET_TTL_SECONDS、MIN_MINA_VERSION 常量值未在 digest 展开。"
+  ]
+}

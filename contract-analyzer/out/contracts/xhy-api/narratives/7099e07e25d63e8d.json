@@ -1,0 +1,180 @@
+{
+  "summary": "管理端刷新分组表决码接口：管理端 Bearer 令牌与 @RequestShId 租户注入后，按 groupId 查表决分组；分组已有 vote_code 时直接返回旧码，否则读取 zp_chamber 的小程序配置，经 Redis 缓存与微信接口获取 access_token、生成小程序码并上传 COS，最后 groupMapper.updateById 把新码写回 xhy_vote_group.vote_code 并返回。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（参数绑定通过后执行）",
+      "action": "requireGroup(groupId, shId)：id 为 null 直接抛 447；shId 非空时 groupMapper.selectByPrimaryKeyWithTenant(id,shId) 查 xhy_vote_group，group 为 null 或 deleted 抛 ValidateException",
+      "targets": ["xhy_vote_group"],
+      "outcome": "得到有效分组；否则 HTTP 200、业务码 447「表决分组不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L815",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L146-L156"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L816 if (StringUtils.isNotBlank(voteGroup.getVoteCode())) 成立时触发",
+      "action": "直接 return voteGroup.getVoteCode()，不生成新码、不写库",
+      "targets": ["xhy_vote_group"],
+      "outcome": "HTTP 200、业务码 0，data 为已有表决码",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L816-L818"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L816 if 不成立（分组无表决码）时触发",
+      "action": "chamberService.findById(shId) 经 chamberMapper.selectByPrimaryKey 查 zp_chamber，取 appid/secret/id 用于生成小程序码",
+      "targets": ["zp_chamber"],
+      "outcome": "得到商会小程序配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L820",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L110-L113"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L816 if 不成立（分组无表决码）时触发",
+      "action": "wxQrCodeUtil.getAccessToken：redisUtil.get(MINA_TOKEN+appId) 命中直接复用；未命中 POST 微信 stable_token，成功后 redisUtil.set(...,7000) 缓存",
+      "targets": ["MINA_TOKEN:{appId}", "RedisUtil#get", "RedisUtil#set"],
+      "outcome": "得到 access_token；appId 为空或微信失败时为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L81"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L816 if 不成立（分组无表决码）时触发",
+      "action": "getWxaCodeUnLimit 调微信 wxa/getwxacodeunlimit（page=package-vote/pages/batchResolve/batchResolve，scene=groupId）生成小程序码字节，再 cosClientUtils.uploadFile(...,QR_CODE,JPG) 上传 COS",
+      "targets": ["WxQrCodeUtil#getWxaCodeUnLimit", "COSClientUtils#uploadFile"],
+      "outcome": "得到小程序码 CDN 地址；失败时为空串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L208-L216",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L816 if 不成立（分组无表决码）时触发",
+      "action": "groupMapper.updateById(groupId, \"vote_code\", code) 更新 xhy_vote_group 的 vote_code 为新生成的小程序码地址",
+      "targets": ["xhy_vote_group"],
+      "outcome": "表决码落库（微信失败时仍写入空串）",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L824",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L813-L826"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（表决码确定后返回）",
+      "action": "控制器 ResponseUtil.ok(code) 返回表决码",
+      "targets": ["ResponseUtil#ok"],
+      "outcome": "HTTP 200、业务码 0，data 为表决码",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminVoteController.java#L81-L82",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_vote_group",
+      "detail": "groupMapper.updateById(groupId, \"vote_code\", code) 更新分组表决码字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L824"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "MINA_TOKEN:{appId}",
+      "detail": "获取小程序令牌前 redisUtil.get 读缓存；未命中并成功取到 token 后 redisUtil.set(key, token, 7000) 写入缓存",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    },
+    {
+      "kind": "file",
+      "target": "COS shy/{shId}/qrCode/{uuid}.jpg",
+      "detail": "getWxaCodeUnLimit 生成小程序码字节后 COSClientUtils.uploadFile(bytes,shId,QR_CODE,JPG) 上传并返回 CDN 地址",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L214-L215",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "微信 stable_token / wxa/getwxacodeunlimit",
+      "detail": "通过 restTemplate.postForEntity 调用微信接口获取 access_token 与小程序码（非 Feign 客户端）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57-L65",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L155-L182"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 groupId",
+      "result": "HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "groupId 参数类型转换失败",
+      "result": "HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "groupId 为 null，或分组不存在、已删除",
+      "result": "HTTP 200、业务码 447「表决分组不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L148",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L153"
+      ]
+    },
+    {
+      "condition": "分组已存在 vote_code",
+      "result": "HTTP 200、业务码 0，直接返回旧码，不重新生成也不写库",
+      "evidence": [
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L816-L818"
+      ]
+    },
+    {
+      "condition": "appId 为空或微信 access_token 获取失败",
+      "result": "getWxaCodeUnLimit 返回空串，仍 updateById 写入空 vote_code 并返回空串，HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L209-L212",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L822-L824"
+      ]
+    },
+    {
+      "condition": "COS 上传抛出 CosClientException",
+      "result": "记录日志后返回空串，同样写入空 vote_code，接口仍返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L286-L295",
+        "xhy-biz/xhy-biz-election/src/main/java/com/shy/db/service/impl/VoteServiceImpl.java#L824"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（NoAuthorityException）",
+      "result": "HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "selectByPrimaryKeyWithTenant 的 XML 租户过滤实现未在 digest 中展开",
+    "chamber 记录缺失时 chamber.getAppid() 可能 NPE，服务层未校验",
+    "微信接口返回错误 JSON 而非图片时仍可能上传错误字节，未静态确认",
+    "COS 返回空串后的前端表现未定义"
+  ]
+}

@@ -1,0 +1,137 @@
+{
+  "summary": "GET /mms/activity_user/getDiscount 获取当前用户可享受的会员/单位员工折扣（已废弃，仅保留兼容）。需 Bearer 令牌认证，并受请求签名、脱敏与空白参数转 null 等横切规则约束；流程纯只读：按 shId 读取单位员工权限配置、用户全部有效会籍、会员职务折与协会折扣开关后取两个折扣中的较小值，不写库、无 Feign 调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（Bearer 鉴权与参数绑定通过后执行）",
+      "action": "Controller 接收 memberId(可选)、shId(必填)、userId(可选)，调用 signUpFeeService.getDiscountByMemberIdOrUserId(shId,memberId,userId)",
+      "targets": ["MmsActivityUserController#getDiscount", "SignUpFeeServiceImpl"],
+      "outcome": "得到折扣 BigDecimal，交给 ResponseUtil.ok 包装返回",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsActivityUserController.java#L69-L76"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置参数校验通过后执行）",
+      "action": "getAllResourceMap(shId) 两次查询单位员工权限配置：companyEmployeePermissionMapper.selectByExampleLimitOne(example)，分别取 type=1/0 的权限并组装成 1_1~15_0 权限 map",
+      "targets": ["xhy_company_employee_permission", "XhyCompanyEmployeePermissionServiceImpl#getAllResourceMap"],
+      "outcome": "得到认证/未认证员工的资源权限 map，供单位折扣判断复用",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyCompanyEmployeePermissionServiceImpl.java#L49",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/XhyCompanyEmployeePermissionServiceImpl.java#L121-L145"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 userId 非空且大于 0 时触发",
+      "action": "resolveUserMemberInfos 汇总用户全部会籍：memberMapper.selectByExample(example) 读 xhy_member，memberUserMapper.getMemberInfoByUserIds(userIds) 读 xhy_member_user/xhy_member",
+      "targets": ["xhy_member", "xhy_member_user"],
+      "outcome": "按会籍 id 去重得到代表人会籍与联络人会籍集合；userId 为空时为空集合",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1857-L1874",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserQueryServiceImpl.java#L136"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（会籍读取后执行）",
+      "action": "读取会员职务折与协会折扣开关：chamberDiscountMapper.selectByExampleLimitOne(example) 读 zp_chamber_discount，globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config",
+      "targets": ["zp_chamber_discount", "xhy_global_config"],
+      "outcome": "获得会员职务折配置与 openDiscount 折扣总开关",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L421",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L58"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（会籍与折扣配置读取后执行）",
+      "action": "resolveBestMemberDiscount：配置为空或 openDiscount 不为 true 返回 BigDecimal.TEN；否则过滤未过期会籍，按 chamberDiscount.getDiscount(jobId) 取最小折扣并按会籍 id 稳定择一",
+      "targets": ["会员折计算"],
+      "outcome": "得到会员折金额（10 表示原价）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1125-L1161"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L1970 if (userId != null) 时触发",
+      "action": "getDiscountByCompany 读取用户：userMapper.selectByPrimaryKey(userId) 查 xhy_user，用户未删除时取 user.companyId 与 authStatus",
+      "targets": ["xhy_user"],
+      "outcome": "确定用户所属单位 id 与员工认证状态；companyId 为空则单位折直接返回 10",
+      "evidence": ["xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 companyId 非空且不为 0 时触发",
+      "action": "读单位会籍 memberMapper.selectByExampleLimitOne(example) 查 xhy_member，按 authMap 的 13_x/14_x 键判断会员价与会员折扣权限，有权则走 getDiscountByMemberId",
+      "targets": ["xhy_member"],
+      "outcome": "得到单位员工折；无单位会籍或无权限时为 10",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L154",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1960-L2010"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（会员折与单位折均已求出后执行）",
+      "action": "比较 memberDiscount 与 companyDiscount，返回较小者并由 ResponseUtil.ok 包装",
+      "targets": ["响应体"],
+      "outcome": "HTTP 200、业务码 0，data 为折扣 BigDecimal",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1957",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求缺少必填参数 shId",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "shId、userId、memberId 传入无法转换为 Integer/Long 的值",
+      "result": "HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "userId 为空或 <=0",
+      "result": "会籍集合为空，会员折按原价 10 返回",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1858-L1860"]
+    },
+    {
+      "condition": "zp_chamber_discount 或 xhy_global_config 不存在、openDiscount 不为 true",
+      "result": "会员折返回 BigDecimal.TEN（原价）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1136-L1138"]
+    },
+    {
+      "condition": "用户不存在、companyId 为空/0，或单位会籍不存在",
+      "result": "单位折返回 10（原价）",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1984-L1992"]
+    },
+    {
+      "condition": "单位员工未开启活动会员价（13_x）或会员折扣价（14_x）权限",
+      "result": "单位折返回 10，最终取会员折",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1994-L2009"]
+    },
+    {
+      "condition": "正常命中",
+      "result": "HTTP 200、业务码 0，返回会员折与单位折中的较小值",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpFeeServiceImpl.java#L1957",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getDiscountByMemberId（L2012-L2036）实现被截断，单位员工最终折扣取值口径无法静态确认。",
+    "memberId 入参已不参与计算，旧调用方传 memberId 时的兼容行为无法从本链路确认。",
+    "getChamberDiscountByType 与会员过期判定细节未展示，职务折配置读取口径基于元数据推断。",
+    "companyName 固定传 null，单位名称精确匹配与 authStatus=true 分支实际不会进入。"
+  ]
+}

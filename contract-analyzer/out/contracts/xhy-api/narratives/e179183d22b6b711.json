@@ -1,0 +1,179 @@
+{
+  "summary": "管理端更新协会全局配置：POST /admin/chamberConfig/updateGlobalConfig，@RequestShId 注入 shId 并覆盖请求体 id，属管理端接口，需 Bearer 令牌、管理端主体类型、请求签名、Valid.Update 参数校验与请求体租户覆盖。服务先按 memberFeeArrearsDaysSet 判断是否校验并强制写入允许欠费时长，再按分支以 Force 或 Selective 方式更新 xhy_global_config，最后按条件清理 Redis 导航缓存与文章新标记缓存。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "请求进入后执行",
+      "action": "控制器 updateGlobalConfig(@RequestShId Integer shId, @Validated(Valid.Update.class) @RequestBody XhyGlobalConfig) 接收 POST 请求，并通过 globalConfig.setId(shId) 用登录租户覆盖请求体 id",
+      "targets": [
+        "XhyGlobalConfig",
+        "shId"
+      ],
+      "outcome": "参数校验通过后进入服务层；id 被强制为当前租户，校验失败由全局异常处理器映射",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberConfigController.java#L69-L74",
+        "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95",
+        "xhy-common/src/main/java/com/shy/common/config/TenantBodyShIdAdvice.java#L24-L28"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "前置校验通过后执行",
+      "action": "计算 updateArrearsDays = Boolean.TRUE.equals(memberFeeArrearsDaysSet)，为真时调用 validateMemberFeeArrearsDays 校验允许欠费时长：null 放行，days<0 或 days>3650 抛 ValidateException",
+      "targets": [
+        "memberFeeArrearsDays"
+      ],
+      "outcome": "合法时继续并设置 updateTime；非法时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L186-L191",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L210-L217"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L192 if (updateArrearsDays) 成立时触发",
+      "action": "globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig, Collections.singletonList(\"memberFeeArrearsDays\")) 强制写入 xhy_global_config，即使允许欠费时长为 null 也写入以清空配置",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "更新该租户全局配置并强制覆盖 memberFeeArrearsDays 字段，无显式返回值",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L194-L195"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L192 else !(updateArrearsDays) 成立时触发",
+      "action": "globalConfigMapper.updateByPrimaryKeySelective(globalConfig) 选择性更新 xhy_global_config 中非 null 字段",
+      "targets": [
+        "xhy_global_config"
+      ],
+      "outcome": "更新该租户全局配置的非 null 字段，无显式返回值",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L197"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在修改了入会申请配置（branchColumnConfig 非空或 applyTypeConfig 非 null）时触发",
+      "action": "redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + globalConfig.getId() + \":\") 按前缀扫描并删除该租户官网导航相关缓存",
+      "targets": [
+        "RedisUtil.batchDel",
+        "PC_WEB_NAVIGATION"
+      ],
+      "outcome": "缓存 key 被批量清理，无显式返回值",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L201-L203",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L130"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 articleNewFlag 非 null 时触发",
+      "action": "redisUtil.del(Constants.ARTICLE_NEW_FLAG + globalConfig.getId()) 删除该租户文章新标记缓存",
+      "targets": [
+        "RedisUtil.del",
+        "ARTICLE_NEW_FLAG"
+      ],
+      "outcome": "文章新标记缓存被删除，无显式返回值",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L205-L206",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L95"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "前置校验通过后执行",
+      "action": "服务返回后控制器调用 ResponseUtil.ok() 返回成功，不返回业务数据",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为空",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberConfigController.java#L73",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_global_config",
+      "detail": "按 updateArrearsDays 分支更新 xhy_global_config：为真时 globalConfigMapper.updateByPrimaryKeySelectiveForce(globalConfig, Collections.singletonList(\"memberFeeArrearsDays\"))（L194），否则 globalConfigMapper.updateByPrimaryKeySelective(globalConfig)（L197）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L194",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L197"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 键前缀 PC_WEB_NAVIGATION + id + ':'",
+      "detail": "branchColumnConfig 非空或 applyTypeConfig 非 null 时 redisUtil.batchDel 扫描并批量删除官网导航缓存（L203）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L203"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Redis 键 ARTICLE_NEW_FLAG + id",
+      "detail": "articleNewFlag 非 null 时 redisUtil.del 删除文章新标记缓存（L206）",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L206"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "updateArrearsDays 为真且允许欠费时长 days<0 或 days>3650",
+      "result": "返回 HTTP 200、业务码 447，提示“允许欠费时长须为 0 到 3650 的整数，留空表示不启用”",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L214-L215",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L102-L109"
+      ]
+    },
+    {
+      "condition": "memberFeeArrearsDays 为 null（留空）",
+      "result": "validateMemberFeeArrearsDays 直接返回不做校验，Force 分支仍写入 null 以清空允许欠费时长，返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L210-L212",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L192-L197"
+      ]
+    },
+    {
+      "condition": "@RequestShId 上下文注入缺失（未登录或管理端主体类型不符）",
+      "result": "返回 HTTP 200、业务码 426（NoAuthorityException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "请求体不满足 @Validated(Valid.Update.class) 校验规则",
+      "result": "返回 HTTP 200，具体业务码由 GlobeExceptionHandler 统一映射（digest 未给出具体值）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminChamberConfigController.java#L70",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "branchColumnConfig 与 applyTypeConfig 均未提供（未修改入会申请配置）",
+      "result": "不执行 redisUtil.batchDel，仅完成数据库更新并返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L200-L203"
+      ]
+    },
+    {
+      "condition": "articleNewFlag 为 null（未修改文章新标记）",
+      "result": "不执行 redisUtil.del，返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L205-L206"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "Valid.Update 分组下 XhyGlobalConfig 的具体校验字段与失败业务码未在 digest 中展开。",
+    "MEMBER_FEE_ARREARS_DAYS_MAX 常量定义未展开，仅由报错文案知上限为 3650。",
+    "updateByPrimaryKeySelectiveForce 的强制更新 SQL 与模板未在 digest 中给出。",
+    "RedisUtil.batchDel 的 key 序列化与扫描删除细节未展开。"
+  ]
+}

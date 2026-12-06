@@ -1,0 +1,242 @@
+{
+  "summary": "管理端保存从业类型的从业配置（登记/年审开关、证书、管理机构、评价、基础分）。Bearer 令牌 + /admin 主体校验，@LoginInfo 取 adminBranch 做分支机构权限校验、@RequestShId shId 覆盖请求体；@Transactional 内先校验类型与权限，再按配置行是否存在决定插入或选择性更新 xhy_practitioner_type_config，首次建行时按需创建登记/评价表单（xhy_form、xhy_form_field）并初始化查询字段/名录默认字段（xhy_dynamic_field_show）。无跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "鉴权与签名校验后进入控制器，@RequestBody @Validated(Update.class) 接收 PractitionerTypeConfigDto，用 @RequestShId shId 覆盖，取 @LoginInfo principal.adminBranch 后调用 saveConfig。",
+      "targets": [
+        "AdminPractitionerTypeController",
+        "PractitionerTypeConfigDto"
+      ],
+      "outcome": "配置行归属当前租户，进入服务层事务方法",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPractitionerTypeController.java#L65-L73"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "AssertUtils.error(config.getId()==null) 校验类型 id；normalizeAndCheckManageBranch 校验分支机构管理权限（总会管理员直接放行，分支管理员只能维护/设置本机构管理的类型）。",
+      "targets": [
+        "PractitionerTypeConfigDto.manageBranchId"
+      ],
+      "outcome": "校验通过，否则抛出 447 业务异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L112-L114",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L275-L296"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "loadActorType 调用 actorTypeService.getById → actorTypeMapper.selectByPrimaryKeyWithTenant(typeId, shId) 读取 xhy_actor_type，不存在或已软删抛 447「类型不存在！」。",
+      "targets": [
+        "xhy_actor_type"
+      ],
+      "outcome": "得到类型自身（shId、subjectType、formId），否则抛出 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeServiceImpl.java#L82-L90",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L314-L321"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "configMapper.selectByPrimaryKey(typeId) 读取 xhy_practitioner_type_config（含软删行），据此判断走新建行还是更新行。",
+      "targets": [
+        "xhy_practitioner_type_config"
+      ],
+      "outcome": "得到配置行或 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L142"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L144 if (row == null) 成立时触发",
+      "action": "未开启登记却提交证书/管理机构/评价/基础分时抛 447；否则组装 row（shId、createTime、deleted=false 等）后 configMapper.insertSelective(row) 插入 xhy_practitioner_type_config。",
+      "targets": [
+        "xhy_practitioner_type_config"
+      ],
+      "outcome": "首次开启登记时新建配置行，否则无事可做直接返回",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L146-L168"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L144 if (row == null) 成立时触发",
+      "action": "fillRegistrationForm/fillEvaluationForm 按需调用 formService.initForm 建登记/评价表单：formMapper.insertSelective(form) 写 xhy_form，并读取 xhy_static_form_field 静态字段。",
+      "targets": [
+        "xhy_form",
+        "xhy_static_form_field"
+      ],
+      "outcome": "配置行带上登记表单 id，启用评价时再带评价表单 id",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L309"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L207 if (!fieldList.isEmpty()) 成立时触发",
+      "action": "batchInsertField 调用 fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入 xhy_form_field。",
+      "targets": [
+        "xhy_form_field"
+      ],
+      "outcome": "新表单的字段被批量落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 L144 if (row == null) 成立时触发",
+      "action": "initPractitionerShowField 调用 initShowField 与 initDirectoryShowField：dynamicFieldShowMapper.batchInsertSelective(showList) 写 xhy_dynamic_field_show（查询字段 location 1/2、名片名录 3/4 默认字段）。",
+      "targets": [
+        "xhy_dynamic_field_show"
+      ],
+      "outcome": "首次建配置行时初始化从业相关默认字段，重复开启登记不再执行",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L488",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L535"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "仅在已有配置行（row != null）时触发",
+      "action": "按「null = 不动」逐列覆盖 certId/manageBranchId/evaluationEnable/basePoint/deleted，再 configMapper.updateByPrimaryKeySelective(row) 更新 xhy_practitioner_type_config。",
+      "targets": [
+        "xhy_practitioner_type_config"
+      ],
+      "outcome": "只改提交的列，未提交列保持原值（关闭登记仅置 deleted=true 保留列值）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L179-L210"
+      ]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器经 ResponseUtil.ok() 返回成功响应。",
+      "targets": [
+        "ResponseUtil"
+      ],
+      "outcome": "HTTP 200、业务码 0，无业务数据",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPractitionerTypeController.java#L72"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_practitioner_type_config",
+      "detail": "configMapper.insertSelective(row) 新建配置行（分支 L144 if (row == null)）；configMapper.updateByPrimaryKeySelective(row) 选择性更新已有配置行（分支 L144 的 else 分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L168",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L210"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form",
+      "detail": "formMapper.insertSelective(form) 按需创建登记表单/评价表单（仅在首次建配置行分支）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L166"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_form_field",
+      "detail": "fieldMapper.batchInsertSelectiveWithoutGeneratedKeys(fieldList) 批量写入新表单的字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L208"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_dynamic_field_show",
+      "detail": "dynamicFieldShowMapper.batchInsertSelective(showList) 初始化查询字段设置（location 1/2）与名片名录设置（location 3/4）默认字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L488",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/DynamicFieldShowServiceImpl.java#L535"
+      ]
+    },
+    {
+      "kind": "transaction",
+      "target": "com.shy.db.service.impl.PractitionerTypeServiceImpl.saveConfig",
+      "detail": "@Transactional(rollbackFor=Exception.class) 包裹配置行与表单/字段初始化，异常时整体回滚",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L110"
+      ]
+    },
+    {
+      "kind": "redis",
+      "target": "Constants.FIELD_OPTION_COUNT + fieldId + \":\" + optionId",
+      "detail": "初始化/读取表单字段时 RedisUtil.get 读取选项计数缓存，仅在字段 counterEnable 且 option 非空时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L142"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体 config.id 为空",
+      "result": "返回 HTTP 200、业务码 447，message「类型 id 不能为空！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L112"
+      ]
+    },
+    {
+      "condition": "分支机构管理员维护非本机构管理的类型（未提交管理机构且库内管理机构不是本机构）",
+      "result": "返回 HTTP 200、业务码 447，message「仅可维护本机构管理的从业类型！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L284-L285"
+      ]
+    },
+    {
+      "condition": "分支机构管理员显式提交 manageBranchId=0（改回总会直管）",
+      "result": "返回 HTTP 200、业务码 447，message「分支机构管理员仅可设置本机构为管理机构！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L287-L289"
+      ]
+    },
+    {
+      "condition": "分支机构管理员把管理机构设置为非本机构 id",
+      "result": "返回 HTTP 200、业务码 447，message「分支机构管理员仅可设置本机构为管理机构！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L293-L294"
+      ]
+    },
+    {
+      "condition": "类型不存在、已软删或不属于当前租户",
+      "result": "返回 HTTP 200、业务码 447，message「类型不存在！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L318-L319"
+      ]
+    },
+    {
+      "condition": "配置行不存在（未开过登记）却提交证书/管理机构/评价/基础分",
+      "result": "返回 HTTP 200、业务码 447，message「该类型尚未开启登记，请先开启登记再配置从业信息！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L150-L152"
+      ]
+    },
+    {
+      "condition": "@LoginInfo / @RequestShId 上下文注入缺失（无有效登录主体且非内网免登）",
+      "result": "返回 HTTP 200、业务码 426",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "表单/字段初始化的完整实现（buildForm、initShowField 等）在 digest 中被截断，三张写表的字段映射细节未验证。",
+    "initShowField 非幂等，源码注释称仅在首次建配置行时调用，重复触发会插重复行，未在切片中验证。",
+    "Redis 计数读取仅在字段 counterEnable 且 option 非空时触发，实际是否命中取决于表单字段配置。",
+    "雪花 ID 时钟回拨抛 RuntimeException，其 HTTP/业务码映射未在 responses 中给出。"
+  ]
+}

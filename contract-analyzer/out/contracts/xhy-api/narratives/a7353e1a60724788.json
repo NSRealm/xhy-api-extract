@@ -1,0 +1,139 @@
+{
+  "summary": "管理端小程序页面短链接生成接口，GET /admin/sms/getShortLink，需管理端登录态并由 @RequestShId 注入租户；pagePath 必填、query 可选。服务按 shId 查 zp_chamber 取小程序 appid/secret，先读 Redis 缓存 MINA_TOKEN+appId 的 access_token（未命中则调微信 stable_token 并回写缓存 7000 秒），再 POST 微信 generate_urllink 生成 30 天有效期的 URL Link，解析 url_link 经 ResponseUtil.ok 返回。只读数据库、无写库无 Feign，仅有 Redis 缓存副作用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 接收必填 @RequestParam pagePath 与可选 query，管理端鉴权后 @RequestShId 注入 shId，调用 shortLinkService.genShortLink(shId, pagePath, query)",
+      "targets": [
+        "pagePath",
+        "query",
+        "shId"
+      ],
+      "outcome": "缺 pagePath 时参数绑定失败（业务码 443）；否则进入服务方法",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSmsController.java#L194-L198"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberMapper.selectByPrimaryKey(shId) 读 zp_chamber，取 chamber.getAppid() 与 chamber.getSecret() 作为小程序凭证传入 genUrl（未做判空）",
+      "targets": [
+        "zp_chamber"
+      ],
+      "outcome": "得到 appid/secret；chamber 为 null 时后续取属性会空指针",
+      "evidence": [
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ShortLinkServiceImpl.java#L41-L43"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "WxQrCodeUtil.getAccessToken 先 redisUtil.get(Constants.MINA_TOKEN + appId) 读 access_token 缓存，命中则直接复用；appId 为空白时直接返回空串",
+      "targets": [
+        "Redis Constants.MINA_TOKEN + appId"
+      ],
+      "outcome": "缓存命中或 appId 为空时跳过微信令牌请求",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L47-L55",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L140-L143"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在缓存未命中且 appId 非空时触发",
+      "action": "POST https://api.weixin.qq.com/cgi-bin/stable_token（appid/grant_type/secret）换取 access_token，成功则 redisUtil.set(Constants.MINA_TOKEN+appId, token, 7000) 写缓存 7000 秒；响应为空或 token 为空时记录 error 日志并返回空串",
+      "targets": [
+        "微信 stable_token 接口",
+        "Redis 令牌缓存"
+      ],
+      "outcome": "得到 access_token 或空串，不抛业务异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L57-L80"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "genUrl 用 access_token 拼 generate_urllink 地址，POST path/query/expire_type=1/expire_interval=30 参数，解析响应 body 的 url_link 字段作为短链接",
+      "targets": [
+        "微信 generate_urllink 接口"
+      ],
+      "outcome": "返回 url_link 字符串；微信未返回该字段时为 null",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L114-L124"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "controller 用 ResponseUtil.ok(shortLink) 包装返回短链接",
+      "targets": [
+        "ResponseUtil.ok"
+      ],
+      "outcome": "返回 HTTP 200、业务码 0，data 为短链接字符串或 null",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminSmsController.java#L198-L199",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "Redis Constants.MINA_TOKEN + appId（小程序 access_token 缓存）",
+      "detail": "redisUtil.get 读缓存复用令牌；未命中时 redisUtil.set(key, token, 7000) 写入 7000 秒；set 内部捕获异常并返回 false，不向上抛出",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 pagePath",
+      "result": "返回 HTTP 200、业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 统一包装）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "@RequestShId 无法取到当前租户（登录上下文缺失，抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426，由 GlobeExceptionHandler 统一包装",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "chamber.appid 为空白（小程序未配置）",
+      "result": "getAccessToken 直接返回空串，不请求令牌；随后以空 access_token 请求微信，url_link 取不到，接口 data 为 null",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L48-L50",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L123-L124"
+      ]
+    },
+    {
+      "condition": "微信 stable_token 响应 body 为空或 access_token 字段为空",
+      "result": "记录 error 日志并返回空串，不抛业务异常；后续短链接请求可能返回 data=null",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L66-L76"
+      ]
+    },
+    {
+      "condition": "微信 generate_urllink 响应中缺少 url_link 字段",
+      "result": "JSONObject.getString 返回 null，接口返回 HTTP 200、业务码 0、data=null",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L123-L124"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "chamber 不存在时 ShortLinkServiceImpl L43 直接 chamber.getAppid() 无判空，可能空指针，其全局映射未在 digest 中体现。",
+    "restTemplate 调用微信接口的超时、网络异常处理与错误码判断未在 digest 中给出。",
+    "redisUtil.get 无异常捕获，Redis 不可用时异常会向上抛出，对应 HTTP/业务码映射未给出。",
+    "微信接口返回 errcode/errmsg 时未做判断，仅按 url_link 是否存在返回，具体失败表现无法静态确认。"
+  ]
+}

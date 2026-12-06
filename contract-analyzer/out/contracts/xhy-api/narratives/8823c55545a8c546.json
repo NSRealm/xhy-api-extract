@@ -1,0 +1,194 @@
+{
+  "summary": "管理端删除印章接口：管理端主体鉴权（Bearer/内网直连 + @LoginInfo）后，assertSecretariatAdmin 要求秘书处管理员或平台超管；校验 asignSealId 非空、统计 xhy_official_document_template 引用数（被引用则拒绝），再查 xhy_official_document_asign_auth 取 companyId，调用爱签印章删除接口。本地无写库、无跨服务 Feign，方法以 @DataSource(WRITE) 标注。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "assertSecretariatAdmin 鉴权：adminMapper.selectByExampleLimitOne(example) 查 xhy_admin 判定平台超管，再 userMapper.selectByPrimaryKey(userId) 查 xhy_user 补全信息，不通过抛 447",
+      "targets": [
+        "xhy_admin",
+        "xhy_user"
+      ],
+      "outcome": "通过则进入删除流程；否则返回 HTTP 200、业务码 447「无权限」",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L70",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L139 if (userId == 0L) 成立时触发",
+      "action": "adminRoleRoutingMapper.selectByExample(example) 查 xhy_admin_role_routing 全部路由，再 routeMapper.selectByExample(example) 查 xhy_route 判定 /process/document 前缀权限",
+      "targets": [
+        "xhy_admin_role_routing",
+        "xhy_route"
+      ],
+      "outcome": "命中公文管理菜单路由即视为秘书处管理员",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleRouteServiceImpl.java#L233",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleRouteServiceImpl.java#L254"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L139 else !(userId == 0L) 成立时触发",
+      "action": "adminUserRoleMapper.selectByExample(example) 查 xhy_admin_user_role 取角色，再 adminRoleRoutingMapper.selectByExample(example) 查 xhy_admin_role_routing、routeMapper.selectByExample(example) 查 xhy_route",
+      "targets": [
+        "xhy_admin_user_role",
+        "xhy_admin_role_routing",
+        "xhy_route"
+      ],
+      "outcome": "无角色或未命中 /process/document 前缀路由则无权限（447）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminUserRoleServiceImpl.java#L74",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminRoleRouteServiceImpl.java#L54"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "trimToEmpty(asignSealId) 后为空时经 AssertUtils.error 抛 447「印章不存在」",
+      "targets": [
+        "asignSealId"
+      ],
+      "outcome": "sealId 非空后继续统计模板引用",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentSealController.java#L87-L88",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L111"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "countTemplateUsing 经 templateMapper.selectCountByExample(example) 统计 xhy_official_document_template 中同 shId、未删除且 asignSealId 匹配的记录数，>0 抛 447",
+      "targets": [
+        "xhy_official_document_template"
+      ],
+      "outcome": "被引用时返回「该印章已被 N 个发文模板使用，请先在模板里更换印章」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L212",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L114"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "getAsignCompanyId(shId) 经 asignAuthMapper.selectByShId(shId) 查 xhy_official_document_asign_auth 取 companyId，空白抛 447「尚未完成企业认证」",
+      "targets": [
+        "xhy_official_document_asign_auth"
+      ],
+      "outcome": "companyId 非空后组装爱签删除请求",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentAsignAuthServiceImpl.java#L362",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L117"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装 companyId/sealId 后调用 aiQianClient.post(PATH_SEAL_DELETE, body) 请求爱签删除印章，AiQianException 包装为「爱签侧删除失败：…」",
+      "targets": [
+        "爱签删除印章接口（PATH_SEAL_DELETE）"
+      ],
+      "outcome": "爱签成功则删除完成；失败抛带爱签原文的 AiQianException",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L122-L124",
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L77-L79"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "removeSeal 正常返回后 controller 调 ResponseUtil.ok() 输出成功体，本接口无本地库表变更",
+      "targets": [
+        "ResponseUtil"
+      ],
+      "outcome": "HTTP 200、业务码 0，返回空成功体",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminDocumentSealController.java#L88-L89"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "transaction",
+      "target": "removeSeal 方法数据源切换",
+      "detail": "@DataSource(DataSourceType.WRITE) 指定写库数据源（仅切换数据源，无 @Transactional 声明）",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L107"
+      ]
+    },
+    {
+      "kind": "other",
+      "target": "爱签开放平台 PATH_SEAL_DELETE",
+      "detail": "aiQianClient.post 经 RestTemplate 发起带签名头的 POST 删除印章，本地表不落库",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L118-L124"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填 query 参数 asignSealId（MissingServletRequestParameterException）",
+      "result": "返回 HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76"
+      ]
+    },
+    {
+      "condition": "缺少登录上下文（@LoginInfo 注入失败抛 NoAuthorityException）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+      ]
+    },
+    {
+      "condition": "调用者既非平台超管也无公文管理菜单授权",
+      "result": "返回 HTTP 200、业务码 447，「无权限」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/support/DocumentPermissionSupport.java#L76"
+      ]
+    },
+    {
+      "condition": "asignSealId 为空白字符串",
+      "result": "返回 HTTP 200、业务码 447，「印章不存在」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L111"
+      ]
+    },
+    {
+      "condition": "印章仍被至少一个未删除发文模板引用",
+      "result": "返回 HTTP 200、业务码 447，「该印章已被 N 个发文模板使用，请先在模板里更换印章」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L114"
+      ]
+    },
+    {
+      "condition": "xhy_official_document_asign_auth 无记录或 asignCompanyId 为空",
+      "result": "返回 HTTP 200、业务码 447，「尚未完成企业认证，请先认证」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L117"
+      ]
+    },
+    {
+      "condition": "爱签调用失败（AiQianException）",
+      "result": "返回 HTTP 200 的业务异常响应，消息为「爱签侧删除失败：爱签原文」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/service/impl/DocumentSealManageServiceImpl.java#L124"
+      ]
+    },
+    {
+      "condition": "爱签 host/app-id/api-secret 未配置齐全",
+      "result": "返回 HTTP 200、业务码 447，「爱签电子签章未配置…请联系平台运营」",
+      "evidence": [
+        "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianClient.java#L53"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "PATH_SEAL_DELETE 常量的实际请求路径未在 digest 切片中展示，只能确认是爱签删除印章接口。",
+    "AiQianClient.unwrapData 被截断，删除接口的成功码判定与 AiQianException 的全局业务码映射无法确证。",
+    "仅有 @DataSource(WRITE) 而未声明 @Transactional，本地无事务回滚边界，删除结果以爱签侧为准。",
+    "isSecretariatAdmin 的超管阈值常量 SUPER_ADMIN_LEVEL 具体数值未在切片中给出。"
+  ]
+}

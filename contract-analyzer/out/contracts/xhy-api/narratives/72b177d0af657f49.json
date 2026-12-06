@@ -1,0 +1,146 @@
+{
+  "summary": "管理端查询微信退款状态接口，需管理端 Bearer 令牌与 shId 租户上下文（无幂等/审计注解）。先按 notifyId+shId 读取 zp_pay_notify，再读取 zp_pay_mch 支付商户配置并 copy2Config，按商户类型 1/2 从 COS 加载证书后构造 WxPayService 执行 refundQuery。接口只读，无写库与 Feign 副作用，返回微信退款查询结果。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 payNotifyService.getByIdAndShId(notifyId, shId)，底层执行 payNotifyMapper.selectByPrimaryKeyWithTenant(notifyId,shId) 读取订单 zp_pay_notify",
+      "targets": [
+        "zp_pay_notify"
+      ],
+      "outcome": "订单不存在（含 notifyId/shId 为空）时返回 HTTP 200、业务码 456「未找到支付订单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L388-L392",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L493-L499"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（订单查询命中后执行）",
+      "action": "调用 payMchService.getById(notify.getPayAccountId())，执行 payMchMapper.selectByPrimaryKey(id) 读取支付商户 zp_pay_mch",
+      "targets": [
+        "zp_pay_mch"
+      ],
+      "outcome": "取得商户类型、appid、mchId、mchKey、payCert 等配置（未做 payMch 空值校验）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L393",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L59-L62"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（读取商户配置后执行）",
+      "action": "调用 wxPayProperties.copy2Config() 复制微信支付配置，并设置 keyPath、tradeType=JSAPI、signType=MD5",
+      "targets": [
+        "WxPayProperties"
+      ],
+      "outcome": "得到后续退款查询使用的 WxPayConfig 基础配置",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L394",
+        "xhy-common/src/main/java/com/shy/common/prop/WxPayProperties.java#L82-L89"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L395 if (payMch.getType() == 1) 成立时触发",
+      "action": "商户类型 1 时以 payMch 的 appid/mchId/mchKey 覆盖 payConfig，并调用 cosClientUtils.getFileBytesFromUrl(payMch.getPayCert()) 读取证书字节作为 keyContent",
+      "targets": [
+        "WxPayConfig",
+        "COSClientUtils"
+      ],
+      "outcome": "证书路径为空时抛 HTTP 200、业务码 447「获取图片字节数组失败！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L395-L399",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L569-L572"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L400 else if (payMch.getType() == 2) 成立时触发",
+      "action": "商户类型 2（特约商户）时设置 subAppId/subMchId，并读取 wxPayProperties.getCertUrl() 证书作为 keyContent",
+      "targets": [
+        "WxPayConfig",
+        "wxPayProperties.getCertUrl()"
+      ],
+      "outcome": "子商户配置与证书加载完成，供退款查询使用",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L400-L404"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（退款查询前执行）",
+      "action": "new WxPayServiceImpl() 并 setConfig(payConfig)，构造 WxPayRefundQueryRequest（设置 outRefundNo/outTradeNo/transactionId）后调用 payService.refundQuery(refundRequest)",
+      "targets": [
+        "WxPayService.refundQuery"
+      ],
+      "outcome": "查询结果通过 ResponseUtil.ok(result) 返回 HTTP 200、业务码 0",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L406-L415",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 notifyId",
+      "result": "HTTP 200，业务码 443「参数不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "notifyId 参数类型转换失败",
+      "result": "HTTP 200，业务码 445「参数值不对」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "shId 上下文注入失败（@RequestShId 抛 NoAuthorityException）",
+      "result": "HTTP 200，业务码 426「无访问权限！」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+      ]
+    },
+    {
+      "condition": "订单不存在或不属于当前租户（getByIdAndShId 返回 null）",
+      "result": "HTTP 200，业务码 456「未找到支付订单！」",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L389-L392"
+      ]
+    },
+    {
+      "condition": "payMchService.getById 返回 null（payAccountId 无对应商户）",
+      "result": "后续 payMch.getType() 触发空指针，由全局异常处理器兜底（具体业务码未在证据中体现）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L393-L395"
+      ]
+    },
+    {
+      "condition": "支付证书地址为空或证书读取失败（商户类型 1/2 分支）",
+      "result": "HTTP 200，业务码 447「获取图片字节数组失败！」",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L569-L572",
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L399"
+      ]
+    },
+    {
+      "condition": "payMch.type 既不为 1 也不为 2",
+      "result": "不加载商户号与证书，仅用默认 WxPayProperties 配置发起退款查询（查询可能因配置缺失失败）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L395-L407"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "WxPayService.refundQuery 的返回结构与 WxPayException 的全局异常映射未在切片展示。",
+    "payMch 为空时 getType() 的空指针后果依赖全局异常处理器，evidence 未覆盖该映射。",
+    "copy2Config 复制的完整配置项未展示，切片仅显示 keyPath/tradeType/signType 设置。",
+    "COS 读取证书失败返回空字节数组后微信支付 SDK 的行为未确认。"
+  ]
+}

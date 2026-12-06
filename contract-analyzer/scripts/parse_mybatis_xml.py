@@ -203,7 +203,9 @@ def extract_read_write_tables(sql: str, op: str, *, unresolved=None):
     if op == "SELECT":
         reads = _extract_by_patterns(cleaned, READ_TABLE_PATTERNS)
         return reads, []
-    writes = _extract_by_patterns(cleaned, WRITE_TABLE_PATTERNS)
+    # 剥离 MySQL ON DUPLICATE KEY UPDATE 子句，避免把列名（如 fail_type = VALUES(fail_type)）误识别为写表名
+    cleaned_for_write = re.sub(r"\bon\s+duplicate\s+key\s+update\b.*", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
+    writes = _extract_by_patterns(cleaned_for_write, WRITE_TABLE_PATTERNS)
     write_low = {t.lower() for t in writes}
     reads = [t for t in _extract_by_patterns(cleaned, READ_TABLE_PATTERNS) if t.lower() not in write_low]
     return reads, writes

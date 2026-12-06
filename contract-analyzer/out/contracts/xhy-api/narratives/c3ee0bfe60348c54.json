@@ -1,0 +1,110 @@
+{
+  "summary": "会员端单位会员人员列表接口：先按 shId+openid 查 zp_login，登录记录缺失或 memberId=0 时返回空成功，memberId 与登录记录归属不一致则抛 447 无权限。校验通过后按 userType 分支查询 xhy_member_user/xhy_member/xhy_user（STAFF 分支按会员所属单位ID查企业员工），去重后返回用户列表并清空 memberInfos；全程只读，无写库与 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "仅在 L341 if (memberId == 0) 成立时触发",
+      "action": "直接返回 ResponseUtil.ok()，不查询登录记录与会员信息。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0 的空成功响应。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L341-L343"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（memberId 不为 0 时执行）",
+      "action": "调用 loginService.getByOpenId(shId, openId) -> loginMapper.selectByExampleLimitOne(example) 查询 zp_login（wxOpenId+shId+deleted=0）；login 为 null 或 login.getMemberId()==0 时返回 ResponseUtil.ok() 空成功。",
+      "targets": ["zp_login"],
+      "outcome": "得到登录记录或返回空成功响应。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/LoginServiceImpl.java#L89-L97", "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L344-L347"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L348 if (!memberId.equals(login.getMemberId())) 成立时触发",
+      "action": "抛出 new ValidateException(\"无权限访问！\")，中止后续查询。",
+      "targets": ["ValidateException"],
+      "outcome": "HTTP 200 返回业务码 447，提示无权限访问。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L348-L350"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（归属校验通过后执行）",
+      "action": "调用 memberUserService.getByMemberIdWithCompanyEmployee(shId, memberId, userType) 组装用户列表，并逐条执行 setMemberInfos(null)。",
+      "targets": ["MemberUserServiceImpl.getByMemberIdWithCompanyEmployee"],
+      "outcome": "得到已清空会员信息的 XhyUser 列表。",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L352-L355", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L821-L844"]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L823 if (Objects.equals(userType,UserTypeEnum.STAFF.getUserType())) 成立时触发",
+      "action": "调用 getAuthCompanyEmployees：memberMapper.selectByPrimaryKey(memberId) 读 xhy_member，再 userMapper.selectByExample(example) 读 xhy_user（按 shId+companyId），并标记 userType=STAFF。",
+      "targets": ["xhy_member", "xhy_user"],
+      "outcome": "返回会员所属单位的员工用户列表。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L116", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L225-L235"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L795 if (userType == null) 成立时触发",
+      "action": "memberUserMapper.getContactUsers(memberId) 联表读 xhy_member_user、xhy_user；memberUserMapper.getDelegateUser(memberId) 联表读 xhy_member、xhy_user；合并去空后按 userType 排序。",
+      "targets": ["xhy_member_user", "xhy_user", "xhy_member"],
+      "outcome": "返回联系人+代表人全部用户。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L793-L800", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L357-362"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L802 if (userType == 1) 成立时触发",
+      "action": "仅调用 memberUserMapper.getDelegateUser(memberId) 联表读 xhy_member、xhy_user 取单位代表人，封装为单元素列表。",
+      "targets": ["xhy_member", "xhy_user"],
+      "outcome": "仅返回代表人用户。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L801-L804", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L352-356"]
+    },
+    {
+      "order": 8,
+      "condition": "仅在 userType 非空且不等于 1 时触发",
+      "action": "memberUserMapper.getContactUsers(memberId) 联表读 xhy_member_user、xhy_user，仅返回联系人列表。",
+      "targets": ["xhy_member_user", "xhy_user"],
+      "outcome": "仅返回联系人用户列表。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L805-L806", "xhy-biz/xhy-biz-member/src/main/resources/com/shy/db/dao/XhyMemberUserMapper.xml#L357-362"]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（用户列表查询完成后执行）",
+      "action": "userType 非空时直接返回上一步列表；为 null 时追加 getAuthCompanyEmployees 结果（按 id 去重、标记 STAFF），再 ResponseUtil.ok(userList)。",
+      "targets": ["ResponseUtil.ok"],
+      "outcome": "HTTP 200、业务码 0 返回用户列表 JSON。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L827-L843", "xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L352-L355"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "memberId == 0",
+      "result": "HTTP 200、业务码 0，返回空成功响应",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L341-L343"]
+    },
+    {
+      "condition": "登录记录不存在或 login.getMemberId() == 0",
+      "result": "HTTP 200、业务码 0，返回空成功响应",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L344-L347"]
+    },
+    {
+      "condition": "memberId 与登录记录归属不一致",
+      "result": "HTTP 200、业务码 447，提示“无权限访问！”",
+      "evidence": ["xhy-api/src/main/java/com/shy/wx/controller/WxUserController.java#L348-L350", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"]
+    },
+    {
+      "condition": "缺少 memberId/wx_user_openid/xh_id 必填参数",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "memberId/xh_id 参数类型转换失败",
+      "result": "HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    }
+  ],
+  "uncertainties": [
+    "memberUserMapper.getContactUsers/getDelegateUser 的完整 XML SQL 未展开，联表字段与过滤条件仅按 xmlEvidence 行号引用。",
+    "UserTypeEnum 的具体枚举值与 userType 其它取值语义未在 digest 中给出，非 1 且非 STAFF 时仅按通用联系人分支推断。",
+    "login.getMemberId() 为 null 时 L345 的自动拆箱比较在运行时可能 NPE，静态无法确认实际数据形态。"
+  ]
+}

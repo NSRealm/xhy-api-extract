@@ -55,7 +55,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
@@ -88,7 +88,52 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端获取自动生成的任职编号：@RequestShId 注入登录租户 shId，依赖管理端 Bearer 认证与请求签名等横切规则。核心链路为读取 xhy_no_rule 规则并组装任职表单上下文，在 REQUIRES_NEW 独立短事务中原子推进 xhy_no_rule / xhy_no_job_level_config 计数游标后拼号，再用 xhy_member_offer 判重跳号，重试耗尽抛业务码 447。无 Feign。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 读取任职编号规则：xhyNoService.getNoRuleList 调 certNoMapper.selectByExample(example) 查询 xhy_no_rule（shId、deleted=0、noRuleType=OFFER_NO，按 sort_order 排序） | xhy_no_rule | 返回该协会的任职编号规则列表（可能为空） | `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L470` |
+| 2 | 仅在 L353 if (CommonUtil.collectionIsNull(rules)) 成立时触发 | 编号规则列表为空时 getCurrentOfferNo 直接 return null，不进入分配与拼号流程 | xhy_no_rule | 返回 HTTP 200、业务码 0，data 为 null | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L345-L358` |
+| 3 | 无条件（前置校验通过后执行） | buildNoBo 加载编号上下文：loadOfferFormFields 组装任职表单字段骨架，loadOfferAnswerMap 在 offerId 非空时读 xhy_global_form_config 与 xhy_form_answer | FormFieldBo, xhy_global_form_config, xhy_form_answer | 得到任职表单字段骨架与答案映射（offerId 为空时答案映射为空） | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L507-L511`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L599-L609` |
+| 4 | 仅在 L2870 if (memberType == null \|\| memberType == 0) 成立时触发 | getMemberPageFields 在 memberType 为空/0 分支下经 pageMapper.selectByExample 读 xhy_form_page、经 fieldMapper.selectByExample 读 xhy_form_field，组装页面字段骨架 | xhy_form_page, xhy_form_field | 得到任职表单页面字段骨架，供编号规则变量取值 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L995`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L94` |
+| 5 | 无条件（前置校验通过后执行） | 组装 XhyNoGenerateBo：branchIdOf(offer) 把空分支机构按总会 0 处理，allFragments=rules、updateIncr=false、throwException=true，并 setAtomicAllocate(true)、inc=1、清空 allocatedValues | XhyNoGenerateBo | 得到原子分配模式的编号生成上下文 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L513-L526`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L450-L457` |
+| 6 | 无条件（前置校验通过后执行） | 循环调用 xhyNoService.genNo：对递增片段先原子分配，再由 NoRuleFactory 策略 genPartNo 拼号；每轮 inc=1 并清空上次分配值（updateIncr=false，L446 批量更新分支不触发） | XhyNoGenerateBo, NoRuleFactory | 得到候选编号；无可用递增片段时抛 ValidateException 业务码 447 | `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L332-L360` |
+| 7 | 仅在 L401 if (Objects.equals(XhyNoEnum.INCREASE.getType(),rule.getType())) 成立时触发 | 通用递增片段原子分配：noRuleMapper.incrCurrentValue(ruleId,inc) 更新 xhy_no_rule 当前值，并用 noRuleMapper.selectByPrimaryKey(ruleId) 读回 | xhy_no_rule | 计数游标在独立短事务内 +1 并返回新的当前值用于拼号 | `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L58` |
+| 8 | 仅在 L408 if (Objects.equals(XhyNoEnum.INCREASE_JOB_LEVEL.getType(),rule.getType())) 成立时触发 | 按职务递增：noJobLevelConfigMapper.incrJobLevelCurrentValue(shId,noId,jobLevelId,inc) 更新 xhy_no_job_level_config，再 selectByExampleLimitOne 读回该职务计数 | xhy_no_job_level_config | 按「协会+编号+职务」维度的当前值 +1 | `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L147` |
+| 9 | 仅在 L415 if (Objects.equals(XhyNoEnum.INCREASE_TAG.getType(),rule.getType())) 成立时触发 | 按标签递增：noJobLevelConfigMapper.incrTagCurrentValue(shId,noId,tagId,inc) 更新 xhy_no_job_level_config，再 selectByExampleLimitOne 读回该标签计数 | xhy_no_job_level_config | 按「协会+编号+标签」维度的当前值 +1 | `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L135`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L154` |
+| 10 | 仅在 L422 if (Objects.equals(XhyNoEnum.INCREASE_BRANCH.getType(),rule.getType())) 成立时触发，且仅在 L84 if (config == null) 成立时触发新增计数行 | 按分支机构递增：lockByBranchId 锁行查 xhy_no_job_level_config，config 为空时 insertSelective 新增计数行，随后 incrBranchCurrentValue(shId,noId,branch,inc) 推进并 selectByBranchId 读回 | xhy_no_job_level_config | 分会/总会各自独立的计数序列 +1 | `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L83`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100` |
+| 11 | 无条件（前置校验通过后执行） | 候选号判重：existsOfferNo 调 memberOfferMapper.selectCountByExample(example) 统计 xhy_member_offer 中同协会同编号未删除记录（排除 excludeOfferId），占用则进入下一轮尝试 | xhy_member_offer | 未占用即选定该编号并退出循环；已占用则继续跳号 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L504` |
+| 12 | 仅在 L484 if (availableNo == null) 成立时触发 | 重试 retryMax 次仍无可用编号时抛出 ValidateException「连续{}个任职编号均已被占用…」 | xhy_member_offer | 返回 HTTP 200、业务码 447；否则返回选定的编号，业务码 0 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L486`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L450-L489` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_no_rule`：noRuleMapper.incrCurrentValue(ruleId,inc) 原子推进通用递增游标（L401 分支）；另 updateNoRuleCurValue 中 certNoMapper.batchUpdateSelective(noBo.getAllFragments()) 批量更新当前值（L446 分支，本接口 updateIncr=false 不触发）（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L57`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L447`, `xhy-biz/xhy-biz-no/src/main/resources/com/shy/db/dao/XhyCertNoMapper.xml#L29-35`）
+- **db_write** `xhy_no_job_level_config`：noJobLevelConfigMapper.incrJobLevelCurrentValue / incrTagCurrentValue / incrBranchCurrentValue 推进各类计数字段，分支机构计数行不存在时 insertSelective 新增（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L118`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L135`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L100`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L97`）
+- **transaction** `XhyNoRuleAllocator`：allocate / allocateJobLevelNo / allocateTagNo / allocateBranchNo 均以 @Transactional(REQUIRES_NEW) 独立短事务执行，取号推进与调用方事务隔离（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L52`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L113`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L130`, `xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoRuleAllocator.java#L75`）
+- **redis** `Constants.FIELD_OPTION_COUNT + 字段id:答案id`：任职表单字段 counterEnable 且 option 非空时，FormFieldReadSupport 通过 redisUtil.get(...) 读取字段选项计数用于拼号（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L49`）
+
+### 5.3 边界条件与异常分支
+
+- 该协会未配置任职编号规则（规则列表为空） → 直接返回 HTTP 200、业务码 0，data 为 null，不执行任何分配（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L345-L358`）
+- 规则中不存在可递增片段（XhyNoEnum.incrTypes 过滤后为空） → 抛 ValidateException「请先设置可递增的编号规则！」，返回 HTTP 200、业务码 447（`xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L340`）
+- 连续 retryMax 个候选编号均已被 xhy_member_offer 占用 → 抛 ValidateException，返回 HTTP 200、业务码 447（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L486`）
+- 编号生成过程中 AssertUtils 校验失败（noBo.throwException=true 且错误信息非空） → 抛 BizException，返回 HTTP 200、业务码 447（GlobeExceptionHandler 统一处理）（`xhy-common/src/main/java/com/shy/common/util/AssertUtils.java#L47`）
+- branchId/jobId/offerId 传入非整数或非法类型 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（无登录态/身份解析失败） → 返回 HTTP 200、业务码 426（NoAuthorityException 由 GlobeExceptionHandler 处理）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 编号已被已离任但未删除的任职占用 → 判重语句不含 offerStatus，该编号仍视为占用并触发跳号，最终可能耗尽重试返回 447（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/OfferNoGenerateServiceImpl.java#L504`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- getMemberPageFields / getFields 实现被切片截断，xhy_form_page、xhy_form_field 的过滤条件未展开。
+- NoRuleFactory 按 noRuleType 分发的各拼号策略（如 ConstantTagRule）实现未展开，片段拼接格式无法静态确认。
+- updateNoRuleCurValue 的 certNoMapper.batchUpdateSelective 受 L446 分支控制，本接口 updateIncr=false 故不执行。
+- collisionRetryMax 取配置 offerNoProperties（≤0 时回退默认值），默认值与生产配置未在闭包给出。
+- Redis 选项计数仅在 counterEnable 且 option 非空时读取，key 组装依赖字段配置未展开。
+- existsOfferNo 判重不含 offerStatus，离任记录是否占用编号的最终业务口径未在闭包内明确。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

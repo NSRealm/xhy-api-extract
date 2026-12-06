@@ -1,0 +1,102 @@
+{
+  "summary": "POST /mms/pay/getApplyInfo：按协会 shId 与一批报名申请 id 汇总待缴会费金额。接口要求 Bearer 令牌，applyIds 与 shId 均为必填 @RequestParam，未注入 @LoginInfo 主体；service 先断言集合非空，再读 xhy_member_apply、zp_job、xhy_global_config，并逐条计算会费（按分支可能读 xhy_user、xhy_company_employee_permission、xhy_member、xhy_member_user）后求和返回。静态闭包内无写库、无 Feign、无事务。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "绑定 @RequestParam List<Long> applyIds 与 Integer shId。",
+      "targets": ["applyIds", "shId"],
+      "outcome": "参数就绪；缺失返回 HTTP 200 业务码 443，类型转换失败返回业务码 445。",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L135-L136", "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "userApplyService.getApplyInfoByIds(shId, applyIds) 内 AssertUtils.error(applyIds.isEmpty(),「请选择待支付的记录！」) 校验集合非空。",
+      "targets": ["UserApplyService.getApplyInfoByIds"],
+      "outcome": "非空继续；为空返回 HTTP 200 业务码 447「请选择待支付的记录！」。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L791-L792"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "按 shId、id in applyIds 构造 ZPExample，memberApplyMapper.selectByExample(example) 查 xhy_member_apply，并提取 applyJob 去重。",
+      "targets": ["xhy_member_apply"],
+      "outcome": "得到报名申请列表与去重后的职位 id 集合。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L793-L796"]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "jobService.getByIds(jobIds) → jobMapper.selectByExample 查 zp_job（deleted=0）并组装 id 到 TKJob 的映射，空集合直接返回空 Map。",
+      "targets": ["zp_job"],
+      "outcome": "得到职位 Map；applyJob 无对应职位时取值缺失。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L797", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L840-L848"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "chamberConfigService.getGlobalConfig(shId) → globalConfigMapper.selectByPrimaryKey(shId) 读 xhy_global_config，作为会费计价配置。",
+      "targets": ["xhy_global_config"],
+      "outcome": "得到协会全局配置（可能为 null）。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L798", "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberConfigServiceImpl.java#L56-L59"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 L143 if (memberApply.getMemberType() == 1) 成立时触发",
+      "action": "个人会员分支：userQueryService.getById → userMapper.selectByPrimaryKey 读 xhy_user，再按员工折扣计算基础会费 baseFee。",
+      "targets": ["xhy_user"],
+      "outcome": "得到 baseFee；job 为 null 时返回 null，用户不存在时退回职位会费。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L138-L149", "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在 L1055 if (hasEmployeeFeeDiscount(authPermission)) 成立时触发；其中单位会员子分支仅在 L1056 if (Boolean.TRUE.equals(user.getAuthStatus()) && user.getCompanyId() != null && user.getCompanyId() > 0) 成立时触发",
+      "action": "getPermissionConfig 查 xhy_company_employee_permission（shId/deleted=0/type），命中后按条件读 xhy_member_user（XML）、xhy_member 判定有效会员与员工折扣系数。",
+      "targets": ["xhy_company_employee_permission", "xhy_member_user", "xhy_member"],
+      "outcome": "返回员工折扣系数；未命中或会员失效时返回 1（不打折）。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L1087-L1094", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L157-L162"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "calculateMembershipPayFee 按 job.feeType、动态缴费开关与会员价配置（含 V2 零元入会价）计算单条会费，stream reduce 累加后 ResponseUtil.ok(fee)。",
+      "targets": ["BigDecimal", "MmsPayController.getApplyInfo"],
+      "outcome": "返回累计应缴金额（无匹配申请时为 0）；payYear 小于等于 0 时抛 447。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L241-L278", "xhy-api/src/main/java/com/shy/mms/controller/MmsPayController.java#L137-L138"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 applyIds 或 shId",
+      "result": "返回 HTTP 200、业务码 443。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"]
+    },
+    {
+      "condition": "applyIds 或 shId 参数类型转换失败",
+      "result": "返回 HTTP 200、业务码 445。",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"]
+    },
+    {
+      "condition": "applyIds 为空集合",
+      "result": "返回 HTTP 200、业务码 447，提示「请选择待支付的记录！」。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L792"]
+    },
+    {
+      "condition": "缴费年数 years 小于等于 0",
+      "result": "返回 HTTP 200、业务码 447，提示「缴费年数必须大于0！」。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFeeServiceImpl.java#L245-L246"]
+    },
+    {
+      "condition": "applyIds 均不属于该协会，查不到任何会员申请",
+      "result": "job 集合与累加流为空，返回金额 0（BigDecimal.ZERO）。",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserApplyServiceImpl.java#L795-L801"]
+    }
+  ],
+  "uncertainties": [
+    "applyJob 无对应职位时 getMembershipFeeByMemberApply 返回 null，累计计价处未判空，是否触发空指针需运行确认。",
+    "shId 直接取自请求参数且本接口无 @LoginInfo，闭包内无主体与协会归属校验，越权风险由签名/网关层承担。",
+    "会费优惠价配置（MemberFeePriceConfig）的解析与 V1/V2 取值规则未在切片展开，配置异常时按基础价计算的细节未完全确认。"
+  ]
+}

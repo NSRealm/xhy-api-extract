@@ -42,8 +42,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `-` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 
 **主返回体线格式（JSON Schema）**：
 ```json
@@ -234,7 +234,28 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：非鉴权白名单接口 POST /server/form/getPageByIds，按 pageIds 列表批量查询表单页配置；POST 请求体另经请求体缓存与 JSON 参数合并过滤器处理。服务层构造 ZPExample（id in pageIds 且 deleted=false）后执行 pageMapper.selectByExample 读取 xhy_form_page 返回列表。只读接口，无写库、Feign 与缓存副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 控制器接收必填 @RequestParam List<Long> pageIds，调用 formService.getPageByIds(pageIds) 委派服务层。 | /server/form/getPageByIds | 进入服务层处理，控制器无额外业务校验。 | `xhy-api/src/main/java/com/shy/server/FormServer.java#L280-L283` |
+| 2 | 无条件（前置校验通过后执行） | 服务层构造 ZPExample(XhyFormPage.class)，条件为 id in pageIds 且 equalTo("deleted", false)，用于批量主键过滤。 | ZPExample, XhyFormPage | 得到 id 集合匹配且未删除的查询条件。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2811-L2812` |
+| 3 | 无条件（前置校验通过后执行） | 执行 pageMapper.selectByExample(example) 查询 xhy_form_page，并返回 List<XhyFormPage>。 | xhy_form_page, pageMapper.selectByExample | 返回 HTTP 200 JSON 列表，无匹配时为空列表。 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2809-L2814` |
+
+### 5.3 边界条件与异常分支
+
+- 缺少必填参数 pageIds → 返回 HTTP 200，业务码 443（MissingServletRequestParameterException 由 GlobeExceptionHandler 处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85`）
+- pageIds 元素类型转换失败（非 Long 列表） → 返回 HTTP 200，业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- pageIds 中无任何 id 命中 → 返回 HTTP 200 与空列表（无业务异常）。（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2809-L2814`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- pageIds 为空集合时 andIn 生成的 SQL 与返回结果未在切片中体现。
+- selectByExample 是否被全局逻辑删除插件或示例生成器改写未在切片中体现。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

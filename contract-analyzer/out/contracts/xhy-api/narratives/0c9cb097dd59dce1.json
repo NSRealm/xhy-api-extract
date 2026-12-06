@@ -1,0 +1,207 @@
+{
+  "summary": "删除活动接口 /minaAdmin/activity/{id}/delete，管理端 admin_required 鉴权（Bearer 会话、shId 主体类型校验、签名与限流过滤）。事务内先通过 InfoClient 远程清理 xhy-info-service 轮播/头条引用，再逻辑删除 xhy_activity，并级联清理 xhy_point_relation、xhy_sign_up_user、xhy_sign_up_request、xhy_sign_up_info、zp_comment、zp_activity_organizers_config，返回影响行数。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "校验路径 id 与 shId 非空，任一为 null 返回 ResponseUtil.badArgument()；否则调用 activityService.delete(id, shId)",
+      "targets": ["/minaAdmin/activity/{id}/delete", "MinaActivityController#delete"],
+      "outcome": "id 或 shId 为空返回 HTTP 200 业务码 443",
+      "evidence": ["xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityController.java#L67-L73"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "进入 @Transactional 事务后先远程调用 infoClient.deleteByArticleId(id,14) 与 infoClient.deleteByLinkId(id,5,shId) 清理 xhy-info-service 轮播与头条引用",
+      "targets": ["InfoClient", "xhy-info-service"],
+      "outcome": "远程引用释放完成后才执行本地删除；Feign 异常向上抛出并触发事务回滚",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1122-L1125"]
+    },
+    {
+      "order": 3,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "构造 deleted=1、onHot=false 的 XhyActivity，调用 activityMapper.updateByPrimaryKeySelective(activity) 逻辑删除 xhy_activity 并记录 result",
+      "targets": ["xhy_activity"],
+      "outcome": "主表记录被逻辑删除，result 为影响行数",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1127-L1131"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L596 if (userPointEnum != null) 成立时触发",
+      "action": "userPointService.clearPointRelation(id, ACTIVITY_ACTIVE) 经 pointRelationMapper.clearPointRelation 清理 xhy_point_relation 积分关系",
+      "targets": ["xhy_point_relation"],
+      "outcome": "活动活跃度积分规则关系被清除",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1133",
+        "xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L594-L599"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpUserService.deleteBySubjectIdAndType 先按 shId+subjectId 查 xhy_sign_up_info（为空抛 447），再 updateByExampleSelective 逻辑删除 xhy_sign_up_user、deleteBySuId 删 xhy_sign_up_request、logicDeleteById 删 xhy_sign_up_info",
+      "targets": ["xhy_sign_up_info", "xhy_sign_up_user", "xhy_sign_up_request"],
+      "outcome": "报名配置缺失抛 ValidateException（HTTP 200、业务码 447「未找到报名配置！」），否则报名数据三表逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L292-L307",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L446-L455"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "commentService.deleteBySubjectIdAndType(id,1) 经 commentMapper.updateByExampleSelective 把 zp_comment 中 subjectId=id、type=1 的记录置 deleted=true",
+      "targets": ["zp_comment"],
+      "outcome": "活动评论被逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1136",
+        "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L210-L217"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "organizersConfigService.logicDeleteByActivityId 先 selectByExample 查 zp_activity_organizers_config，再逐条 logicDeleteById 逻辑删除",
+      "targets": ["zp_activity_organizers_config"],
+      "outcome": "该活动的主办方配置全部逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1137",
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityOrganizersConfigServiceImpl.java#L21-L27"
+      ]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "signUpInfoService.deleteBySubjectId(id,shId) 经 signUpInfoMapper.updateByExampleSelective 把 xhy_sign_up_info 置 deleted=true",
+      "targets": ["xhy_sign_up_info"],
+      "outcome": "按 subjectId+shId 再执行一次报名配置逻辑删除",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1139",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L480-L489"
+      ]
+    },
+    {
+      "order": 9,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "返回主表更新影响行数 result，控制器以 ResponseUtil.ok(num) 响应",
+      "targets": ["/minaAdmin/activity/{id}/delete"],
+      "outcome": "HTTP 200、业务码 0，data 为 xhy_activity 逻辑删除影响行数",
+      "evidence": [
+        "xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1141",
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityController.java#L72-L73"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "db_write",
+      "target": "xhy_activity",
+      "detail": "activityMapper.updateByPrimaryKeySelective 将 deleted 置 1、onHot 置 false",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1131"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_point_relation",
+      "detail": "pointRelationMapper.clearPointRelation 清除活动积分规则关系",
+      "evidence": ["xhy-biz/xhy-biz-point/src/main/java/com/shy/db/service/impl/UserPointServiceImpl.java#L597"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_info",
+      "detail": "signUpInfoMapper.updateByExampleSelective 与 logicDeleteById 逻辑删除报名配置",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L488",
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L438"
+      ]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_request",
+      "detail": "requestMapper.updateByExampleSelective 按 suId 将报名申请置 deleted=true",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestWriteSupport.java#L39"]
+    },
+    {
+      "kind": "db_write",
+      "target": "xhy_sign_up_user",
+      "detail": "signUpUserMapper.updateByExampleSelective 按 suId 逻辑删除报名用户",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L302"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_activity_organizers_config",
+      "detail": "organizersConfigMapper.logicDeleteById 逐条逻辑删除主办方配置",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityOrganizersConfigServiceImpl.java#L26"]
+    },
+    {
+      "kind": "db_write",
+      "target": "zp_comment",
+      "detail": "commentMapper.updateByExampleSelective 把活动评论置 deleted=true",
+      "evidence": ["xhy-biz/xhy-biz-content/src/main/java/com/shy/db/service/impl/CommentServiceImpl.java#L216"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.deleteByArticleId (/info/server/homeSlide/deleteByArticleId)",
+      "detail": "远程删除 xhy-info-service 中 articleId=id、type=14 的首页轮播引用",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1124"]
+    },
+    {
+      "kind": "outbound_feign",
+      "target": "InfoClient.deleteByLinkId (/info/server/headLine/deleteByLinkId)",
+      "detail": "远程删除 xhy-info-service 中 linkId=id、type=5、shId 的头条链接引用",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1125"]
+    },
+    {
+      "kind": "transaction",
+      "target": "ActivityServiceImpl#delete",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖本地删除链路",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1122"]
+    },
+    {
+      "kind": "transaction",
+      "target": "SignUpUserBasicServiceImpl#deleteBySubjectIdAndType",
+      "detail": "@Transactional(rollbackFor=Exception.class) 覆盖报名用户/申请/配置的级联删除",
+      "evidence": ["xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L293"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "路径 id 或 shId 为空",
+      "result": "返回 HTTP 200、业务码 443",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityController.java#L68-L70",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "缺少必填请求参数或参数类型转换失败",
+      "result": "缺少参数返回 HTTP 200、业务码 443；类型失败返回 HTTP 200、业务码 445",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "按 shId+subjectId 查不到报名配置（signUpInfo == null）",
+      "result": "返回 HTTP 200、业务码 447「未找到报名配置！」",
+      "evidence": [
+        "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpInfoServiceImpl.java#L452-L453",
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L77-L84"
+      ]
+    },
+    {
+      "condition": "活动不存在时主表更新影响 0 行",
+      "result": "不抛业务异常，返回 HTTP 200、业务码 0 且 data=0，后续级联逻辑删除仍执行",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1127-L1141"]
+    },
+    {
+      "condition": "InfoClient 远程清理异常",
+      "result": "异常向上抛出并回滚事务，本地逻辑删除不生效",
+      "evidence": ["xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1122-L1125"]
+    }
+  ],
+  "uncertainties": [
+    "远程 Feign 清理先于本地写库且不受本地事务回滚保护，失败补偿策略未在切片中体现",
+    "InfoClient 入参常量 14（轮播类型）与 5（头条类型）的业务含义切片未说明",
+    "SignUpRequestWriteSupport.deleteBySuId 与各 mapper 动态 SQL 细节被截断"
+  ]
+}

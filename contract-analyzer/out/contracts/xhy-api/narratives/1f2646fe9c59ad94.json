@@ -1,0 +1,120 @@
+{
+  "summary": "管理端生日提醒列表接口，GET /admin/home/birthday_user_list，需管理端令牌（/admin 主体校验）、请求签名与 @RequestShId 租户注入。流程为按会员/任职视图与阳历+农历生日区间筛出候选用户，在内存中完成欠费/等级过滤与分页，再补充已处理备注、生日短信发送记录与职务展示信息；只读多张表，无写库与跨服务调用。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "控制器 parseJobIds 按逗号拆分并跳过非法片段；service 将 viewType 归一为会员/任职视图，month 为空取本周、否则整月，格式化 MM-dd 并换算农历起止",
+      "targets": ["xhy_user"],
+      "outcome": "得到视图类型、阳历/农历日期区间与 jobId 集合",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L363-L380", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L90-L99"]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 getMemberRepresentativeMemberIdMap(shId)（memberUserMapper.listUserMemberPairsByShId）取 userId→memberId 映射并计算欠费用户集合",
+      "targets": ["xhy_member_user", "xhy_member"],
+      "outcome": "得到会籍映射与欠费 userId 集合",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L202-L203", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberUserServiceImpl.java#L1055"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L210 if (viewType == VIEW_TYPE_OFFER) 成立时触发",
+      "action": "调用 listActiveOffersByShId(shId)（memberOfferMapper.selectByExample）读取有效任职，按 jobIdSet 与欠费过滤出 userId 集合",
+      "targets": ["xhy_member_offer"],
+      "outcome": "得到任职视图候选 userId 及 offerId；无有效任职时提前返回空结果",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L210-L237", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberOfferServiceImpl.java#L767"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L210 else !(viewType == VIEW_TYPE_OFFER) 成立时触发",
+      "action": "调用 getMemberMap（memberMapper.selectByExample 读取 xhy_member）与 memberHitsJobIds，按会员等级 jobId 与欠费过滤候选 userId",
+      "targets": ["xhy_member"],
+      "outcome": "得到会员视图候选 userId；会籍映射为空时提前返回空结果",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L238-L257", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L76"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "调用 userMapper.getBirthdayByShIdAndDate(...) 从 xhy_user 查询阳历+农历生日用户，按候选 userId 过滤并挂载会籍/任职 id",
+      "targets": ["xhy_user"],
+      "outcome": "得到过滤后的生日用户列表（含 memberId/offerId）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L259-L274", "xhy-biz/xhy-biz-actor/src/main/resources/com/shy/db/dao/XhyUserMapper.xml#L450-L464"]
+    },
+    {
+      "order": 6,
+      "condition": "仅在 filteredUsers 非空时触发（为空时已提前返回 total=0）",
+      "action": "调用 userBirthdayMapper.selectByExample(example) 查询 zp_user_birthday 本年度已处理记录，统计 processedCount 并作为条目 note",
+      "targets": ["zp_user_birthday"],
+      "outcome": "得到 processedCount 与 userId→note 映射",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L113-L121", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L418-L425"]
+    },
+    {
+      "order": 7,
+      "condition": "仅在当前页区间有数据时触发",
+      "action": "按 page/size 计算 fromIndex/toIndex 做内存分页，并调用 smsRecordMapper.selectNoticeNumberByThisYear(shId,BIRTHDAY_WISH) 读取 zp_sms_record",
+      "targets": ["zp_sms_record"],
+      "outcome": "得到当前页用户与已发送生日短信的 userId 集合 sendUserIds",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L123-L136", "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SmsRecordServiceImpl.java#L27"]
+    },
+    {
+      "order": 8,
+      "condition": "无条件（当前页非空后执行）",
+      "action": "调用 jobMapper.selectByExample(example) 读取 zp_job、chamberBranchMapper.selectByExample(example) 补充分支职务名，并汇总最高任职职务名",
+      "targets": ["zp_job", "zp_chamber_branch", "xhy_member_offer"],
+      "outcome": "得到 memberJobNameMap、offerInfoMap 与 highestOfferJobNameMap",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/JobServiceImpl.java#L848", "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L332"]
+    },
+    {
+      "order": 9,
+      "condition": "仅在 L357 if (needChamberName) 成立时触发",
+      "action": "调用 chamberMapper.selectByPrimaryKey(shId) 读取 zp_chamber 分会名称用于列表展示",
+      "targets": ["zp_chamber"],
+      "outcome": "列表项补充分会名称",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L357-L358"]
+    },
+    {
+      "order": 10,
+      "condition": "无条件（当前页非空后执行）",
+      "action": "convertToBirthday 组装 UserBirthday 的 offerInfo/jobName/offerJobName/processed 等字段，写回 list 后由控制器 ResponseUtil.ok(map) 返回",
+      "targets": ["HTTP 响应"],
+      "outcome": "HTTP 200、业务码 0，data 含 total/processedCount/list",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L149-L164", "xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L169-L170"]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "month 等参数类型转换失败（如非日期格式）",
+      "result": "返回 HTTP 200、业务码 445（参数类型转换或校验失败）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"]
+    },
+    {
+      "condition": "@RequestShId 无法取得登录租户上下文（未登录或会话失效）",
+      "result": "返回 HTTP 200、业务码 426（上下文注入缺失）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127", "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"]
+    },
+    {
+      "condition": "过滤后没有符合条件的生日用户（filteredUsers 为空）",
+      "result": "HTTP 200、业务码 0，total=0、list=[]、processedCount=0",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L105-L111"]
+    },
+    {
+      "condition": "page 或 size 小于 1（或为 null）",
+      "result": "归一为 page=1、size=10 后继续分页，不报错",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/UserBirthDayServiceImpl.java#L124-L125"]
+    },
+    {
+      "condition": "jobIds 中含非数字片段",
+      "result": "非法片段被忽略，仅保留可解析的 jobId 继续查询",
+      "evidence": ["xhy-api/src/main/java/com/shy/admin/controller/AdminHomeController.java#L373-L377"]
+    }
+  ],
+  "uncertainties": [
+    "VIEW_TYPE_OFFER/VIEW_TYPE_MEMBER 常量值未在 digest 中给出，仅由默认 viewType=1 推知默认会员视图。",
+    "getOfferInfoMap/getMemberJobNameMap/convertToBirthday 切片被截断，展示字段细节无法静态确认。",
+    "getOweFeeUserIds/getMemberMap/memberHitsJobIds 实现被截断，欠费与等级过滤条件未展开。",
+    "农历换算依赖 LunarUtils.solar2lunar（切片被截断），闰月等边界行为未知。",
+    "tablesRead 中 xhy_member/xhy_member_user 的读取经由被截断的 getMemberRepresentativeMemberIdMap 展开。"
+  ]
+}

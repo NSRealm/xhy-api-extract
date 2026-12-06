@@ -1,0 +1,82 @@
+{
+  "summary": "公开白名单接口（SecurityConfig 忽略路径，跳过认证与主体校验；另有全局 IP+URI 频控过滤器）。GET 接收可选 state，先读 Redis 预授权码缓存，未命中则获取 suite_access_token 并调用企业微信 get_pre_auth_code、set_session_info，再拼接第三方应用安装授权页 URL 后直接返回纯文本（非统一 JSON 包装）；无数据库、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（请求进入即执行）",
+      "action": "WechatWorkController.getTempAuthCodeUrl 接收可选 state，调用 wechatWorkUtil.getTempAuthCodeUrl(state)",
+      "targets": ["GET /wechatWork/getTempAuthCodeUrl", "state"],
+      "outcome": "进入工具方法获取预授权码",
+      "evidence": ["xhy-api/src/main/java/com/shy/wechatWork/WechatWorkController.java#L143-L146"]
+    },
+    {
+      "order": 2,
+      "condition": "仅在 L166 if (redisUtil.hasKey(REDIS_KEY_PRE_AUTH_TOKEN)) 时触发",
+      "action": "预授权码缓存命中：redisUtil.get(REDIS_KEY_PRE_AUTH_TOKEN) 直接作为 code 返回",
+      "targets": ["Redis 预授权码键"],
+      "outcome": "命中则不请求微信接口，直接进入 URL 拼接",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L164-L168"]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L166 else !(redisUtil.hasKey(REDIS_KEY_PRE_AUTH_TOKEN)) 时触发",
+      "action": "缓存未命中：getSuiteToken() 读缓存或 POST get_suite_token 获取并缓存 suite_access_token（依赖 getSuiteTicket），再 GET get_pre_auth_code 接口",
+      "targets": ["Redis suite_access_token 键", "微信 get_pre_auth_code"],
+      "outcome": "得到微信返回 JSON，进入 errcode 判定",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L168-L172", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L114-L132"]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L173 if (resObj.getInteger(\"errcode\") == 0) 时触发",
+      "action": "errcode==0 时取 pre_auth_code，redisUtil.set 按 expires_in 缓存，并 setSessionInfo(preAuthCode) 调 set_session_info 设置 auth_type=1",
+      "targets": ["Redis 预授权码键", "微信 set_session_info"],
+      "outcome": "预授权码写入缓存并设置授权配置",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L173-L178", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L186-L193"]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "String.format 拼接 https://open.work.weixin.qq.com/3rdapp/install?suite_id=&pre_auth_code=&redirect_uri=&state= 并直接返回字符串",
+      "targets": ["授权页 URL", "HTTP 响应"],
+      "outcome": "HTTP 200、text/plain 返回安装授权页 URL",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L64-L67"]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "企业微信预授权码/suite_access_token/suite_ticket 缓存键",
+      "detail": "hasKey/get 读缓存，redisUtil.set 写入 REDIS_KEY_PRE_AUTH_TOKEN 与 REDIS_KEY_SUITE_TOKEN（expires_in 秒）；suite_ticket 由 getSuiteTicket 从 Redis 读取",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L166-L175", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L116-L129", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L208-L210"]
+    },
+    {
+      "kind": "other",
+      "target": "企业微信开放接口 qyapi.weixin.qq.com",
+      "detail": "RestHttpUtil.sendGetRequest 调 get_pre_auth_code，sendPostRequestJson 调 get_suite_token 与 set_session_info（HTTP 远程调用，非 Feign）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/RestHttpUtil.java#L57-L59", "xhy-common/src/main/java/com/shy/common/util/RestHttpUtil.java#L62-L70", "xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L169-L170"]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缓存未命中且企业微信 get_pre_auth_code 返回 errcode 非 0",
+      "result": "不写入缓存，code 保持空串，仍返回 pre_auth_code 为空的授权页 URL（HTTP 200、text/plain，无异常）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L169-L180"]
+    },
+    {
+      "condition": "get_suite_token 响应不含 suite_access_token 字段",
+      "result": "token 保持空串并继续以空 token 发起 get_pre_auth_code 请求（HTTP 200）",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L118-L131"]
+    },
+    {
+      "condition": "Redis 中无 suite_ticket（未收到微信推送或已过期）",
+      "result": "getSuiteTicket 返回空串并作为 suite_ticket 提交，可能导致 suite_access_token 获取失败",
+      "evidence": ["xhy-common/src/main/java/com/shy/common/util/WechatWorkUtil.java#L208-L210"]
+    }
+  ],
+  "uncertainties": [
+    "Redis 缓存键常量值与缓存过期时间未在 digest 中展示。",
+    "微信接口网络异常（RestTemplate 抛错）时的全局映射未在切片中展示。",
+    "state 直接拼入 URL 未做 URL 编码，特殊字符可能影响授权链接。",
+    "该路径在安全白名单内，无鉴权与主体绑定。"
+  ]
+}

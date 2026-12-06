@@ -66,7 +66,22 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员端小程序已废弃的占位接口：POST /mina/wx/activity_user/multipartRegistration，处理器 multipartRegistration() 无任何入参并标注 @ApiDeprecated(version = "3.1.8")，直接返回 ResponseUtil.levelUp() 的 200 JSON 响应。/mina/** 匿名准入叠加 Bearer 令牌（Redis 会话）、开发环境内网免登、请求体缓存、签名校验与响应脱敏等全局横切。无数据库读写、无 Feign、无事务与事件副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 路由匹配 @PostMapping("multipartRegistration")，处理器 multipartRegistration() 无任何入参 | WxActivityUserController.multipartRegistration | 直接进入方法体，不解析业务参数 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityUserController.java#L246-L248` |
+| 2 | 无条件（前置校验通过后执行） | 方法保留 @ApiDeprecated(version = "3.1.8") 标记，属于 3.1.8 起废弃的旧版报名接口占位 | @ApiDeprecated | 接口仍可访问但标记为废弃，客户端应停止使用 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityUserController.java#L247` |
+| 3 | 无条件（前置校验通过后执行） | return ResponseUtil.levelUp()，不执行任何 DB 读写、Feign、事务与事件操作 | ResponseUtil.levelUp | HTTP 200、application/json 响应；levelUp 具体业务码未在静态事实中给出 | `xhy-api/src/main/java/com/shy/wx/controller/WxActivityUserController.java#L249`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20` |
+
+### 5.4 静态不可判定 / 待核实项
+
+- ResponseUtil.levelUp() 的响应体结构与业务码未在 digest 源码切片中展开，无法确认具体提示内容。
+- 接口无入参与校验，任意调用均直接返回 levelUp 响应（静态推断）。
+
+### 5.5 静态确定性行为证据表
 
 - 数据库读写：未在静态调用闭包中检测到直接表操作。
 

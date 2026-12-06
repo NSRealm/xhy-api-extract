@@ -64,8 +64,8 @@
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `401` | `application/json` | `json` |  |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76）或参数绑定/@Valid/@Validated 校验失败（BindException/MethodArgumentNotValidException -> GlobeExceptionHandler#L62-L66） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（2 处） |
 
 **主返回体线格式（JSON Schema）**：
@@ -90,7 +90,51 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：会员小程序更新名片接口（POST /mina/wx/update_member_card）：控制器校验登录态后把 BizCardInfo 拆成 User/Company/Member DTO 调用事务方法 WxUserInfoServiceImpl.updateMemberCard。在 /mina/** 匿名准入、Bearer/内网免登、签名校验等横切规则下，按 companyId>0、memberId>0 分支更新单位、单位内容、行业、会员、用户并两次保存表单答案；主要副作用是 xhy_company、xhy_form_answer、zp_company_content、xhy_member、xhy_user、zp_member_industry 写库。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | loginService.getByUserId 经 loginMapper.selectByExampleLimitOne 读 zp_login 校验登录态；formService.getGlobalFormConfig 经 formConfigMapper.selectByPrimaryKey 读 xhy_global_form_config 取单位池/用户池表单 ID | zp_login, xhy_global_form_config | login 为 null 返回业务码 401；userId==0 抛 NeedLoginException；取得 companyPool 与 userPool | `xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L126-L132`, `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L36-L42`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39` |
+| 2 | 仅在 L231 if (company.getCompanyId() > 0) 成立时触发 | companyService.findById → companyMapper.selectByPrimaryKey 读 xhy_company，回填单位名 | xhy_company | 得到原单位记录 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L103` |
+| 3 | 仅在 L110 if (content == null) 成立时触发 | companyContentMapper.insertSelective(companyContent) 写入 zp_company_content | zp_company_content | 新建单位内容 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111` |
+| 4 | 仅在 L110 else !(content == null) 成立时触发 | companyContentMapper.updateByPrimaryKeySelective(companyContent) 更新 zp_company_content | zp_company_content | 覆盖单位内容 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L114` |
+| 5 | 仅在 L231 if (company.getCompanyId() > 0) 成立时触发 | companyMapper.updateByPrimaryKeySelective 写 xhy_company；CompanyPoolFormSupport 同步单位名到 xhy_user、xhy_form_answer | xhy_company, xhy_user, xhy_form_answer | 单位与关联单位名更新 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/CompanyPoolFormSupport.java#L181-L183` |
+| 6 | 仅在 L117 if (company.getIndustryIds() != null) 成立时触发 | memberIndustryMapper.updateByExampleSelective 更新 zp_member_industry；其中新增行业另按 L71 if (!adds.isEmpty()) 走 batchInsertSelectiveWithoutGeneratedKeys(adds) | zp_member_industry | 行业关联更新或批量新增 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L288`, `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72` |
+| 7 | 仅在 L231 if (company.getCompanyId() > 0) 成立时触发 | formService.saveUserFieldAnswer 写单位池 xhy_form_answer：以 formConfig.companyPool 为 formId 构造答案后调用，内部按 exist 是否为空走插入或更新 | xhy_form_answer | 单位池答案保存 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L241-L246` |
+| 8 | 仅在 L248 if (memberFormDto.getMemberId() > 0) 成立时触发 | memberService.updateWithFields → memberMapper.updateByPrimaryKeySelective 写 xhy_member | xhy_member | 会员档案更新 | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormServiceImpl.java#L112` |
+| 9 | 无条件（前置校验通过后执行） | userService.checkMobileWithId → userMapper.selectByExampleLimitOne 读 xhy_user 校验手机号是否已被占用 | xhy_user | 被占用抛 ValidateException（HTTP 200/业务码 447） | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L166-L168` |
+| 10 | 无条件（前置校验通过后执行） | userService.updateById → userMapper.updateByPrimaryKeySelective 写 xhy_user | xhy_user | 用户资料落库 | `xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71` |
+| 11 | 仅在 L3738 if (exist == null) 成立时触发 | 用户池 formService.saveUserFieldAnswer 中 answerMapper.insertSelective(formAnswer)：SequenceUtils.getLongSequence 生成 id 并写 createTime/updateTime 后插入 xhy_form_answer | xhy_form_answer | 新增用户池表单答案记录，随后返回 result=1、业务码 0 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3738-L3742` |
+| 12 | 仅在 L3738 else !(exist == null) 成立时触发 | answerMapper.updateByPrimaryKeySelective(exist)：先 getFields 读 xhy_form_field 并按 resetAnswerMapKey 重排答案键，再更新 xhy_form_answer | xhy_form_answer, xhy_form_field | 覆盖已有用户池表单答案，随后返回 result=1、业务码 0 | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3743-L3749` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_form_answer`：answerMapper.insertSelective / updateByPrimaryKeySelective 保存单位池、用户池答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3742`）
+- **db_write** `zp_company_content`：companyContentMapper.insertSelective / updateByPrimaryKeySelective（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L111`）
+- **db_write** `xhy_company`：companyMapper.updateByPrimaryKeySelective 与 updateStaffCompanyName（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L116`）
+- **db_write** `xhy_member`：memberMapper.updateByPrimaryKeySelective（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberFormServiceImpl.java#L112`）
+- **db_write** `xhy_user`：userMapper.updateByPrimaryKeySelective 与 updateStaffCompanyName（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L71`）
+- **db_write** `zp_member_industry`：memberIndustryMapper.batchInsertSelectiveWithoutGeneratedKeys / updateByExampleSelective（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserIndustryServiceImpl.java#L72`）
+- **transaction** `WxUserInfoServiceImpl.updateMemberCard`：@Transactional(rollbackFor=Exception.class)（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/WxUserInfoServiceImpl.java#L228`）
+
+### 5.3 边界条件与异常分支
+
+- userId 无未删除登录记录 → 返回 HTTP 200、业务码 401（`xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L126-L129`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L79-L81`）
+- login.getUserId() == 0 → 抛 NeedLoginException，HTTP 200、业务码 447（`xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L130-L132`）
+- 单位分支 company 为 null 或 id 为 null → 抛 ValidateException（数据异常），业务码 447（`xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/CompanyWriteServiceImpl.java#L101`）
+- 手机号与其他用户重复 → 抛 ValidateException（手机号码已被占用），业务码 447（`xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L168`）
+- 缺少必填参数 shId/userId/companyId → 返回 HTTP 200、业务码 443（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- 参数类型转换失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- CompanyWriteServiceImpl#L97-L121 与 UserIndustryServiceImpl 源码被截断，行业同步触发点未完全展开，zp_member_industry 写入按闭包归入单位更新分支。
+- CompanyPoolFormSupport#L181/L183 对应 XhyCompanyMapper.xml 的具体更新列未展开；内层事务传播行为未静态确认。
+- FormServiceImpl#L3743-L3749 的 resetAnswerMapKey、getFields 下层实现被切片截断，答案键重排细节未完全静态确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

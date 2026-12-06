@@ -1,0 +1,156 @@
+{
+  "summary": "导入执业登记预检接口，POST /mms/practitioner/importPracticingRegistrationPreview，以 multipart 上传文件。受 Bearer 令牌认证（开发环境内网免登）、请求签名与参数解析横切规则约束。先读行业分类、从业类型配置与导入表单字段（needRegistration=true，按 companyId 过滤并校验字段名不重复），再用 EasyExcel 解析上传行，超过 5000 条抛 447，最后生成 impKey 将裁剪后的导入行写入 Redis（600 秒）并返回 impKey 与 total，本接口不写库。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "classificationService.getTagNameIdMap(shId, INDUSTRY) 查行业分类：classificationMapper.selectByExample(example) 读 xhy_classification",
+      "targets": [
+        "xhy_classification"
+      ],
+      "outcome": "得到 tagName -> id 映射，供行解析时把行业名转为 id",
+      "evidence": [
+        "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L341-L348"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "practitionerTypeService.getTypeInfo(practitionerType) 查从业类型配置：configMapper.getTypeInfo 读 xhy_actor_type、xhy_practitioner_type_config、zp_cert",
+      "targets": [
+        "xhy_actor_type",
+        "xhy_practitioner_type_config",
+        "zp_cert"
+      ],
+      "outcome": "得到 ActorTypeVo（含 formId、registrationFormId）；typeInfo 为 null 时抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L95-L98"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L103 if (needRegistration) 成立时触发",
+      "action": "showRegistrationNo(shId, practitionerType) 查 xhy_no_rule 判断是否展示登记编号，不展示时过滤 REGISTRATION_NO 字段；formService.getImportFields 读 xhy_form_field 并校验字段名不重复",
+      "targets": [
+        "xhy_no_rule",
+        "xhy_form_field"
+      ],
+      "outcome": "得到导入字段列表与 fieldMap；字段名重复抛 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-no/src/main/java/com/shy/db/service/impl/XhyNoServiceImpl.java#L460-L470",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2671-L2691"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "EasyExcel.read(file.getInputStream(), new PracticingInstitutionImportListener(...)).headRowNumber(1).doReadSync() 解析上传文件，逐行填充 importData",
+      "targets": [
+        "上传 Excel 文件"
+      ],
+      "outcome": "得到 List<PractitionerImportBo> importData（文件内容非法由 Excel 读取异常上抛）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L114-L121"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "无条件（Excel 解析完成后执行）",
+      "action": "校验 importData.size() 是否超过 5000 条，超限抛 ValidateException",
+      "targets": [
+        "importData 行数"
+      ],
+      "outcome": "超过 5000 条时返回 HTTP 200、业务码 447",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L122-L124"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "UUIDGen.getUUID() 生成 impKey，ImportCacheJsonUtils.toJson(importData) 裁剪字段后 redisUtil.set(impKey, json, 600) 写 Redis 缓存",
+      "targets": [
+        "Redis impKey 预检缓存"
+      ],
+      "outcome": "预检数据写入 Redis 并设置 600 秒过期",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L126-L128",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L184-L187"
+      ]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（前置校验通过后执行）",
+      "action": "组装结果 map（impKey、total=importData.size()）并由 ResponseUtil.ok(map) 返回",
+      "targets": [
+        "响应体 impKey/total"
+      ],
+      "outcome": "HTTP 200、业务码 0，data 含 impKey 与 total",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L130-L132"
+      ]
+    }
+  ],
+  "sideEffects": [
+    {
+      "kind": "redis",
+      "target": "impKey 预检缓存（UUID 键）",
+      "detail": "redisUtil.set(impKey, ImportCacheJsonUtils.toJson(importData), 600) 写入 600 秒过期缓存，供 importPracticingRegistrationData 落库时读取",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L128",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L186-L187"
+      ]
+    }
+  ],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "从业类型配置不存在（getTypeInfo 返回 null）",
+      "result": "HTTP 200、业务码 447，提示“未找到从业类型！”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L96-L97"
+      ]
+    },
+    {
+      "condition": "导入表单字段名称重复",
+      "result": "HTTP 200、业务码 447，提示“字段名称重复：{}”",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2677-L2679"
+      ]
+    },
+    {
+      "condition": "解析出的导入行数超过 5000",
+      "result": "HTTP 200、业务码 447，提示“单次导入数据建议不超过5000条”",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerImportServiceImpl.java#L122-L123"
+      ]
+    },
+    {
+      "condition": "缺少 multipart 文件或必填参数 file/shId/practitionerType/companyId",
+      "result": "HTTP 200、业务码 443（MissingServletRequestParameterException -> GlobeExceptionHandler）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L73-L76",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "参数类型转换失败（shId/practitionerType/companyId 非法）",
+      "result": "HTTP 200、业务码 445（MethodArgumentTypeMismatchException）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97"
+      ]
+    },
+    {
+      "condition": "类型归属校验失败：typeId 为空、shId 为空或类型不存在/不属于该协会",
+      "result": "HTTP 200、业务码 447（类型 id 不能为空！/协会 id 不能为空！/类型不存在！）",
+      "evidence": [
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L314-L319"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "PracticingInstitutionImportListener 内部行解析、字段映射与单元格校验规则未被切片，具体导入校验无法静态判定。",
+    "ImportCacheJsonUtils 仅按 FIELD_FILTER 裁剪字段，白名单内容未展开，缓存 payload 的精确字段集不确定。",
+    "导入模板列顺序与必填列由表单配置（xhy_form_field 数据）动态决定。",
+    "Redis 写入失败时 RedisUtil.set 仅记录日志并返回 false，接口仍会返回 impKey。"
+  ]
+}

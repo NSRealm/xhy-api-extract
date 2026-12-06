@@ -52,7 +52,7 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 
 **主返回体线格式（JSON Schema）**：
@@ -222,7 +222,29 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端只读接口 GET /minaAdmin/activity/categoryList（活动分类列表）：shId 取自 @RequestShId，branchId 为带默认值 0 的可选查询参数。请求经 admin_required 安全链（Bearer 会话、管理端主体校验、签名与频控等横切）后，getClassification 固定以 ClassificationTypeEnum.ACTIVITY 和 isShow=true 调用 classificationService.getListByType，最终 classificationMapper.selectByExample 读取 xhy_classification。无写库、无事务、无 Feign 副作用。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（前置校验通过后执行） | 接收 @RequestShId 注入的 shId 与 @RequestParam(defaultValue="0") 的 branchId，调用 activityService.getClassification(shId, branchId)。 | shId, branchId, activityService.getClassification | 参数绑定成功后进入服务层；branchId 空白/缺失按 0 处理。 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityController.java#L163-L166` |
+| 2 | 无条件（前置校验通过后执行） | ActivityServiceImpl.getClassification 转调 classificationService.getListByType(shId, ClassificationTypeEnum.ACTIVITY.getType(), true)，固定按活动分类类型与 isShow=true 查询。 | activityService.getClassification, ClassificationTypeEnum.ACTIVITY | 进入分类查询服务；branchId 参数未被该调用使用。 | `xhy-biz/xhy-biz-activity/src/main/java/com/shy/db/service/impl/ActivityServiceImpl.java#L1824-L1827` |
+| 3 | 无条件（前置校验通过后执行） | ClassificationServiceImpl.getListByType 三参重载转调六参重载，parentId、sortField、sortType 传 null。 | ClassificationServiceImpl.getListByType | 进入实际查库重载方法。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L38-L41` |
+| 4 | 无条件（前置校验通过后执行） | 构造 ZPExample，classificationMapper.selectByExample(example) 读取 xhy_classification：条件 shId、type、deleted=0，isShow=true 时附加 isShow=1，parentId 为 null 不追加父级条件，排序 sort_order asc, id。 | xhy_classification, classificationMapper.selectByExample | 得到当前租户下可见的活动分类列表。 | `xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/ClassificationServiceImpl.java#L44-L59` |
+| 5 | 无条件（前置校验通过后执行） | 控制器用 ResponseUtil.ok 包装分类列表直接返回。 | ResponseUtil.ok | 返回 HTTP 200、业务码 0，data 为分类数组。 | `xhy-api/src/main/java/com/shy/minaAdmin/controller/MinaActivityController.java#L166` |
+
+### 5.3 边界条件与异常分支
+
+- branchId 传入非整数等无法转换的值 → 返回 HTTP 200、业务码 445（MethodArgumentTypeMismatchException 由 GlobeExceptionHandler 处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- @RequestShId 上下文注入缺失（未登录、令牌失效或非管理端主体） → 返回 HTTP 200、业务码 426（NoAuthorityException 由 GlobeExceptionHandler 处理）。（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- branchId 参数在控制器与 getClassification 中均未参与查询条件，其真实用途（如分部筛选）未在 digest 中体现。
+- isShow 固定传 true，分类是否被过滤仅由 isShow=1 决定，具体业务含义需结合分类管理侧接口确认。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 

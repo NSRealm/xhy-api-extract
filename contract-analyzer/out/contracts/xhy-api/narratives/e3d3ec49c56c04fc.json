@@ -1,0 +1,131 @@
+{
+  "summary": "GET /mms/user/staffList 分页查询单位员工列表，并为带流程的员工补充当前节点与可操作人信息。需 Bearer 令牌认证，受请求签名、空白参数转 null 与 MyBatis 慢 SQL 监控约束。核心流：PageHelper 分页后 memberMapper.getStaffListWithApplyInfo 关联读取 xhy_member/xhy_member_user/xhy_user/xhy_member_apply/zp_pay_notify，再按 processIds 批量读取 xhy_process/xhy_process_node/xhy_process_log 装配审批信息，最后回填 jobName 与 total，纯只读、无 Feign。",
+  "steps": [
+    {
+      "order": 1,
+      "condition": "无条件（Bearer 鉴权与参数绑定通过后执行）",
+      "action": "MmsUserController#staffList 接收必填 companyId/shId、可选 keyword、page(默认1)/size(默认10)，调用 memberService.staffListWithApplyInfo(shId,companyId,keyword,page,size)",
+      "targets": ["MmsUserController#staffList", "MemberServiceImpl#staffListWithApplyInfo"],
+      "outcome": "请求进入 MemberStaffServiceImpl 处理",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L248-L257",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberServiceImpl.java#L1114-L1117"
+      ]
+    },
+    {
+      "order": 2,
+      "condition": "无条件（进入 service 后先分页查询员工）",
+      "action": "PageHelper.startPage(page,size) 后 memberQueryService.getStaffListWithApplyInfo → memberMapper.getStaffListWithApplyInfo(shId,companyId,keyword) 读 xhy_member/xhy_member_user/xhy_user/xhy_member_apply/zp_pay_notify",
+      "targets": ["xhy_member", "xhy_member_user", "xhy_member_apply"],
+      "outcome": "得到 StaffVo 列表及分页信息（含可能为空的 processId）",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L112-L113",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberQueryServiceImpl.java#L433"
+      ]
+    },
+    {
+      "order": 3,
+      "condition": "仅在 L115 if (CollUtil.isNotEmpty(processIds)) 成立时触发",
+      "action": "从 StaffVo 提取非空 processId 后调用 processApplicationService.getCurOperateUserInfoBatch(shId,processIds) 批量装配流程处理人",
+      "targets": ["ProcessApplicationService#getCurOperateUserInfoBatch"],
+      "outcome": "得到 processId→ProcessUserBo 映射",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L114-L116",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/pipeline/ProcessApplicationService.java#L494-L496"
+      ]
+    },
+    {
+      "order": 4,
+      "condition": "仅在 L115 if (CollUtil.isNotEmpty(processIds)) 成立时触发",
+      "action": "getCurOperateUserInfo 内 processInstanceSupport.findByIds → processMapper.selectByExample(example) 读 xhy_process；findNodesByTemplateIdsAndNodeType → processNodeMapper.selectByExample(example) 读 xhy_process_node；processLogMapper.findNodeLogs(shId,processIds) 读 xhy_process_log 等",
+      "targets": ["xhy_process", "xhy_process_node", "xhy_process_log"],
+      "outcome": "得到流程实例、当前节点与节点日志数据",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L110-L120",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/support/ProcessInstanceSupport.java#L96-L104"
+      ]
+    },
+    {
+      "order": 5,
+      "condition": "仅在 L115 if (CollUtil.isNotEmpty(processIds)) 成立时触发",
+      "action": "buildOperateUserContext 后经 operateUserResolverRegistry.resolveBatch 批量解析候选人，逐流程 buildUserBo 回填 logOperateUserIds/auditResultType/reSubmit/canRevoke 与当前节点 nodeType/nodeName/canAudit",
+      "targets": ["ProcessUserBo", "OperateUserResolverRegistry#resolveBatch"],
+      "outcome": "每个流程得到当前节点、可操作人候选与是否可撤回/可审批标记",
+      "evidence": [
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L134-L192",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/process/operator/OperateUserResolverRegistry.java#L78-L111"
+      ]
+    },
+    {
+      "order": 6,
+      "condition": "无条件（员工查询与流程信息装配完成后执行）",
+      "action": "将 processUserBoMap 按 processId 回填到 StaffVo.processUserBo，并用 UserTypeEnum.getDescByUserType(userType) 设置 jobName，组装 map{list,total}",
+      "targets": ["StaffVo", "响应体"],
+      "outcome": "得到 list + total 分页结构（total 取 PageInfo.of 的 total）",
+      "evidence": ["xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L117-L127"]
+    },
+    {
+      "order": 7,
+      "condition": "无条件（组装完成后执行）",
+      "action": "Controller 用 ResponseUtil.ok(staffList) 包装返回",
+      "targets": ["响应体"],
+      "outcome": "HTTP 200、业务码 0，data 含 list 与 total",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L255-L256",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "sideEffects": [],
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求缺少必填参数 companyId 或 shId",
+      "result": "HTTP 200、业务码 443（缺少必填请求参数）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L83-L85"
+      ]
+    },
+    {
+      "condition": "companyId、shId、page、size 传入无法转换的数值",
+      "result": "HTTP 200、业务码 445（参数类型转换失败）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93"
+      ]
+    },
+    {
+      "condition": "page 或 size 未传",
+      "result": "按 controller 默认值 page=1、size=10 分页",
+      "evidence": ["xhy-api/src/main/java/com/shy/mms/controller/MmsUserController.java#L253-L254"]
+    },
+    {
+      "condition": "员工均无 processId（processIds 为空）",
+      "result": "跳过流程装配，仅返回 list/total，StaffVo 无流程信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L114-L116",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L106-L113"
+      ]
+    },
+    {
+      "condition": "当前时间不在节点 startTime/endTime 窗口内",
+      "result": "ProcessUserBo.canAudit=false，其余节点信息仍返回",
+      "evidence": ["xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessOperateUserServiceImpl.java#L165-L166"]
+    },
+    {
+      "condition": "正常查询",
+      "result": "HTTP 200、业务码 0，data 为 {list:[StaffVo], total:分页总数}",
+      "evidence": [
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/MemberStaffServiceImpl.java#L124-L127",
+        "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L7-L20"
+      ]
+    }
+  ],
+  "uncertainties": [
+    "getStaffListWithApplyInfo 的 XML（L1646-L1684）动态条件未展开，keyword 具体匹配字段未知。",
+    "zp_pay_notify 在该 SQL 中的关联口径未展开，仅知被读取。",
+    "PageHelper 复杂多表 SQL 下的 count 口径未确认，total 类型由 PageInfo 强制转 int。",
+    "各 OperateUserResolver 实现存在源码截断，候选人解析与组内成员明细规则未完全展开。",
+    "transNode/buildUserBo 等方法被截断，passNode/rejectNode 与 feeAmount 等字段取值细节未确认。"
+  ]
+}

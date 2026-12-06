@@ -12,7 +12,7 @@
 | 处理方法 | `com.shy.admin.controller.AdminSignUpController#auditRequest(java.lang.Integer,java.lang.Long,java.lang.Integer,java.lang.String,java.lang.Long)` |
 | 声明返回类型 | `java.lang.Object` |
 | 源码位置 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L284-L297` |
-| 行为复杂度 | `COMPLEX`（调用闭包方法数：230） |
+| 行为复杂度 | `COMPLEX`（调用闭包方法数：232） |
 
 > Javadoc: 报名请求审核
 
@@ -59,8 +59,8 @@
 | 触发类别 | HTTP | 业务码 `errno` | 媒体类型 | 正文类型 | 说明 |
 | --- | ---: | ---: | --- | --- | --- |
 | `return` | 200 | `0` | `application/json` | `json` |  |
-| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler） |
-| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换或校验失败（TypeMismatch/BindException -> GlobeExceptionHandler） |
+| `binding` | 200 | `443` | `application/json` | `json` | 缺少必填请求参数（MissingServletRequestParameterException -> GlobeExceptionHandler#L73-L76） |
+| `binding` | 200 | `445` | `application/json` | `json` | 参数类型转换失败（MethodArgumentTypeMismatchException -> GlobeExceptionHandler#L95-L97） |
 | `exception` | 200 | `426` | `application/json` | `json` | 上下文注入缺失（如 @RequestShId / @LoginInfo 抛出 NoAuthorityException -> GlobeExceptionHandler） |
 | `exception` | 200 | `447` | `application/json` | `json` | 业务校验/异常抛出（40 处） |
 
@@ -86,7 +86,63 @@
 
 ## 5. 接口行为说明
 
-*(当前为静态确定性行为骨架；可通过 `prepare_llm_slices.py` + `wf_narrate_behaviors.py` 补充自然语言条件行为说明)*
+> **行为摘要（LLM 辅助生成，已通过静态证据核验）**：管理端报名请求审核接口（POST /admin/signUp/auditRequest）。需管理端 Bearer 令牌与 /admin 主体类型校验，@RequestShId/@RequestUser 注入当前租户与操作人，requestId 必填、auditStatus 默认 1。流程先按租户校验报名请求存在，再在事务外对审核拒绝且微信已支付订单发起退款，然后在 transactionTemplate 内写审核结果并校验支付到账，按通过/拒绝分支更新报名人员、同步签到与证书、发布消息事件；审核通过还会触发异步自动开票，联动写发票、支付日志、表单答案等多张表。
+
+### 5.1 执行流程与条件分支
+
+| 步骤 | 触发条件 | 动作 | 操作对象 | 结果 / 异常 | 源码证据 |
+| ---: | --- | --- | --- | --- | --- |
+| 1 | 无条件（进入接口后首先执行） | 控制器注入 shId/optUserId 后调用 signUpTenantGuard.requireRequest(requestId, shId)，经 getByIdAndShId 按 id+sh_id 查询 xhy_sign_up_request | xhy_sign_up_request, requestId | requestId 缺失返回业务码 443；请求不存在抛 ValidateException（报名请求不存在！）业务码 447；注入缺失返回 426 | `xhy-api/src/main/java/com/shy/admin/controller/AdminSignUpController.java#L284-L297`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L36-L44`, `xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L86-L95` |
+| 2 | 无条件（租户归属校验通过后执行） | auditRequest 校验审核状态：auditStatus==0 时直接抛 ValidateException | auditStatus | 非法状态抛 ValidateException（审核状态值不合法！），业务码 447 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1013-L1017` |
+| 3 | 仅在 L1037 if (!Integer.valueOf(-1).equals(auditStatus)) 不成立（审核拒绝）且 L1046 if (notify == null \|\| notify.getRefundStatus() != 0 \|\| notify.getPayStatus() != 1) 不成立、支付方式为微信支付时触发退款 | refundBeforeAudit 在事务外取报名请求与 zp_pay_notify，调 signUpPaySpi.initiateOrderRefund(pyId) 发起微信退款并返回 wechatRefunded=true | zp_pay_notify, 支付网关退款 | 退款成功返回 true 供事务内复刻直接返回语义；非拒绝/未支付/已退款/非微信支付均跳过，退款抛异常则中止后续写库 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1035-L1056`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L541-L545` |
+| 4 | 无条件（退款前置未抛异常时执行） | transactionTemplate.executeWithoutResult 内执行 doAuditRequest：requestMapper.updateByPrimaryKeySelective(request) 更新 xhy_sign_up_request 的审核状态/备注/审核时间/审核人，再 signUpInfoMapper.selectByPrimaryKey 读取 xhy_sign_up_info，忽略状态再次更新后返回 | xhy_sign_up_request, xhy_sign_up_info | 审核字段落库；忽略状态（IGNORE）仅更新审核字段后结束；异常触发事务回滚 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1064-L1075`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L966-L970`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1095-L1100` |
+| 5 | 仅在 L1077 if (request.getPyId() > 0) 成立时触发；其中非微信支付标记待退款仅在 L1088 if (!notify.getPayType().equals(PayTypeEnum.MINA_PAY.getPayType())) 成立时触发 | 校验支付到账：非审核后缴费、审核通过但订单未支付且非现场支付时抛异常；拒绝且已支付时非微信支付调 signUpPaySpi.markWaitRefund，经 payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify 后直接返回 | zp_pay_notify | 未到账抛 ValidateException（报名所需支付金额尚未到账！）业务码 447；待退款分支只写审核字段与退款标记 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1077-L1092`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L459` |
+| 6 | 仅在 L1125 if (auditStatus == 1) 成立时触发；直报名/分销码子分支同时仅在 L1129 if (request.getCodeId() == 0 \|\| !isCompanyCode) 成立时触发 | 按 needPay/livePay 计算 registrationStatus 后 signUpUserMapper.batchUpdateSelective(needUpdates) 更新 xhy_sign_up_user，并发布培训学员变更、扫码批量与被代报名人短信事件 | xhy_sign_up_user | 报名人员状态置为 SUCCESS/AFTER_TO_PAY/SUCCESS_LIVE_PAY，回填 expireTime，管理员备注为空时带入审核备注 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1125-L1157`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L166-L172` |
+| 7 | 仅在 L1158 if (registerStatus == RegistrationStatusEnum.SUCCESS.getStatus()) 成立时触发 | userAttendWriteService.syncRegistrationAttends 经 userAttendMapper.batchInsertSelectiveWithoutGeneratedKeys(attends) 写 xhy_user_attend；addToCertAward 用 Redis 集合 SIGN_CERT_AWARD 记录资格；request.isLive 时发布 SignUpOfflinePayConfirmedEvent | xhy_user_attend, Redis SIGN_CERT_AWARD | 生成签到记录、记录证书资格；现场单发布补签事件 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L381`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1158-L1168` |
+| 8 | 仅在 L1129 else !(request.getCodeId() == 0 \|\| !isCompanyCode) 成立时触发 | 购买企业码场景发布 SignUpQrCodeEvent(codeId, subjectId, type) 生成企业码小程序码，不改报名人员状态 | SignUpQrCodeEvent | 由事件监听器异步生成企业小程序码 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1169-L1172` |
+| 9 | 仅在 L1125 if (auditStatus == 1) 不成立（审核拒绝/取消）时触发；直报名需同时满足 L1178 if (request.getCodeId() == 0 \|\| !isCompanyCode) | 将报名人员报名状态置为取消并 signUpUserMapper.batchUpdateSelective(needUpdates) 批量更新 xhy_sign_up_user，同时恢复表单选项计数 | xhy_sign_up_user | 报名人员状态改为取消；退款已在事务外完成或已标记待退款 | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1174-L1178`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171` |
+| 10 | 仅在 L1125 if (auditStatus == 1) 成立时触发 signUpPaySpi.autoInvoice；电子发票信息更新仅在 L106 if (expireIn == null \|\| !expireIn.equals(eleInvoice.getExpireIn())) 成立时触发 | 审核通过后异步自动开票：invoiceRecordMapper.updateByPrimaryKeySelective(invoiceRecord) 更新 zp_invoice_record、zpInvoiceOperateLogMapper.insertSelective(row) 写 zp_invoice_operate_log、eleInvoiceMapper.updateByPrimaryKeySelective(eleInvoice) 更新 xhy_ele_invoice_info | zp_invoice_record, zp_invoice_operate_log, xhy_ele_invoice_info | 开票记录状态推进并写开票操作日志；电子发票配置信息按需更新 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L269`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L390`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L62` |
+| 11 | 仅在 L1088 if (!notify.getPayType().equals(PayTypeEnum.MINA_PAY.getPayType())) 成立时触发 zp_pay_notify 更新；xhy_pay_log 插入仅在 L382 if (payLog == null) 成立、更新仅在 L387 if (payLog != null && payLog.getStatus() == 0) 成立时触发 | 自动开票链路回写支付通知与支付日志：payNotifyMapper.updateByPrimaryKeySelective(payNotify) 更新 zp_pay_notify、payLogMapper.insertSelective(payLog)/updateByPrimaryKeySelective(payLog) 写 xhy_pay_log | zp_pay_notify, xhy_pay_log | 支付通知状态与支付回调日志落库，供开票状态回写 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2037`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1991` |
+| 12 | xhy_invoice_retry 删除仅在 L60 if (task == null) 成立时触发，upsertBatch 写 xhy_invoice_retry仅在 L1862 if (failReason != null) 成立时触发；xhy_form_answer 写库仅在 L3254 if (exist.containsKey(entry.getKey())) 成立时触发 | 开票失败时 invoiceRetryMapper.deleteByInvoiceRecordId(invoiceRecordId)/upsertBatch(Collections.singletonList(task)) 维护 xhy_invoice_retry；answerMapper.batchInsertSelectiveWithoutGeneratedKeys/batchUpdateSelective/updateByExampleSelective 批量写 xhy_form_answer | xhy_invoice_retry, xhy_form_answer | 失败任务进入重试表并记录失败类型；开票所需表单答案按新增/覆盖落库 | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceRetryServiceImpl.java#L62`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceRetryServiceImpl.java#L65`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456` |
+
+### 5.2 副作用汇总
+
+- **db_write** `xhy_sign_up_request`：requestMapper.updateByPrimaryKeySelective(request) 更新审核状态/备注/审核时间/审核人（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRequestServiceImpl.java#L969`）
+- **db_write** `xhy_sign_up_user`：signUpUserMapper.batchUpdateSelective(needUpdates) 按审核结果批量更新报名人员报名状态/有效期/管理员备注（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpUserBasicServiceImpl.java#L171`）
+- **db_write** `zp_pay_notify`：payNotifyMapper.updateByPrimaryKeySelective(payNotify) 标记待退款/更新支付通知状态（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L459`）
+- **db_write** `xhy_user_attend`：userAttendMapper.batchInsertSelectiveWithoutGeneratedKeys(attends) 审核通过且报名成功时同步签到记录（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendWriteServiceImpl.java#L381`）
+- **db_write** `zp_invoice_operate_log`：zpInvoiceOperateLogMapper.insertSelective(row) 记录开票操作日志（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L390`）
+- **db_write** `zp_invoice_record`：invoiceRecordMapper.updateByPrimaryKeySelective(invoiceRecord) 更新发票记录状态（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L269`）
+- **db_write** `xhy_invoice_retry`：invoiceRetryMapper.deleteByInvoiceRecordId(invoiceRecordId) 与 invoiceRetryMapper.upsertBatch(Collections.singletonList(task)) 维护开票失败重试任务（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceRetryServiceImpl.java#L62`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceRetryServiceImpl.java#L65`）
+- **db_write** `xhy_pay_log`：payLogMapper.insertSelective(payLog) 与 payLogMapper.updateByPrimaryKeySelective(payLog) 写支付回调日志（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2037`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1991`）
+- **db_write** `xhy_ele_invoice_info`：eleInvoiceMapper.updateByPrimaryKeySelective(eleInvoice) 更新电子发票配置/缓存信息（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L62`）
+- **db_write** `xhy_form_answer`：answerMapper.batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective 批量写开票所需表单答案（`xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456`, `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572`）
+- **transaction** `transactionTemplate 审核写库事务 + @Async autoInvoice + @Transactional 退款/表单保存`：审核写库在 transactionTemplate.executeWithoutResult 内提交；doRefund/autoRefund 与 saveAnswers 为 @Transactional(rollbackFor=Exception.class)；自动开票 autoInvoice 标注 @Async 异步执行（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1023-L1024`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1790`）
+- **event** `Spring ApplicationEvent（SignUpAgentSmsEvent/SignUpOfflinePayConfirmedEvent/SignUpQrCodeEvent/SignUpAuditResultEvent/TrainingStudentChangedEvent/ActivityUserScanCodeBatchEvent）`：审核通过/拒绝时发布报名结果、短信通知、扫码、培训学员变更等事件，由监听器异步处理（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1155`, `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1195`）
+- **redis** `SIGN_CERT_AWARD / AUTO_INVOICE_ID / REFUND_KEY / FIELD_OPTION_COUNT / THIRD_REFUND_ID / INVOICE_TOKEN_REFRESH_LOCK`：审核链路写证书资格集合、自动开票标识、退款幂等键、表单选项计数与发票 Token 刷新锁（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpCertServiceImpl.java#L247`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1845`）
+- **other** `支付网关退款（signUpPaySpi.initiateOrderRefund）`：审核拒绝且微信支付已支付时在事务外发起外部退款 HTTP 调用，退款失败直接抛出由调用方重试（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1053-L1056`）
+
+### 5.3 边界条件与异常分支
+
+- 必填参数 requestId 缺失 → 返回 HTTP 200、业务码 443（缺少必填请求参数）（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L62-L66`）
+- requestId/auditStatus 参数类型转换或绑定失败 → 返回 HTTP 200、业务码 445（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L95-L97`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L91-L93`）
+- shId/optUserId 上下文注入缺失（@RequestShId/@RequestUser 抛 NoAuthorityException） → 返回 HTTP 200、业务码 426（`xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127`, `xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101`）
+- 报名请求不存在或不属于当前租户 → 返回 HTTP 200、业务码 447（报名请求不存在！）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpTenantGuard.java#L42`）
+- auditStatus 传入 0（非法审核状态） → 返回 HTTP 200、业务码 447（审核状态值不合法！）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1016`）
+- 非审核后缴费订单审核通过但支付金额未到账且非现场支付 → 返回 HTTP 200、业务码 447（报名所需支付金额尚未到账！）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1082`）
+- 审核通过时订单支付状态未完成（对公转账审核未处理） → 返回 HTTP 200、业务码 447（请先处理对公转账审核！）（`xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpRegistrationServiceImpl.java#L1203`）
+- 审核拒绝退款时未找到订单支付处理器或该订单不支持退款 → 返回 HTTP 200、业务码 447（未找到对应订单的支付处理器！/当前订单暂不支持退款！）（`xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2245`, `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2246`）
+
+### 5.4 静态不可判定 / 待核实项
+
+- auditStatus 常量取值（1 通过、-1 拒绝、IGNORE/APPROVE 具体值）未在摘要中给出。
+- 自动开票为 @Async 异步链路，写库结果与主接口返回解耦，失败仅落重试表。
+- 下游按支付类型策略分发（zp_pay_mch.type）走不同网关，具体分支依赖运行时数据。
+- 源码切片截断（24/230 方法），退款/开票外部 HTTP 的超时与重试细节未体现。
+- FormServiceImpl 写 xhy_form_answer 的完整触发路径被截断，仅按静态事实列出。
+- checkPayStatus（L1200-L1206）源码未展示，仅依据异常事实推断校验内容。
+
+### 5.5 静态确定性行为证据表
 
 **数据库读写**：
 
@@ -113,10 +169,8 @@
 | `write` (DML) | `zp_invoice_record` | L1125 if (auditStatus == 1) | `invoiceRecordMapper.updateByPrimaryKeySelective(invoiceRecord)` | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L269` |
 | `write` (DELETE) | `xhy_invoice_retry` | L60 if (task == null) | `invoiceRetryMapper.deleteByInvoiceRecordId(invoiceRecordId)` | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceRetryServiceImpl.java#L62` / XML `xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyInvoiceRetryMapper.xml#L68-71` |
 | `write` (INSERT) | `xhy_invoice_retry` | L1862 if (failReason != null) | `invoiceRetryMapper.upsertBatch(Collections.singletonList(task))` | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceRetryServiceImpl.java#L65` / XML `xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyInvoiceRetryMapper.xml#L28-44` |
-| `write` (INSERT) | `fail_type` | L1862 if (failReason != null) | `invoiceRetryMapper.upsertBatch(Collections.singletonList(task))` | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceRetryServiceImpl.java#L65` / XML `xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/XhyInvoiceRetryMapper.xml#L28-44` |
 | `read` (SELECT) | `xhy_global_form_config` | L1178 if (request.getCodeId() == 0 \|\| !isCompanyCode) | `formConfigMapper.selectByPrimaryKey(shId)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L38` |
 | `write` (DML) | `xhy_pay_log` | L382 if (payLog == null) | `payLogMapper.insertSelective(payLog)` | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2037` |
-| `write` (DML) | `xhy_pay_log` | L387 if (payLog != null && payLog.getStatus() == 0) | `payLogMapper.updateByPrimaryKeySelective(payLog)` | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L1991` |
 | `read` (SELECT) | `zp_pay_mch` | 无条件 | `payMchMapper.selectByPrimaryKey(id)` | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayMchServiceImpl.java#L61` |
 | `read` (SELECT) | `xhy_user_attend` | L1158 if (registerStatus == RegistrationStatusEnum.SUCCESS.getStatus()) | `userAttendMapper.selectByExample(example)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/UserAttendRegistrationWriteSupport.java#L126` |
 | `read` (SELECT) | `xhy_ele_invoice_info` | L1125 if (auditStatus == 1) | `eleInvoiceMapper.selectByExampleLimitOne(example)` | `xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L57` |
@@ -132,6 +186,8 @@
 | `read` (SELECT) | `xhy_sign_up_user` | L2501 if (noteFields.contains("participantName")) | `signUpUserMapper.getPaySubjectInfoByPayIds(ids,shId)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/impl/SignUpPaySubjectResolverImpl.java#L72` / XML `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUpUserMapper.xml#L1481-1496` |
 | `read` (SELECT) | `zp_chamber_branch` | L2516 if (noteFields.contains("branchId")) | `chamberBranchMapper.selectByPrimaryKey(id)` | `xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/impl/ChamberBranchServiceImpl.java#L276` |
 | `read` (SELECT) | `xhy_form_answer` | L106 if (record.getInvoiceHeaderAnswer() != null) | `answerMapper.selectByExample(example)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1227` |
+| `read` (SELECT) | `xhy_form_field` | L106 if (record.getInvoiceHeaderAnswer() != null) | `fieldMapper.selectByExample(example)` | `xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1487` |
+| `read` (SELECT) | `xhy_sign_up_request` | L2059 if (OrderTypeEnum.signUpOrderTypes().contains(notify.getOrderType())) | `signUserFeeMapper.getSignUserFees(shId,notifyId,goodsName)` | `xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/service/support/SignUpPayQuerySupport.java#L130` / XML `xhy-biz/xhy-biz-signup/src/main/resources/com/shy/db/dao/XhySignUserFeeMapper.xml#L83-101` |
 
 **业务异常 / 校验抛出**：
 
@@ -173,7 +229,7 @@
 
 **静态分析诊断与截断提示**：
 
-- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/230 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
+- `[INFO] SLICE_TRUNCATED`：LLM 源码切片仅保留前 24/232 个核心方法（完整 DB/Feign/异常已按全闭包统计）。
 
 **调用链源码切片索引**：
 
