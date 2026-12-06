@@ -1,0 +1,152 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "传入的 categoryIds 非空且其中包含在 xhy_category 表中 isList == 2 的栏目 ID",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L350",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L50-L54"
+      ],
+      "result": "抛出 cn.hutool.core.exceptions.ValidateException(\"文章栏目不合法！\")，返回 HTTP 200、业务码 447（JSON）并回滚事务"
+    },
+    {
+      "condition": "请求体 articleBo 中存在已同步文章（finalArticleBo != null），执行 else 分支仅设置 AtomicReference articleId 而未将 finalArticleBo.getId() 写回 article.setId(...)",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1381-L1388",
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L236"
+      ],
+      "result": "transactionTemplate.execute 返回原 article.getId()（若入参未传 id 则为 null），导致 articleBo.getId() 仍为原值或 null"
+    },
+    {
+      "condition": "传入的 articleBo.getCategoryIds() 为不可变集合（如 Arrays.asList 或 Collections.singletonList）且 dbCategoryIds 非空时执行 categoryIds.removeAll(dbCategoryIds)",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L354-L355"
+      ],
+      "result": "若 categoryIds 不支持 removeAll 操作可能抛出 UnsupportedOperationException 并回滚事务"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "当依据标题+发布时间（或 oldHtmlId）未查到已存在文章（finalArticleBo == null）时，调用 articleDao.save(article) 向表 xhy_article 插入新文章记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1376-L1380"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article"
+    },
+    {
+      "detail": "当传入的 categoryIds 非空、通过合法性校验且去除已存在关联后生成的 articleCategoryList 非空时，调用 articleCategoryDao.batchInsert(articleCategoryList) 向表 xhy_article_category 批量插入文章栏目关联记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L347-L361"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article_category"
+    },
+    {
+      "detail": "事务块执行完成后，调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + article.getShId()) 通过 Redis SCAN 匹配前缀删除缓存 key",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1389",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L129"
+      ],
+      "kind": "cache_delete",
+      "target": "Redis (Constants.PC_ARTICLE_IDS + shId + \"*\")"
+    },
+    {
+      "detail": "事务块执行完成后，调用 redisUtil.del(Constants.WX_HOME_NEWS + article.getShId()) 删除微信小程序首页资讯缓存 key",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1390",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L102"
+      ],
+      "kind": "cache_delete",
+      "target": "Redis (Constants.WX_HOME_NEWS + shId)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 POST 请求体 XhyArticleBo，调用 articleService.pushArticle(articleBo)，并在执行完毕后返回 articleBo.getId()",
+      "condition": "请求路径匹配 /**/server/**（跳过认证与主体校验）且请求体完成反序列化",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L233-L236"
+      ],
+      "order": 1,
+      "outcome": "开启 @Transactional(rollbackFor = Exception.class) 事务并进入推送逻辑",
+      "targets": [
+        "InfoServer.pushArticle",
+        "ArticleServiceImpl.pushArticle"
+      ]
+    },
+    {
+      "action": "若 article.getPublishTime() == null 则设为当前时间 new Date()；先按 shId、deleted=0、publishTime、title（及可选排除 id）调用 articleDao.getOneByTitleAndPublishTime 查重",
+      "condition": "进入 ArticleServiceImpl.pushArticle",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1366-L1369",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L373-L382"
+      ],
+      "order": 2,
+      "outcome": "得到初步判重结果 articleBo",
+      "targets": [
+        "XhyArticle"
+      ]
+    },
+    {
+      "action": "调用 articleDao.getByOldHtmlId(article.getShId(), article.getOldHtmlId()) 按 shId、deleted=0、oldHtmlId 覆写查重结果 articleBo",
+      "condition": "CommonUtil.isNotBlank(article.getOldHtmlId()) 成立时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1370-L1373",
+        "xhy-common/src/main/java/com/shy/common/util/CommonUtil.java#L394-L395",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L364-L369"
+      ],
+      "order": 3,
+      "outcome": "确定最终已存在文章引用 finalArticleBo",
+      "targets": [
+        "XhyArticle"
+      ]
+    },
+    {
+      "action": "在 transactionTemplate.execute 中，若 finalArticleBo == null 则设置 publishStatus = 1、调用 article.initArticle() 并通过 articleDao.save(article) 写入表 xhy_article，将新生成 ID 存入 articleId；否则直接使用 finalArticleBo.getId() 存入 articleId",
+      "condition": "进入编程式事务块 transactionTemplate.execute",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1375-L1383"
+      ],
+      "order": 4,
+      "outcome": "完成文章主表幂等落库并确定 articleId",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "调用 addArticleCategory：若 categoryIds 非空，先通过 categoryDao.checkCategory 查询表 xhy_category（存在 isList == 2 则抛出 ValidateException(\"文章栏目不合法！\")，业务码 447），再查询已关联栏目并过滤重复后，若生成列表非空则调用 articleCategoryDao.batchInsert 写入表 xhy_article_category",
+      "condition": "article.getCategoryIds() 非空时执行写入，为空时直接跳过",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1385",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-L362",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L49-L55",
+        "xhy-info-service/src/main/java/com/info/entity/common/XhyBaseDaoImpl.java#L58-L60",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleCategoryDaoImpl.java#L76-L80"
+      ],
+      "order": 5,
+      "outcome": "完成文章与栏目的增量关联写入（不合法栏目将触发异常并回滚）",
+      "targets": [
+        "xhy_category",
+        "xhy_article_category"
+      ]
+    },
+    {
+      "action": "将事务回调返回值写入 article.setId(id)，依次调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + article.getShId()) 与 redisUtil.del(Constants.WX_HOME_NEWS + article.getShId()) 清理缓存",
+      "condition": "transactionTemplate.execute 成功返回后",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1388-L1390",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L129"
+      ],
+      "order": 6,
+      "outcome": "清理 PC 与微信端文章缓存并由 Controller 返回 articleBo.getId()（HTTP 200 JSON）",
+      "targets": [
+        "RedisUtil.batchDel",
+        "RedisUtil.del"
+      ]
+    }
+  ],
+  "summary": "内部服务端免认证 POST 接口（/info/server/pushArticle），在事务中依据标题+发布时间或 oldHtmlId 对文章做幂等判重并保存新文章到 xhy_article，校验栏目表 xhy_category 后增量关联写入 xhy_article_category，最后清理 PC 与微信端 Redis 缓存并返回文章 ID。",
+  "uncertainties": [
+    "article.initArticle()、new XhyArticleCategoryBo().genArticleCategoryList(...) 与 articleCategoryDao.batchInsert(...) 的具体实现未在源码切片中展开；事务外层声明了 @Transactional 而内部又嵌套使用 transactionTemplate.execute，其传播行为及异常触发后 Redis 清理不会执行（仅当内层或后续发生异常时外层事务整体回滚）；请求体 @RequestBody XhyArticleBo 为 null 或缺失时（如未开启全局校验）可能引发 NullPointerException。"
+  ]
+}

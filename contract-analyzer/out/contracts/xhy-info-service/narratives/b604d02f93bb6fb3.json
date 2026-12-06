@@ -1,0 +1,111 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "JSON 解析失败或 root == null（如空请求体或非法 JSON）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L530-L541",
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleProofreadController.java#L70-L73"
+      ],
+      "result": "parseCallback 抛出 BizException(CALL_FAILED)，控制器捕获后记录错误日志并返回 HTTP 500 纯文本 \"fail\""
+    },
+    {
+      "condition": "回调 JSON 缺少 jobId（data 与 root 中均为空白）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L161-L164",
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleProofreadController.java#L68-L69"
+      ],
+      "result": "记录错误日志后直接返回，控制器返回 HTTP 200 纯文本 \"success\""
+    },
+    {
+      "condition": "按 jobId 未查到任务或任务状态非 0/1（!isOpen(task)）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L166-L172",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L382-L385"
+      ],
+      "result": "幂等忽略该回调并直接返回，控制器返回 HTTP 200 纯文本 \"success\""
+    },
+    {
+      "condition": "回调未包含 detail 数组，且既不满足 failedState(data) 也不满足顶层 status != 0",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L187"
+      ],
+      "result": "记录错误日志后返回，控制器返回 HTTP 200 纯文本 \"success\""
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "当任务原状态为 0 或 1 且回调 data 包含 detail 数组时，更新 xhy_article_proofread_task 状态为 2 并写入 resultJson、itemCount、charCount、清空 failMessage；当回调为失败态（failedState(data) 或顶层 status != 0）时，更新 xhy_article_proofread_task 状态为 3 并写入截断后的 failMessage",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L173-L185",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L59-L81"
+      ],
+      "kind": "DB_WRITE",
+      "target": "xhy_article_proofread_task"
+    }
+  ],
+  "steps": [
+    {
+      "action": "免登录白名单接口接收可选字符串请求体 body，在 try/catch 中调用 articleProofreadService.acceptCallback(body)",
+      "condition": "请求进入 POST /admin/infoApp/article/proofread/callback（跳过登录与验签拦截）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleProofreadController.java#L65-L73"
+      ],
+      "order": 1,
+      "outcome": "正常完成返回 HTTP 200 \"success\"；抛出异常则记录日志并返回 HTTP 500 \"fail\"",
+      "targets": [
+        "AdminArticleProofreadController#callback",
+        "ArticleProofreadServiceImpl#acceptCallback"
+      ]
+    },
+    {
+      "action": "调用 parseCallback(body) 将 JSON 字符串解析为 JSONObject root，再调用 callbackData(root) 提取 data 对象及 jobId（优先 data.jobId，其次 root.jobId）",
+      "condition": "body 解析为 null 或抛异常时抛出 BizException(ArticleProofreadTexts.CALL_FAILED)；若 jobId 仍为空白则记录错误日志直接返回",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L155-L164",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L530-L550"
+      ],
+      "order": 2,
+      "outcome": "获得有效 callback data 与 jobId（或提前结束返回 \"success\"）",
+      "targets": [
+        "ArticleProofreadServiceImpl#parseCallback",
+        "ArticleProofreadServiceImpl#callbackData"
+      ]
+    },
+    {
+      "action": "调用 taskStore.findByJobId(jobId) 按 vendor 与 vendorJobId 查询 xhy_article_proofread_task（limit 1），校验任务存在且处于开放状态（status == 0 || status == 1）",
+      "condition": "task == null 记录错误日志返回；!isOpen(task) 直接幂等返回",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L165-L172",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L133-L141",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L382-L385"
+      ],
+      "order": 3,
+      "outcome": "定位到待更新的进行中审校任务",
+      "targets": [
+        "xhy_article_proofread_task",
+        "ArticleProofreadTaskStore#findByJobId"
+      ]
+    },
+    {
+      "action": "分支更新 xhy_article_proofread_task：若 data != null && data.getJSONArray(\"detail\") != null，则经 FounderResultParser.itemsOf 与 charCountOf 解析后调用 taskStore.finish 将状态从 0/1 更新为 2 并落库结果；否则若 data != null && FounderResultParser.failedState(data)，调用 taskStore.fail 将状态从 0/1 更新为 3 并记录失败原因；否则若 root.getInteger(\"status\") 非空且 != 0，同样调用 taskStore.fail 更新为 3；其余情况仅记录错误日志",
+      "condition": "任务处于 status in (0, 1)",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L173-L188",
+        "xhy-info-service/src/main/java/com/info/proofread/FounderResultParser.java#L19-L65",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L59-L81"
+      ],
+      "order": 4,
+      "outcome": "完成 xhy_article_proofread_task 任务终态落库，控制器返回 HTTP 200 \"success\"",
+      "targets": [
+        "xhy_article_proofread_task",
+        "ArticleProofreadTaskStore#finish",
+        "ArticleProofreadTaskStore#fail"
+      ]
+    }
+  ],
+  "summary": "方正智能审校异步回调接口（POST /admin/infoApp/article/proofread/callback）。免登录且跳过验签，解析回调 JSON 中的 jobId 并匹配 xhy_article_proofread_task 中处于未完成状态（0/1）的任务，按明细或失败状态更新为完成（2）或失败（3）并落库，成功返回 HTTP 200 \"success\"，解析或处理异常返回 HTTP 500 \"fail\"。",
+  "uncertainties": [
+    "FounderResultParser.toItem、readInt、isFailCode 及 ArticleProofreadTaskStore.clip 的具体实现细节未在源码切片中展开。",
+    "ArticleProofreadTexts.VENDOR 与 ArticleProofreadTexts.CALL_FAILED 的常量具体值未在切片中展开。"
+  ]
+}

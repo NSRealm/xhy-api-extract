@@ -1,0 +1,98 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "上下文注入缺失（如 @RequestShId 或 @RequestUser 无法解析时抛出 NoAuthorityException）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L286"
+      ],
+      "result": "由 GlobeExceptionHandler 捕获并返回 HTTP 200、businessCode=426 的 JSON 响应"
+    },
+    {
+      "condition": "Feign 接口 apiClient.expertList 返回的 map 中 list 字段为 null 或非 List 类型",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1365-L1367"
+      ],
+      "result": "代码未做判空即强转并调用 stream()，可能抛出 NullPointerException 或 ClassCastException"
+    },
+    {
+      "condition": "转换后的 expertInfoList 为空集合",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1368-L1379"
+      ],
+      "result": "跳过本地数据库已分配专家查询及 isAssigned 标识填充，直接原样返回 map"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "无条件同步调用 xhy-api 服务（POST /server/expert/list，com.shy.common.client.ApiClient#expertList）查询专家库列表",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1365"
+      ],
+      "kind": "feignCall",
+      "target": "com.shy.common.client.ApiClient POST /server/expert/list"
+    }
+  ],
+  "steps": [
+    {
+      "action": "通过请求体缓存合并、请求签名校验与防重放、管理端 Bearer 令牌认证及 @RequestShId / @RequestUser 注入后，将上下文 shId 覆盖写入请求体 expertSearchBo.shId，并调用 expertGroupService.expertList(expertSearchBo, userId)",
+      "condition": "POST /admin/declaration/expert/list 请求进入控制器且认证、签名及上下文注入通过",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L284-L290"
+      ],
+      "order": 1,
+      "outcome": "进入专家库列表查询服务逻辑",
+      "targets": [
+        "expertSearchBo",
+        "com.declare.service.impl.ExpertGroupServiceImpl#expertList"
+      ]
+    },
+    {
+      "action": "调用 Feign 客户端 com.shy.common.client.ApiClient#expertList（POST /server/expert/list，目标服务 xhy-api）获取专家列表分页数据 map，并将 map.get(\"list\") 转换为 List<DeclareExpertSimpleInfo>（expertInfoList）",
+      "condition": "无条件（每次进入 expertList 方法均执行）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1365-L1367"
+      ],
+      "order": 2,
+      "outcome": "获得基础专家列表 map 与 expertInfoList",
+      "targets": [
+        "com.shy.common.client.ApiClient POST /server/expert/list",
+        "expertInfoList"
+      ]
+    },
+    {
+      "action": "调用 expertGroupUserDao.getList(shId, groupId, declareId, null) 执行 baseMapper.getList 关联查询表 xhy_project_expert_group_user、xhy_project_expert_group、xhy_project_declaration，提取已分配专家 userId 集合 assignedUserIds",
+      "condition": "L1368 if (CollUtil.isNotEmpty(expertInfoList)) 成立",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1368-L1372",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectExpertGroupUserDaoImpl.java#L89-L92"
+      ],
+      "order": 3,
+      "outcome": "得到当前租户/工作组/申报下的已分配专家 userId 列表 assignedUserIds",
+      "targets": [
+        "xhy_project_expert_group_user",
+        "xhy_project_expert_group",
+        "xhy_project_declaration"
+      ]
+    },
+    {
+      "action": "遍历 expertInfoList，按 assignedUserIds.contains(userId) 设置每条记录的 isAssigned 标识并回写 map.put(\"list\", expertInfoList)；控制器封装返回 ApiResult.ok(map)",
+      "condition": "L1368 if (CollUtil.isNotEmpty(expertInfoList)) 成立后执行标识填充，否则直接返回原 map",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1374-L1379",
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L290"
+      ],
+      "order": 4,
+      "outcome": "返回 HTTP 200、businessCode=0 的 JSON 结果，包含标注了 isAssigned 的专家列表",
+      "targets": [
+        "expertInfoList",
+        "map"
+      ]
+    }
+  ],
+  "summary": "管理端专家库列表查询接口（POST /admin/declaration/expert/list）：注入登录租户 shId 与用户 userId 并以 shId 覆盖查询参数后，先通过 Feign（ApiClient POST /server/expert/list）从 xhy-api 获取基础专家列表；若结果非空，则再联合本地表查询当前申报/工作组已分配的专家 ID 并为每条专家记录填充 isAssigned 标识后返回，无数据库写操作。",
+  "uncertainties": [
+    "XhyProjectExpertGroupUserMapper.xml#L18-35 包含动态 <if> SQL 标签，三表（xhy_project_expert_group_user、xhy_project_expert_group、xhy_project_declaration）的具体联表条件与参数过滤逻辑未在源码切片中展开",
+    "下游 Feign 接口 xhy-api POST /server/expert/list（com.shy.server.ExpertServer#list）内部查询逻辑及 map 返回结构（除 \"list\" 键外）未展开",
+    "请求签名校验、Bearer 令牌认证、JSON 参数合并及慢 SQL 日志阈值（>1000ms）等横切切面的具体实现细节未展开"
+  ]
+}

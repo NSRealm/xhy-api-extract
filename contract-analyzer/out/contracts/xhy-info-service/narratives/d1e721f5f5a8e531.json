@@ -1,0 +1,204 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "Redis 分布式锁 Constants.MATERIAL_SYNC + appId 获取失败（已有同步任务或 Redis 操作抛出异常）时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L51-L53",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L642"
+      ],
+      "result": "tryLock 返回 false，Controller 直接返回 ResponseUtil.fail(456, \"素材正在努力同步中，请耐心等待！\")"
+    },
+    {
+      "condition": "缺少必填请求参数 appId 时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L50"
+      ],
+      "result": "由 GlobeExceptionHandler 返回 HTTP 200、业务码 443"
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入缺失时抛出 NoAuthorityException",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L50"
+      ],
+      "result": "由 GlobeExceptionHandler 返回 HTTP 200、业务码 426"
+    },
+    {
+      "condition": "异步方法内部调用微信接口抛出 WxErrorException 且错误码为 45009（接口调用频次超限）时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L125-L169"
+      ],
+      "result": "各素材同步 try/catch 块分别捕获异常、打印错误日志，并调用 mpService.clearQuota(appId) 清理配额，不中断后续类型同步，最终在 finally 中释放 Redis 锁"
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence() 检测到系统时钟回拨（nowTime < lastStamp）时",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L103"
+      ],
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")"
+    },
+    {
+      "condition": "COSClientUtils.getFileBytesFromUrl 传入空白 filePath 时",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L572"
+      ],
+      "result": "抛出 ValidateException(\"获取图片字节数组失败！\")（业务码 447）；在异步线程中发生时不会改变已返回的 HTTP 响应"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在 Controller 中对 Redis 键 Constants.MATERIAL_SYNC + appId 调用 setIfAbsent 加锁（过期时间 60*60*1000 毫秒），并在异步方法 finally 中调用 redisUtil.del 删除该锁键",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L51",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L637",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L641",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L173",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L95",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L97",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L101"
+      ],
+      "kind": "redis_lock",
+      "target": "Constants.MATERIAL_SYNC + appId"
+    },
+    {
+      "detail": "在 addImg、addNews、addVoice、addDraft 四个子流程中，当待插入列表 !materials.isEmpty() 时，均调用 wxMpMaterialDao.batchInsert(materials) 向表 xhy_wx_mp_material 批量写入素材记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L448-L450",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L506-L508",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L262",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L224"
+      ],
+      "kind": "db_write",
+      "target": "xhy_wx_mp_material"
+    },
+    {
+      "detail": "在 addImg 与 addNews 中将微信图片及封面缩略图上传至对象存储 COS（路径前缀 shy/{shId}/mp_material/）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L441-L445",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L490-L494"
+      ],
+      "kind": "oss_upload",
+      "target": "COS (shy/{shId}/mp_material/)"
+    },
+    {
+      "detail": "向微信公众平台接口拉取素材总数、草稿总数、图片列表、图文列表（及音频、草稿）并在错误码 45009 时调用 clearQuota",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L111-L112",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L131-L133",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L420-L421",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L463-L464"
+      ],
+      "kind": "external_api",
+      "target": "WeChat MP Material & Draft APIs"
+    }
+  ],
+  "steps": [
+    {
+      "action": "尝试获取 Redis 分布式锁 redisUtil.tryLock(Constants.MATERIAL_SYNC + appId, 60 * 60 * 1000)",
+      "condition": "POST /admin/infoApp/wxMaterial/syncMaterials 请求到达且参数绑定与 @RequestShId 注入完成",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L49-L53",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L643"
+      ],
+      "order": 1,
+      "outcome": "若加锁失败则直接返回 ResponseUtil.fail(456, \"素材正在努力同步中，请耐心等待！\")；若加锁成功则继续",
+      "targets": [
+        "com.shy.common.util.RedisUtil#tryLock"
+      ]
+    },
+    {
+      "action": "触发异步写库方法 materialService.syncMaterials(appId, shId)（标注 @Async(\"heavyTaskExecutor\") 与 @DataSource(DataSourceType.WRITE)），Controller 随即返回 ResponseUtil.ok()",
+      "condition": "Redis 加锁成功后",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L54-L55",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L99-L102"
+      ],
+      "order": 2,
+      "outcome": "HTTP 请求立即返回业务码 0，实际同步在 heavyTaskExecutor 线程池异步执行",
+      "targets": [
+        "com.info.service.impl.WxMaterialServiceImpl#syncMaterials"
+      ]
+    },
+    {
+      "action": "获取 WxMpService，查询 xhy_wx_mp_material 表中该 appId 已有 mediaId 映射（getExistMediaIdByAppId），并调用微信 materialCount() 与 countDraft() 获取各类素材总数",
+      "condition": "异步线程开始执行 syncMaterials",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L103-L122",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L511-L515",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyWxMpMaterialDaoImpl.java#L95-L100",
+        "xhy-common/src/main/java/com/shy/common/wechat/XhyWxOpenService.java#L35-L38"
+      ],
+      "order": 3,
+      "outcome": "取得已有 mediaIds 集合及各类型素材数量",
+      "targets": [
+        "xhy_wx_mp_material",
+        "com.info.dao.impl.XhyWxMpMaterialDaoImpl#getMaterialsByAppId"
+      ]
+    },
+    {
+      "action": "执行 addImg 同步图片素材：分页拉取微信图片，过滤已存在 mediaId 或空 URL 后转存至 COS，生成主键并当 !materials.isEmpty() 时批量插入表 xhy_wx_mp_material，随后将新图片 mediaId->cosUrl 合并进 mediaIds",
+      "condition": "在独立 try/catch 中执行；异常且为 WxErrorException(45009) 时调用 mpService.clearQuota(appId)",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L124-L134",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L412-L452"
+      ],
+      "order": 4,
+      "outcome": "新增图片素材写入 xhy_wx_mp_material 并更新内存 mediaIds 映射",
+      "targets": [
+        "xhy_wx_mp_material",
+        "com.info.service.impl.WxMaterialServiceImpl#addImg"
+      ]
+    },
+    {
+      "action": "执行 addNews 同步图文素材：先从 xhy_wx_mp_material 统计已有数量作为起始 offset（getExistMediaByAppIdAndType），分页请求微信 MATERIAL_BATCHGET_URL，跳过已存在 mediaId，将缺失 thumbMediaId 的缩略图上传至 COS，当 !materials.isEmpty() 时批量插入表 xhy_wx_mp_material",
+      "condition": "在独立 try/catch 中执行（addVideo 已被注释跳过）；异常且为 45009 时调用 clearQuota",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L135-L152",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L454-L509",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyWxMpMaterialDaoImpl.java#L91"
+      ],
+      "order": 5,
+      "outcome": "新增图文素材写入 xhy_wx_mp_material",
+      "targets": [
+        "xhy_wx_mp_material",
+        "com.info.service.impl.WxMaterialServiceImpl#addNews"
+      ]
+    },
+    {
+      "action": "依次在独立 try/catch 中执行 addVoice 与 addDraft 同步音频和草稿箱素材，按静态事实当 !materials.isEmpty() 时均调用 wxMpMaterialDao.batchInsert(materials) 写入表 xhy_wx_mp_material",
+      "condition": "addNews 之后执行；若发生 WxErrorException(45009) 调用 clearQuota",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L154-L169",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L262",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L224"
+      ],
+      "order": 6,
+      "outcome": "新增音频与草稿记录写入 xhy_wx_mp_material",
+      "targets": [
+        "xhy_wx_mp_material",
+        "com.info.service.impl.WxMaterialServiceImpl#addVoice",
+        "com.info.service.impl.WxMaterialServiceImpl#addDraft"
+      ]
+    },
+    {
+      "action": "在 finally 块中调用 redisUtil.del(Constants.MATERIAL_SYNC + appId) 删除同步锁键",
+      "condition": "无论异步同步正常结束或抛出 WxErrorException 均必然执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L170-L174",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L95",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L97",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L101"
+      ],
+      "order": 7,
+      "outcome": "释放 Redis 分布式锁",
+      "targets": [
+        "com.shy.common.util.RedisUtil#del"
+      ]
+    }
+  ],
+  "summary": "管理端异步触发微信公众号素材全量同步（图片、图文、音频及草稿，视频同步已注释）：先通过 Redis 分布式锁防重入并立即返回，再在异步写数据源线程中对比已有记录，将新增素材转存 COS 后批量写入 xhy_wx_mp_material，最后在 finally 中释放锁。",
+  "uncertainties": [
+    "addVoice（L228-L264）、addDraft（L177-L226）、XhyWxMpMaterialDaoImpl#getExistMediaByAppIdAndType（L91）、RedisUtil#del（L84-L104）、SequenceUtils#getLongSequence（L95-L125）以及 cosClientUtils.uploadFile/getExtByUrl 的具体源码体未在本接口切片中完整展开。",
+    "@Async(\"heavyTaskExecutor\") 线程池配置及 @DataSource(DataSourceType.WRITE) 数据源路由切面实现未在切片中展开。",
+    "若 addImg/addNews/addVoice/addDraft 中触发未捕获的 RuntimeException/ValidateException，外层仅捕获 WxErrorException，异常将抛给异步线程池处理器，锁仍由 finally 释放。"
+  ]
+}

@@ -1,0 +1,123 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带 Bearer Token（Authorization 头缺失或格式无效）或 Redis 中无对应认证会话（authentication == null）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L58-L60",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L116-L121",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L134-L136"
+      ],
+      "result": "抛出 AuthorityExpiredException（源码注释提及对应 errno 401，具体全局异常处理映射未在切片展开）"
+    },
+    {
+      "condition": "ExportTaskClient.addTask 返回 null 或 errno != 0",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExportTaskServiceImpl.java#L40-L42"
+      ],
+      "result": "抛出 ValidateException（result == null ? \"导出任务提交失败\" : result.getErrmsg()），HTTP 200，业务码 447"
+    },
+    {
+      "condition": "JsonUtils.objectToJson(dto) 发生 JsonProcessingException 或 dto == null",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/JsonUtils.java#L40-L49"
+      ],
+      "result": "返回空字符串 \"\"（异常时记录 error 日志），继续提交导出任务"
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入缺失",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L261"
+      ],
+      "result": "按全局契约（NoAuthorityException -> GlobeExceptionHandler）返回 HTTP 200、业务码 426"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "触发条件：请求头存在非空 Bearer Token 时，从 Redis（redisTokenStore.readAuthentication）读取当前认证主体信息",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L55-L57"
+      ],
+      "kind": "redis_read",
+      "target": "redisTokenStore"
+    },
+    {
+      "detail": "触发条件：认证主体获取成功且组装 ExportTaskBo 后，POST 调用 xhy-api 的 /server/exportTask/addTask 创建专家评审申报表批量导出任务",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExportTaskServiceImpl.java#L33-L39"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.ExportTaskClient /server/exportTask/addTask"
+    },
+    {
+      "detail": "触发条件：ExportTaskClient.addTask 返回 errno == 0 后，调用 taskHandler.beginDealTask() 触发导出任务处理",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExportTaskServiceImpl.java#L40-L45"
+      ],
+      "kind": "async_task",
+      "target": "taskHandler.beginDealTask()"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 @RequestShId Integer shId、@RequestBody DeclareApplyExportDto dto 和 HttpServletRequest，调用 tokenUtils.getPrincipal(request) 解析 Authorization 请求头 Bearer Token 并从 Redis 读取 XhyPrincipal",
+      "condition": "管理端请求进入 POST /admin/declaration/batchGetExpertReviewApplyDoc",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L259-L262",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L61",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L112-L137"
+      ],
+      "order": 1,
+      "outcome": "获取当前登录主体 XhyPrincipal；若 Token 缺失或 Redis 会话为空则抛出 AuthorityExpiredException",
+      "targets": [
+        "TokenUtils#getPrincipal",
+        "redisTokenStore"
+      ]
+    },
+    {
+      "action": "设置 dto.setNeedAttachments(true) 与 dto.setShId(shId)，并通过 JsonUtils.objectToJson(dto) 将参数序列化为 JSON 字符串",
+      "condition": "主体认证通过",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L263-L267",
+        "xhy-common/src/main/java/com/shy/common/util/JsonUtils.java#L40-L49"
+      ],
+      "order": 2,
+      "outcome": "得到绑定当前租户且包含附件导出标记的请求参数 JSON 字符串",
+      "targets": [
+        "DeclareApplyExportDto",
+        "JsonUtils#objectToJson"
+      ]
+    },
+    {
+      "action": "调用 exportTaskService.addExportTask(...) 构造 ExportTaskBo（含任务类型 DECLARE_EXPERT_REVIEW_APPLY_EXPORT、标题、JSON 参数、shId 与 principal.getUserId()），通过 Feign 客户端 com.shy.common.client.ExportTaskClient（路径 /server/exportTask/addTask）提交任务",
+      "condition": "参数准备完成",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L266-L267",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExportTaskServiceImpl.java#L32-L42"
+      ],
+      "order": 3,
+      "outcome": "若响应为 null 或 errno 非 0 则抛出 ValidateException（业务码 447）；成功则继续下一步",
+      "targets": [
+        "com.shy.common.client.ExportTaskClient /server/exportTask/addTask"
+      ]
+    },
+    {
+      "action": "调用 taskHandler.beginDealTask() 触发导出任务处理，控制器返回 ResponseUtil.ok()",
+      "condition": "ExportTaskClient 返回 errno == 0",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExportTaskServiceImpl.java#L45-L47",
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L268"
+      ],
+      "order": 4,
+      "outcome": "返回 HTTP 200、业务码 0 的成功响应",
+      "targets": [
+        "taskHandler.beginDealTask()"
+      ]
+    }
+  ],
+  "summary": "管理端批量导出专家评审申报表：校验 Bearer Token 获取登录主体，强制填充当前租户 shId 与 needAttachments=true 并序列化参数，经 ExportTaskClient 提交导出任务后触发任务处理器。",
+  "uncertainties": [
+    "ExportTaskServer#addTask 远端落库与任务处理细节、taskHandler.beginDealTask() 的异步执行实现未在切片中展开。",
+    "DeclareApplyExportDto 字段结构、TaskTypeEnum.DECLARE_EXPERT_REVIEW_APPLY_EXPORT 的具体枚举值，以及 AuthorityExpiredException 的全局异常响应码映射（源码注释提及 401）未在切片中直接证实。",
+    "在开发环境内网直连免登场景下，tokenUtils.getPrincipal(request) 强依赖请求头 Authorization 的行为与内网免登的交互未在切片中展开。"
+  ]
+}

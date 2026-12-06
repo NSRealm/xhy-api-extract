@@ -1,0 +1,395 @@
+# 签名、限流与请求/响应横切机制规则。
+# 覆盖范围：
+# 1. SignValidInterceptor（仅 xhy-api / xhy-declare-service / xhy-es / xhy-info-service 在 WebMvcConfig 中注册；xhy-super-admin / xhy-open-api / xhy-resource-service 未注册）
+# 2. RateLimitConfig$RateLimitFilter（7 个服务均扫描 com.shy.common，全部生效）
+# 3. TokenRateLimitAspect / @TokenRateLimit（7 个服务均扫描 com.shy.common 且开启 @EnableAspectJAutoProxy，全部生效）
+# 4. RequestBodyFilter、DesensitizationContextInterceptor+@DesensitizationData、@DomainMapping（xhy-api 与 xhy-info-service 各一套）、@JsonView、ConsoleVersionAutoRefreshFilter（仅 xhy-api）、@ApiDeprecated（纯元数据）
+# 5. 经逐服务核查（WebMvcConfig / WebConfig / Application），除已由其他规则建模的 TenantShIdInterceptor 外，各服务 WebMvcConfig.addInterceptors 未注册其他拦截器。
+
+- id: sign.request-signature
+  kind: signature
+  title: 请求签名校验与防重放
+  component: com.shy.common.interceptor.SignValidInterceptor
+  services: [xhy-api, xhy-declare-service, xhy-es, xhy-info-service]
+  registration: "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L46; xhy-declare-service/src/main/java/com/declare/config/web/WebMvcConfig.java#L36; xhy-es/src/main/java/com/es/config/web/WebMvcConfig.java#L36; xhy-info-service/src/main/java/com/info/config/web/WebMvcConfig.java#L50 (四处均未配置 addPathPatterns/excludePathPatterns，默认作用于 /**；xhy-super-admin、xhy-open-api、xhy-resource-service 未注册本拦截器)"
+  order: 55
+  match:
+    pathAnt: ["/**"]
+    uriContainsExclude:
+      # 以下按 SignValidInterceptor#urlNeedSign()（L93-L121）原文顺序复制；
+      # 注：L96 原文为 (!requestUri.contains("resource/cos") || requestUri.contains("authV2"))，authV2 例外见 runtimeConditions；
+      # L97-L99 为 toLowerCase().contains(...)，列于下方 uriContainsExcludeIgnoreCase。
+      - "/open/"
+      - "/api/"
+      - "/qr/"
+      - "resource/cos"
+      - "wechatWork"
+      - "activityLive"
+      - "/df/"
+      - "/error"
+      - "admin/signUp/batchSignUpByAdmin"
+      - "superAdmin"
+      - "getMinaSchema"
+      - "cdnDomain/getAvailableDomain"
+      - "dataSource/cdnDomain"
+      - "DataSource"
+      - "/favicon.ico"
+      - "/doc.html"
+      - "/dashboard/"
+      - "webjars"
+      - "/server/"
+      - "/wx/sign/secretKey"
+      - "/wx/user/wxLogin"
+      - "/wx/aiBot/config"
+      - "/wx/activity_user/pass"
+      # 以下为 SignValidInterceptor#isPublicReadOnly()（L134-L146）中的单串 contains 豁免（3 条双串 AND 条件见 pathAntExclude 与 runtimeConditions）
+      - "/comment/list"
+      - "wx/h5cache/setUrl"
+      - "/wx/interactive/getInteractiveMap"
+      - "/wx/chamberConfig/minaStyleConfig"
+      - "/wx/activity/canHandSign"
+      - "/wx/activity/agenda_list"
+      - "/dataSource/cdnDomain"
+      - "/wx/iconList"
+    uriContainsExcludeIgnoreCase:
+      - "notify"
+      - "callback"
+      - "resource/config"
+    pathAntExclude:
+      # isPublicReadOnly() 中 3 条双 String.contains AND 豁免的近似 Ant 匹配（精确逻辑见 runtimeConditions）
+      - "/**/wx/infoApp/news_events/**/detail**"
+      - "/**/wx/member_guide/**/detail**"
+      - "/**/wx/activity/**/*detailV3*"
+  runtimeConditions:
+    - "urlNeedSign() L96 精确语义：(!requestUri.contains(\"resource/cos\") || requestUri.contains(\"authV2\"))，即含 resource/cos 且同时含 authV2 时不豁免（当前 /resource/cos/** 位于未注册本拦截器的 xhy-resource-service）"
+    - "isPublicReadOnly() 中 3 条双 contains AND 豁免精确语义（不要求先后顺序或斜杠边界）：(contains(\"/wx/infoApp/news_events/\") && contains(\"/detail\"))、(contains(\"/wx/member_guide/\") && contains(\"/detail\"))、(contains(\"/wx/activity/\") && contains(\"detailV3\"))"
+    - "运行时跳过验签（urlNeedSign() L71-L90）：HTTP 方法为 OPTIONS；Referer 请求头含 \"doc.html\"；Content-Type（忽略大小写）含 \"multipart\"；客户端 IP（X-Real-IP 优先，否则 remoteAddr）命中 IpUtil.isInnerIp（回环、链路本地、站点本地及 10/8、172.16/12、192.168/16、127/8、169.254/16、0/8）"
+    - "客户端类型判定 isMina（getIsMina L235-L249）：将 ${minaCp.name:} 去首尾斜杠得 context（为空则一律非会员端），当 request 属性 HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE 以 \"/\" + context + \"/\" 开头（生产为 /mina/）时为会员端，否则为非会员端（/minaAdmin/**、/admin/**、/mms/**、/pcWeb/** 等均属非会员端）"
+    - "会员端旧版兼容豁免（L181-L184）：isMina 且 !isTokenSignEnabled(requestData) 且请求参数含 g_options 且其 toString().toLowerCase() 含 \"object\" 时直接放行"
+    - "会员端密钥分流（L293-L311, L329-L349）：isTokenSignEnabled 按参数 xh_id 查 Redis mina_release_version:{xh_id}；当 xh_id 缺失/非数字/多值、或快照缺失、或 releaseVersion >= \"5.8\"（Constants.MINA_TOKEN_SIGN_VERSION）时视为已启用，强制仅用 Authorization 头的 Bearer token 作 secretKey；否则（未达 5.8 灰度期）先尝试用 Bearer token 验签（兼容体验版 > 5.8），未通过再回退 RequestSignProperties.resolveSecretKey(true, minaVersion)：minaVersion >= \"5.6.0\" 用 request.sign.minaSecretKey（经 /wx/sign/secretKey RSA 下发，默认 TTL 86400s），否则用 request.sign.secretKey"
+    - "非会员端密钥（L314-L315）：固定使用 RequestSignProperties.resolveSecretKey(false, null)，即 Nacos 配置 request.sign.secretKey（@RefreshScope 支持热更新）"
+    - "防重放仅作用于非 GET 且非 HEAD 的请求（L197-L204）"
+  effect:
+    summary: 对命中路径的外部非 multipart/OPTIONS 请求校验时间戳新鲜度、参数 MD5 签名，并对非 GET/HEAD 请求做 Redis 签名去重防重放。
+    requires:
+      - in: header
+        name: sign
+        required: true
+        desc: "32 位小写 MD5（区分大小写比对）。算法：取 request.getParameterMap()（经 RequestBodyFilter/CachedJsonRequestWrapper 合并 <=1MB 的 POST/PUT/PATCH JSON 对象顶层字段或数组索引）；若 isMina 且 minaVersion >= 4.8 移除 g_route 与 g_options，若 < 4.8 标记 needEncode=true；若 !isMina 且 Content-Type 含 application/json 则按 queryString 拆出的 k=v（仅两段）移除 URL 查询参数。将剩余参数按 key 字典序升序，过滤 null、空 List/Map、JS 空白串（isJsBlank，对齐 JS /^\\s*$/，不含 U+001C-U+001F 但含 U+00A0/U+FEFF 等）、\"null\"、\"undefined\"，格式化为 key=value（Map/List 用 ObjectMapper 序列化，其余直接转串）以 & 拼接，尾部直接拼 signTimeStamp + secretKey；needEncode 时做类 JS encodeURI 编码；若 EmojiUtil.containsEmojiComprehensive 命中则对 emoji 及 CJK 扩展 B-H 做 UTF-8 百分号编码（encodeCompoundEmojis）；将 \\r\\n 统一替换为 \\n 后取 UTF-8 MD5 小写十六进制。"
+      - in: header
+        name: signTimeStamp
+        required: true
+        desc: "毫秒级 Unix 时间戳字符串，须满足 |System.currentTimeMillis() - Long.parseLong(signTimeStamp.trim())| <= ${request.sign.timestampTolerance:600000}（默认 ±10 分钟）"
+      - in: query
+        name: minaVersion
+        required: false
+        desc: "仅会员端（/${minaCp.name}/**）必填，缺失直接验签失败；决定 <4.8 encodeURI、>=4.8 移除 g_route/g_options 及灰度期 >=5.6.0 密钥选择"
+      - in: query
+        name: xh_id
+        required: false
+        desc: "仅会员端用于查询租户线上版本快照 Redis mina_release_version:{xh_id}；缺失或非整数时按已启用 token 签名处理"
+      - in: header
+        name: Authorization
+        required: false
+        desc: "会员端启用 token 签名时必填，格式为 \"Bearer <token>\"（TokenUtils.resolveBearerToken 按空格切分取第 2 段作为 secretKey）"
+    sideEffects:
+      - "非 GET/HEAD 请求验签通过后写 Redis：SETNX sign:replay:{HTTP方法}:{requestURI}:{sign} = \"1\"，TTL = max(1, timestampTolerance / 1000) 秒（默认 600s）"
+      - "验签或防重放失败抛 ValidateException 时，GlobeExceptionHandler 异步保存异常日志并生成 traceId"
+    failures:
+      - when: 缺少 sign 或 signTimeStamp 头、signTimeStamp 非合法 long、签名摘要不匹配、会员端缺少 minaVersion、启用 token 签名但缺少 Bearer token、或解析到的密钥为空
+        httpStatus: 200
+        errno: 447
+        errmsg: "签名检验失败！【traceId:{traceId}】"
+        via: "ValidateException(status=0) -> GlobeExceptionHandler#L102-L106 -> ResponseUtil.fail(447, msg, traceId)"
+      - when: "|now - signTimeStamp| > request.sign.timestampTolerance（默认 600000ms）"
+        httpStatus: 200
+        errno: 447
+        errmsg: "请求已过期，请检查设备时间后重试！【traceId:{traceId}】"
+        via: "ValidateException(status=0) -> GlobeExceptionHandler#L102-L106 -> ResponseUtil.fail(447, msg, traceId)"
+      - when: 非 GET/HEAD 请求在 TTL 窗口内重放相同 method + requestURI + sign（或 Redis setIfAbsent 异常返回 false）
+        httpStatus: 200
+        errno: 447
+        errmsg: "请勿重复提交！【traceId:{traceId}】"
+        via: "ValidateException(status=0) -> GlobeExceptionHandler#L102-L106 -> ResponseUtil.fail(447, msg, traceId)"
+  assumptions:
+    - "request.sign.secretKey、request.sign.minaSecretKey、request.sign.timestampTolerance 与 minaCp.name 均由 Nacos 远端配置提供，本地仓库未保存实际密钥值及生产覆盖值（源码默认 timestampTolerance=600000、minaKeyExpireSeconds=86400、minaCp.name=\"\"）"
+    - "POST/PUT/PATCH 的 application/json 请求体超过 RequestBodyFilter 1MB 上限时不会被包装，此时 getParameterMap() 不含 JSON 体字段，仅剩 URL/表单参数"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/interceptor/SignValidInterceptor.java#L29-L512"
+    - "xhy-common/src/main/java/com/shy/common/prop/RequestSignProperties.java#L16-L86"
+    - "xhy-common/src/main/java/com/shy/common/util/MinaReleaseVersionUtil.java#L20-L102"
+    - "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L22-L103"
+    - "xhy-common/src/main/java/com/shy/common/util/EmojiUtil.java#L15-L87"
+    - "xhy-common/src/main/java/com/shy/common/util/EmojiUtil.java#L284-L352"
+    - "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L112-L122"
+    - "xhy-common/src/main/java/com/shy/common/enums/Constants.java#L42-L48"
+    - "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L760-L768"
+    - "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L91-L106"
+    - "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L51-L56"
+    - "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L44-L50"
+    - "xhy-declare-service/src/main/java/com/declare/config/web/WebMvcConfig.java#L34-L37"
+    - "xhy-es/src/main/java/com/es/config/web/WebMvcConfig.java#L34-L37"
+    - "xhy-info-service/src/main/java/com/info/config/web/WebMvcConfig.java#L48-L51"
+
+- id: ratelimit.global-ip-uri
+  kind: rateLimit
+  title: 全局 IP+URI 频控与官网关闭开关过滤器
+  component: com.shy.common.config.RateLimitConfig$RateLimitFilter
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L45-L48"
+  order: 5
+  match:
+    pathAnt: ["/**"]
+    pathAntExclude:
+      - "/qr/**"
+      - "/resource/**"
+      - "/admin/**"
+      - "/**/wx/**"
+      - "/**/server/**"
+      - "/mms/**"
+      - "/pcWeb/**/article/list"
+      - "/pcWeb/**/article/getListByIds"
+      - "/pcWeb/**/article/categoryArticle"
+      - "/pcWeb/**/setting/childList"
+  runtimeConditions:
+    - "客户端 IP（IpUtil.getClientIpNum()，取 X-Real-IP 优先否则 remoteAddr，非合法 IPv4 返回 0）命中内置白名单 IP（127.0.0.1、47.98.102.17、112.124.32.69、122.51.199.9、122.51.196.167、49.235.29.175、211.149.140.51、43.135.5.224、101.43.68.39）直接放行（L84-L99, L118-L121）"
+    - "whiteUri 白名单以不含 queryString 的 request.getRequestURI() 经 AntPathMatcher 匹配（L102-L106, L118）"
+    - "若 request.getProtocol().startsWith(\"http\")（小写精确匹配）且 CustomerBeanPostProcessor.uriFilter（BitMapBloomFilter，启动时收集 RequestMappingHandlerMapping 的 directPaths）不包含带 queryString 的 uri，则返回 404（L38, L123-L126）"
+    - "若 Redis 存在键 PC_OFF_KEY，直接拒绝全部非白名单请求返回 400（关闭官网访问开关，L128-L131）"
+    - "若请求携带非空 Authorization 头，限流 Redis key 尾部追加 \":\" + Authorization.hashCode()，同 IP 不同 token 独立计数（L133-L135）"
+  effect:
+    summary: 在 Spring Security 过滤链之前（Ordered=-101）执行：对非白名单路径与非白名单 IP 的请求按 IP + 完整 URI(含 queryString) 哈希（+ 可选 Authorization 哈希）做 1 秒 20 次固定窗口限流，同时承载官网总开关 PC_OFF_KEY 与路径布隆拦截。
+    requires: []
+    sideEffects:
+      - "Redis 键 RATE_LIMIT_KEY:{ipNum}:{uriWithQuery.hashCode()}[:{authorization.hashCode()}]：首次 set(key, 1, 1s)；键存在时 incr(1)，若 getExpire(key) == -1 则 del(key) 清理永不过期脏键；1s 内 count > 50 记录 error 日志"
+    failures:
+      - when: 1 秒窗口内同一限流维度请求次数 > 20（第 21 次起触发）
+        httpStatus: 200
+        errno: 200
+        errmsg: "系统处理中，请稍后再试！"
+        via: "RateLimitFilter#L147-L172 -> sendResponse(200, msg) -> ResponseUtil.fail(200, msg) 直写响应流 (application/json;charset=UTF-8)"
+      - when: Redis 存在 PC_OFF_KEY（官网访问关闭）
+        httpStatus: 400
+        errno: 400
+        errmsg: ""
+        via: "RateLimitFilter#L128-L131 -> sendResponse(400, \"\") -> ResponseUtil.fail(400, \"\") 直写响应流"
+      - when: request.getProtocol().startsWith("http") 且 CustomerBeanPostProcessor.uriFilter 未命中 uri（含 queryString）
+        httpStatus: 404
+        errno: 404
+        errmsg: "not found!"
+        via: "RateLimitFilter#L123-L126 -> sendResponse(404, \"not found!\") -> ResponseUtil.fail(404, \"not found!\") 直写响应流"
+  assumptions:
+    - "Servlet 容器对标准 HTTP 请求返回的 request.getProtocol() 为大写 \"HTTP/1.1\" 或 \"HTTP/2.0\"，与常量 HTTP=\"http\" 区分大小写比较，故 L123 的布隆过滤器 404 分支在常规 HTTP 请求下预期不会触发"
+    - "限流键采用 Java String.hashCode()，理论上存在极低概率的哈希碰撞导致不同 URI 或 token 共享计数"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/config/RateLimitConfig.java#L33-L179"
+    - "xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L37-L66"
+    - "xhy-common/src/main/java/com/shy/common/enums/Constants.java#L181"
+    - "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L22-L34"
+    - "xhy-common/src/main/java/com/shy/common/util/IpUtil.java#L105-L113"
+    - "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L184-L213"
+
+- id: ratelimit.token-aspect
+  kind: rateLimit
+  title: 基于 Bearer Token 的接口方法级限速切面
+  component: com.shy.common.mybatis.aspect.TokenRateLimitAspect
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/mybatis/aspect/TokenRateLimitAspect.java#L24-L40"
+  order: 95
+  match:
+    methodAnnotation: com.shy.common.annotation.TokenRateLimit
+  annotationAttributes:
+    - name: limit
+      default: 5
+      meaning: "限速固定窗口内允许的最大调用次数；Redis 自增计数 count > limit 时抛出 BizException 拒绝请求"
+    - name: window
+      default: 60
+      meaning: "限速固定窗口时长（秒）；仅当首次计数 count == 1 时对 Redis 键执行 expire(rateKey, window)"
+    - name: key
+      default: ""
+      meaning: "业务标识，拼入 Redis 键 token_rate:{biz}:{token}；为空白时默认取被标注方法名（signature.getMethod().getName()）"
+  effect:
+    summary: 对标注 @TokenRateLimit 的控制器方法按 Authorization 头的 Bearer token 做 Redis 固定窗口限速；未携带有效格式 token 的请求直接以无权限拒绝。
+    requires:
+      - in: header
+        name: Authorization
+        required: true
+        desc: "格式 \"Bearer <token>\"（由 TokenUtils.resolveBearerToken 按空格切分取 arr[1]）；缺失或为空白时抛 NoAuthorityException"
+    sideEffects:
+      - "Redis INCR token_rate:{key或方法名}:{token}，首次（count == 1）设置 EXPIRE {window} 秒"
+    failures:
+      - when: 请求缺失 Authorization 头或按空格切分后无第 2 段（token 为空）
+        httpStatus: 200
+        errno: 426
+        errmsg: "无访问权限！"
+        via: "NoAuthorityException -> GlobeExceptionHandler#L125-L127 -> ResponseUtil.noResource()（同时会异步记录异常日志）"
+      - when: window 秒内同一 token 调用次数超过 limit（count > annotation.limit()）
+        httpStatus: 200
+        errno: 447
+        errmsg: "操作过于频繁，请稍后再试！"
+        via: "BizException(status=0) -> GlobeExceptionHandler#L80-L84 -> ResponseUtil.fail(447, msg)（注意：切面 Javadoc 写 456，但实际构造未传 status，GlobeExceptionHandler 按 status==0 返回 447 且不带 traceId）"
+  assumptions:
+    - "七个服务的启动类均扫描 com.shy.common 并开启 @EnableAspectJAutoProxy，故切面在全部服务生效；当前源码中仅 xhy-api 的 3 个方法（WxSmsController#L57、#L113 与 WxUserController#L468）标注了 @TokenRateLimit"
+    - "若 Redis 在 count == 1 后、expire 执行前发生故障，可能遗留无过期时间的 key"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/annotation/TokenRateLimit.java#L14-L32"
+    - "xhy-common/src/main/java/com/shy/common/mybatis/aspect/TokenRateLimitAspect.java#L24-L64"
+    - "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L112-L122"
+    - "xhy-common/src/main/java/com/shy/common/exception/BizException.java#L10-L16"
+    - "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L80-L84"
+    - "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L125-L127"
+    - "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L44-L49"
+    - "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L99-L101"
+
+- id: body.request-body-cache
+  kind: bodyRewrite
+  title: 请求体缓存与 JSON 参数合并过滤器
+  component: com.shy.common.config.RequestBodyFilter
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L20-L21"
+  order: 40
+  match:
+    httpMethods: [POST, PUT, PATCH]
+  runtimeConditions:
+    - "request.getContentLength() > 1048576（1MB）时跳过包装，直接透传原始 request（L30, L39-L43）"
+    - "Content-Type 非空且（忽略大小写）不包含 \"application/json\" 或 \"application/x-www-form-urlencoded\" 时跳过包装（如 multipart/form-data）（L24-L27, L46-L50）；Content-Type 为 null 时仍包装，但 CachedJsonRequestWrapper 仅对 isJsonRequest() 提前读取输入流（CachedJsonRequestWrapper#L38-L40）"
+    - "包装或读流抛异常时捕获日志并回退透传原始 request（L56-L60）"
+  effect:
+    summary: 在 Spring Security 过滤链之后、MVC 拦截器之前，使用 CachedJsonRequestWrapper 包装满足条件的 POST/PUT/PATCH 请求，使 JSON 请求体可重复读取，并将 JSON 顶层字段或数组索引合并进 request.getParameterMap() 供验签拦截器与异常日志采参使用。
+    rewrites:
+      - target: "request.inputStream / request.reader"
+        source: "CachedJsonRequestWrapper.cachedBody"
+        desc: "application/json 请求构造时提前读入 byte[] 缓存，后续拦截器与 Controller @RequestBody 可多次读取"
+      - target: "request.parameterMap"
+        source: "JSON 请求体 + 原始 query/form 参数"
+        desc: "JSON 对象顶层属性合并并覆盖同名原始参数（null/空集合/空数组转为 [null]，Map/List 转 JSON 字符串）；JSON 数组按 \"0\"..\"n-1\" 写入且原始参数覆盖同名下标；标量 JSON 或解析失败回退原始 parameterMap"
+    failures: []
+  assumptions:
+    - "RequestBodyFilter 仅标 @Component、未实现 Ordered 且无 @Order，由 Spring Boot 默认以 Ordered.LOWEST_PRECEDENCE 注册为 Servlet Filter，因此在 Spring Security(-100) 之后、DispatcherServlet/MVC 拦截器之前执行"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/config/RequestBodyFilter.java#L19-L80"
+    - "xhy-common/src/main/java/com/shy/common/util/CachedJsonRequestWrapper.java#L28-L173"
+
+- id: masking.desensitization-data
+  kind: dataMasking
+  title: 响应数据脱敏拦截器与 Jackson 字段脱敏
+  component: com.shy.common.interceptor.DesensitizationContextInterceptor
+  services: [xhy-api, xhy-declare-service, xhy-es, xhy-info-service, xhy-open-api]
+  registration: "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L45; xhy-declare-service/src/main/java/com/declare/config/web/WebMvcConfig.java#L35; xhy-es/src/main/java/com/es/config/web/WebMvcConfig.java#L35; xhy-info-service/src/main/java/com/info/config/web/WebMvcConfig.java#L49; xhy-open-api/src/main/java/com/shy/open/config/WebMvcConfig.java#L20 (五处均未配置路径限制，默认作用于 /**；xhy-super-admin 与 xhy-resource-service 未注册本拦截器)"
+  order: 50
+  match:
+    annotationOnMethodOrClass: com.shy.common.annotation.DesensitizationData
+  annotationAttributes:
+    - name: skipDesensitizationType
+      default: []
+      meaning: "跳过脱敏的 DesensitizationTypeEnum 数组（可选值：CHINESE_NAME、ID_CARD、FIXED_PHONE、MOBILE_PHONE、ADDRESS、EMAIL、PASSWORD、CAR_LICENSE、BANK_CARD、BLANK）。注意源码仅读取方法级 @DesensitizationData 上的 skipDesensitizationType（L30-L35），类级注解配置该属性不会生效"
+  runtimeConditions:
+    - "控制器方法在业务执行期间可主动调用 DesensitizationContextHolder.remove() 动态关闭当前请求的脱敏（如 WxacodeController#getUserCard 在查看本人名片或持有效 shareKey 时清除脱敏上下文）"
+    - "仅对响应 POJO 中标注了 @Desensitization(DesensitizationTypeEnum) 且字段类型为 java.lang.String（非 null）的字段生效"
+  effect:
+    summary: 当处理器方法或类标注 @DesensitizationData 时，在 preHandle 开启 ThreadLocal 脱敏开关，响应 JSON 序列化阶段由 DesensitizationSerialize 对标注 @Desensitization 的 String 字段按类型脱敏，afterCompletion 清理上下文。
+    rewrites:
+      - target: "response.body（带 @Desensitization 注解的 String 字段）"
+        source: "DesensitizationSerialize + Hutool DesensitizedUtil"
+        desc: "CHINESE_NAME（中文名）、ID_CARD（保留前3后4）、FIXED_PHONE（座机）、MOBILE_PHONE（手机号）、ADDRESS（保留前8位后脱敏）、EMAIL（邮箱）、PASSWORD（密码）、CAR_LICENSE（车牌）、BANK_CARD（银行卡）按规则掩码，BLANK 及未知类型输出空串 \"\"；命中方法级 skipDesensitizationType 则原样输出"
+    sideEffects:
+      - "ThreadLocal DesensitizationContextHolder（NEED_DESENSITIZATION / SKIP_DESENSITIZATION_TYPE）于 preHandle 设置、afterCompletion 移除"
+    failures: []
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/interceptor/DesensitizationContextInterceptor.java#L20-L58"
+    - "xhy-common/src/main/java/com/shy/common/annotation/DesensitizationData.java#L16-L25"
+    - "xhy-common/src/main/java/com/shy/common/annotation/Desensitization.java#L18-L25"
+    - "xhy-common/src/main/java/com/shy/common/enums/DesensitizationTypeEnum.java#L8-L29"
+    - "xhy-common/src/main/java/com/shy/common/serialize/DesensitizationSerialize.java#L29-L106"
+    - "xhy-common/src/main/java/com/shy/common/util/DesensitizationContextHolder.java#L13-L60"
+    - "xhy-api/src/main/java/com/shy/wx/controller/WxacodeController.java#L67-L90"
+    - "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L45"
+    - "xhy-declare-service/src/main/java/com/declare/config/web/WebMvcConfig.java#L35"
+    - "xhy-es/src/main/java/com/es/config/web/WebMvcConfig.java#L35"
+    - "xhy-info-service/src/main/java/com/info/config/web/WebMvcConfig.java#L49"
+    - "xhy-open-api/src/main/java/com/shy/open/config/WebMvcConfig.java#L20"
+
+# 注：param.domain-mapping-api 与 param.domain-mapping-info 统一归口在 rules/tenant-injection.yaml
+
+- id: response.json-view
+  kind: dataMasking
+  title: 响应 DTO 字段按 Jackson @JsonView 视图裁剪
+  component: org.springframework.web.servlet.mvc.method.annotation.JsonViewResponseBodyAdvice
+  services: all
+  registration: "Spring Boot WebMVC 自动装配（JacksonAutoConfiguration + RequestMappingHandlerAdapter 内置 JsonViewResponseBodyAdvice）；自定义序列化器 LongToJsonConfig 未修改 DEFAULT_VIEW_INCLUSION"
+  order: 150
+  match:
+    methodAnnotation: com.fasterxml.jackson.annotation.JsonView
+  annotationAttributes:
+    - name: value
+      default: []
+      meaning: "启用的 Jackson 视图接口数组（Spring MVC 控制器方法仅支持单个视图类，本仓常用 XhyProduct.ListView、ZpExhibition.ListView、com.shy.common.itfc.ListView）；响应实体中仅标注了匹配该视图的字段被序列化输出，其余详情/内部字段被省略"
+  effect:
+    summary: 响应序列化阶段根据控制器方法上的 @JsonView 视图类过滤返回 DTO/Entity 的字段，仅输出标注了对应视图的列表精简字段（外层 ResponseUtil.ok 返回的 Map 键 errno/errmsg/data 不受裁剪影响）。
+    rewrites:
+      - target: "response.body（嵌套在 ResponseUtil.ok(data) 中的 POJO/列表元素字段）"
+        source: "Jackson @JsonView 视图过滤"
+        desc: "在 Spring Boot 默认 MapperFeature.DEFAULT_VIEW_INCLUSION=false 下，仅保留带有匹配 @JsonView 视图类的 POJO 字段（如 XhyProduct 省略 productDesc/createTime/deleted 等字段）"
+    failures: []
+  assumptions:
+    - "本地仓库配置与 LongToJsonConfig 均未显式设置 spring.jackson.mapper.default-view-inclusion，按 Spring Boot 2.7 默认值 false 生效；若 Nacos 远端配置将其设为 true，未标注 @JsonView 的字段也会被包含"
+    - "当前仓库中仅 xhy-api 的 10 个控制器方法使用 @JsonView（AdminExhibitionController、AdminProductController、PcProductController、WxExhibitionController、WxHomeController、WxProductController），其余服务同样具备该 Spring MVC 内置机制"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/config/LongToJsonConfig.java#L30-L113"
+    - "xhy-common/src/main/java/com/shy/common/itfc/ListView.java#L1-L8"
+    - "xhy-biz/xhy-biz-content/src/main/java/com/shy/db/entity/XhyProduct.java#L18-L140"
+    - "xhy-biz/xhy-biz-exhibition/src/main/java/com/shy/db/entity/ZpExhibition.java#L17-L90"
+    - "xhy-api/src/main/java/com/shy/wx/controller/WxProductController.java#L37-L61"
+    - "xhy-api/src/main/java/com/shy/admin/controller/AdminExhibitionController.java#L47-L59"
+
+- id: filter.console-version-auto-refresh
+  kind: other
+  title: 管理端控制台版本检测与自动刷新过滤器
+  component: com.shy.admin.aop.ConsoleVersionAutoRefreshFilter
+  services: [xhy-api]
+  registration: "xhy-api/src/main/java/com/shy/admin/aop/ConsoleVersionAutoRefreshFilter.java#L26-L38"
+  order: 4
+  match:
+    uriStartsWith: ["/admin"]
+  runtimeConditions:
+    - "仅当请求携带非空 X-CONSOLE-VERSION 头且 StrUtil.compareVersion(header, ${console.version}) < 0 时拦截并返回 496；未携带该头或版本 >= ${console.version} 时放行（L47-L69）"
+    - "全路径前置脚本拦截（不限于 /admin 前缀）：若任意请求的 URI 同时包含 \"com.opensymphony.webwork.ServletActionContext\" 与 \"javax.script.ScriptEngineManager\"，直接 return 中断过滤链且不写入任何响应体（L44-L46）"
+  effect:
+    summary: 位于 RateLimitFilter(-101) 与 Spring Security(-100) 之前（Ordered=-102），拦截 xhy-api 中 /admin 前缀且 X-CONSOLE-VERSION 低于服务端 ${console.version} 的请求，直接返回 errno=496 触发管理端前端刷新。
+    requires:
+      - in: header
+        name: X-CONSOLE-VERSION
+        required: false
+        desc: "管理端前端版本号；不传则跳过版本校验，传入值低于 Nacos 配置 ${console.version} 时触发 496 刷新响应"
+    failures:
+      - when: URI 以 /admin 开头、X-CONSOLE-VERSION 非空且低于 ${console.version}
+        httpStatus: 200
+        errno: 496
+        errmsg: ""
+        via: "ConsoleVersionAutoRefreshFilter#L52-L66 直写 JSON {\"errno\":496}（不含 errmsg 字段，Content-Type: application/json）"
+  assumptions:
+    - "${console.version} 定义于 Nacos 远端配置，本地仓库未设置默认值"
+  evidence:
+    - "xhy-api/src/main/java/com/shy/admin/aop/ConsoleVersionAutoRefreshFilter.java#L26-L72"
+
+- id: meta.api-deprecated
+  kind: other
+  title: 接口弃用版本标记（仅元数据，无运行时拦截）
+  component: com.shy.common.mybatis.annotation.ApiDeprecated
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/mybatis/annotation/ApiDeprecated.java#L14-L22 (纯标注注解，全仓未发现任何拦截器/过滤器/切面/文档处理器读取该注解)"
+  order: 160
+  match:
+    annotationOnMethodOrClass: com.shy.common.mybatis.annotation.ApiDeprecated
+  annotationAttributes:
+    - name: version
+      default: null
+      meaning: "必填属性（无默认值），记录弃用该接口的小程序版本号（如 \"3.1.8\"、\"5.5.0\"、\"5.10.0\"）"
+  effect:
+    summary: 仅作弃用版本元数据声明（@Retention(RUNTIME)），当前仓库中没有任何运行时组件消费该注解，不会拒绝调用、不会修改响应头或业务码。
+    requires: []
+    failures: []
+  assumptions:
+    - "经全仓检索确认无任何代码读取 ApiDeprecated.class；若外部网关、字节码探针或离线文档脚本消费该注解，超出本仓库源码范围"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/mybatis/annotation/ApiDeprecated.java#L14-L22"

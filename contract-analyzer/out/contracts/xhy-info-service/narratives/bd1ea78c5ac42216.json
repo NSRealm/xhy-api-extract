@@ -1,0 +1,219 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数、参数类型转换失败，或上下文注入 @RequestShId 缺失租户身份",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L52-L54"
+      ],
+      "result": "分别由 GlobeExceptionHandler 返回 businessCode 443（缺参）、445（类型/绑定失败）或 426（NoAuthorityException）"
+    },
+    {
+      "condition": "请求参数 materialIds 为空集合",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L55-L57"
+      ],
+      "result": "同步返回 ResponseUtil.badArgument()（businessCode 443），不加锁也不触发异步任务"
+    },
+    {
+      "condition": "Redis 分布式锁抢占失败（同一租户已有搬运任务在进行中或 Redis 异常）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L58-L60",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L643"
+      ],
+      "result": "同步返回 ResponseUtil.fail(-1, \"文章正在搬运中，请耐心等待！\"，businessCode -1）"
+    },
+    {
+      "condition": "异步线程中未查询到对应微信素材（materialList.isEmpty()）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L631-L634"
+      ],
+      "result": "直接提前 return；注意此分支未执行末尾的 redisUtil.del 释放锁（锁将依赖 30 分钟过期）"
+    },
+    {
+      "condition": "目标文章已存在（title + publishTime 匹配）或素材已标记 hasSync=true，或未能从草稿/网页解析到文章内容",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L642-L645",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L661-L671",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L574-L581"
+      ],
+      "result": "跳过当前素材继续处理下一条；若获取公众号草稿抛出 WxErrorException 则记录错误日志并返回 null"
+    },
+    {
+      "condition": "关联栏目中存在 isList == 2 的不合法栏目，或抓取视频时等待超时/失败",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L50-L55",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1100",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1104",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1107"
+      ],
+      "result": "抛出 ValidateException（businessCode 447，在异步 @Transactional 方法内会触发事务回滚，且此时不会执行末尾的 redisUtil.del）"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "触发条件：materialIds 非空时尝试获取 Redis 分布式锁（key 为 Constants.BATCH_GET_ARTICLE + shId，TTL 30 分钟）；异步任务正常执行完成且未提前 return/抛异常时删除该锁。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L58",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L643",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L683",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L104"
+      ],
+      "kind": "redis",
+      "target": "Redis 锁 (Constants.BATCH_GET_ARTICLE + shId)"
+    },
+    {
+      "detail": "触发条件：materialIds 非空且抢锁成功后，通过 @Async(\"heavyTaskExecutor\") 提交异步任务到后台线程池执行。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L61",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L628-L629"
+      ],
+      "kind": "async_task",
+      "target": "heavyTaskExecutor (ArticleServiceImpl#batchGetArticle)"
+    },
+    {
+      "detail": "触发条件：异步任务中素材尚未同步、未与现有文章重复且成功获取富文本内容并上传 COS 后，调用 articleDao.save(newsEvents) 向 xhy_article 写入新文章。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L676"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article"
+    },
+    {
+      "detail": "触发条件：成功保存文章后若 categoryIds 非空、栏目校验合法且存在未关联的栏目 ID，调用 articleCategoryDao.batchInsert 批量写入 xhy_article_category。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L678",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-L362"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article_category"
+    },
+    {
+      "detail": "触发条件：异步任务查询到微信素材并完成遍历处理后，将全部素材标记 hasSync=true 并调用 wxMpMaterialDao.batchUpdate 更新 xhy_wx_mp_material。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L680-L681"
+      ],
+      "kind": "db_write",
+      "target": "xhy_wx_mp_material"
+    },
+    {
+      "detail": "触发条件：素材 URL 为空时调用微信开放平台接口拉取公众号草稿；获取内容后通过 Jsoup/WxArticleUtil 抓取及 COSClientUtils 上传富文本至腾讯云 COS 存储桶。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L658-L674",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L571-L582",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1177-L1181",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ],
+      "kind": "external_http_and_oss",
+      "target": "微信公众号草稿接口 & 腾讯云 COS"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收管理端 POST 请求，绑定 materialIds、online、categoryIds、branchId（默认 0）、appId 及上下文注入参数 @RequestShId shId；校验 materialIds 是否为空",
+      "condition": "请求通过签名校验与管理端认证过滤链并到达控制器",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L50-L57"
+      ],
+      "order": 1,
+      "outcome": "若 materialIds 为空则直接返回 ResponseUtil.badArgument()（businessCode 443）；非空则进入加锁校验",
+      "targets": [
+        "AdminWechatNewsController#batchGetArticle"
+      ]
+    },
+    {
+      "action": "调用 redisUtil.tryLock(Constants.BATCH_GET_ARTICLE + shId, 30 * 60 * 1000) 抢占租户级搬运分布式锁",
+      "condition": "当 materialIds 非空时触发",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L58-L60",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L643"
+      ],
+      "order": 2,
+      "outcome": "抢锁失败直接返回 ResponseUtil.fail(-1, \"文章正在搬运中，请耐心等待！\")；抢锁成功继续执行",
+      "targets": [
+        "Redis (Constants.BATCH_GET_ARTICLE + shId)"
+      ]
+    },
+    {
+      "action": "调用带 @Async(\"heavyTaskExecutor\") 与 @Transactional(rollbackFor=Exception.class) 注解的 articleService.batchGetArticle(...) 提交异步搬运任务，Controller 立即返回 ResponseUtil.ok()",
+      "condition": "当 Redis 分布式锁抢占成功时触发",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWechatNewsController.java#L61-L62",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L627-L630"
+      ],
+      "order": 3,
+      "outcome": "HTTP 请求立即返回 businessCode 0，后续处理在 heavyTaskExecutor 异步事务中执行",
+      "targets": [
+        "ArticleServiceImpl#batchGetArticle"
+      ]
+    },
+    {
+      "action": "在异步事务中调用 wxMpMaterialDao.findByIds(materialIds) 读取表 xhy_wx_mp_material，并调用 articleDao.getArticleByTitles(shId, titles) 查询表 xhy_article 用于按标题+发布时间去重",
+      "condition": "异步任务开始执行时（若 materialList 为空则直接 return）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L631-L637",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L133-L138"
+      ],
+      "order": 4,
+      "outcome": "获得待搬运素材列表与同租户同标题已有文章映射表",
+      "targets": [
+        "xhy_wx_mp_material",
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "遍历素材跳过已存在或已同步项；按素材 URL 是否为空分别经 wxArticleUtil.getArticleNew 或 wxMaterialService.getNewsByMediaId（微信开放平台草稿接口）获取并处理富文本，调用 cosClientUtils.uploadContent 上传正文至 COS 后，调用 articleDao.save(newsEvents) 写入表 xhy_article",
+      "condition": "当 materialList 非空且素材未同步（!mpMaterial.getHasSync()）、未与已有文章重复且成功解析到文章内容时触发",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L639-L676",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L622-L625",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L571-L582",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1177-L1181",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296"
+      ],
+      "order": 5,
+      "outcome": "生成 COS 正文链接并持久化新文章到 xhy_article",
+      "targets": [
+        "微信公众号草稿接口",
+        "COSClientUtils",
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "调用 addArticleCategory(shId, newsEvents.getId(), categoryIds)：通过 categoryDao.checkCategory 读取表 xhy_category 校验栏目合法性，查询表 xhy_article_category 过滤已绑定栏目后，调用 articleCategoryDao.batchInsert 写入表 xhy_article_category",
+      "condition": "新文章保存到 xhy_article 后，当 categoryIds 非空且过滤后仍有待插入的栏目关联记录时触发",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L678",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-L362",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L48-L56",
+        "xhy-info-service/src/main/java/com/info/entity/common/XhyBaseDaoImpl.java#L59",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleCategoryDaoImpl.java#L75-L81"
+      ],
+      "order": 6,
+      "outcome": "若栏目包含 isList == 2 则抛 ValidateException 回滚事务；否则完成 xhy_article_category 关联写入",
+      "targets": [
+        "xhy_category",
+        "xhy_article_category"
+      ]
+    },
+    {
+      "action": "将全部 materialList 标记 hasSync=true 并调用 wxMpMaterialDao.batchUpdate 写入表 xhy_wx_mp_material，随后调用 redisUtil.del 释放分布式锁",
+      "condition": "materialList 非空且循环处理未抛出未捕获异常时执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L680-L683",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L104"
+      ],
+      "order": 7,
+      "outcome": "更新 xhy_wx_mp_material 同步标志并删除 Redis 锁",
+      "targets": [
+        "xhy_wx_mp_material",
+        "Redis (Constants.BATCH_GET_ARTICLE + shId)"
+      ]
+    }
+  ],
+  "summary": "批量搬运微信公众号素材为平台文章（同步抢锁受理 + 异步事务执行）：校验 materialIds 非空及租户级 Redis 分布式锁后立即返回成功；异步线程池事务内读取 xhy_wx_mp_material 与 xhy_article 去重，抓取或从微信草稿接口拉取正文并上传 COS，保存文章至 xhy_article、校验 xhy_category 并写入 xhy_article_category，最后批量更新 xhy_wx_mp_material 同步状态并释放 Redis 锁。",
+  "uncertainties": [
+    "源码切片存在截断（SLICE_TRUNCATED：保留 24/40 个核心方法），WxArticleUtil#getArticleNew 的完整方法体、COSClientUtils#getVideoUrl/replaceWxImg 等内部细节以及 wxMpMaterialDao/articleDao/articleCategoryDao 的底层 SQL 实现未完整展开。",
+    "staticFacts.tablesRead 仅列出 xhy_category 与 xhy_wx_mp_material，而源码切片中实际还执行了对 xhy_article（getArticleByTitles）和 xhy_article_category（getCategoryIdsByArticleId）的查询。",
+    "异步方法未采用 try/finally 释放 Redis 锁，若 materialList 为空提前 return 或中途抛出 ValidateException/RuntimeException，锁的释放将依赖 Redis 30 分钟超时。"
+  ]
+}

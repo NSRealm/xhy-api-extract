@@ -1,0 +1,124 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 shId 或参数类型转换失败",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminEleInvoiceController.java#L61"
+      ],
+      "result": "分别返回 HTTP 200、业务码 443（缺参）或 445（类型转换/绑定失败）"
+    },
+    {
+      "condition": "xhy_ele_invoice_info 中不存在 shId 对应有效记录或票税通分支 openOn 为空/0、关键凭证字段空白",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L45-L47",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L305-L311"
+      ],
+      "result": "抛出 ValidateException，返回 HTTP 200、业务码 447"
+    },
+    {
+      "condition": "票税通分支 token 刷新时 PstEleInvoiceUtil.getTokenInfo 通过 refresh_token 失败后改用账号密码获取仍失败且 response != null",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L153-L160",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L109-L116"
+      ],
+      "result": "getTokenInfo 抛出 ValidateException(error_description)（网络异常时按 staticFacts 抛出 BizException），但在 getEffectiveToken 中被 try-catch 捕获并记录 warn 日志后继续返回原 eleInvoice，finally 释放分布式锁"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "票税通分支在 token 过期并刷新后若 expireIn 发生变化，通过 eleInvoiceService.updateById 更新 xhy_ele_invoice_info 表",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L106-L108",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L60-L63"
+      ],
+      "kind": "db_write",
+      "target": "xhy_ele_invoice_info"
+    },
+    {
+      "detail": "票税通分支在 token 过期时获取并释放 Redisson 分布式锁 INVOICE_TOKEN_REFRESH_LOCK + shId，并发起票税通 OAuth /cube-auth/oauth/token 刷新或重新获取请求",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L92-L116",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L121-L161",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L650-L652"
+      ],
+      "kind": "redis_lock_and_external_http",
+      "target": "INVOICE_TOKEN_REFRESH_LOCK + shId / /cube-auth/oauth/token"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 GET 请求，经认证鉴权与非 String 空白串转 null 解析后获取必填查询参数 shId",
+      "condition": "请求进入 /superAdmin/eleInvoice/getRedirectUrl",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminEleInvoiceController.java#L59-L61"
+      ],
+      "order": 1,
+      "outcome": "参数绑定成功；缺参返回业务码 443，类型错误返回业务码 445",
+      "targets": [
+        "SuperAdminEleInvoiceController#getRedirectUrl"
+      ]
+    },
+    {
+      "action": "查询 xhy_ele_invoice_info（shId、openOn=1、deleted=0）并按 thirdType 获取对应的 EleInvoiceHandler",
+      "condition": "调用 invoiceHandlerContext.getHandler(shId)",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminEleInvoiceController.java#L62",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/context/EleInvoiceHandlerContext.java#L43-L49",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L51-L58"
+      ],
+      "order": 2,
+      "outcome": "未查到记录抛出 ValidateException(\"请先开通自动开票功能！\")（业务码 447）；否则路由到对应处理器",
+      "targets": [
+        "xhy_ele_invoice_info",
+        "EleInvoiceHandlerContext"
+      ]
+    },
+    {
+      "action": "根据 Constants.isProd() 选择正式或测试回调地址，拼接并返回诺诺开放平台授权地址 https://open.nuonuo.com/authorize?appKey=...&state={shId}",
+      "condition": "thirdType 路由至 NuoNuoEleInvoiceHandler",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/NuoNuoEleInvoiceHandler.java#L51-L54",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/NuoNuoEleInvoiceUtil.java#L38-L41"
+      ],
+      "order": 3,
+      "outcome": "返回诺诺授权跳转 URL，Controller 以 ResponseUtil.ok(url) 返回（HTTP 200、业务码 0）",
+      "targets": [
+        "NuoNuoEleInvoiceUtil#getAuthUrl"
+      ]
+    },
+    {
+      "action": "在 PstEleInvoiceHandler 中先校验配置（openOn!=0 且 tenantId/eiUsername/eiPassword/taxNo 非空）；若 token 已过期则加 Redisson 锁 INVOICE_TOKEN_REFRESH_LOCK + shId 重读，若仍过期调用 PstEleInvoiceUtil.getTokenInfo 刷新（先请求 /cube-auth/oauth/token?refresh_token=...，失败改用账号密码），并在 expireIn 变动时更新 xhy_ele_invoice_info",
+      "condition": "thirdType 路由至 PstEleInvoiceHandler，执行 getEffectiveToken(shId)",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L84-L118",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L302-L313",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/util/PstEleInvoiceUtil.java#L121-L161",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/EleInvoiceServiceImpl.java#L60-L63"
+      ],
+      "order": 4,
+      "outcome": "配置不合法抛出 ValidateException（业务码 447）；token 刷新异常被捕获记录 warn 日志并返回当前配置；有效期变动时写入 xhy_ele_invoice_info",
+      "targets": [
+        "xhy_ele_invoice_info",
+        "INVOICE_TOKEN_REFRESH_LOCK + shId"
+      ]
+    },
+    {
+      "action": "将 token、refreshToken、tenantId、taxNo、taxName 以 & 拼接到 PstEleInvoiceUtil.REDIRECT_URL 后返回，由 Controller 封装为 ResponseUtil.ok(url)",
+      "condition": "PstEleInvoiceHandler 获取配置返回后执行 L64-L70",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/handler/impl/PstEleInvoiceHandler.java#L60-L71",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminEleInvoiceController.java#L62-L63"
+      ],
+      "order": 5,
+      "outcome": "返回 HTTP 200、业务码 0 的 JSON 响应（携带拼接后的票税通跳转地址）",
+      "targets": [
+        "PstEleInvoiceHandler#getRedirectUrl"
+      ]
+    }
+  ],
+  "summary": "超管端获取电子发票平台跳转地址接口：按 shId 读取 xhy_ele_invoice_info 路由到诺诺或票税通；诺诺直接构造开放平台 OAuth 授权地址，票税通先校验配置并在 token 过期时加锁刷新（有效期变化时更新 xhy_ele_invoice_info）后拼接携带 token 与税号参数的跳转 URL。",
+  "uncertainties": [
+    "NuoNuoEleInvoiceUtil.APP_KEY / REDIRECT_URL / REDIRECT_URL_DEP 与 PstEleInvoiceUtil.REDIRECT_URL / BASE_URL 等静态常量配置值，以及 PstEleInvoiceUtil.sendRequest / getTokenUrl / saveToken 的实现未在源码切片中展开。",
+    "当 PstEleInvoiceHandler#getEffectiveToken 捕获到 token 刷新异常（L109-L111）继续返回旧配置时，拼接出的 URL 中的 token 是否仍可用静态无法判定。"
+  ]
+}

@@ -1,0 +1,171 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId、infoId、sortFieldId 时",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L62-L64"
+      ],
+      "result": "由 GlobeExceptionHandler 处理，返回 HTTP 200，业务码 443"
+    },
+    {
+      "condition": "请求体 conditions 缺失/格式非法或参数类型转换失败（含非 String 类型 @RequestParam 空白串转 null 解析器处理）时",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L62-L64"
+      ],
+      "result": "由 GlobeExceptionHandler 处理，返回 HTTP 200，业务码 445"
+    },
+    {
+      "condition": "可选参数 page 或 size 未传（为 null）或小于有效范围（page < 0 或 size < 1）时",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L63-L65"
+      ],
+      "result": "控制器在 try 块之前调用 PageRequest.of(page, size)，Integer 自动拆箱为 int 会抛出 NullPointerException（或非法分页参数抛出 IllegalArgumentException），且不被该方法的 try-catch 捕获"
+    },
+    {
+      "condition": "sortFieldId <= 0 时",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/service/es/EsInfoSetService.java#L58-L69"
+      ],
+      "result": "不添加嵌套字段数值排序，改用 esInfoSetRepository.searchPage 执行默认分页查询"
+    },
+    {
+      "condition": "esInfoSetRepository 返回 null 时",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/service/es/EsInfoSetService.java#L71-L79"
+      ],
+      "result": "EsInfoSetService.searchByCondition 返回 null"
+    },
+    {
+      "condition": "try 块内设置租户上下文或 ES 检索抛出 Exception（如 conditions 为 null 触发 NPE）时",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L67-L75"
+      ],
+      "result": "Controller 捕获异常并打印 error 日志，finally 清理 TenantContext 后返回 null（HTTP 200）"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在当前线程 ThreadLocal（TenantContext.currentShId）写入 shId，并在 finally 中调用 remove() 清理",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L68-L74",
+        "xhy-es/src/main/java/com/es/config/shardRule/TenantContext.java#L11-L17"
+      ],
+      "kind": "thread_local_context",
+      "target": "TenantContext.currentShId"
+    },
+    {
+      "detail": "向 Elasticsearch 发起 EsInfoSet 分页检索（仅读取 id 字段，按 sortFieldId 决定是否带嵌套数值排序）",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/service/es/EsInfoSetService.java#L57-L69"
+      ],
+      "kind": "elasticsearch_read",
+      "target": "esInfoSetRepository (EsInfoSet)"
+    },
+    {
+      "detail": "服务层记录查询语句 DSL 的 info 日志；控制器捕获异常时记录 error 日志",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/service/es/EsInfoSetService.java#L70-L70",
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L70-L72"
+      ],
+      "kind": "logging",
+      "target": "SLF4J log"
+    }
+  ],
+  "steps": [
+    {
+      "action": "放行请求并经过请求体缓存与 JSON 参数合并过滤器，绑定参数 shId、conditions（Body）、infoId、page（可选）、size（可选）、sortFieldId",
+      "condition": "请求匹配安全链白名单 /**/server/** 时跳过认证与主体校验",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L61-L64"
+      ],
+      "order": 1,
+      "outcome": "参数绑定成功进入控制器；缺失必填参数返回 HTTP 200 业务码 443，类型/Body 绑定失败返回 HTTP 200 业务码 445",
+      "targets": [
+        "ServerController#searchInfoSetByEs"
+      ]
+    },
+    {
+      "action": "在 try 块前构造 PageRequest.of(page, size) 分页对象",
+      "condition": "进入控制器方法后立即执行",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L65-L65"
+      ],
+      "order": 2,
+      "outcome": "生成 Pageable 对象；若 page 或 size 为 null 将在拆箱时抛出未捕获的 NullPointerException",
+      "targets": [
+        "PageRequest"
+      ]
+    },
+    {
+      "action": "将 shId 写入 TenantContext.currentShId 并调用 esInfoSetService.searchByCondition",
+      "condition": "进入 try 块后顺序执行",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L67-L69",
+        "xhy-es/src/main/java/com/es/config/shardRule/TenantContext.java#L11-L13"
+      ],
+      "order": 3,
+      "outcome": "设置当前线程租户上下文并进入服务层检索逻辑",
+      "targets": [
+        "TenantContext.currentShId",
+        "EsInfoSetService#searchByCondition"
+      ]
+    },
+    {
+      "action": "构建 shId 与 infoId 的 termQuery 必选条件，并遍历 conditions 为每个条件构造 infoResults 嵌套查询（canVague 为 true 时对 fieldValueText 做 matchPhraseQuery，否则对 fieldValue 做 termQuery）",
+      "condition": "进入 EsInfoSetService.searchByCondition 后执行",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/service/es/EsInfoSetService.java#L39-L55"
+      ],
+      "order": 4,
+      "outcome": "完成多字段嵌套过滤的 BoolQueryBuilder 构建",
+      "targets": [
+        "BoolQueryBuilder"
+      ]
+    },
+    {
+      "action": "仅投影 id 字段，按 sortFieldId > 0 与否选择带嵌套数值升序排序（infoResults.fieldKey.keyword 过滤、fieldValueNum 升序且缺失值排最后）的 searchPageWithSort 或普通 searchPage，并打印查询 DSL 日志",
+      "condition": "当 sortFieldId > 0 时走排序检索分支，否则走默认分页检索分支",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/service/es/EsInfoSetService.java#L57-L70"
+      ],
+      "order": 5,
+      "outcome": "获取 SearchPage<EsInfoSet> 查询结果并记录 query 日志",
+      "targets": [
+        "esInfoSetRepository",
+        "EsInfoSet"
+      ]
+    },
+    {
+      "action": "若检索结果非 null 则提取 id 列表与 totalElements 封装为 EsInfoSetResultVo 返回，否则返回 null",
+      "condition": "ES 查询返回后检查 result != null",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/service/es/EsInfoSetService.java#L71-L79"
+      ],
+      "order": 6,
+      "outcome": "向控制器返回 EsInfoSetResultVo 或 null",
+      "targets": [
+        "EsInfoSetResultVo"
+      ]
+    },
+    {
+      "action": "清理线程租户上下文并返回结果；若 try 内发生 Exception 则记录 error 日志并返回 null",
+      "condition": "服务调用结束或 try 内抛出 Exception 时，finally 必执行清理",
+      "evidence": [
+        "xhy-es/src/main/java/com/es/controller/ServerController.java#L70-L75",
+        "xhy-es/src/main/java/com/es/config/shardRule/TenantContext.java#L15-L17"
+      ],
+      "order": 7,
+      "outcome": "释放 ThreadLocal 并返回 HTTP 200 JSON（EsInfoSetResultVo 或 null）",
+      "targets": [
+        "TenantContext.currentShId",
+        "ServerController#searchInfoSetByEs"
+      ]
+    }
+  ],
+  "summary": "免认证公共服务端信息集多条件检索接口，接收 shId、infoId、动态字段条件列表 conditions、分页参数及排序字段 ID（sortFieldId），在 Elasticsearch 的 EsInfoSet 嵌套字段 infoResults 上组合精确或短语匹配条件；当 sortFieldId > 0 时按对应字段的数值字段升序排序（缺失值置后），最终返回匹配记录的 ID 列表与总条数。接口执行中在 try-finally 内管理 TenantContext，但 PageRequest.of(page, size) 位于 try 之外，page/size 为 null 时会直接抛出未捕获的 NPE。",
+  "uncertainties": [
+    "esInfoSetRepository.searchPage 与 searchPageWithSort 的具体实现及 TenantContext.currentShId 在仓储层的路由作用未在源码切片中展开。",
+    "请求体缓存与 JSON 参数合并过滤器（body.request-body-cache）是否允许将 @RequestParam 参数放入 JSON 请求体传入未在源码切片中展开。",
+    "GlobeExceptionHandler 对 try 块外 PageRequest.of(page, size) 抛出 NullPointerException/IllegalArgumentException 时的具体响应码未在源码切片中展示。"
+  ]
+}

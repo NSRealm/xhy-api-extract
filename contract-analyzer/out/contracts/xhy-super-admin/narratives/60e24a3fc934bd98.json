@@ -1,0 +1,154 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "@LoginInfo 登录主体上下文缺失",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperChamberController.java#L240"
+      ],
+      "result": "抛出 NoAuthorityException，由 GlobeExceptionHandler 返回 HTTP 200 业务码 426。"
+    },
+    {
+      "condition": "请求体 chamber.getName() 为空或空白字符串",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperChamberController.java#L241-L243"
+      ],
+      "result": "直接返回 ResponseUtil.badArgument()（HTTP 200 业务码 443），不进入服务层。"
+    },
+    {
+      "condition": "表 `zp_chamber` 已存在同名且 deleted = 0 的商会记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L213-L216",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L76-L81"
+      ],
+      "result": "抛出 ValidateException(\"已有同名商会存在，id:\" + shId)，返回 HTTP 200 业务码 447 并回滚事务。"
+    },
+    {
+      "condition": "InfoClient#initCategory 远端调用失败或同步事件监听器抛出异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L211",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L226-L228"
+      ],
+      "result": "@Transactional(rollbackFor = Exception.class) 将回滚表 `zp_chamber` 的本地插入，但远端服务 xhy-info-service 已执行的写入不会通过本地事务自动回滚。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "重名校验通过后，设置 smsNumber=100 并通过 insertSelective 向表 `zp_chamber` 插入一条新商会记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L218-L222"
+      ],
+      "kind": "db_write",
+      "target": "`zp_chamber`"
+    },
+    {
+      "detail": "触发条件：请求中协会名称非空白、重名校验通过且成功向表 `zp_chamber` 插入新记录后，在事务内无条件调用 InfoClient#initCategory（POST /info/server/category/initCategory）向 xhy-info-service 初始化该协会的栏目。",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L225-L226"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.InfoClient#initCategory (POST /info/server/category/initCategory -> xhy-info-service)"
+    },
+    {
+      "detail": "在本地插入及 Feign 栏目初始化完成后，通过 ApplicationEventPublisher 发布 ChamberInitEvent(chamberInfo, principal)。",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L228"
+      ],
+      "kind": "event_publish",
+      "target": "ChamberInitEvent"
+    }
+  ],
+  "steps": [
+    {
+      "action": "执行前置校验、幂等加锁与参数注入",
+      "condition": "POST /superAdmin/chamber/add 请求到达",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperChamberController.java#L238-L240"
+      ],
+      "order": 1,
+      "outcome": "通过频控、认证、超管主体校验与请求体缓存过滤，触发 @Idempotent 并发防重幂等锁，并注入请求体 chamber 与 @LoginInfo 主体 principal",
+      "targets": [
+        "chamber",
+        "principal"
+      ]
+    },
+    {
+      "action": "校验协会名称非空白",
+      "condition": "进入 SuperChamberController#addChamber",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperChamberController.java#L241-L243"
+      ],
+      "order": 2,
+      "outcome": "若 StringUtils.isBlank(chamber.getName()) 为 true，直接返回 ResponseUtil.badArgument()（HTTP 200 业务码 443）",
+      "targets": [
+        "chamber.name"
+      ]
+    },
+    {
+      "action": "在事务内执行重名校验",
+      "condition": "名称非空白并进入 @Transactional(rollbackFor = Exception.class) 标注的 ChamberServiceImpl#addChamber",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L211-L216",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L75-L82"
+      ],
+      "order": 3,
+      "outcome": "调用 selectShIdByName 查询表 `zp_chamber` 中 name 匹配且 deleted = 0 的单条记录；若存在（shId != null）则抛出 ValidateException(\"已有同名商会存在，id:\" + shId)（业务码 447）",
+      "targets": [
+        "`zp_chamber`"
+      ]
+    },
+    {
+      "action": "写入新协会记录至表 `zp_chamber`",
+      "condition": "无同名商会存在时",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L218-L224"
+      ],
+      "order": 4,
+      "outcome": "设置 chamberInfo.setSmsNumber(100) 并拷贝属性到 TkChamber，调用 chamberMapper.insertSelective(chamber) 写入表 `zp_chamber` 并获取自增主键 shId",
+      "targets": [
+        "`zp_chamber`"
+      ]
+    },
+    {
+      "action": "跨服务 Feign 初始化协会栏目",
+      "condition": "成功写入表 `zp_chamber` 并取得 shId 后无条件触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L225-L226"
+      ],
+      "order": 5,
+      "outcome": "调用 Feign 客户端 com.shy.common.client.InfoClient#initCategory（POST /info/server/category/initCategory，目标服务 xhy-info-service），传参 (shId, 0, chamber.getChamberType()) 初始化栏目",
+      "targets": [
+        "com.shy.common.client.InfoClient#initCategory (/info/server/category/initCategory)"
+      ]
+    },
+    {
+      "action": "发布商会初始化事件",
+      "condition": "栏目初始化调用返回后",
+      "evidence": [
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L227-L228"
+      ],
+      "order": 6,
+      "outcome": "回填 chamberInfo.setId(shId) 并调用 applicationContext.publishEvent(new ChamberInitEvent(chamberInfo, principal))",
+      "targets": [
+        "ChamberInitEvent"
+      ]
+    },
+    {
+      "action": "返回新建协会 ID",
+      "condition": "服务方法正常返回 shId 后",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperChamberController.java#L245-L246",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/service/impl/ChamberServiceImpl.java#L230"
+      ],
+      "order": 7,
+      "outcome": "通过 ResponseUtil.ok(shId) 返回 JSON（HTTP 200，业务码 0）",
+      "targets": [
+        "shId"
+      ]
+    }
+  ],
+  "summary": "超管端幂等创建新协会：校验名称非空与重名后写入 `zp_chamber`，随即调用 InfoClient（/info/server/category/initCategory）初始化栏目并发布 ChamberInitEvent 事件。",
+  "uncertainties": [
+    "ChamberInitEvent 的全部监听器实现（是否同步/异步/事务绑定执行、是否读写其他数据库表或缓存）未在源码切片中展开。",
+    "InfoClient#initCategory 在 xhy-info-service 侧的具体实现及 @Idempotent 切面的锁键生成与释放机制未在切片中展开。"
+  ]
+}

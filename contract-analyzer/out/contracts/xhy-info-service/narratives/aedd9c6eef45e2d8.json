@@ -1,0 +1,125 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "调用微信获取菜单或创建菜单接口抛出 WxErrorException",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/WxMaterialServer.java#L30-L31",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L643-L695"
+      ],
+      "result": "异常直接沿调用链向上抛出；由于 staticFacts.transactions 为空且切片中未见事务注解，若 menuCreate 失败，已完成对 xhy_wx_mp_menu 的删除与批量插入在无外层事务包裹时不会自动回滚"
+    },
+    {
+      "condition": "initMenu 中子菜单 lambda（L618）调用的是 menuBo.setAppId(appId) 而非 sub.setAppId(appId)",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L615-L620",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L659"
+      ],
+      "result": "子菜单对象 sub 的 appId 字段未在构建阶段设置（后续在 saveMenu 中统一设置了 mpAppId）"
+    },
+    {
+      "condition": "selfMenuInfo 或 selfMenuInfo.getButtons() 为 null",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L607-L609"
+      ],
+      "result": "L609 直接调用 getButtons().stream()，可能触发 NullPointerException"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "先按 mpAppId 删除 xhy_wx_mp_menu 表中原有的菜单记录（wxMpMenuDao.deleteMenuByMpAppId -> remove），再将新构建的主菜单与子菜单批量插入 xhy_wx_mp_menu 表（wxMpMenuDao.batchInsert）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L645",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L669",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyWxMpMenuDaoImpl.java#L28-L33"
+      ],
+      "kind": "database_write",
+      "target": "xhy_wx_mp_menu"
+    },
+    {
+      "detail": "通过 xhyWxOpenService.getWxOpenComponentService().getWxMpServiceByAppid(appId).getMenuService() 调用微信接口读取公众号自定义菜单（getSelfMenuInfo）并在入库后调用 menuCreate 重建菜单",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L605-L607",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L671-L695",
+        "xhy-common/src/main/java/com/shy/common/wechat/XhyWxOpenService.java#L35-L38"
+      ],
+      "kind": "external_api",
+      "target": "WxMpMenuService (getSelfMenuInfo / menuCreate)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收请求参数 appId（非必填），调用 wxMaterialService.initMenu(appId)",
+      "condition": "收到 POST /info/server/wxMaterial/initMenu 请求（命中 /**/server/** 安全链白名单跳过认证与主体校验，且经请求体缓存与 JSON 参数合并过滤器处理）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/WxMaterialServer.java#L29-L33"
+      ],
+      "order": 1,
+      "outcome": "进入微信菜单初始化流程；若发生 WxErrorException 则向上抛出",
+      "targets": [
+        "com.info.server.WxMaterialServer#initMenu",
+        "WxMaterialService.initMenu"
+      ]
+    },
+    {
+      "action": "通过 xhyWxOpenService.getWxOpenComponentService().getWxMpServiceByAppid(appId).getMenuService().getSelfMenuInfo() 获取微信当前菜单配置，并将主按钮与子按钮转换为 menuBoList（主菜单 no 从 1 递增）",
+      "condition": "进入 WxMaterialServiceImpl.initMenu",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L603-L624",
+        "xhy-common/src/main/java/com/shy/common/wechat/XhyWxOpenService.java#L35-L38"
+      ],
+      "order": 2,
+      "outcome": "生成层级菜单 BO 列表 menuBoList；若微信接口调用失败则抛出 WxErrorException",
+      "targets": [
+        "com.shy.common.wechat.XhyWxOpenService#getWxOpenComponentService",
+        "WxMpMenuService.getSelfMenuInfo"
+      ]
+    },
+    {
+      "action": "调用 saveMenu(menuBoList, appId) 并首先执行 wxMpMenuDao.deleteMenuByMpAppId(mpAppId)，按 mpAppId 等值条件调用 this.remove(wrapper) 删除表 xhy_wx_mp_menu 中的旧菜单",
+      "condition": "menuBoList 转换完成",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L626",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L643-L645",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyWxMpMenuDaoImpl.java#L28-L33"
+      ],
+      "order": 3,
+      "outcome": "删除 xhy_wx_mp_menu 表中该 mpAppId 下的全部历史菜单记录",
+      "targets": [
+        "xhy_wx_mp_menu",
+        "com.info.dao.impl.XhyWxMpMenuDaoImpl#deleteMenuByMpAppId"
+      ]
+    },
+    {
+      "action": "为主菜单与子菜单填充 id=null、时间、mpAppId、parentNo、no 及 key（mpAppId + \"menu_no:\" + no），合并全部子菜单与主菜单后调用 wxMpMenuDao.batchInsert(subMenus) 批量写入表 xhy_wx_mp_menu",
+      "condition": "旧菜单删除完成后",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L646-L669"
+      ],
+      "order": 4,
+      "outcome": "完成新菜单全量记录向 xhy_wx_mp_menu 表的批量插入",
+      "targets": [
+        "xhy_wx_mp_menu",
+        "wxMpMenuDao.batchInsert"
+      ]
+    },
+    {
+      "action": "遍历 subMenus（跳过 parentNo > 0 项，为主菜单及其子菜单拷贝属性组装 WxMenu），调用 menuService.menuCreate(wxMenu) 向微信重建菜单",
+      "condition": "数据库批量插入完成后",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L671-L696",
+        "xhy-info-service/src/main/java/com/info/server/WxMaterialServer.java#L31-L32"
+      ],
+      "order": 5,
+      "outcome": "微信菜单创建成功则返回控制器并返回 Integer 值 1（HTTP 200 JSON）；失败则抛出 WxErrorException",
+      "targets": [
+        "WxMpMenuService.menuCreate",
+        "WxMenu"
+      ]
+    }
+  ],
+  "summary": "POST /info/server/wxMaterial/initMenu 为白名单接口（跳过认证与主体校验）。根据 appId 从微信拉取当前公众号菜单配置并转换后，先删除 xhy_wx_mp_menu 表中该 mpAppId 的旧菜单，再批量插入新菜单，随后调用微信 menuCreate 接口重建菜单，最后返回整型 1（HTTP 200）。",
+  "uncertainties": [
+    "控制器方法声明抛出 WxErrorException，异常被全局异常处理器转换后的 HTTP 状态码或业务错误码未在当前切片中展开。",
+    "wxMpMenuDao.batchInsert(subMenus)、XhyWechatOpenComponentService 以及 XhyWxMpMenuBo.copyFrom 的底层实现代码未在当前源码切片中展开。"
+  ]
+}

@@ -1,0 +1,152 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带 Authorization 头或 Bearer token 为空白，或 Redis 中不存在对应 tokenKey 的 Authentication 对象",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L61",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L112-L122",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L132-L137"
+      ],
+      "result": "TokenUtils#getPrincipal 抛出 AuthorityExpiredException（staticFacts 中标注 httpStatus=200，businessCode 未标明）。"
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence() 检测到系统时钟回拨（nowTime < lastStamp）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L101-L104"
+      ],
+      "result": "抛出 RuntimeException(\"Clock moved backwards.  Refusing to generate id\")。"
+    },
+    {
+      "condition": "Feign 调用 exportTaskClient.addTask(task) 返回 null 或 errno 不等于 0",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ExportTaskServiceImpl.java#L41-L44"
+      ],
+      "result": "抛出 ValidateException（消息为 \"导出任务提交失败\" 或 result.getErrmsg()），由全局异常处理返回 HTTP 200、业务码 447。"
+    },
+    {
+      "condition": "JsonUtils.objectToJson(articleExportDto) 序列化发生 JsonProcessingException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/JsonUtils.java#L44-L49"
+      ],
+      "result": "记录错误日志并静默返回空字符串 \"\" 作为任务 reqParams。"
+    },
+    {
+      "condition": "@RequestShId 注入租户失败或 ArticleExportDto 参数校验失败（@Validated）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleController.java#L341"
+      ],
+      "result": "上下文缺失抛出 NoAuthorityException 返回 HTTP 200、业务码 426（responses 中标明 0/426/447）。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在获取登录主体并构造 ExportTaskBo（状态为 WAIT_DEAL）后，无条件通过 Feign 客户端 com.shy.common.client.ExportTaskClient#addTask（POST /server/exportTask/addTask，目标服务 xhy-api）远程创建导出任务。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ExportTaskServiceImpl.java#L33-L41"
+      ],
+      "kind": "outbound_http",
+      "target": "com.shy.common.client.ExportTaskClient /server/exportTask/addTask"
+    },
+    {
+      "detail": "当 exportTaskClient.addTask 返回 errno == 0 后，调用 taskHandler.beginDealTask() 触发后续任务处理。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ExportTaskServiceImpl.java#L46-L47"
+      ],
+      "kind": "task_dispatch",
+      "target": "taskHandler.beginDealTask()"
+    }
+  ],
+  "steps": [
+    {
+      "action": "请求经 Bearer 令牌认证、管理端主体校验及请求签名防重放校验后，通过 @RequestShId 注入 shId，绑定并校验（@Validated）modelAttribute 参数 articleExportDto，再用登录态 shId 覆盖 articleExportDto.setShId(shId)。",
+      "condition": "收到 GET /admin/infoApp/article/exportArticles 请求时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleController.java#L339-L343"
+      ],
+      "order": 1,
+      "outcome": "获得可信租户 shId 及完成 DTO 覆盖；租户注入缺失时返回业务码 426。",
+      "targets": [
+        "AdminArticleController#exportArticles",
+        "articleExportDto"
+      ]
+    },
+    {
+      "action": "调用 JsonUtils.objectToJson(articleExportDto) 将查询条件序列化为 JSON 字符串，并连同 shId、exportTitle、TaskTypeEnum.ARTICLE_EXPORT、request 传入 exportTaskService.addTask。",
+      "condition": "shId 覆盖完成后",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleController.java#L344-L345",
+        "xhy-common/src/main/java/com/shy/common/util/JsonUtils.java#L40-L50"
+      ],
+      "order": 2,
+      "outcome": "得到序列化后的 reqParams（若序列化异常则返回 \"\"）并进入服务层。",
+      "targets": [
+        "JsonUtils#objectToJson",
+        "ExportTaskServiceImpl#addTask"
+      ]
+    },
+    {
+      "action": "调用 tokenUtils.getPrincipal(request) 解析 Authorization 请求头中的 Bearer token 并从 redisTokenStore 读取认证主体信息（XhyPrincipal）。",
+      "condition": "进入 ExportTaskServiceImpl#addTask 时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ExportTaskServiceImpl.java#L32",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L112-L122",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L132-L137"
+      ],
+      "order": 3,
+      "outcome": "若 token 缺失或 Redis 中认证信息为空则抛出 AuthorityExpiredException；否则取得当前操作用户 principal。",
+      "targets": [
+        "TokenUtils#getPrincipal",
+        "redisTokenStore"
+      ]
+    },
+    {
+      "action": "调用 SequenceUtils.getLongSequence() 生成分布式长整型任务 ID，组装 ExportTaskBo（含 reqParams、type、exportTitle、shId、WAIT_DEAL 状态及 principal.getUserId()）。",
+      "condition": "成功获取 XhyPrincipal 后",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ExportTaskServiceImpl.java#L33-L40",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L161-L171"
+      ],
+      "order": 4,
+      "outcome": "若系统时钟回拨抛出 RuntimeException；否则构造完成待提交的 ExportTaskBo。",
+      "targets": [
+        "SequenceUtils#getLongSequence",
+        "ExportTaskBo"
+      ]
+    },
+    {
+      "action": "通过 Feign 客户端 com.shy.common.client.ExportTaskClient#addTask（POST /server/exportTask/addTask，目标服务 xhy-api）提交导出任务，并校验返回值 result != null && 0 == result.getErrno()。",
+      "condition": "ExportTaskBo 构造完成后无条件触发 Feign 调用",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ExportTaskServiceImpl.java#L41-L44"
+      ],
+      "order": 5,
+      "outcome": "若远程返回 null 或 errno != 0 则抛出 ValidateException（业务码 447）；否则任务创建成功。",
+      "targets": [
+        "com.shy.common.client.ExportTaskClient /server/exportTask/addTask"
+      ]
+    },
+    {
+      "action": "调用 taskHandler.beginDealTask() 触发任务处理，并由控制器返回 ResponseUtil.ok()。",
+      "condition": "exportTaskClient.addTask 返回 errno == 0 后",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ExportTaskServiceImpl.java#L46-L47",
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleController.java#L346"
+      ],
+      "order": 6,
+      "outcome": "触发任务处理后返回 HTTP 200、业务码 0 的成功响应。",
+      "targets": [
+        "taskHandler",
+        "AdminArticleController#exportArticles"
+      ]
+    }
+  ],
+  "summary": "管理端异步导出文章任务提交接口（GET /admin/infoApp/article/exportArticles）：用当前登录租户 shId 覆盖请求 DTO 中的 shId 并序列化为 JSON，通过 TokenUtils 从 Redis 获取操作人 userId、使用 SequenceUtils 生成任务 ID 后，经 Feign 调用 xhy-api 的 POST /server/exportTask/addTask 创建 WAIT_DEAL 状态导出任务，并调用 taskHandler.beginDealTask() 触发处理后返回成功。",
+  "uncertainties": [
+    "taskHandler.beginDealTask()（ExportTaskServiceImpl.java#L47）的实现类未在源码切片中展开，无法静态确认其是异步线程/线程池执行、消息队列投递还是同步执行以及具体导出的写入位置。",
+    "ArticleExportDto 的具体字段及其 @Validated 校验规则未在源码切片中展开。",
+    "AuthorityExpiredException 与时钟回拨 RuntimeException 在 GlobeExceptionHandler 中的映射业务码未在 staticFacts.businessThrows 中标明（businessCode 为 null）。",
+    "SequenceUtils 中的 appId、START_STAMP 等静态配置常量来源未在切片中展开。"
+  ]
+}

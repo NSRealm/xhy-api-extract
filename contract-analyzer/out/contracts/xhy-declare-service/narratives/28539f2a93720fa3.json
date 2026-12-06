@@ -1,0 +1,152 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少登录租户上下文（@RequestShId 注入失败）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L145"
+      ],
+      "result": "抛出 NoAuthorityException，由全局异常处理器返回 HTTP 200、业务码 426"
+    },
+    {
+      "condition": "group == null || !Objects.equals(group.getShId(), shId)",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L336-L337"
+      ],
+      "result": "通过 AssertUtils.error 抛出 ValidateException（\"评审小组不存在或无操作权限\"），返回 HTTP 200、业务码 447，事务回滚"
+    },
+    {
+      "condition": "CollUtil.isNotEmpty(dto.getRecordIds()) 且查得的申报记录数与去重后的 dto.getRecordIds() 数量不一致",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L339-L343"
+      ],
+      "result": "通过 AssertUtils.error 抛出 ValidateException（\"部分申报记录不存在或不属于当前协会\"），返回 HTTP 200、业务码 447，事务回滚"
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence() 检测到系统时钟回拨（nowTime < lastStamp）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L371",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ],
+      "result": "抛出 RuntimeException（\"Clock moved backwards. Refusing to generate id\"），触发 @Transactional 事务回滚"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在 @Transactional(rollbackFor = Exception.class) 事务内调用 groupRecordDao.batchInsert(recordBoList)，向表 xhy_project_expert_group_record 批量插入此前未分配工作组的申报记录关联关系",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L328",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L369-L377"
+      ],
+      "kind": "db_write",
+      "target": "xhy_project_expert_group_record"
+    },
+    {
+      "detail": "在 @Transactional(rollbackFor = Exception.class) 事务内将已存在关联记录的 groupId 更新为目标 groupId，并调用 groupRecordDao.batchUpdate(exists) 批量更新表 xhy_project_expert_group_record",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L328",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L379-L380"
+      ],
+      "kind": "db_write",
+      "target": "xhy_project_expert_group_record"
+    },
+    {
+      "detail": "触发条件：isSendMsg && leader != null（控制器固定传入 isSendMsg = true，即工作组存在组长时触发）；调用 com.shy.common.client.MessagePushClient#pushSubscribeTemplate（POST /server/message/pushSubscribeTemplate，目标服务 xhy-api），向工作组组长推送工作组分配订阅模板消息",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L148",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L383-L385"
+      ],
+      "kind": "feign",
+      "target": "com.shy.common.client.MessagePushClient (/server/message/pushSubscribeTemplate)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "经 @Idempotent 幂等锁校验后，将 @RequestShId 注入的 shId 写入 assignExpertGroupDto.setShId(shId)，并调用 expertGroupService.assignExpertGroup(assignExpertGroupDto, true)",
+      "condition": "请求通过认证/签名及参数 @Validated 校验进入控制器 assignGroup 方法",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L144-L148"
+      ],
+      "order": 1,
+      "outcome": "进入带事务控制的分配工作组服务方法",
+      "targets": [
+        "assignExpertGroupDto",
+        "ExpertGroupServiceImpl#assignExpertGroup"
+      ]
+    },
+    {
+      "action": "开启 @Transactional(rollbackFor = Exception.class) 事务，调用 expertGroupDao.getById(groupId) 查询工作组并校验其非空且归属当前 shId",
+      "condition": "进入 assignExpertGroup 方法",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L328-L337"
+      ],
+      "order": 2,
+      "outcome": "若 group == null 或 group.getShId() 与当前 shId 不等，抛出 ValidateException（\"评审小组不存在或无操作权限\"，业务码 447）并回滚事务；否则继续",
+      "targets": [
+        "xhy_project_expert_group"
+      ]
+    },
+    {
+      "action": "通过 declareRecordDao.findByRecordIds 利用 BatchExecutor.batch 去重分批查询归属于当前 shId 的申报记录，并对比查得数量与去重后 dto.getRecordIds() 数量",
+      "condition": "if (CollUtil.isNotEmpty(dto.getRecordIds()))",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L339-L343",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L132-L141",
+        "xhy-common/src/main/java/com/shy/common/util/BatchExecutor.java#L49-L63"
+      ],
+      "order": 3,
+      "outcome": "若数量不一致，抛出 ValidateException（\"部分申报记录不存在或不属于当前协会\"，业务码 447）并回滚事务；一致则通过校验",
+      "targets": [
+        "XhyProjectDeclareRecord"
+      ]
+    },
+    {
+      "action": "调用 expertGroupUserDao.getLeader 查询表 xhy_project_expert_group_user（is_leader = 1、deleted = 0、limit 1）获取工作组组长 leader；调用 groupRecordDao.getByRecordIds 查询表 xhy_project_expert_group_record（record_id IN recordIds、sh_id = shId、deleted = 0）获取已有工作组关联记录 exists",
+      "condition": "前置工作组及申报记录归属校验通过后",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L345-L348",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectExpertGroupUserDaoImpl.java#L69-L75",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectExpertGroupRecordDaoImpl.java#L38-L45",
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L41-L44",
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L63-L65"
+      ],
+      "order": 4,
+      "outcome": "取得工作组组长信息 leader（可能为 null）与待更新的关联记录集合 exists",
+      "targets": [
+        "xhy_project_expert_group_user",
+        "xhy_project_expert_group_record"
+      ]
+    },
+    {
+      "action": "过滤出未在 exists 中的 recordId，通过 SequenceUtils.getLongSequence() 生成主键构建新记录并调用 groupRecordDao.batchInsert(recordBoList) 写入表 xhy_project_expert_group_record；随后将 exists 中每条记录的 groupId 设为目标 groupId 并调用 groupRecordDao.batchUpdate(exists) 批量更新表 xhy_project_expert_group_record",
+      "condition": "获取已有关联记录 exists 后（若时钟回拨则抛出 RuntimeException）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L367-L380",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ],
+      "order": 5,
+      "outcome": "完成工作组与申报记录关联关系的新增及变更落库",
+      "targets": [
+        "xhy_project_expert_group_record"
+      ]
+    },
+    {
+      "action": "调用 Feign 客户端 com.shy.common.client.MessagePushClient#pushSubscribeTemplate（POST /server/message/pushSubscribeTemplate，目标服务 xhy-api）向组长推送分配工作组消息，最后控制器返回 ResponseUtil.ok()",
+      "condition": "if (isSendMsg && leader != null)（控制器固定传 isSendMsg = true，即工作组存在组长时触发）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminExpertGroupController.java#L148-L149",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L383-L385"
+      ],
+      "order": 6,
+      "outcome": "触发订阅模板消息推送并返回 HTTP 200、业务码 0",
+      "targets": [
+        "com.shy.common.client.MessagePushClient (/server/message/pushSubscribeTemplate)"
+      ]
+    }
+  ],
+  "summary": "POST /admin/declaration/expert/assignGroup 接口在 @Idempotent 幂等锁与 @Transactional 事务下，校验工作组和申报记录均归属当前租户后，将申报记录关联的工作组批量新增或更新至 xhy_project_expert_group_record，并在工作组存在组长时通过 MessagePushClient (/server/message/pushSubscribeTemplate) 发送订阅模板消息。",
+  "uncertainties": [
+    "AssignExpertGroupDto 的 @Validated 校验规则（例如 recordIds 是否可为 null 或空）及 @Idempotent 注解的具体锁键生成逻辑未在当前源码切片中展开。",
+    "expertGroupDao.getById、groupRecordDao.batchInsert 与 groupRecordDao.batchUpdate 的底层 SQL 及空集合处理细节未在源码切片中展开。",
+    "远端 Feign 接口 com.shy.common.client.MessagePushClient#pushSubscribeTemplate（POST /server/message/pushSubscribeTemplate，提供方 xhy-api MessageServer#pushSubscribeTemplate）的内部实现及失败是否影响本地事务未在切片中展开。"
+  ]
+}

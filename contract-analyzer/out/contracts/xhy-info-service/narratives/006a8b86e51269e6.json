@@ -1,0 +1,129 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 articleId 或 status（MissingServletRequestParameterException）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L134"
+      ],
+      "result": "由 GlobeExceptionHandler 拦截返回 HTTP 200、业务码 443"
+    },
+    {
+      "condition": "参数类型转换或校验失败（TypeMismatch/BindException）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L134"
+      ],
+      "result": "由 GlobeExceptionHandler 拦截返回 HTTP 200、业务码 445；非 String 类型 @RequestParam 空白串会被解析为 null"
+    },
+    {
+      "condition": "articleDao.findById(articleId) 返回 null",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L950-951"
+      ],
+      "result": "代码未对 article 判空，执行 article.setAuditStatus(auditStatus) 时会抛出 NullPointerException"
+    },
+    {
+      "condition": "auditStatus != 1（如审核不通过/驳回）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L952-965"
+      ],
+      "result": "publishStatus 更新为 0，不清理 Redis 缓存且不调用 addUserPoint 发放积分"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "更新数据库表 xhy_article 中的 auditStatus、publishStatus（auditStatus==1 时为 1，否则为 0）、rejectReason、syncEs（false）字段",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L951-956"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article"
+    },
+    {
+      "detail": "当 auditStatus == 1 时，通过 redisUtil.batchDel（Redis SCAN 通配符匹配 prefix* 后批量删除）清理 Constants.PC_ARTICLE_IDS + article.getShId() 前缀缓存，并通过 redisUtil.del 删除 Constants.WX_HOME_NEWS + article.getShId() 缓存键",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L957-959",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-129",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-103"
+      ],
+      "kind": "redis",
+      "target": "Constants.PC_ARTICLE_IDS + shId*, Constants.WX_HOME_NEWS + shId"
+    },
+    {
+      "detail": "当 auditStatus == 1 且 article.getCommitMember() != null && article.getCommitMember() > 0 时，调用 Feign 客户端 com.shy.common.client.ApiClient#addUserPoint（路径 /server/userPoint/addUserPoint）为投稿会员增加积分",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L957-964"
+      ],
+      "kind": "feign",
+      "target": "com.shy.common.client.ApiClient -> /server/userPoint/addUserPoint"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收内部服务 POST 请求（白名单路径 /**/server/**），调用 articleService.auditArticle(articleId, status, remark)",
+      "condition": "请求进入 InfoServer#auditArticle",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L133-136"
+      ],
+      "order": 1,
+      "outcome": "进入文章审核状态更新逻辑",
+      "targets": [
+        "ArticleServiceImpl#auditArticle"
+      ]
+    },
+    {
+      "action": "调用 articleDao.findById(articleId) 从表 xhy_article 读取文章记录",
+      "condition": "无条件查询待审核文章",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L950"
+      ],
+      "order": 2,
+      "outcome": "获取 XhyArticleBo（若为空则后续步骤会 NPE）",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "设置 auditStatus、publishStatus（auditStatus == 1 ? 1 : 0）、rejectReason、syncEs = false，并调用 articleDao.updateById(article) 写回表 xhy_article",
+      "condition": "article 非空",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L951-956"
+      ],
+      "order": 3,
+      "outcome": "完成 xhy_article 审核与发布状态持久化更新",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "通过 redisUtil.batchDel（SCAN 通配符删除）清理 Constants.PC_ARTICLE_IDS + article.getShId() 前缀缓存，并通过 redisUtil.del 删除 Constants.WX_HOME_NEWS + article.getShId() 缓存",
+      "condition": "auditStatus == 1",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L957-959",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-129",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-103"
+      ],
+      "order": 4,
+      "outcome": "清理 PC 端文章 ID 列表与微信小程序首页新闻缓存",
+      "targets": [
+        "RedisUtil"
+      ]
+    },
+    {
+      "action": "调用 Feign 客户端 com.shy.common.client.ApiClient#addUserPoint（路径 /server/userPoint/addUserPoint）传入 shId、commitMember、commitUser、articleId.longValue() 与 UserPointEnum.ARTICLE_COMMIT.getAutoType()",
+      "condition": "auditStatus == 1 && article.getCommitMember() != null && article.getCommitMember() > 0",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L961-964"
+      ],
+      "order": 5,
+      "outcome": "触发会员投稿积分发放后方法返回 void（HTTP 200）",
+      "targets": [
+        "com.shy.common.client.ApiClient -> /server/userPoint/addUserPoint"
+      ]
+    }
+  ],
+  "summary": "内部服务端文章审核接口，更新 xhy_article 的审核状态、发布状态（审核通过时置 1 否则置 0）与驳回原因；当审核通过（status=1）时清理 PC 文章及小程序首页新闻 Redis 缓存，并在存在投稿会员 ID 时通过 Feign 调用 ApiClient 发放文章投稿积分。",
+  "uncertainties": [
+    "Constants.PC_ARTICLE_IDS、Constants.WX_HOME_NEWS 与 UserPointEnum.ARTICLE_COMMIT.getAutoType() 的具体值未在切片中展开。",
+    "xhy-api 服务 /server/userPoint/addUserPoint 的内部实现，以及 articleDao.findById 返回 null 导致 NullPointerException 时 GlobeExceptionHandler 的响应映射未在切片中展开。"
+  ]
+}

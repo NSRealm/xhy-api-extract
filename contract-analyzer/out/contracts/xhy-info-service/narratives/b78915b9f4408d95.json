@@ -1,0 +1,193 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "Redis 锁 Constants.PUBLISH_LIST_SYNC + appId 获取失败（已有同步中或 Redis 异常）时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L66-L68",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L642"
+      ],
+      "result": "tryLock 返回 false，Controller 直接返回 ResponseUtil.fail(456, \"素材正在努力同步中，请耐心等待！\")"
+    },
+    {
+      "condition": "缺少必填请求参数 appId 时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L65"
+      ],
+      "result": "由 GlobeExceptionHandler 返回 HTTP 200、业务码 443"
+    },
+    {
+      "condition": "@RequestShId 租户上下文注入缺失时抛出 NoAuthorityException",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L65"
+      ],
+      "result": "由 GlobeExceptionHandler 返回 HTTP 200、业务码 426"
+    },
+    {
+      "condition": "微信文章缩略图地址 e.getThumbUrl() 为空白串时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L359",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L571-L573"
+      ],
+      "result": "COSClientUtils#getFileBytesFromUrl 抛出 ValidateException(\"获取图片字节数组失败！\")（业务码 447）；因处于异步任务中，HTTP 请求已先返回 ok()"
+    },
+    {
+      "condition": "HTTP 兜底下载缩略图返回非 2xx 状态码或响应体超过上限时",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L588-L601"
+      ],
+      "result": "记录错误日志并返回空字节数组 new byte[0]"
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence() 检测到系统时钟回拨（nowTime < lastStamp）时",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ],
+      "result": "抛出 RuntimeException(\"Clock moved backwards.  Refusing to generate id\")"
+    },
+    {
+      "condition": "同步过程中微信接口抛出 WxErrorException 时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L377-L381"
+      ],
+      "result": "捕获并记录 error 日志，并在 finally 中删除 Redis 锁键"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在 Controller 中对 Redis 键 Constants.PUBLISH_LIST_SYNC + appId 调用 setIfAbsent 加锁（过期时间 60*60*1000 毫秒），并在异步方法 finally 中调用 redisUtil.del 删除该锁键",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L66",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L637",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L641",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L380",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L95",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L97",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L101"
+      ],
+      "kind": "redis_lock",
+      "target": "Constants.PUBLISH_LIST_SYNC + appId"
+    },
+    {
+      "detail": "当分页新增集合 !addItems.isEmpty() 时，调用 wxMpMaterialDao.batchInsert(addItems) 向表 xhy_wx_mp_material 批量插入 type=5 的已发布图文记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L371-L373"
+      ],
+      "kind": "db_write",
+      "target": "xhy_wx_mp_material"
+    },
+    {
+      "detail": "下载文章缩略图字节后通过 cosClientUtils.uploadFile 上传 .jpg 文件至 COS（路径 shy/{shId} + filePath.getPath() + UUID + .jpg）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L359-L361",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121"
+      ],
+      "kind": "oss_upload",
+      "target": "COS (shy/{shId}/mp_material/*.jpg)"
+    },
+    {
+      "detail": "调用微信自由发布接口 freePublishService.getPublicationRecords 与 getArticleFromId 分页获取已发布列表及文章详情",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L341",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L345",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L353"
+      ],
+      "kind": "external_api",
+      "target": "WeChat MP FreePublish APIs"
+    }
+  ],
+  "steps": [
+    {
+      "action": "尝试获取 Redis 分布式锁 redisUtil.tryLock(Constants.PUBLISH_LIST_SYNC + appId, 60 * 60 * 1000)",
+      "condition": "POST /admin/infoApp/wxMaterial/syncPublishList 请求到达且参数绑定与 @RequestShId 注入完成",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L64-L68",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L643"
+      ],
+      "order": 1,
+      "outcome": "加锁失败时返回 ResponseUtil.fail(456, \"素材正在努力同步中，请耐心等待！\")；加锁成功时继续",
+      "targets": [
+        "com.shy.common.util.RedisUtil#tryLock"
+      ]
+    },
+    {
+      "action": "调用异步方法 materialService.syncPublishList(appId, shId)（标注 @Async(\"heavyTaskExecutor\")），Controller 随即返回 ResponseUtil.ok()",
+      "condition": "Redis 加锁成功后",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminWxMaterialController.java#L69-L70",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L584-L589"
+      ],
+      "order": 2,
+      "outcome": "HTTP 请求立即返回业务码 0，同步逻辑在 heavyTaskExecutor 线程池异步执行",
+      "targets": [
+        "com.info.service.impl.WxMaterialServiceImpl#syncPublishList"
+      ]
+    },
+    {
+      "action": "获取 WxMpFreePublishService，查询该 appId 本地已有 mediaId 集合（getExistMediaIdByAppId -> wxMpMaterialDao.getMaterialsByAppId），并调用 getPublicationRecords(0, 20, 1) 取得总记录数 totalCount",
+      "condition": "异步方法开始执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L587-L588",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L339-L342",
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L511-L515",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyWxMpMaterialDaoImpl.java#L95-L100",
+        "xhy-common/src/main/java/com/shy/common/wechat/XhyWxOpenService.java#L35-L38"
+      ],
+      "order": 3,
+      "outcome": "获得本地已同步的 mediaId 映射与微信侧已发布总数",
+      "targets": [
+        "com.info.dao.impl.XhyWxMpMaterialDaoImpl#getMaterialsByAppId",
+        "WxMpFreePublishService#getPublicationRecords"
+      ]
+    },
+    {
+      "action": "在 while (offset < totalCount) 循环中按每页 20 条拉取发布记录；跳过 existMediaIds 已存在的 articleId，对新增 articleId 调用 getArticleFromId，逐篇读取缩略图字节并上传至 COS（.jpg），通过 SequenceUtils.getLongSequence() 生成 ID 并构造 type=5 的 XhyWxMpMaterialBo",
+      "condition": "offset < totalCount 且 articleId 不在 existMediaIds 中",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L344-L370",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L557-L608",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1118-L1121",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ],
+      "order": 4,
+      "outcome": "组装当前页待入库列表 addItems",
+      "targets": [
+        "WxMpFreePublishService#getArticleFromId",
+        "com.shy.common.util.COSClientUtils#getFileBytesFromUrl",
+        "com.shy.common.util.COSClientUtils#uploadFile",
+        "com.shy.common.util.SequenceUtils#getLongSequence"
+      ]
+    },
+    {
+      "action": "当 !addItems.isEmpty() 时调用 wxMpMaterialDao.batchInsert(addItems) 写入表 xhy_wx_mp_material，并按 records.getItemCount() 递增 offset",
+      "condition": "每页记录组装完成后且 !addItems.isEmpty() 时写入数据库",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L371-L376"
+      ],
+      "order": 5,
+      "outcome": "将新增已发布图文写入表 xhy_wx_mp_material 并推进分页偏移量",
+      "targets": [
+        "xhy_wx_mp_material",
+        "XhyWxMpMaterialDao#batchInsert"
+      ]
+    },
+    {
+      "action": "捕获 WxErrorException 并记录日志；在 finally 块中调用 redisUtil.del(Constants.PUBLISH_LIST_SYNC + appId) 删除同步锁键",
+      "condition": "循环结束或抛出 WxErrorException 时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/WxMaterialServiceImpl.java#L377-L381",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L103"
+      ],
+      "order": 6,
+      "outcome": "释放 Redis 分布式锁",
+      "targets": [
+        "com.shy.common.util.RedisUtil#del"
+      ]
+    }
+  ],
+  "summary": "管理端异步触发公众号已发布列表同步：先获取 Redis 分布式锁防重入并立即返回，再在 heavyTaskExecutor 异步分页拉取微信自由发布记录，过滤已存在文章后转存缩略图到 COS 并批量写入表 xhy_wx_mp_material，最后在 finally 中释放锁。",
+  "uncertainties": [
+    "COSClientUtils#uploadFile(byte[], String)、getCosFileBytes、readLimited 与 wxMpMaterialDao.batchInsert 的具体实现未在切片中展开。",
+    "@Async(\"heavyTaskExecutor\") 线程池配置及 XhyWechatOpenComponentService 内部实现未在切片中展开。",
+    "若微信接口返回 records.getItemCount() 为 0 且 offset < totalCount，或发生非 WxErrorException 的运行时异常时，循环退出及异常处置策略依赖未展示的线程池异常处理配置。"
+  ]
+}

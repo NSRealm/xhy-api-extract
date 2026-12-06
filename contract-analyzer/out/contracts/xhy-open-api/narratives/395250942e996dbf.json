@@ -1,0 +1,104 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "user 为 null 或 user.getShId() 为 null",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/mina/MinaCertController.java#L41",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAgentQueryServiceImpl.java#L73-L77"
+      ],
+      "result": "listApplicable 直接返回初始化的空 CertApplyAgentListVo，不查询证书审批流程表"
+    },
+    {
+      "condition": "certId 为 null、同一 certId 重复出现或 resolveCertName 返回空白字符串",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAgentQueryServiceImpl.java#L85-L93"
+      ],
+      "result": "跳过无效或空白名称记录，并通过 LinkedHashMap 按 certId 去重保留首次出现的记录"
+    },
+    {
+      "condition": "@RequestUser 上下文注入缺失",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/mina/MinaCertController.java#L38"
+      ],
+      "result": "抛出 NoAuthorityException，经 GlobeExceptionHandler 转换后 HTTP 200 返回业务码 426"
+    }
+  ],
+  "sideEffects": [],
+  "steps": [
+    {
+      "action": "安全链白名单 /open/** 跳过认证与主体校验，全局 IP+URI 频控过滤器（/**）处理请求，@RequestUser 注入当前用户 userId",
+      "condition": "无条件（进入接口前横切处理）",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/mina/MinaCertController.java#L36-L38"
+      ],
+      "order": 1,
+      "outcome": "注入 userId；若上下文注入缺失返回业务码 426",
+      "targets": [
+        "userId"
+      ]
+    },
+    {
+      "action": "调用 userService.getById(userId) 委托 userQueryService.getById(userId)，当 userId 非空时通过 userMapper.selectByPrimaryKey 查询用户信息",
+      "condition": "必经路径",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/mina/MinaCertController.java#L40",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L113-L116",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L41-L47"
+      ],
+      "order": 2,
+      "outcome": "获取 XhyUser 实体或 null",
+      "targets": [
+        "xhy_user"
+      ]
+    },
+    {
+      "action": "取 user == null ? null : user.getShId() 调用 certAgentQueryService.listApplicable(shId)；若 shId == null 则直接返回空 CertApplyAgentListVo",
+      "condition": "必经路径",
+      "evidence": [
+        "xhy-open-api/src/main/java/com/shy/open/ai/mina/MinaCertController.java#L41",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAgentQueryServiceImpl.java#L72-L77"
+      ],
+      "order": 3,
+      "outcome": "无租户上下文时直接返回空结果，避免跨租户查询",
+      "targets": [
+        "CertApplyAgentListVo"
+      ]
+    },
+    {
+      "action": "调用 certAuditService.getList(shId, AUDIT_TYPE_ADD, null, 1, QUERY_LIMIT)，启用 PageHelper 分页并执行 certAuditMapper.getList（动态 SQL 含 <if> 标签）联表查询 xhy_cert_audit、zp_cert、xhy_process_template、xhy_form",
+      "condition": "shId != null",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAgentQueryServiceImpl.java#L79-L81",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAuditServiceImpl.java#L32-L40",
+        "xhy-biz/xhy-biz-cert/src/main/resources/com/shy/db/dao/XhyCertAuditMapper.xml#L41-L62"
+      ],
+      "order": 4,
+      "outcome": "得到当前租户的新增申请类型证书审核配置分页结果 CertAuditPageVo",
+      "targets": [
+        "xhy_cert_audit",
+        "zp_cert",
+        "xhy_process_template",
+        "xhy_form"
+      ]
+    },
+    {
+      "action": "遍历审核配置列表，按 certId 去重并过滤无效/空白名称（resolveCertName 优先取 audit.getCertName()，缺失时回退 audit.getCert().getCertName()），提取 certType（来自 audit.getCert().getType()），组装 list 与 count 后返回 CertApplyAgentListVo",
+      "condition": "shId != null",
+      "evidence": [
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAgentQueryServiceImpl.java#L83-L104",
+        "xhy-biz/xhy-biz-cert/src/main/java/com/shy/db/service/impl/CertAgentQueryServiceImpl.java#L169-L174"
+      ],
+      "order": 5,
+      "outcome": "HTTP 200 返回去重后的可申请证书模板列表 JSON",
+      "targets": [
+        "CertApplyAgentListVo"
+      ]
+    }
+  ],
+  "summary": "公开开放接口（跳过认证，受全局 IP+URI 频控与 @RequestUser 注入约束），先从 xhy_user 反查用户所属租户 shId（缺失时直接返回空列表），再分页联表查询 xhy_cert_audit、zp_cert、xhy_process_template、xhy_form 中可新增申请的证书模板，按 certId 去重并回填名称与类型后返回。",
+  "uncertainties": [
+    "XhyCertAuditMapper.xml#L41-L62 的完整 SQL 连接逻辑与 <if> 动态过滤条件未提供 XML 切片，静态无法确认具体筛选与排序规则",
+    "常量 AUDIT_TYPE_ADD 与 QUERY_LIMIT 的具体数值以及 CertApplyAgentListVo 的字段初始默认值未在切片中体现",
+    "@RequestUser 解析、全局 IP+URI 频控及慢 SQL 日志配置细节未在切片中展开"
+  ]
+}

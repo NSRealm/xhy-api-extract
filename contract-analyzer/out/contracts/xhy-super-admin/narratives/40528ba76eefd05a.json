@@ -1,0 +1,187 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "query 参数 shId 类型转换或绑定失败（TypeMismatch/BindException）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L50-L51"
+      ],
+      "result": "由 GlobeExceptionHandler 处理并返回 HTTP 200、businessCode 445；若传空白串则受 param.blank-non-string-null 影响解析为 null（否则默认值为 1）。"
+    },
+    {
+      "condition": "SequenceUtils 生成雪花 ID 时系统时钟回拨（nowTime < lastStamp）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ],
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")，整体事务回滚。"
+    },
+    {
+      "condition": "subjectType = 2（企业从业类型）非空分支执行时未重新调用 getFieldsByFormIds",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L369-L386"
+      ],
+      "result": "代码仍复用上一阶段残留的 fieldList 引用（可能为 subjectType = 1 时已修改 id 的字段，或若 subjectType = 1 为空则是 companyPool 的字段），可能导致错误更新/插入字段。"
+    },
+    {
+      "condition": "subjectType = 2 答案合并时 compMap.get(psMap.get(p.getRecordId())) 返回 null",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L393-L396"
+      ],
+      "result": "未做 containsKey 防御（与 L360 不同），直接调用 answer.getAnswer() 会触发 NullPointerException 并回滚事务。"
+    },
+    {
+      "condition": "FormFieldReadSupport#fillOptionCounter 读取 Redis 发生异常",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L44-L55"
+      ],
+      "result": "异常被内部吞掉，不影响字段查询返回。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "更新 `xhy_global_form_config` 记录，将原 userForm/companyForm/memberForm 赋给 userPool/companyPool/memberPool，并写入新生成的 formId。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L298-L301",
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L330"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_global_form_config`"
+    },
+    {
+      "detail": "向 `xhy_form_field` 批量插入克隆的会员/个人/企业表单字段及从业类型引用字段（batchInsertSelectiveWithoutGeneratedKeys），并在从业类型存在 refId == -1 字段时将其 formId 批量更新为字段池 ID（batchUpdateSelective）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L210",
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L343-L351",
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L377-L385"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_form_field`"
+    },
+    {
+      "detail": "当从业记录与主体存在关联映射（!psMap.isEmpty()）时，合并从业表单答案到个人用户/企业池表单答案并批量更新 `xhy_form_answer`（batchUpdateSelective）。",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L353-L367",
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L387-L399",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3567-L3573"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_form_answer`"
+    },
+    {
+      "detail": "查询字段时通过 FormFieldReadSupport#fillOptionCounter 读取 Redis 中的选项计数（FIELD_OPTION_COUNT）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L95",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/support/FormFieldReadSupport.java#L47-L51"
+      ],
+      "kind": "cache_read",
+      "target": "Redis (Constants.FIELD_OPTION_COUNT)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "controller 接收 shId（默认 1），记录开始日志并调用开启 @Transactional(rollbackFor = Exception.class) 的 DateTransferService#transFieldPool(shId)",
+      "condition": "GET /admin/df/transFieldPool 请求通过 admin_required 鉴权与参数解析",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L50-L54",
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L296-L297"
+      ],
+      "order": 1,
+      "outcome": "进入字段池迁移事务",
+      "targets": [
+        "AdminDataTransferController#transFieldPool",
+        "DateTransferService#transFieldPool"
+      ]
+    },
+    {
+      "action": "读取 `xhy_global_form_config`，把原 userForm/companyForm/memberForm 设为字段池 ID，依次从 `xhy_form_field` 查出三套表单字段并生成新 formId、新字段 id（refId 指向原字段 id），批量插入新字段至 `xhy_form_field`，再更新 `xhy_global_form_config`",
+      "condition": "进入 transFieldPool(shId) 方法",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L298-L330",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L35-L39",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormQueryServiceImpl.java#L81-L98",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L205-L210",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ],
+      "order": 2,
+      "outcome": "完成三套基础表单向字段池的拆分与 `xhy_global_form_config`、`xhy_form_field` 落库",
+      "targets": [
+        "`xhy_global_form_config`",
+        "`xhy_form_field`"
+      ]
+    },
+    {
+      "action": "查询个人从业类型列表（xhy_actor_type、xhy_practitioner_type_config、zp_cert）；若非空则查询 `xhy_form_field` 中对应表单字段，将 refId == -1 的字段改归属到 userPool（更新 `xhy_form_field`）并插入关联的新字段（插入 `xhy_form_field`）",
+      "condition": "practitionersService.getTypeList(shId, 1) 返回非空类型列表",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L333-L352",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerServiceImpl.java#L52-L55",
+        "xhy-biz/xhy-biz-practitioner/src/main/java/com/shy/db/service/impl/PractitionerTypeServiceImpl.java#L73",
+        "xhy-biz/xhy-biz-practitioner/src/main/resources/com/shy/db/dao/XhyPractitionerTypeConfigMapper.xml#L35-L67",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L2921-L2937"
+      ],
+      "order": 3,
+      "outcome": "完成个人从业类型字段迁移至 userPool",
+      "targets": [
+        "xhy_actor_type",
+        "xhy_practitioner_type_config",
+        "zp_cert",
+        "`xhy_form_field`"
+      ]
+    },
+    {
+      "action": "按个人从业类型查询 `xhy_actor_type_ref` 与 `xhy_practitioner` 得到从业记录到个人主体映射 psMap；若非空则分批读取 `xhy_form_answer` 与 `xhy_form_field`，将从业答案合并入 userPool 的个人答案后批量更新 `xhy_form_answer`",
+      "condition": "typeList 中存在 !psMap.isEmpty() 的类型",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L353-L367",
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L408-L420",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/ActorTypeRefServiceImpl.java#L105",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6203-L6226",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3567-L3573"
+      ],
+      "order": 4,
+      "outcome": "将个人从业表单答案合并回写至 `xhy_form_answer`",
+      "targets": [
+        "`xhy_actor_type_ref`",
+        "`xhy_practitioner`",
+        "`xhy_form_field`",
+        "`xhy_form_answer`"
+      ]
+    },
+    {
+      "action": "查询企业从业类型列表（subjectType = 2）；若非空则直接基于已有 fieldList 中 refId == -1 的字段将其更新归属至 companyPool 并插入关联新字段到 `xhy_form_field`",
+      "condition": "practitionersService.getTypeList(shId, 2) 返回非空类型列表",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L369-L386"
+      ],
+      "order": 5,
+      "outcome": "更新并新增 `xhy_form_field` 记录",
+      "targets": [
+        "xhy_actor_type",
+        "xhy_practitioner_type_config",
+        "zp_cert",
+        "`xhy_form_field`"
+      ]
+    },
+    {
+      "action": "按企业从业类型查询 `xhy_actor_type_ref` 与 `xhy_practitioner` 映射 psMap；若非空则查询 `xhy_form_answer` 并将从业答案合并入 companyPool 企业答案，批量更新 `xhy_form_answer` 后返回 ResponseUtil.ok()",
+      "condition": "企业 typeList 中存在 !psMap.isEmpty() 的类型且合并过程无异常",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L387-L400",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L54-L55"
+      ],
+      "order": 6,
+      "outcome": "完成企业从业答案回写，返回 HTTP 200、businessCode 0",
+      "targets": [
+        "`xhy_actor_type_ref`",
+        "`xhy_practitioner`",
+        "`xhy_form_answer`"
+      ]
+    }
+  ],
+  "summary": "会员字段池迁移接口（需管理端鉴权）。在事务内将指定商会原个人/企业/会员表单拆分为字段池并生成新引用表单，更新 `xhy_global_form_config` 与 `xhy_form_field`，再将个人与企业从业类型的扩展字段及答案分别合并迁移至对应字段池并更新 `xhy_form_answer`。",
+  "uncertainties": [
+    "XhyPractitionerTypeConfigMapper.xml#L35-67 中包含动态 <if> 标签的联表查询具体过滤条件未在源码切片中展开。",
+    "ActorTypeRefServiceImpl#listActiveByType 的内部筛选条件未在源码切片中展开。",
+    "XhyGlobalFormConfig#subjectPoolForm 与 XhyFormAnswer#trans2Answers 的内部字段映射细节未在源码切片中展开。"
+  ]
+}

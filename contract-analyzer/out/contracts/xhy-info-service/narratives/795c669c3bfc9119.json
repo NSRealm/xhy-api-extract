@@ -1,0 +1,138 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填请求参数 sourceShId 或 destShId",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L288"
+      ],
+      "result": "触发 MissingServletRequestParameterException，由 GlobeExceptionHandler 处理并返回 HTTP 200、业务码 443"
+    },
+    {
+      "condition": "请求参数类型转换或校验失败（非 String @RequestParam 空白串会先转为 null）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L288"
+      ],
+      "result": "触发 TypeMismatch/BindException，由 GlobeExceptionHandler 处理并返回 HTTP 200、业务码 445"
+    },
+    {
+      "condition": "homeSlideService.getWebBanner(sourceShId, null) 返回空列表（webBanner.isEmpty() 为 true）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L290-L298"
+      ],
+      "result": "跳过图片复制与批量插入，不向 xhy_home_slide 写入数据，正常返回 HTTP 200"
+    },
+    {
+      "condition": "单条轮播图 slideImg 为 null 或空白串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1295-L1297"
+      ],
+      "result": "COSClientUtils.copyFile 直接返回空字符串 \"\"，不执行 COS copyObject"
+    },
+    {
+      "condition": "COS 文件复制 cc.copyObject 抛出异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L315-L325"
+      ],
+      "result": "先对 multiSource 执行 UTF-8 URL 解码并重试一次 copyObject；若仍异常则仅记录 error 日志并继续循环，不抛出异常也不中断批量插入"
+    },
+    {
+      "condition": "sourceKey 拆分或 UTF-8 解码发生异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L348-L355",
+        "xhy-common/src/main/java/com/shy/common/util/FilePathSplitter.java#L50-L53"
+      ],
+      "result": "decodeUtf8Key 捕获异常并记录 warn 日志后继续使用原始 key；FilePathSplitter.splitFilePaths 捕获异常并记录 error 日志后返回空数组"
+    },
+    {
+      "condition": "homeSlideService.getWebBanner 返回 null",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L290"
+      ],
+      "result": "调用 !webBanner.isEmpty() 将抛出 NullPointerException"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "当 webBanner 非空时，将复制后的轮播图列表（id 置 null、articleId 置 0L、shId 设为 destShId、slideImg 更新为新地址）通过 homeSlideDao.batchInsert(webBanner) 批量写入表 xhy_home_slide",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L290-L297",
+        "xhy-info-service/src/main/java/com/info/service/impl/HomeSlideServiceImpl.java#L211-L214"
+      ],
+      "kind": "db_write",
+      "target": "xhy_home_slide"
+    },
+    {
+      "detail": "当 webBanner 非空且单条 slideImg 非空白时，通过 COSClient.copyObject 将源文件复制到同桶路径 shy/{destShId}/copy/{uuid}/{fileName}（多路径时追加序号后缀）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1294-L1302",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L301-L328"
+      ],
+      "kind": "external_storage",
+      "target": "COS 对象存储桶（config.getCosBucket()）"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收内部接口参数 sourceShId 与 destShId（路径命中 /**/server/** 安全链白名单，跳过认证与主体校验），调用 homeSlideService.getWebBanner(sourceShId, null)，经 XhyHomeSlideDaoImpl 构建 LambdaQueryWrapper 查询 sh_id = sourceShId 且 publish_status = 1、按 sort_order 升序排列的 XhyHomeSlide 列表 webBanner",
+      "condition": "无条件（参数绑定校验通过）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L287-L289",
+        "xhy-info-service/src/main/java/com/info/service/impl/HomeSlideServiceImpl.java#L136-L139",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyHomeSlideDaoImpl.java#L97-L106"
+      ],
+      "order": 1,
+      "outcome": "获取源协会已发布的首页轮播图列表 webBanner",
+      "targets": [
+        "HomeSlideServiceImpl",
+        "XhyHomeSlideDaoImpl"
+      ]
+    },
+    {
+      "action": "遍历 webBanner 中每条记录，重置 id 为 null、articleId 为 0L、shId 为 destShId，并调用 cosClientUtils.copyFile(destShId, e.getSlideImg()) 复制轮播图片资源且回写 slideImg 字段",
+      "condition": "!webBanner.isEmpty()",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L290-L296"
+      ],
+      "order": 2,
+      "outcome": "准备待插入目标协会的轮播图对象集合",
+      "targets": [
+        "webBanner 集合元素",
+        "COSClientUtils"
+      ]
+    },
+    {
+      "action": "在 COSClientUtils.copyFile 中解析源 key，构造目标 key \"shy/\" + destShId + \"/copy/\" + UUID + \"/\" + 文件名，拆分多文件路径后通过 COSClient.copyObject 执行同桶复制（失败时 UTF-8 解码重试一次，仍失败仅记录 error 日志），并通过 genKey(..., 1) 拼接 CDN 地址返回",
+      "condition": "!webBanner.isEmpty() 且单条 slideImg 非空白串",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1294-L1302",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L298-L360",
+        "xhy-common/src/main/java/com/shy/common/util/UUIDGen.java#L16-L18",
+        "xhy-common/src/main/java/com/shy/common/util/FilePathSplitter.java#L21-L54"
+      ],
+      "order": 3,
+      "outcome": "完成图片对象复制并返回目标 CDN URL（若源 URL 为空白则返回 \"\"）",
+      "targets": [
+        "COSClient"
+      ]
+    },
+    {
+      "action": "调用 homeSlideService.batchInsert(webBanner)，经 homeSlideDao.batchInsert(webBanner) 向表 xhy_home_slide 批量插入复制后的轮播图记录",
+      "condition": "!webBanner.isEmpty()",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/server/InfoServer.java#L297-L299",
+        "xhy-info-service/src/main/java/com/info/service/impl/HomeSlideServiceImpl.java#L211-L214"
+      ],
+      "order": 4,
+      "outcome": "xhy_home_slide 批量写入完成，接口返回 HTTP 200（void）",
+      "targets": [
+        "xhy_home_slide"
+      ]
+    }
+  ],
+  "summary": "内部免认证 POST 接口，按 sourceShId 查询已发布的首页轮播图列表；当列表非空时将每条记录的 id 清空、articleId 置为 0、shId 改为 destShId，并将 slideImg 对应的 COS 对象复制到目标协会目录，随后批量插入 xhy_home_slide 表。",
+  "uncertainties": [
+    "homeSlideDao.batchInsert(webBanner) 的底层实现（具体 SQL 语句、主键生成与批插性能/原子性）未在源码切片中展开",
+    "COS 配置项 config.getCosBucket()、config.getCdnAddress() 及 getCosClient() 初始化细节属于外部组件/配置，未在源码切片中展开",
+    "接口及下层调用未声明 @Transactional，部分 COS 文件复制失败时仅记录日志而不抛出异常，数据库批量插入与 COS 复制之间无事务一致性保障"
+  ]
+}

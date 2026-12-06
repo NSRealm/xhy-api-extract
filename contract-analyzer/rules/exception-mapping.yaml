@@ -1,0 +1,525 @@
+# 异常映射、校验与全局序列化/响应信封规则
+# 七个服务（xhy-api、xhy-super-admin、xhy-declare-service、xhy-info-service、xhy-open-api、
+# xhy-resource-service、xhy-es）均扫描 com.shy.common，因此 GlobeExceptionHandler、LongToJsonConfig、
+# DateConverter、CustomFeignDecoder、CustomerBeanPostProcessor 在全部服务生效；
+# 仅 AdminCommonMenuController 存在控制器级局部 @ExceptionHandler（仅 xhy-api）。
+
+- id: exception.global-handler
+  kind: exceptionMapping
+  title: 全局异常映射与 traceId 归档
+  component: com.shy.common.config.GlobeExceptionHandler
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L45-L55"
+  order: 200
+  match:
+    always: true
+  runtimeConditions:
+    - "仅单个 @ExceptionHandler(Exception.class) 方法，无 @ResponseStatus，通过 @RestControllerAdvice 直接写出返回值，HTTP 状态码恒为 200（客户端已断开返回 null 除外）"
+    - "仅在 RequestContextUtil.getRequest() != null 时进入分类分支；若 request == null，直接记 error 日志并走兜底 534（traceId 为 null）"
+    - "前 6 个分支（BindException、HttpRequestMethodNotSupportedException、MissingServletRequestParameterException、ValidationException、BizException、客户端断开连接）直接返回，不调用 ExceptionLogAsyncService，不生成/落库 traceId"
+    - "其余分支（自 MethodArgumentTypeMismatchException 起）均先同步调用 ExceptionLogAsyncService.saveExceptionLogAsync 生成/去重并落库 traceId（虽命名含 Async 且导入 @Async，实际方法未标 @Async）：xhy-api 走本地 ExceptionLogWriterImpl 直接落库，其余 6 个服务经 Feign ExceptionLogClient POST /server/exception/addExceptionLog 上报；300 条内存缓存按 exceptionType + 前5行堆栈 hash + requestUrl 去重复用旧 traceId；保存异常时捕获吞掉并返回 traceId=null"
+    - "NeedLoginException 按查询/表单参数 minaVersion 与 Constants.NEED_LOGIN_MIN_VERSION（\"5.9\"）做版本分流：>= 5.9 返回 449，否则（缺失/非法/<5.9）回落 401"
+    - "控制器级 @ExceptionHandler 优先级高于 @RestControllerAdvice（目前仅 xhy-api 的 AdminCommonMenuController 局部覆盖了 HttpMessageNotReadableException 与 MethodArgumentTypeMismatchException）"
+  effect:
+    summary: 全仓唯一的全局 @RestControllerAdvice 异常处理器，按 if 顺序把异常映射为 HTTP 200 JSON 信封（PayBizException 除外，直接返回纯字符串；客户端断连返回 null），并对非预期/校验类异常同步落库并附加【traceId:...】。
+    sideEffects:
+      - "非前置放行分支：同步生成雪花 Long traceId（SequenceUtils.getLongSequence）并写入异常日志表（xhy-api 本地写库，其余服务 Feign 调 xhy-api /server/exception/addExceptionLog，300 条内存去重）"
+      - "前置参数/方法错误及客户端断连仅打 log.warn；Feign ServiceUnavailable、PayBizException、兜底异常及 request==null 打 log.error"
+    failures:
+      - when: "抛出 BindException 或其子类 MethodArgumentNotValidException（表单绑定或 @RequestBody @Valid/@Validated 校验失败）"
+        httpStatus: 200
+        errno: 443
+        errmsg: "参数不对"
+        via: "GlobeExceptionHandler#L62-L66 -> ResponseUtil.badArgument()（不回显字段明细，无 traceId，不写异常库）"
+      - when: "抛出 HttpRequestMethodNotSupportedException（HTTP 方法不匹配）"
+        httpStatus: 200
+        errno: 423
+        errmsg: "请求错误"
+        via: "GlobeExceptionHandler#L67-L70 -> ResponseUtil.badRequest()（无 traceId，不写异常库）"
+      - when: "抛出 MissingServletRequestParameterException（缺少必填 @RequestParam）"
+        httpStatus: 200
+        errno: 443
+        errmsg: "参数不对"
+        via: "GlobeExceptionHandler#L73-L76 -> ResponseUtil.badArgument()（屏蔽参数名回显，无 traceId，不写异常库）"
+      - when: "抛出 javax.validation.ValidationException（含子类 javax.validation.ConstraintViolationException，类级 @Validated 参数校验失败）"
+        httpStatus: 200
+        errno: 447
+        errmsg: "{e.getMessage()}"
+        via: "GlobeExceptionHandler#L77-L79 -> ResponseUtil.fail(447, e.getMessage())（透传原消息，无 traceId，不写异常库）"
+      - when: "抛出 com.shy.common.exception.BizException（含子类 AiQianException、EleInvoiceApiException）"
+        httpStatus: 200
+        errno: "status == 0 ? 447 : status"
+        errmsg: "{be.getMessage()}"
+        via: "GlobeExceptionHandler#L80-L84 -> ResponseUtil.fail(status == 0 ? 447 : status, be.getMessage())（默认 447，无 traceId，不写异常库）"
+      - when: "客户端提前断开连接（ClientAbortException 或异常链/suppressed 消息含 Connection reset by peer、Broken pipe，或同时含 UT010029 与 Stream is closed）"
+        httpStatus: 200
+        errno: null
+        errmsg: "返回 null（空响应体，仅 log.warn，不写异常库）"
+        via: "GlobeExceptionHandler#L86-L89, #L173-L202"
+      - when: "抛出 MethodArgumentTypeMismatchException（请求参数类型不匹配）"
+        httpStatus: 200
+        errno: 445
+        errmsg: "参数值不对"
+        via: "GlobeExceptionHandler#L95-L97 -> ResponseUtil.badArgumentValue()（已先落库生成 traceId，但响应未拼接 traceId）"
+      - when: "抛出 feign.FeignException.ServiceUnavailable（下游服务不可用）"
+        httpStatus: 200
+        errno: 523
+        errmsg: "系统繁忙，请稍后再试！【traceId:{traceId}】"
+        via: "GlobeExceptionHandler#L98-L101 -> ResponseUtil.fail(523, ..., traceId)"
+      - when: "抛出 cn.hutool.core.exceptions.ValidateException（非 BizException 子类，含 SignUpUserImportListener.ImportRowLimitException 等）"
+        httpStatus: 200
+        errno: "status == 0 ? 447 : status"
+        errmsg: "{e.getMessage()}【traceId:{traceId}】"
+        via: "GlobeExceptionHandler#L102-L106 -> ResponseUtil.fail(status == 0 ? 447 : status, e.getMessage(), traceId)"
+      - when: "任意异常的直接 cause 为 cn.hutool.core.exceptions.ValidateException（如 Feign CustomFeignDecoder 抛出 ValidateException 后被包装为 DecodeException，或反射/AOP 包装异常）"
+        httpStatus: 200
+        errno: 447
+        errmsg: "{e.getCause().getMessage()}【traceId:{traceId}】"
+        via: "GlobeExceptionHandler#L107-L109 -> ResponseUtil.fail(447, e.getCause().getMessage(), traceId)（固定 447，忽略 cause.getStatus()）"
+      - when: "抛出 com.shy.common.exception.NeedLoginException 且客户端满足新协议（minaVersion >= 5.9）"
+        httpStatus: 200
+        errno: 449
+        errmsg: "请先登录"
+        via: "GlobeExceptionHandler#L118-L121, #L154-L168 -> ResponseUtil.fail(449, \"请先登录\")（已先落库 traceId，但响应不带 traceId）"
+      - when: "抛出 com.shy.common.exception.NeedLoginException 且客户端为老版本（minaVersion 缺失、格式非法或 < 5.9）"
+        httpStatus: 200
+        errno: 401
+        errmsg: "登录过期！"
+        via: "GlobeExceptionHandler#L118-L123 -> ResponseUtil.unauthorized()（已先落库 traceId，但响应不带 traceId）"
+      - when: "抛出 com.shy.common.exception.NoAuthorityException"
+        httpStatus: 200
+        errno: 426
+        errmsg: "无访问权限！"
+        via: "GlobeExceptionHandler#L125-L127 -> ResponseUtil.noResource()（已先落库 traceId，但响应不带 traceId）"
+      - when: "抛出 com.shy.common.exception.AuthorityExpiredException"
+        httpStatus: 200
+        errno: 401
+        errmsg: "{e.getMessage()}【traceId:{traceId}】"
+        via: "GlobeExceptionHandler#L128-L130 -> ResponseUtil.unauthorized(e.getMessage(), traceId)（无参构造默认消息为\"登录过期\"）"
+      - when: "抛出 com.shy.common.exception.PayBizException（微信支付回调处理失败）"
+        httpStatus: 200
+        errno: null
+        errmsg: "直接返回纯字符串 e.getMessage()（非 ResponseUtil JSON 信封，为支付渠道约定的失败回调报文）"
+        via: "GlobeExceptionHandler#L131-L134"
+      - when: "抛出 me.chanjar.weixin.common.error.WxErrorException（微信 SDK 报错）"
+        httpStatus: 200
+        errno: 488
+        errmsg: "{wxErrorException.getError() != null ? error.getErrorMsg() : e.getMessage()}【traceId:{traceId}】"
+        via: "GlobeExceptionHandler#L136-L140 -> ResponseUtil.fail(488, errorMsg, traceId)"
+      - when: "抛出其他任意未被上述分支命中的 Exception（含 HttpMessageNotReadableException、其他 Spring MVC 异常、RuntimeException、IllegalArgumentException、NPE、非 ServiceUnavailable 的 FeignException 等），或 request == null"
+        httpStatus: 200
+        errno: 534
+        errmsg: "网络开小差啦，请稍后重试或联系系统管理员！【traceId:{traceId}】"
+        via: "GlobeExceptionHandler#L141-L145 -> ResponseUtil.fail(534, ..., traceId)（request==null 或写异常库失败时 traceId 为 null）"
+  assumptions:
+    - "RequestContextUtil.getRequestParams(request) 用 Arrays.toString(entry.getValue()) 构造参数值（形如 \"[5.9.0]\"），而 isNeedLoginProtocolNew 直接对该值调用 StrUtil.compareVersion(minaVersion, \"5.9\")，带有中括号前缀可能导致与预期版本号比较存在偏差（需运行期实测确认）"
+    - "Error（如 OutOfMemoryError）不属于 Exception 子类，不会被 @ExceptionHandler(Exception.class) 捕获，将由 Servlet 容器转发 /error 返回 HTTP 500"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L45-L229"
+    - "xhy-common/src/main/java/com/shy/common/service/ExceptionLogAsyncService.java#L16-L43"
+    - "xhy-api/src/main/java/com/shy/server/support/ExceptionLogWriterImpl.java#L15-L26"
+    - "xhy-common/src/main/java/com/shy/common/client/ExceptionLogClient.java#L14-L19"
+    - "xhy-biz/xhy-db-kernel/src/main/java/com/shy/db/service/impl/XhyExceptionLogServiceImpl.java#L71-L133"
+    - "xhy-common/src/main/java/com/shy/common/util/RequestContextUtil.java#L47-L56"
+    - "xhy-common/src/main/java/com/shy/common/enums/Constants.java#L59"
+    - "xhy-common/src/main/java/com/shy/common/config/CustomFeignDecoder.java#L27-L55"
+    - "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L44-L111"
+
+- id: exception.admin-common-menu-local-handler
+  kind: exceptionMapping
+  title: 常用菜单控制器局部参数异常覆盖
+  component: com.shy.admin.controller.AdminCommonMenuController#invalidRequest
+  services: [xhy-api]
+  registration: "xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L43-L46"
+  order: 190
+  match:
+    pathAnt: ["/admin/commonMenu/**"]
+  effect:
+    summary: 全仓唯一定义控制器内 @ExceptionHandler 的类（覆盖 GET/POST /admin/commonMenu/config）；优先于 GlobeExceptionHandler 捕获请求体不可读与参数类型错误，统一返回 443 且不落异常库。
+    failures:
+      - when: "抛出 HttpMessageNotReadableException（请求 JSON 畸形、类型不合法或缺失请求体）"
+        httpStatus: 200
+        errno: 443
+        errmsg: "参数不对"
+        via: "AdminCommonMenuController#L43-L46 -> ResponseUtil.badArgument()（覆盖全局 534，不写异常库）"
+      - when: "抛出 MethodArgumentTypeMismatchException（参数类型转换失败）"
+        httpStatus: 200
+        errno: 443
+        errmsg: "参数不对"
+        via: "AdminCommonMenuController#L43-L46 -> ResponseUtil.badArgument()（覆盖全局 445，不写异常库）"
+  evidence:
+    - "xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L14-L46"
+
+- id: exception.project-exceptions
+  kind: exceptionMapping
+  title: 项目自定义异常类清单与最终错误码映射
+  component: com.shy.common.exception.* + com.shy.db.* + com.shy.wechatWork.aes.AesException
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L54-L146"
+  order: 201
+  match:
+    always: true
+  runtimeConditions:
+    - "xhy-biz 下的 AiQianException、EleInvoiceApiException、ImportRowLimitException、InvoiceLoadingException 仅在依赖对应 biz 模块的服务（主要是 xhy-api、xhy-super-admin、xhy-open-api）中出现；AesException 仅存在于 xhy-api；xhy-common 下 5 个异常类及 Hutool ValidateException 在全部 7 个服务可用"
+    - "当服务间经 Feign 调用返回非 0 errno JSON 时，CustomFeignDecoder 会抛出 ValidateException(errmsg)，被 Feign 包装为 DecodeException 后由调用方 GlobeExceptionHandler#L107-L109 按 cause 统一映射为 errno=447 + traceId"
+  effect:
+    summary: 枚举仓库内全部自定义 Exception/RuntimeException 子类（含广泛直接抛出的 Hutool ValidateException）经 GlobeExceptionHandler 后的最终 HTTP 状态码、errno 与 errmsg。
+    failures:
+      - when: "抛出 com.shy.common.exception.BizException（extends ValidateException，支持无参/msg/模板/status+msg/msg+cause 构造）"
+        httpStatus: 200
+        errno: "status == 0 ? 447 : status（全仓显式传入过 400/416/426/433/438/443/445/447/452/456/466/477/554/567/568）"
+        errmsg: "{be.getMessage()}"
+        via: "BizException -> GlobeExceptionHandler#L80-L84 -> ResponseUtil.fail(...)（无 traceId，不写异常库）"
+      - when: "抛出 com.shy.db.asign.AiQianException（xhy-biz-document，extends BizException，构造仅调 super(message)，status=0）"
+        httpStatus: 200
+        errno: 447
+        errmsg: "{message}（爱签返回原文 + 原始 code）"
+        via: "AiQianException -> BizException 分支 GlobeExceptionHandler#L80-L84（无 traceId，不写异常库）"
+      - when: "抛出 com.shy.db.eleInvoice.exception.EleInvoiceApiException（xhy-biz-order，extends BizException，构造仅调 super(message)，status=0）"
+        httpStatus: 200
+        errno: 447
+        errmsg: "{message}（电子发票对外可见文案）"
+        via: "EleInvoiceApiException -> BizException 分支 GlobeExceptionHandler#L80-L84（无 traceId，不写异常库）"
+      - when: "抛出 com.shy.common.exception.NeedLoginException（extends RuntimeException，游客态需登录）"
+        httpStatus: 200
+        errno: "449（minaVersion >= 5.9）或 401（老版本/缺省）"
+        errmsg: "\"请先登录\"（449）或 \"登录过期！\"（401）"
+        via: "NeedLoginException -> GlobeExceptionHandler#L118-L123（写异常库但不返回 traceId）"
+      - when: "抛出 com.shy.common.exception.NoAuthorityException（extends RuntimeException，无权限）"
+        httpStatus: 200
+        errno: 426
+        errmsg: "无访问权限！"
+        via: "NoAuthorityException -> GlobeExceptionHandler#L125-L127 -> ResponseUtil.noResource()（写异常库但不返回 traceId）"
+      - when: "抛出 com.shy.common.exception.AuthorityExpiredException（extends RuntimeException，默认文案\"登录过期\"）"
+        httpStatus: 200
+        errno: 401
+        errmsg: "{e.getMessage()}【traceId:{traceId}】"
+        via: "AuthorityExpiredException -> GlobeExceptionHandler#L128-L130 -> ResponseUtil.unauthorized(msg, traceId)"
+      - when: "抛出 com.shy.common.exception.PayBizException（extends RuntimeException，WxPayController 支付回调失败抛出）"
+        httpStatus: 200
+        errno: null
+        errmsg: "原始字符串 e.getMessage()（微信支付回调失败报文，非 JSON 信封）"
+        via: "PayBizException -> GlobeExceptionHandler#L131-L134（写异常库）"
+      - when: "抛出 com.shy.db.bo.listener.SignUpUserImportListener$ImportRowLimitException（xhy-biz-signup，private static class extends ValidateException）"
+        httpStatus: 200
+        errno: 447
+        errmsg: "{message}【traceId:{traceId}】"
+        via: "监听器 onException#L305-L308 重新抛出 ValidateException(msg) -> GlobeExceptionHandler#L102-L106"
+      - when: "抛出 cn.hutool.core.exceptions.ValidateException（业务代码与 CustomFeignDecoder 直接抛出的第三方校验异常）"
+        httpStatus: 200
+        errno: "status == 0 ? 447 : status（全仓显式传入过 445/456/40005；作为 e.getCause() 捕获时恒为 447）"
+        errmsg: "{message}【traceId:{traceId}】"
+        via: "GlobeExceptionHandler#L102-L109 -> ResponseUtil.fail(..., traceId)"
+      - when: "抛出 com.shy.db.eleInvoice.InvoiceLoadingException（xhy-biz-order，extends Exception，全仓当前无抛出点）"
+        httpStatus: 200
+        errno: 534
+        errmsg: "网络开小差啦，请稍后重试或联系系统管理员！【traceId:{traceId}】"
+        via: "未被显式分支捕获，落入 GlobeExceptionHandler#L145 兜底"
+      - when: "抛出 com.shy.wechatWork.aes.AesException（xhy-api，extends Exception，企微加解密异常；现有调用点 WechatWorkController 均已 try-catch 捕获）"
+        httpStatus: 200
+        errno: 534
+        errmsg: "网络开小差啦，请稍后重试或联系系统管理员！【traceId:{traceId}】"
+        via: "若未在业务层捕获，将落入 GlobeExceptionHandler#L145 兜底"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/exception/BizException.java#L10-L33"
+    - "xhy-common/src/main/java/com/shy/common/exception/NeedLoginException.java#L15-L17"
+    - "xhy-common/src/main/java/com/shy/common/exception/NoAuthorityException.java#L8-L10"
+    - "xhy-common/src/main/java/com/shy/common/exception/AuthorityExpiredException.java#L8-L17"
+    - "xhy-common/src/main/java/com/shy/common/exception/PayBizException.java#L10-L16"
+    - "xhy-biz/xhy-biz-document/src/main/java/com/shy/db/asign/AiQianException.java#L10-L25"
+    - "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/exception/EleInvoiceApiException.java#L14-L37"
+    - "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/eleInvoice/InvoiceLoadingException.java#L8-L12"
+    - "xhy-biz/xhy-biz-signup/src/main/java/com/shy/db/bo/listener/SignUpUserImportListener.java#L301-L318"
+    - "xhy-api/src/main/java/com/shy/wechatWork/aes/AesException.java#L3-L58"
+    - "xhy-api/src/main/java/com/shy/wx/controller/WxPayController.java#L269-L273"
+    - "xhy-common/src/main/java/com/shy/common/config/CustomFeignDecoder.java#L42-L48"
+
+- id: exception.mvc-and-validation
+  kind: exceptionMapping
+  title: Bean Validation 校验、MVC 协议错误与 404 响应行为
+  component: com.shy.common.config.GlobeExceptionHandler + org.springframework.boot.autoconfigure.web.servlet.error.BasicErrorController
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L54-L146"
+  order: 202
+  match:
+    always: true
+  runtimeConditions:
+    - "CustomerBeanPostProcessor 注入 CustomerRequestParamMethodArgumentResolver 置于参数解析器首位：对非 String 类型的 @RequestParam，若传入空白字符串（如 ?id=）先转为 null，避免触发类型转换异常（若 required=true 则转为 MissingServletRequestParameterException -> 443）"
+    - "404 场景若路径不在 SecurityConfig 白名单（auth.ignore-path）且请求未认证，Spring Security 会在路由分发前拦截并返回 HTTP 401 {errno: 401, errmsg: ...}；已认证或命中白名单的未匹配路径才会走到 404"
+    - "xhy-api 的 /admin/commonMenu/** 路由由 AdminCommonMenuController 局部覆盖 HttpMessageNotReadableException 与 MethodArgumentTypeMismatchException 为 443"
+  effect:
+    summary: 定义参数校验（JSR-303/Hibernate Validator）、缺参、类型错误、JSON 不可读、HTTP 方法不支持与 404 路由缺失时调用方实际收到的状态码与响应体。
+    failures:
+      - when: "MethodArgumentNotValidException（@RequestBody 参数 @Valid/@Validated 校验失败；Spring 5.3 中继承自 BindException）"
+        httpStatus: 200
+        errno: 443
+        errmsg: "参数不对"
+        via: "GlobeExceptionHandler#L62-L66 -> ResponseUtil.badArgument()（不返回具体字段错误，仅 log.warn，无 traceId）"
+      - when: "BindException（Query/Form 对象参数绑定或 @Valid/@Validated 校验失败）"
+        httpStatus: 200
+        errno: 443
+        errmsg: "参数不对"
+        via: "GlobeExceptionHandler#L62-L66 -> ResponseUtil.badArgument()（不返回具体字段错误，仅 log.warn，无 traceId）"
+      - when: "javax.validation.ConstraintViolationException（类级 @Validated 控制器上的单参数约束失败，如 AdminForumReplyPostController、AdminUserMessageController、MmsProductLibController、MmsSupplyDemandController；继承自 javax.validation.ValidationException）"
+        httpStatus: 200
+        errno: 447
+        errmsg: "{e.getMessage()}（如 methodName.paramName: 提示文案）"
+        via: "GlobeExceptionHandler#L77-L79 -> ResponseUtil.fail(447, e.getMessage())（无 traceId，不写异常库）"
+      - when: "MissingServletRequestParameterException（缺少必填 @RequestParam 参数）"
+        httpStatus: 200
+        errno: 443
+        errmsg: "参数不对"
+        via: "GlobeExceptionHandler#L73-L76 -> ResponseUtil.badArgument()（不回显缺失参数名，仅 log.warn，无 traceId）"
+      - when: "MethodArgumentTypeMismatchException（Query/Path 参数类型转换失败，如 Integer 参数传入非数字）"
+        httpStatus: 200
+        errno: 445
+        errmsg: "参数值不对"
+        via: "GlobeExceptionHandler#L95-L97 -> ResponseUtil.badArgumentValue()（先落异常库但响应不带 traceId；/admin/commonMenu/** 局部覆盖为 443）"
+      - when: "HttpMessageNotReadableException（@RequestBody JSON 语法错误、字段类型不匹配或缺失必填请求体）"
+        httpStatus: 200
+        errno: 534
+        errmsg: "网络开小差啦，请稍后重试或联系系统管理员！【traceId:{traceId}】"
+        via: "GlobeExceptionHandler 未显式捕获，落入 #L141-L145 兜底（/admin/commonMenu/** 局部覆盖为 443）"
+      - when: "HttpRequestMethodNotSupportedException（请求 HTTP Method 不被目标路由支持）"
+        httpStatus: 200
+        errno: 423
+        errmsg: "请求错误"
+        via: "GlobeExceptionHandler#L67-L70 -> ResponseUtil.badRequest()（仅 log.warn，无 traceId）"
+      - when: "其他未被 GlobeExceptionHandler 显式处理的 Spring MVC 异常（如 HttpMediaTypeNotSupportedException、MissingRequestHeaderException、MissingPathVariableException、MaxUploadSizeExceededException 等）"
+        httpStatus: 200
+        errno: 534
+        errmsg: "网络开小差啦，请稍后重试或联系系统管理员！【traceId:{traceId}】"
+        via: "被 @ExceptionHandler(Exception.class) 先于 DefaultHandlerExceptionResolver 拦截，落入 GlobeExceptionHandler#L141-L145"
+      - when: "404 路由未匹配（NoHandlerFoundException 不会抛出）"
+        httpStatus: 404
+        errno: null
+        errmsg: "Spring Boot 默认 BasicErrorController JSON：{\"timestamp\":...,\"status\":404,\"error\":\"Not Found\",\"path\":\"...\"}（非 ResponseUtil 信封）"
+        via: "仓库未启用 throw-exception-if-no-handler-found 且静态资源映射 /** 生效（xhy-api/declare/es/info 的 WebMvcConfig 显式映射 /** -> classpath:/static/，其余 3 服务走 Boot 默认静态映射）；ResourceHttpRequestHandler 调 sendError(404) 转发 /error（SecurityConfig 白名单放行）-> BasicErrorController"
+  assumptions:
+    - "生产配置经 Nacos 加载（common.properties、common-server.properties 等，仓库外维护）；上述 404 与异常响应假设 Nacos 未覆盖 spring.mvc.throw-exception-if-no-handler-found 或 server.error.* 默认行为"
+    - "未匹配路径若先经过 nginx 路由层，可能由 nginx 直接返回 404 而不到达后端微服务"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/config/GlobeExceptionHandler.java#L54-L146"
+    - "xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L43-L54"
+    - "xhy-common/src/main/java/com/shy/common/config/CustomerBeanPostProcessor.java#L72-L112"
+    - "xhy-common/src/main/java/com/shy/common/config/SecurityConfig.java#L197-L205"
+    - "xhy-api/src/main/java/com/shy/pcWeb/config/WebMvcConfig.java#L36-L41"
+    - "xhy-declare-service/src/main/java/com/declare/config/web/WebMvcConfig.java#L25-L31"
+    - "xhy-es/src/main/java/com/es/config/web/WebMvcConfig.java#L25-L31"
+    - "xhy-info-service/src/main/java/com/info/config/web/WebMvcConfig.java#L34-L40"
+    - "xhy-api/src/main/java/com/shy/admin/controller/AdminCommonMenuController.java#L43-L46"
+
+- id: serialization.jackson-global
+  kind: other
+  title: 全局 Jackson 序列化/反序列化与日期参数转换定制
+  component: com.shy.common.config.LongToJsonConfig + com.shy.common.config.CustomLongSerializer + com.shy.common.config.DateConverter
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/config/LongToJsonConfig.java#L30-L35"
+  order: 195
+  match:
+    always: true
+  runtimeConditions:
+    - "全仓未注册任何 FastJsonHttpMessageConverter 或自定义 MappingJackson2HttpMessageConverter；fastjson（1.2.84）与 fastjson2（2.0.63）仅在业务代码及 CustomFeignDecoder 中手工调用，不接管 Spring MVC HTTP 转换"
+    - "com.shy.common.config.JacksonMapper 虽继承 ObjectMapper，但未标注 @Component/@Bean 且全仓无调用，未对 HTTP 接口生效"
+    - "所有 7 个服务统一使用 Spring Boot 自动装配的 MappingJackson2HttpMessageConverter（Jackson 2.18.8），经 LongToJsonConfig#customConverters（Jackson2ObjectMapperBuilderCustomizer）定制"
+    - "字段级注解（如 @JsonFormat、@JsonInclude、@JsonSerialize、@Desensitization、@JsonDeserialize）优先于全局定制规则"
+  effect:
+    summary: 全局定制 JSON 与 Query/Form 参数序列化规则：Long/long 除字段名为 total 外一律序列化为字符串；Double（包装类）四舍五入保留 2 位小数；Date 响应按 yyyy-MM-dd HH:mm:ss 输出、请求支持毫秒时间戳与 8 种日期格式且解析失败静默置 null；LocalDate 响应 yyyy-MM-dd、请求支持 yyyy-MM-dd HH:mm:ss 与 yyyy-MM-dd 且失败置 null；Boolean（包装类）仅 \"1\"/\"true\" 为 true；保留 null 字段并忽略未知请求属性。
+    rewrites:
+      - target: "response:Long/long"
+        source: "CustomLongSerializer"
+        desc: "Long.class 与 Long.TYPE：当且仅当 JSON 属性名严格等于 \"total\"（\"total\".equals(gen.getOutputContext().getCurrentName())）时按 JSON 数字输出；其余所有 Long/long 属性及数组元素（数组内 currentName 为 null）均序列化为 JSON 字符串"
+      - target: "response:Double"
+        source: "LongToJsonConfig#L101-L110"
+        desc: "仅包装类型 Double.class（不含基本类型 double）：经 BigDecimal.valueOf(value).setScale(2, RoundingMode.HALF_UP).doubleValue() 四舍五入保留最多 2 位小数后输出 JSON 数字"
+      - target: "response:Date"
+        source: "LongToJsonConfig#L67, #L89"
+        desc: "java.util.Date 全局使用 new SimpleDateFormat(\"yyyy-MM-dd HH:mm:ss\") 格式化（使用 JVM 默认时区，未显式配置 spring.jackson.time-zone）"
+      - target: "response:LocalDate"
+        source: "LongToJsonConfig#L91-L100"
+        desc: "java.time.LocalDate 格式化为 \"yyyy-MM-dd\" 字符串（null 输出 null）"
+      - target: "request-body:Boolean"
+        source: "LongToJsonConfig#L42-L50"
+        desc: "仅包装类型 Boolean.class（不含基本类型 boolean）：空白串反序列化为 null；仅 \"1\" 或 \"true\"（大小写敏感）反序列化为 true，其余任意非空值反序列化为 false（不抛异常）"
+      - target: "request-body:Date"
+        source: "LongToJsonConfig#L51-L66 + DateUtils#L19-L20, #L78-L87"
+        desc: "若文本为纯数字且 Long.parseLong(text) > 9999，按毫秒时间戳 new Date(ts) 解析；否则调用 DateUtils.parseDate 尝试 8 种格式（yyyy-MM-dd HH:mm:ss、yyyy-MM-dd、yyyy-MM-dd HH:mm、yyyy/MM/dd、yyyy/MM/dd HH:mm:ss、yyyy/MM/dd HH:mm、yyyy-MM、yyyy）；任何解析异常被静默吞掉并返回 null"
+      - target: "request-body:LocalDate"
+        source: "LongToJsonConfig#L69-L88"
+        desc: "空白串返回 null；先按 \"yyyy-MM-dd HH:mm:ss\" 解析，失败回退 \"yyyy-MM-dd\"，仍失败记 error 日志并返回 null（不抛异常）"
+      - target: "request-query-or-form:Date"
+        source: "DateConverter#L18-L42"
+        desc: "Spring MVC Converter<String, Date>（@Component 自动注册）：空白串返回 null；依次尝试 yyyy-MM-dd HH:mm:ss -> yyyy-MM-dd -> yyyy，均失败静默返回 null（不抛类型转换异常）"
+      - target: "response:null-handling-and-unknown-props"
+        source: "Spring Boot 2.7 JacksonAutoConfiguration 默认行为"
+        desc: "仓库内未配置 spring.jackson.default-property-inclusion，LongToJsonConfig 未改 serializationInclusion，默认保留 null 字段（Include.ALWAYS，单类/字段标注 @JsonInclude 时以注解为准）；反序列化默认忽略未知属性（FAIL_ON_UNKNOWN_PROPERTIES=false）"
+    failures: []
+  assumptions:
+    - "LongToJsonConfig 调用 jacksonObjectMapperBuilder.modules(simpleModule)（而非 modulesToInstall），会覆盖 Spring Boot 自动发现的 Jackson 模块集合（如 JavaTimeModule）；当前仓库 DTO/VO 中无 LocalDateTime 字段，若将来新增除 LocalDate 外的 java.time.* 字段可能无法按 JavaTimeModule 正常序列化"
+    - "生产环境通过 Nacos 导入 common.properties 等外部配置，未在仓库内看到 spring.jackson.* 配置；如 Nacos 中配置了 spring.jackson.time-zone 或 default-property-inclusion，可能影响时区或 null 字段输出（注：dateFormat 在 customizer 中用 SimpleDateFormat 硬编码覆盖）"
+    - "JVM 默认时区在生产部署中假定为 Asia/Shanghai（GMT+8），因为 SimpleDateFormat(\"yyyy-MM-dd HH:mm:ss\") 未显式指定 TimeZone"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/config/LongToJsonConfig.java#L30-L113"
+    - "xhy-common/src/main/java/com/shy/common/config/CustomLongSerializer.java#L9-L26"
+    - "xhy-common/src/main/java/com/shy/common/config/DateConverter.java#L17-L43"
+    - "xhy-common/src/main/java/com/shy/common/util/DateUtils.java#L19-L20"
+    - "xhy-common/src/main/java/com/shy/common/util/DateUtils.java#L78-L87"
+    - "xhy-common/src/main/java/com/shy/common/config/JacksonMapper.java#L15-L28"
+    - "pom.xml#L21-L24"
+    - "pom.xml#L47-L48"
+    - "pom.xml#L125-L130"
+
+- id: response.envelope
+  kind: other
+  title: 统一响应信封结构（ResponseUtil 与 ApiResult）
+  component: com.shy.common.util.ResponseUtil + com.shy.common.entity.ApiResult
+  services: all
+  registration: "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L6-L111"
+  order: 199
+  match:
+    always: true
+  effect:
+    summary: 全仓 HTTP 接口主要通过 ResponseUtil（返回 HashMap<String, Object>）或 ApiResult<T>（POJO，固定含 errno/errmsg/data 三字段）输出统一 JSON 信封，errno=0 表示成功，非 0 表示失败；极少数第三方回调（如微信支付/企微/文件下载）直接返回纯文本、XML 或二进制流。
+    failures: []
+  envelopes:
+    - factory: "ResponseUtil.ok()"
+      fields: [errno, errmsg]
+      errno: 0
+      errmsg: "成功"
+    - factory: "ResponseUtil.ok(Object data)"
+      fields: [errno, errmsg, data]
+      errno: 0
+      errmsg: "成功"
+    - factory: "ResponseUtil.ok(String errmsg, Object data)"
+      fields: [errno, errmsg, data]
+      errno: 0
+      errmsg: "{errmsg}"
+    - factory: "ResponseUtil.functionLevelUp()"
+      fields: [errno, errmsg]
+      errno: 555
+      errmsg: "功能升级改造中，敬请期待！"
+    - factory: "ResponseUtil.fail()"
+      fields: [errno, errmsg]
+      errno: -1
+      errmsg: "错误"
+    - factory: "ResponseUtil.fail(int errno, String errmsg)"
+      fields: [errno, errmsg]
+      errno: "{errno}"
+      errmsg: "{errmsg}"
+    - factory: "ResponseUtil.fail(int errno, String errmsg, Long traceId)"
+      fields: [errno, errmsg]
+      errno: "{errno}"
+      errmsg: "{errmsg}【traceId:{traceId}】"
+    - factory: "ResponseUtil.fail(int errno, Object data)"
+      fields: [errno, data]
+      errno: "{errno}"
+      errmsg: null
+    - factory: "ResponseUtil.unauthorized(String msg, Long traceId)"
+      fields: [errno, errmsg]
+      errno: 401
+      errmsg: "{msg}【traceId:{traceId}】"
+    - factory: "ResponseUtil.unauthorized(String msg)"
+      fields: [errno, errmsg]
+      errno: 401
+      errmsg: "{msg}"
+    - factory: "ResponseUtil.unauthorized()"
+      fields: [errno, errmsg]
+      errno: 401
+      errmsg: "登录过期！"
+    - factory: "ResponseUtil.badArgument()"
+      fields: [errno, errmsg]
+      errno: 443
+      errmsg: "参数不对"
+    - factory: "ResponseUtil.badRequest()"
+      fields: [errno, errmsg]
+      errno: 423
+      errmsg: "请求错误"
+    - factory: "ResponseUtil.badArgumentValue()"
+      fields: [errno, errmsg]
+      errno: 445
+      errmsg: "参数值不对"
+    - factory: "ResponseUtil.badArgumentValue(long traceId)"
+      fields: [errno, errmsg]
+      errno: 445
+      errmsg: "参数值不对【traceId:{traceId}】"
+    - factory: "ResponseUtil.noResource()"
+      fields: [errno, errmsg]
+      errno: 426
+      errmsg: "无访问权限！"
+    - factory: "ResponseUtil.unSupport()"
+      fields: [errno, errmsg]
+      errno: 533
+      errmsg: "暂不支持！"
+    - factory: "ResponseUtil.levelUp()"
+      fields: [errno, errmsg]
+      errno: 509
+      errmsg: "请升级小程序版本！"
+    - factory: "ApiResult.ok()"
+      fields: [errno, errmsg, data]
+      errno: 0
+      errmsg: "成功"
+    - factory: "ApiResult.ok(T data)"
+      fields: [errno, errmsg, data]
+      errno: 0
+      errmsg: "成功"
+    - factory: "ApiResult.ok(Integer errno, String errmsg, T data)"
+      fields: [errno, errmsg, data]
+      errno: "{errno == null ? 0 : errno}"
+      errmsg: "{errmsg == null ? '成功' : errmsg}"
+    - factory: "ApiResult.fail()"
+      fields: [errno, errmsg, data]
+      errno: -1
+      errmsg: "错误"
+    - factory: "ApiResult.fail(Integer errno, String errmsg)"
+      fields: [errno, errmsg, data]
+      errno: "{errno}"
+      errmsg: "{errmsg}"
+    - factory: "ApiResult.fail(Integer errno, String errmsg, T data)"
+      fields: [errno, errmsg, data]
+      errno: "{errno == null ? -1 : errno}"
+      errmsg: "{errmsg == null ? '错误' : errmsg}"
+    - factory: "ApiResult.checkFail()"
+      fields: [errno, errmsg, data]
+      errno: 102
+      errmsg: "账号未审核通过"
+    - factory: "ApiResult.unauthorized(String msg)"
+      fields: [errno, errmsg, data]
+      errno: 401
+      errmsg: "{msg}"
+    - factory: "ApiResult.badArgument()"
+      fields: [errno, errmsg, data]
+      errno: 443
+      errmsg: "参数不对"
+    - factory: "ApiResult.badArgumentValue()"
+      fields: [errno, errmsg, data]
+      errno: 445
+      errmsg: "参数值不对"
+    - factory: "ApiResult.noResource()"
+      fields: [errno, errmsg, data]
+      errno: 426
+      errmsg: "无访问权限！"
+    - factory: "ApiResult.unLogin()"
+      fields: [errno, errmsg, data]
+      errno: 556
+      errmsg: "请先登录！"
+    - factory: "ApiResult.serious()"
+      fields: [errno, errmsg, data]
+      errno: 502
+      errmsg: "系统内部错误"
+    - factory: "ApiResult.unSupport()"
+      fields: [errno, errmsg, data]
+      errno: 533
+      errmsg: "暂不支持！"
+    - factory: "ApiResult.reLogin()"
+      fields: [errno, errmsg, data]
+      errno: 556
+      errmsg: "未找到登录信息，请重新登录"
+    - factory: "ApiResult.levelUp()"
+      fields: [errno, errmsg, data]
+      errno: 509
+      errmsg: "请升级小程序版本！"
+  assumptions:
+    - "ApiResult<T> 为 Lombok @Data POJO，在默认 Jackson Include.ALWAYS 下即使 data 为 null 也会输出 \"data\": null；而 ResponseUtil 基于 HashMap，不含 data 的工厂不会输出 data 键，ResponseUtil.fail(int errno, Object data) 亦不含 errmsg 键"
+  evidence:
+    - "xhy-common/src/main/java/com/shy/common/util/ResponseUtil.java#L6-L111"
+    - "xhy-common/src/main/java/com/shy/common/entity/ApiResult.java#L18-L106"

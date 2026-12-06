@@ -1,0 +1,146 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未注入租户上下文（@RequestShId 缺失）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminCategoryController.java#L125"
+      ],
+      "result": "框架抛出 NoAuthorityException，返回 HTTP 200，业务码 426"
+    },
+    {
+      "condition": "同租户、同父级、同类别（branchId=0）下已存在其他同名栏目",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L306-L309",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L158-L167"
+      ],
+      "result": "抛出 ValidateException(\"栏目名称重复！\")，HTTP 200，业务码 447"
+    },
+    {
+      "condition": "栏目编号达到上限且无已删除栏目编号可复用（categorySn == null）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L323-L329",
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L383-L402"
+      ],
+      "result": "抛出 ValidateException(\"栏目数量已达系统最大限制，无法继续添加！\")，HTTP 200，业务码 447"
+    },
+    {
+      "condition": "配置了可用分支机构（branchUsable 非空且 branchShow 为 true）但栏目类型不是文章列表（isList != 1）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L363-L372"
+      ],
+      "result": "抛出 ValidateException(\"仅文章列表类型的栏目可分配给分支机构使用！\")，HTTP 200，业务码 447，并触发事务回滚"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "向栏目表 xhy_category 写入主栏目记录（categoryDao.save），并在分支分配条件满足时批量插入分会栏目记录（categoryDao.batchInsert）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L355",
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L380"
+      ],
+      "kind": "db_write",
+      "target": "xhy_category"
+    },
+    {
+      "detail": "通过 Redis SCAN 扫描并删除前缀为 Constants.PC_WEB_NAVIGATION + shId + \":\" 与 Constants.PC_WEB_EN_NAVIGATION + shId + \":\" 的官网导航缓存键",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L357-L358",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L130"
+      ],
+      "kind": "redis_delete",
+      "target": "PC_WEB_NAVIGATION / PC_WEB_EN_NAVIGATION"
+    }
+  ],
+  "steps": [
+    {
+      "action": "通过 @RequestShId 注入租户 ID 并用其覆盖请求体 category.shId，对请求体执行 Valid.Create 校验后调用带有 @Transactional(rollbackFor = Exception.class) 的 categoryService.add(category)",
+      "condition": "客户端调用 POST /admin/infoApp/category/add",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminCategoryController.java#L123-L130",
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L311-L313"
+      ],
+      "order": 1,
+      "outcome": "进入事务性新增栏目流程；租户缺失返回业务码 426",
+      "targets": [
+        "AdminCategoryController#add",
+        "CategoryServiceImpl#add"
+      ]
+    },
+    {
+      "action": "调用 validCategoryName(category) 查询表 xhy_category 校验同租户、同 parentSn、主栏目（branchId = 0）及同 type 下是否重名",
+      "condition": "进入 add 事务方法后首先执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L306-L309",
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L314",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L157-L167"
+      ],
+      "order": 2,
+      "outcome": "重名则抛出 ValidateException（业务码 447）并回滚事务",
+      "targets": [
+        "xhy_category"
+      ]
+    },
+    {
+      "action": "查询表 xhy_category 获取当前最大栏目编号 maxCategorySn 并计算新 categorySn；若达到上限（返回 null）则从表 xhy_category 查询已删除栏目编号进行复用",
+      "condition": "名称校验通过后执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L316-L329",
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L383-L402",
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L409-L411",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L203-L206",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L345-L348"
+      ],
+      "order": 3,
+      "outcome": "获得可用 categorySn；若仍为 null 则抛出 ValidateException（业务码 447）",
+      "targets": [
+        "xhy_category"
+      ]
+    },
+    {
+      "action": "查询表 xhy_category 获取最大排序号设置 orderSort = maxOrderSort + 1；若 isList == 2 则强制 online = 0；若 publishTerm 为空则按二级及以上（查询表 xhy_category 继承父级）或一级目录（默认 PUBLISH_TERM_ALL）设置发布终端",
+      "condition": "确定 categorySn 后执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L331-L351",
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L404-L407",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L193-L196"
+      ],
+      "order": 4,
+      "outcome": "完成栏目编号、排序与发布终端属性填充",
+      "targets": [
+        "xhy_category"
+      ]
+    },
+    {
+      "action": "调用 addCategoryToBranch(category)：若 branchUsable 非空且 branchShow 为 true，先校验 isList == 1，再按各 branchId 复制属性并批量写入表 xhy_category",
+      "condition": "属性填充完成后执行（仅在 branchUsable 非空且 branchShow 为 true 时执行写表）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L353",
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L363-L381"
+      ],
+      "order": 5,
+      "outcome": "isList != 1 时抛出 ValidateException（业务码 447）并回滚；否则批量写入分会栏目至 xhy_category",
+      "targets": [
+        "xhy_category"
+      ]
+    },
+    {
+      "action": "调用 categoryDao.save(category) 保存主栏目到表 xhy_category，随后调用 redisUtil.batchDel 扫描并清理中英文官网导航 Redis 缓存，最终返回 ResponseUtil.ok(res)",
+      "condition": "分支栏目处理完成后执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/CategoryServiceImpl.java#L355-L360",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L130",
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminCategoryController.java#L128-L130"
+      ],
+      "order": 6,
+      "outcome": "主栏目落库并清理导航缓存，返回新增后的 XhyCategoryBo（HTTP 200，业务码 0）",
+      "targets": [
+        "xhy_category",
+        "RedisUtil"
+      ]
+    }
+  ],
+  "summary": "添加自定义栏目接口：在数据库事务中校验同级重名，分配或复用栏目编号、计算排序及继承发布终端后，将主栏目（及符合条件的分支机构关联栏目）写入表 xhy_category，并按前缀批量清理中英文官网导航 Redis 缓存。",
+  "uncertainties": [
+    "XhyCategoryMapper.xml 中 selectMaxCategory、selectMaxOrderSort、getDeletedCategory、selectPublishTermByCategorySn 的具体 SQL 语句以及 categoryDao.save / batchInsert 的底层实现细节未在 sourceSlices 中展开；XhyCategoryBo 的 Valid.Create 分组校验注解细节未提供。"
+  ]
+}

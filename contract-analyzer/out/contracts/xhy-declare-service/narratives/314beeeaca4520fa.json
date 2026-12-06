@@ -1,0 +1,146 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 shId 或 recordId，或非 String 参数传入空白串导致绑定失败",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L126"
+      ],
+      "result": "触发 MissingServletRequestParameterException 或 TypeMismatch/BindException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 443 或 445"
+    },
+    {
+      "condition": "@RequestUser 注入的 userId 上下文缺失",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L126"
+      ],
+      "result": "抛出 NoAuthorityException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 426"
+    },
+    {
+      "condition": "申报记录不允许撤回（!recordBo.canWithDraw(declarationBo)）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2427"
+      ],
+      "result": "AssertUtils.error 抛出 ValidateException（\"当前状态不能撤回\"），返回 HTTP 200、businessCode 447，事务不发生写库与 Feign 调用"
+    },
+    {
+      "condition": "调用 processClient.processRollback 抛出 Exception（含网络或下游异常）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2422",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2433"
+      ],
+      "result": "方法标注 @Transactional(rollbackFor = Exception.class)，将触发本地数据库事务回滚，撤销对 xhy_project_declare_record 的 REVOKE 状态更新"
+    },
+    {
+      "condition": "recordId 对应的申报记录不存在（findById 返回 null）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2424-L2425"
+      ],
+      "result": "源码切片中未见对 recordBo 的显式判空，后续调用 recordBo.getDeclarationId() 将抛出 NullPointerException"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在 @Transactional(rollbackFor = Exception.class) 事务中，将 recordBo 的 status 更新为 DeclareRecordStageStatusEnum.REVOKE.getValue() 并通过 updateById 写入表 xhy_project_declare_record",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2422",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2429-L2430"
+      ],
+      "kind": "db_write",
+      "target": "xhy_project_declare_record"
+    },
+    {
+      "detail": "触发条件：在校验 recordBo.canWithDraw(declarationBo) 通过并更新 xhy_project_declare_record 状态后，在事务内无条件调用 Feign 客户端 com.shy.common.client.ProcessClient#processRollback 发起 POST /server/process/processRollback(userId, recordBo.getProcessId()) 撤销审批流程",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2433"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.ProcessClient POST /server/process/processRollback"
+    }
+  ],
+  "steps": [
+    {
+      "action": "进入接口切面与参数解析：校验 Bearer Token 认证（开发环境内网按 shId 免登注入）、请求体缓存与 JSON 参数合并、请求签名与防重放；解析 @RequestParam shId、recordId（空白串转 null）并由 @RequestUser 注入当前登录 userId",
+      "condition": "收到 POST /mms/declaration/revoke 请求",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L124-L126"
+      ],
+      "order": 1,
+      "outcome": "缺少参数或类型绑定失败返回 HTTP 200、businessCode 443/445；@RequestUser 缺失返回 HTTP 200、businessCode 426；通过则进入控制器方法 revoke",
+      "targets": [
+        "MmsProjectDecController#revoke",
+        "shId",
+        "recordId",
+        "userId"
+      ]
+    },
+    {
+      "action": "控制器调用 projectDeclarationService.revoke(shId, recordId, userId)，开启声明式事务 @Transactional(rollbackFor = Exception.class)",
+      "condition": "参数注入与鉴权通过",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L127",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2422-L2423"
+      ],
+      "order": 2,
+      "outcome": "在事务上下文中执行撤回逻辑",
+      "targets": [
+        "ProjectDeclarationServiceImpl#revoke"
+      ]
+    },
+    {
+      "action": "依次调用 projectDeclareRecordDao.findById(recordId) 查询表 xhy_project_declare_record 获取 recordBo，再以 recordBo.getDeclarationId() 调用 projectDeclarationDao.findById 查询表 xhy_project_declaration 获取 declarationBo",
+      "condition": "进入 revoke 服务方法",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2424-L2425"
+      ],
+      "order": 3,
+      "outcome": "获取申报记录与所属申报项目配置（若 recordBo 为 null 则在 L2425 触发空指针）",
+      "targets": [
+        "xhy_project_declare_record",
+        "xhy_project_declaration"
+      ]
+    },
+    {
+      "action": "调用 recordBo.canWithDraw(declarationBo) 并通过 AssertUtils.error(!recordBo.canWithDraw(declarationBo), \"当前状态不能撤回\") 进行撤回条件校验",
+      "condition": "查询得到 recordBo 与 declarationBo 后",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2427"
+      ],
+      "order": 4,
+      "outcome": "不允许撤回时抛出 ValidateException，返回 HTTP 200、businessCode 447；允许撤回则继续",
+      "targets": [
+        "recordBo#canWithDraw"
+      ]
+    },
+    {
+      "action": "设置 recordBo.setStatus(DeclareRecordStageStatusEnum.REVOKE.getValue()) 并调用 projectDeclareRecordDao.updateById(recordBo) 更新表 xhy_project_declare_record",
+      "condition": "canWithDraw 校验通过",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2429-L2430"
+      ],
+      "order": 5,
+      "outcome": "在事务内将申报记录状态更新为 REVOKE",
+      "targets": [
+        "xhy_project_declare_record"
+      ]
+    },
+    {
+      "action": "调用 Feign 客户端 com.shy.common.client.ProcessClient#processRollback(userId, recordBo.getProcessId())（POST /server/process/processRollback）回滚对应流程，随后提交事务并由控制器返回 ResponseUtil.ok()",
+      "condition": "状态更新完成后无条件执行流程回滚",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2433",
+        "xhy-declare-service/src/main/java/com/declare/controller/MmsProjectDecController.java#L128"
+      ],
+      "order": 6,
+      "outcome": "远端流程回滚成功且本地事务提交后返回 HTTP 200、businessCode 0；若抛出异常则本地事务回滚",
+      "targets": [
+        "com.shy.common.client.ProcessClient (/server/process/processRollback)",
+        "ResponseUtil.ok"
+      ]
+    }
+  ],
+  "summary": "POST /mms/declaration/revoke 在事务内读取 xhy_project_declare_record 和 xhy_project_declaration 校验可撤回状态后，将 xhy_project_declare_record 状态更新为 REVOKE，并调用 ProcessClient（/server/process/processRollback）撤销关联审批流程。",
+  "uncertainties": [
+    "recordBo.canWithDraw(declarationBo) 内部对撤回状态、时间窗口及 declarationBo 判空的具体判断逻辑未在源码切片中展开。",
+    "参数 shId 在控制器传递给 ProjectDeclarationServiceImpl#revoke 后，切片代码（L2423-L2434）中未见对其使用或与 recordBo.getShId() 进行归属校验，无法从当前切片判定是否存在底层隐式过滤。",
+    "ProcessClient#processRollback 下游接口内部处理及异常重试机制未在切片中展示。"
+  ]
+}

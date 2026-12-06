@@ -1,0 +1,202 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "未登录或登录态失效（AuthContext principal 为 null）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L152-L156"
+      ],
+      "result": "抛出 AuthorityExpiredException。"
+    },
+    {
+      "condition": "平台身份无租户归属（isPlatform() 为 true）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L140-L144"
+      ],
+      "result": "抛出 NoAuthorityException（业务码 426）。"
+    },
+    {
+      "condition": "非管理员主体类型、userId <= 0 或 AdminClient#hasMenu 返回非 true",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L416-L428"
+      ],
+      "result": "分别抛出 BizException(NO_AUTH) 或 BizException(NOT_OPEN)。"
+    },
+    {
+      "condition": "去重后 ids 为空、超过 BATCH_MAX、或根据 shId 查询不到任何文章、或循环过滤后有效处理计数全为 0",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L86-L96",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L306-L308"
+      ],
+      "result": "抛出 BizException(ARTICLE_MISSING) 或 BizException(BATCH_LIMIT)。"
+    },
+    {
+      "condition": "审校服务未配置就绪（!proofreader.ready()）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L472-L475",
+        "xhy-info-service/src/main/java/com/info/proofread/FounderArticleProofreader.java#L37-L40"
+      ],
+      "result": "抛出 BizException(NOT_CONFIGURED)。"
+    },
+    {
+      "condition": "所有可归属且非进行中的文章均无正文或可见长度为 0（success==0 && fail==0 && processingSkip==0）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L288-L296",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L309-L311"
+      ],
+      "result": "抛出 BizException(BATCH_ALL_EMPTY)。"
+    },
+    {
+      "condition": "单篇文章提交异步审校过程中抛出 RuntimeException（含方正接口调用失败或并发抢占失败）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L322-L328",
+        "xhy-info-service/src/main/java/com/info/proofread/FounderArticleProofreader.java#L137",
+        "xhy-info-service/src/main/java/com/info/proofread/FounderArticleProofreader.java#L151"
+      ],
+      "result": "submitOne 捕获异常并返回 Boolean.FALSE，批量主流程不中断，该篇计入 fail 统计并在汇总 message 中体现。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在逐篇提交异步审校（submitOne -> submitAsync）且未命中跳过条件时，通过 taskMapper.insert 插入待处理任务、taskMapper.update 更新为处理中或失败状态，写表 xhy_article_proofread_task。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L44",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L56",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L80"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article_proofread_task"
+    },
+    {
+      "detail": "每次进入 requireOperator() 均无条件调用 Feign 客户端 com.shy.common.client.AdminClient#hasMenu，向 xhy-api 服务发起 GET /server/admin/hasMenu 请求校验管理员菜单权限。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L424-L425"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.AdminClient -> GET /server/admin/hasMenu"
+    },
+    {
+      "detail": "在 submitAsync 提交单篇任务时使用 Redis 分布式锁 redisUtil.tryLock(lockKey, 10_000) 并在结束后 redisUtil.del(lockKey) 释放锁。",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L337",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L346"
+      ],
+      "kind": "redis_lock",
+      "target": "RedisUtil (ARTICLE_PROOFREAD lockKey)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收请求体 ArticleProofreadBatchRequest 中的 articleIds，委托 articleProofreadService.submitBatch 处理",
+      "condition": "HTTP POST 请求通过认证与签名过滤器到达 Controller",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleProofreadController.java#L38-L42"
+      ],
+      "order": 1,
+      "outcome": "进入批量审校服务流程",
+      "targets": [
+        "articleIds"
+      ]
+    },
+    {
+      "action": "执行 requireOperator()：从 AuthContext.current() 获取 principal 与 shId 校验管理员身份，并无条件调用 Feign 客户端 com.shy.common.client.AdminClient#hasMenu（GET /server/admin/hasMenu）校验菜单权限",
+      "condition": "无条件执行身份与菜单权限校验",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L84",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L414-L435",
+        "xhy-common/src/main/java/com/shy/common/auth/AuthContext.java#L135-L157"
+      ],
+      "order": 2,
+      "outcome": "未登录抛 AuthorityExpiredException，平台身份抛 NoAuthorityException（426），无管理员身份抛 BizException(NO_AUTH)，未开通菜单抛 BizException(NOT_OPEN)",
+      "targets": [
+        "AuthContext",
+        "com.shy.common.client.AdminClient (/server/admin/hasMenu)"
+      ]
+    },
+    {
+      "action": "对 articleIds 去重并校验非空及批量上限，随后调用 requireReady() 检查 FounderArticleProofreader#ready()",
+      "condition": "操作者权限校验通过",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L85-L92",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L472-L476",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L490-L500",
+        "xhy-info-service/src/main/java/com/info/proofread/FounderArticleProofreader.java#L37-L40"
+      ],
+      "order": 3,
+      "outcome": "为空抛 ARTICLE_MISSING，超限抛 BATCH_LIMIT，审校器未配置抛 NOT_CONFIGURED",
+      "targets": [
+        "ids",
+        "FounderArticleProofreader"
+      ]
+    },
+    {
+      "action": "调用 articleDao.getByIdsWithOrderBy(shId, ids) 加载文章，并调用 taskStore.listUnfinishedArticleIds(shId, ids) 查询 xhy_article_proofread_task 表中状态为 0 或 1 的未完成任务文章 ID",
+      "condition": "参数与审校器就绪校验通过",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L93-L98",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L180-L187",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L112-L127"
+      ],
+      "order": 4,
+      "outcome": "articles 为空抛 BizException(ARTICLE_MISSING)，否则取得文章映射与进行中文章集合",
+      "targets": [
+        "XhyArticleDaoImpl",
+        "xhy_article_proofread_task"
+      ]
+    },
+    {
+      "action": "遍历 ids：过滤非归属或已删除文章，跳过已有未完成任务（processingSkip++）及无正文/可见长度为 0 的文章（emptySkip++）；对有正文的文章通过 COSClientUtils.getContentByUrl 下载 HTML 后调用 submitOne 提交异步审校",
+      "condition": "循环处理每篇待审校文章",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L279-L305",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L445-L453",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L552-L563",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L713-L736"
+      ],
+      "order": 5,
+      "outcome": "按 submitOne 返回值分别累加 success、processingSkip 或 fail",
+      "targets": [
+        "COSClientUtils",
+        "ArticleProofreadServiceImpl#submitOne"
+      ]
+    },
+    {
+      "action": "在 submitOne 调用的下层 submitAsync 中，通过 Redis 分布式锁（tryLock/del）防并发重复创建，对 xhy_article_proofread_task 执行插入与状态更新（处理中或失败）并调用外部方正审校接口",
+      "condition": "文章通过归属、非进行中及非空校验进入 submitOne -> submitAsync 分支时触发",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L319-L329",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L337",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L346",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L44",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L56",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L80",
+        "xhy-info-service/src/main/java/com/info/proofread/ArticleProofreadTaskStore.java#L130"
+      ],
+      "order": 6,
+      "outcome": "创建并更新 xhy_article_proofread_task 任务记录；异常被 submitOne 捕获转化为 Boolean.FALSE 计入 fail",
+      "targets": [
+        "xhy_article_proofread_task",
+        "RedisUtil",
+        "FounderArticleProofreader"
+      ]
+    },
+    {
+      "action": "校验汇总计数并构造 ArticleProofreadBatchVo（successCount、skipCount、message），由 Controller 包装返回 ResponseUtil.ok(...)",
+      "condition": "所有文章遍历完成",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleProofreadServiceImpl.java#L306-L316",
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleProofreadController.java#L41"
+      ],
+      "order": 7,
+      "outcome": "若无任何有效处理篇目抛 ARTICLE_MISSING，若全为空正文抛 BATCH_ALL_EMPTY，否则返回业务码 0 及批量统计结果",
+      "targets": [
+        "ArticleProofreadBatchVo"
+      ]
+    }
+  ],
+  "summary": "管理员批量提交文章智能审校任务的接口。首先校验登录态、租户、管理员权限（通过 AdminClient 调用 /server/admin/hasMenu）及审校器配置，加载文章并排查 xhy_article_proofread_task 中的未完成任务；随后逐篇下载正文并逐一加 Redis 锁提交异步审校任务至 xhy_article_proofread_task 与第三方审校服务，最后汇总成功与跳过计数返回。",
+  "uncertainties": [
+    "因源码切片截断（保留 24/57 个方法），本接口切片中未包含 submitAsync、createIfIdle、taskStore.create/markProcessing/fail、batchMessage 及 FounderArticleProofreader 发起 HTTP 请求的具体源码实现，上述下层细节仅依据本接口 staticFacts 证实。",
+    "ArticleProofreadTexts 中常量（如 BATCH_MAX、各类文案提示、PARENT_ROUTE/ROUTE）的具体值未在切片中展开。",
+    "articleDao.getByIdsWithOrderBy 查询对应文章表在 XhyArticleDaoImpl 中使用 LambdaQueryWrapper<XhyArticle>，但 staticFacts.tablesRead 仅列出 xhy_article_proofread_task（未显式列出 xhy_article）。"
+  ]
+}

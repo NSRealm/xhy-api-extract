@@ -1,0 +1,129 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "传入的 admin.getMobile() 为空白字符串",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L113-L115"
+      ],
+      "result": "getOneByMobileWithoutMemberInfo 直接返回 null，随后进入新建 `xhy_user` 分支。"
+    },
+    {
+      "condition": "新建 `xhy_user` 时 admin.getPassword() 为 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L270",
+        "xhy-common/src/main/java/com/shy/common/util/Md5Util.java#L29"
+      ],
+      "result": "Md5Util.encoderByMd5(null) 抛出 NullPointerException。"
+    },
+    {
+      "condition": "SequenceUtils.getLongSequence() 遇到系统时钟回拨（nowTime < lastStamp）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ],
+      "result": "抛出 RuntimeException(\"Clock moved backwards. Refusing to generate id\")。"
+    },
+    {
+      "condition": "addSuperAdmin 中新建 `xhy_user` 成功但后续 adminMapper.insertSelective(admin) 失败（例如该 userId 已在 `xhy_admin` 中存在导致主键冲突）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L263-L277",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L75",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L314-L318"
+      ],
+      "result": "因仅 UserWriteServiceImpl#insertUser 标注了 @Transactional，而 addSuperAdmin 未加事务，已插入的 `xhy_user` 记录不会回滚。"
+    },
+    {
+      "condition": "user.getPassword() 为空串且调用 userPoolFormSupport.initUserPassword(0, userId)",
+      "evidence": [
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L81-L83",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L337-L339"
+      ],
+      "result": "由于 shId 为 0（shId <= 0），initUserPassword 直接 return，不会实际执行 updateByPrimaryKeySelective。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "当 shId = 0 下该手机号尚无未删除用户时，在 UserWriteServiceImpl#insertUser 事务中向 `xhy_user` 插入新用户记录（静态分析亦识别到密码为空时对 `xhy_user` 的条件更新路径 initUserPassword）。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L266-L274",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L75-L83",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L348"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_user`"
+    },
+    {
+      "detail": "设置 admin.id 与 admin.userId 为对应用户 ID 后，调用 adminMapper.insertSelective(admin) 向 `xhy_admin` 插入管理员记录。",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L275-L276",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L314-L318"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_admin`"
+    }
+  ],
+  "steps": [
+    {
+      "action": "通过超管端鉴权、频控与请求体缓存后，controller 接收 JSON 请求体 XhyAdmin 并调用 adminService.addSuperAdmin(admin)",
+      "condition": "POST /superAdmin/admin/create 请求通过 superadmin_required 鉴权与全局过滤器",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminController.java#L60-L63"
+      ],
+      "order": 1,
+      "outcome": "进入添加管理员业务流程",
+      "targets": [
+        "SuperAdminController#addAdmin",
+        "AdminServiceImpl#addSuperAdmin"
+      ]
+    },
+    {
+      "action": "调用 userService.getOneByMobileWithoutMemberInfo(0, admin.getMobile()) 从 `xhy_user` 查询 shId = 0、deleted = 0 且手机号匹配的首条记录",
+      "condition": "进入 addSuperAdmin(admin) 方法",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L265",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L491-L494",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L111-L119"
+      ],
+      "order": 2,
+      "outcome": "获得已存在的 XhyUser 或 null",
+      "targets": [
+        "`xhy_user`"
+      ]
+    },
+    {
+      "action": "通过 SequenceUtils 生成 ID、Md5Util 对密码做 MD5+Base64 加密，调用开启 @Transactional 的 userService.insertUser(user) 向 `xhy_user` 插入记录（若密码为空还会进入 initUserPassword 路径，存在对 `xhy_user` 的条件更新分支）",
+      "condition": "user == null（未查到对应手机号的用户）",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L266-L274",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125",
+        "xhy-common/src/main/java/com/shy/common/util/Md5Util.java#L24-L30",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserServiceImpl.java#L88-L91",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserWriteServiceImpl.java#L74-L84",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/support/UserPoolFormSupport.java#L336-L349"
+      ],
+      "order": 3,
+      "outcome": "完成 `xhy_user` 新账号创建（若遇时钟回拨则抛 RuntimeException）",
+      "targets": [
+        "`xhy_user`"
+      ]
+    },
+    {
+      "action": "将 user.getId() 赋给 admin.userId 与 admin.id，调用 adminMapper.insertSelective(admin) 写入 `xhy_admin`，最后返回 ResponseUtil.ok()",
+      "condition": "获取到 user.getId() 后执行 addAdmin(admin)",
+      "evidence": [
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L275-L276",
+        "xhy-biz/xhy-biz-admin/src/main/java/com/shy/db/service/impl/AdminServiceImpl.java#L314-L318",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminController.java#L63-L64"
+      ],
+      "order": 4,
+      "outcome": "管理员记录写入 `xhy_admin`，返回 HTTP 200、businessCode 0",
+      "targets": [
+        "`xhy_admin`"
+      ]
+    }
+  ],
+  "summary": "超管端添加管理员接口（需超管端鉴权）。按手机号在平台级用户（shId = 0）中查询 `xhy_user`，不存在则生成 ID 与 MD5 密码创建用户，随后以该 userId 作为主键将管理员记录插入 `xhy_admin`。",
+  "uncertainties": [
+    "UserPoolFormSupport#getEncryptedDefaultUserPwd 的内部实现未在源码切片中展开（当前场景 shId=0 会在前置校验提前返回）。",
+    "XhyAdmin 请求体反序列化及字段校验约束（实体类未展开，Controller 参数未使用 @Valid/@Validated）。"
+  ]
+}

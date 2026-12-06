@@ -1,0 +1,129 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "生成分布式长整型 ID 时系统时钟回拨（nowTime < lastStamp）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ],
+      "result": "抛出 java.lang.RuntimeException(\\\"Clock moved backwards.  Refusing to generate id\\\")，触发 FormServiceImpl#createProcessForm 的 @Transactional(rollbackFor = Exception.class) 事务回滚"
+    },
+    {
+      "condition": "创建表单分页时同表单同租户下未删除且 refPageId 为空的「第一项」分页已存在（formPage != null）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6547-L6559"
+      ],
+      "result": "通过 AssertUtils.error 抛出 cn.hutool.core.exceptions.ValidateException（\\\"分页名称已存在！\\\"），全局异常处理返回 HTTP 200 与业务码 447，并触发当前 createProcessForm 事务回滚"
+    },
+    {
+      "condition": "调用方未携带有效管理端 Bearer 会话（非开发环境内网直连免登场景）或主体非管理端类型",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L154-L157"
+      ],
+      "result": "由认证/授权横切逻辑拦截（静态事实 authLevel=admin_required）"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在 FormServiceImpl#createProcessForm 中为每个缺失 formId 的专家评审节点向 `xhy_form` 插入一条新的流程表单记录（useTo=3）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6324-L6334"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_form`"
+    },
+    {
+      "detail": "当 form.getUseTo() == 3 时，通过 FormServiceImpl#addPage 向 `xhy_form_page` 插入一条名为「第一项」的默认表单分页记录（fixed=false）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6336-L6342",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L998-L1007"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_form_page`"
+    },
+    {
+      "detail": "在循环为节点创建表单并回填 formId 后，通过 nodeMapper.batchUpdateSelective(nodes) 批量更新 `xhy_process_node` 的 formId 字段",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L855-L859"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_process_node`"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 GET /admin/df/fillExpertNodeForm 请求并调用 dateTransferService.fillExpertNodeForm()",
+      "condition": "管理端认证与权限校验通过（admin_required）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L154-L157"
+      ],
+      "order": 1,
+      "outcome": "进入专家节点表单补齐逻辑",
+      "targets": [
+        "AdminDataTransferController#fillExpertNodeForm",
+        "DateTransferService#fillExpertNodeForm"
+      ]
+    },
+    {
+      "action": "按条件 type LIKE '%expert%' 且 formId IS NULL 查询 `xhy_process_node`",
+      "condition": "无条件执行",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L852-L854"
+      ],
+      "order": 2,
+      "outcome": "获取待补齐表单的流程节点列表 nodes",
+      "targets": [
+        "`xhy_process_node`"
+      ]
+    },
+    {
+      "action": "遍历 nodes 为每个节点调用带 @Transactional(rollbackFor = Exception.class) 的 formService.createProcessForm(e.getShId(), 3, e.getName())：通过 SequenceUtils.getLongSequence() 生成主键后向 `xhy_form` 插入表单记录",
+      "condition": "nodes 存在元素时逐条执行",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L855-L858",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6324-L6334",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ],
+      "order": 3,
+      "outcome": "成功则在 `xhy_form` 生成新表单；若时钟回拨（nowTime < lastStamp）则抛出 RuntimeException 并回滚当前事务",
+      "targets": [
+        "`xhy_form`",
+        "SequenceUtils#getLongSequence"
+      ]
+    },
+    {
+      "action": "调用 addPage(page) 校验分页重名（查询 `xhy_form_page` 判重）、生成主键、查询 xhy_form_page 最大排序值 getPageMaxSort 后向 `xhy_form_page` 插入「第一项」分页，并返回 formId 回填节点 e.setFormId(processForm)",
+      "condition": "if (form.getUseTo() == 3) 成立（当前调用固定传入 useTo=3）",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6336-L6343",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L998-L1007",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L6543-L6560",
+        "xhy-biz/xhy-biz-form/src/main/resources/com/shy/db/dao/XhyFormPageMapper.xml#L32-L34"
+      ],
+      "order": 4,
+      "outcome": "若分页名称已存在则抛出 ValidateException（业务码 447）并回滚事务；否则成功写入 `xhy_form_page` 并返回 formId",
+      "targets": [
+        "`xhy_form_page`",
+        "xhy_form_page"
+      ]
+    },
+    {
+      "action": "调用 nodeMapper.batchUpdateSelective(nodes) 将新生成的 formId 批量更新回 `xhy_process_node`，控制器返回 ResponseUtil.ok()",
+      "condition": "全部节点表单创建完成且未抛出异常",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L859",
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L157"
+      ],
+      "order": 5,
+      "outcome": "更新 `xhy_process_node` 并返回 HTTP 200 业务码 0",
+      "targets": [
+        "`xhy_process_node`"
+      ]
+    }
+  ],
+  "summary": "查询所有 type 包含 expert 且 formId 为空的流程节点，逐条在事务内创建用途为 3 的流程表单及默认「第一项」分页并回写节点的 formId。",
+  "uncertainties": [
+    "nodeMapper.batchUpdateSelective(nodes) 的 XML/SQL 实现未在切片中展开（由 DAO 启发式识别为对 `xhy_process_node` 的写操作），当 nodes 为空列表时的底层 SQL 行为无法静态确认。",
+    "DateTransferService#fillExpertNodeForm() 本身未标注 @Transactional，仅 FormServiceImpl#createProcessForm 标注了事务，多节点循环与最终批量更新节点不在同一事务内。",
+    "SequenceUtils 静态字段（如 lastStamp、appId）的初始化来源未在切片中展开。"
+  ]
+}

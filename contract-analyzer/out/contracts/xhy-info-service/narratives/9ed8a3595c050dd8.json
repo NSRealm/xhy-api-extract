@@ -1,0 +1,148 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "!tryLock（锁已被占用或 redisTemplate.opsForValue().setIfAbsent 抛异常被捕获返回 false）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L76-L78",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L637-L639"
+      ],
+      "result": "直接返回 ResponseUtil.fail(456, \"系统处理中，请耐心等待！\")，HTTP 200、业务码 456"
+    },
+    {
+      "condition": "tryLock 成功但调用 formClient.getConditions 抛出异常",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L75-L80",
+        "xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L198"
+      ],
+      "result": "未进入 importInfoSet 的 finally 块，Redis 锁不会立即通过 redisUtil.del 释放，需等待 30 分钟过期"
+    },
+    {
+      "condition": "缺少必填请求参数 file 或 infoId",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L74"
+      ],
+      "result": "抛出 MissingServletRequestParameterException 等绑定异常，由 GlobeExceptionHandler 返回 HTTP 200、业务码 443"
+    },
+    {
+      "condition": "参数 infoId 类型转换或校验失败",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L74"
+      ],
+      "result": "抛出 TypeMismatch/BindException，由 GlobeExceptionHandler 返回 HTTP 200、业务码 445"
+    },
+    {
+      "condition": "@RequestShId 上下文租户 ID 注入缺失",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L74"
+      ],
+      "result": "抛出 NoAuthorityException，由 GlobeExceptionHandler 返回 HTTP 200、业务码 426"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "触发条件：接口请求到达时调用 redisUtil.tryLock(Constants.FILE_IMPORT_LOCK + infoId, 30 * 1000 * 60) 写入 30 分钟超时的互斥锁；进入 importInfoSet 后无论成功或异常均在 finally 中调用 redisUtil.del 删除该锁并解绑 Redis 连接",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L75",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L637",
+        "xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L198",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L95"
+      ],
+      "kind": "redis_lock",
+      "target": "Constants.FILE_IMPORT_LOCK + infoId"
+    },
+    {
+      "detail": "触发条件：当 redisUtil.tryLock 获取导入锁成功时（tryLock == true），通过 com.shy.common.client.FormClient 向 xhy-api 服务发起 GET /server/form/getConditions 请求获取表单搜索条件列表",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L75-L79"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.FormClient (/server/form/getConditions)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 @RequestShId shId、上传文件 file 及 infoId，调用 redisUtil.tryLock(Constants.FILE_IMPORT_LOCK + infoId, 30 * 1000 * 60) 通过 redisTemplate.opsForValue().setIfAbsent 尝试加锁，并在 finally 解绑 Redis 连接",
+      "condition": "POST /admin/infoApp/infoQuery/importInfo 请求到达且通过管理端鉴权与签名校验",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L73-L75",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L635-L642"
+      ],
+      "order": 1,
+      "outcome": "返回布尔值 tryLock 指示加锁是否成功",
+      "targets": [
+        "Constants.FILE_IMPORT_LOCK + infoId",
+        "RedisUtil#tryLock"
+      ]
+    },
+    {
+      "action": "返回 ResponseUtil.fail(456, \"系统处理中，请耐心等待！\")",
+      "condition": "当 !tryLock 时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L76-L78"
+      ],
+      "order": 2,
+      "outcome": "请求提前结束，返回 HTTP 200、业务码 456",
+      "targets": [
+        "HTTP Response"
+      ]
+    },
+    {
+      "action": "调用 com.shy.common.client.FormClient#getConditions（GET /server/form/getConditions），传入 shId、infoId.longValue() 与 SubjectEnum.INFO_QUERY.getSubjectType()",
+      "condition": "当 tryLock == true（获取 Redis 导入锁成功）时",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L75-L79"
+      ],
+      "order": 3,
+      "outcome": "从 xhy-api 获取 List<FieldSearchConditionBo> conditions",
+      "targets": [
+        "com.shy.common.client.FormClient (/server/form/getConditions)"
+      ]
+    },
+    {
+      "action": "调用 infoQueryService.importInfoSet(infoId, file, conditions)（开启 @Transactional(rollbackFor = Exception.class) 事务），通过 EasyExcel.read(file.getInputStream(), new InfoQueryImportListener(...)).headRowNumber(1).doReadAll() 解析 Excel 并处理数据",
+      "condition": "获取 conditions 成功后顺序执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L80",
+        "xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L187-L195"
+      ],
+      "order": 4,
+      "outcome": "完成 Excel 数据读取与监听器处理（异常时按事务注解回滚）",
+      "targets": [
+        "InfoQueryServiceImpl#importInfoSet",
+        "InfoQueryImportListener"
+      ]
+    },
+    {
+      "action": "在 importInfoSet 的 finally 块中调用 redisUtil.del(Constants.FILE_IMPORT_LOCK + infoId)，单 key 时执行 redisTemplate.delete(key[0]) 并解绑 Redis 连接",
+      "condition": "无论 EasyExcel 导入成功或抛出异常，finally 块必执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/InfoQueryServiceImpl.java#L196-L199",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L102"
+      ],
+      "order": 5,
+      "outcome": "释放 Redis 导入锁",
+      "targets": [
+        "Constants.FILE_IMPORT_LOCK + infoId",
+        "RedisUtil#del"
+      ]
+    },
+    {
+      "action": "调用 ResponseUtil.ok() 返回成功响应",
+      "condition": "importInfoSet 正常执行完毕",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminInfoQueryController.java#L81"
+      ],
+      "order": 6,
+      "outcome": "返回 HTTP 200、业务码 0",
+      "targets": [
+        "HTTP Response"
+      ]
+    }
+  ],
+  "summary": "管理端信息查询数据导入接口：使用 Redis 分布式锁防并发重复导入，锁获取成功后通过 FormClient 获取条件，再交由 EasyExcel 与 InfoQueryImportListener 在事务中读取导入并在 finally 释放锁。",
+  "uncertainties": [
+    "InfoQueryImportListener 的内部实现未在源码切片中展开，无法静态判定其是否读写数据库表（如 xhy_info_set、xhy_info_query）、是否调用 formClient 其他接口或抛出业务异常。",
+    "Constants.FILE_IMPORT_LOCK 的具体字符串常量值未在切片中展开。",
+    "FormClient (/server/form/getConditions) 对端服务 xhy-api 的内部实现及异常行为未展开。"
+  ]
+}

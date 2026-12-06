@@ -1,0 +1,193 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "前置参数校验失败（shId 无效、notifyIds 为空或超过 100 笔、存在无效订单 ID、payStatus 不属于 [1,-3,-4]、tips 超过 100 字）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2328-2332"
+      ],
+      "result": "直接抛出 ValidateException(HTTP 200, businessCode 447)，不进入逐笔处理循环"
+    },
+    {
+      "condition": "单笔订单校验失败（订单不存在/不属于当前协会、已逻辑删除、非对公转账(3)或现场支付(7)、原状态不属于 [0,-3,-4]、已到账订单改状态、已取消报名确认到账、或开启 adminPayTicketMust 且金额>0 时缺少支付凭证）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2341-2344",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2352-2355",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2275-2277",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2282-2284",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2291-2295",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2380-2381"
+      ],
+      "result": "该笔订单事务回滚，ValidateException 被外层捕获并以 \"订单 {id}：{msg}\" 记入 failMessages，不影响其余订单处理"
+    },
+    {
+      "condition": "单笔订单原 payStatus 已等于目标 payStatus（if (Objects.equals(notify.getPayStatus(), payStatus))）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2346-2348"
+      ],
+      "result": "幂等跳过，不重写入库或重复推送，计入 successCount"
+    },
+    {
+      "condition": "单笔订单处理抛出非 ValidateException 运行时异常（包括 SequenceUtils 时钟回拨等）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2382-2385",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-104"
+      ],
+      "result": "记录 error 日志并向 failMessages 追加 \"订单 {id}：审核失败，请刷新核实后重试\"，其余订单继续处理"
+    },
+    {
+      "condition": "驳回重填通知发送异常（try-catch 捕获）或异步推送失败（如 user 不存在或 MailUtil 发送邮件失败）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2372-2379",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L96-100",
+        "xhy-common/src/main/java/com/shy/common/sms/MailUtil.java#L75"
+      ],
+      "result": "仅记录日志，不回滚已提交的审核结果，也不计入 failMessages"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "对每笔待审核订单行锁后，在驳回重填（L2356 if (Objects.equals(payStatus,-4))）或确认到账/未到账分支调用 updateByPrimaryKeySelective 更新 zp_pay_notify 状态、审核人及时间字段",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2363",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2313"
+      ],
+      "kind": "db_write",
+      "target": "zp_pay_notify"
+    },
+    {
+      "detail": "仅在确认到账（L2315 if (Integer.valueOf(1).equals(payStatus))）时，调用 createPayLog 向 xhy_pay_log 插入一条已支付流水记录（status=1, type=1）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2321",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2037"
+      ],
+      "kind": "db_write",
+      "target": "xhy_pay_log"
+    },
+    {
+      "detail": "仅在驳回重填（L2372 if (rejected != null && rejected.getUserId() != null)）异步推送站内/订阅消息时，若 L151 if (messageType != null) 成立，则向 xhy_user_message 插入消息记录",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2372-2375",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164"
+      ],
+      "kind": "db_write",
+      "target": "xhy_user_message"
+    },
+    {
+      "detail": "仅在驳回重填（L2372 if (rejected != null && rejected.getUserId() != null)）异步推送分支内，可能读写 Redis（Constants.MINA_TOKEN + appId）并触发邮件发送；另外 createPayLog 内存在 L2015 if (status == 0 && type == 2 && CollUtil.isNotEmpty(subjectIds)) 的 Redis 退款锁分支（本接口传参 status=1, type=1 不进入）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L52",
+        "xhy-common/src/main/java/com/shy/common/util/WxQrCodeUtil.java#L78",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2015-2024"
+      ],
+      "kind": "cache_redis",
+      "target": "RedisUtil (Constants.MINA_TOKEN / Constants.REFUND_KEY)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 shId、notifyIds、payStatus、tips 与 userId，在 batchAuditOfflinePay 入口校验 shId 有效、notifyIds 为 1~100 笔且均为正整数、payStatus 属于 [1, -3, -4]、tips 长度不超过 100 字",
+      "condition": "无条件（进入接口与服务方法后首先执行）",
+      "evidence": [
+        "xhy-api/src/main/java/com/shy/admin/controller/AdminPayNotifyController.java#L690-695",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2328-2332"
+      ],
+      "order": 1,
+      "outcome": "任一参数不合法时抛出 ValidateException(businessCode 447)，全部通过后对 notifyIds 去重进入逐笔循环",
+      "targets": [
+        "shId",
+        "notifyIds",
+        "payStatus",
+        "tips"
+      ]
+    },
+    {
+      "action": "为单笔 notifyId 开启独立 transactionTemplate 编程式事务，调用 payNotifyMapper.selectByIdForUpdate(notifyId) 对 zp_pay_notify 加行锁查询，并校验订单归属、未删除、支付方式（3 或 7）及可审核状态（0、-3、-4）",
+      "condition": "无条件（前置参数校验通过后，对去重后的每笔 notifyId 依次执行）；若 L2346 if (Objects.equals(notify.getPayStatus(), payStatus)) 成立则直接幂等返回 null",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2337-2355",
+        "xhy-biz/xhy-biz-order/src/main/resources/com/shy/db/dao/TkPayNotifyMapper.xml#L359-364"
+      ],
+      "order": 2,
+      "outcome": "状态已一致则跳过修改并计入成功；前置校验失败则抛出 ValidateException 回滚当前笔事务并记录 failMessages",
+      "targets": [
+        "zp_pay_notify"
+      ]
+    },
+    {
+      "action": "更新 zp_pay_notify 状态为 -4（驳回重填）、设置 auditUserId 与 updateTime（若 tips 非空白则更新 tips），并返回该订单实体用于后续通知",
+      "condition": "仅在 L2356 if (Objects.equals(payStatus, -4)) 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2356-2365"
+      ],
+      "order": 3,
+      "outcome": "提交当前笔事务，将 zp_pay_notify 更新为驳回重填状态并返回 rejected 对象",
+      "targets": [
+        "zp_pay_notify"
+      ]
+    },
+    {
+      "action": "调用 doOfflinePayAudit 校验未取消报名状态，并在确认到账时读取 xhy_global_config 校验支付凭证必填开关，随后保留原金额（totalFee 参数为 null）更新 zp_pay_notify 的状态、审核人与时间字段",
+      "condition": "仅在 !(Objects.equals(payStatus, -4)) 时触发（即 payStatus 为 1 或 -3）；其中 L2288 if (Integer.valueOf(1).equals(payStatus)) 时查询 xhy_global_config 校验凭证",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2366-2368",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2274-2313",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberConfigReadSpiImpl.java#L18-29"
+      ],
+      "order": 4,
+      "outcome": "若校验不通过则抛出 ValidateException 回滚单笔事务；否则完成 zp_pay_notify 更新",
+      "targets": [
+        "xhy_global_config",
+        "zp_pay_notify"
+      ]
+    },
+    {
+      "action": "通过 PayHandlerContext 获取对应 orderType 的 AbstractPayHandler 执行 doAfterOfflinePayRec 到账履约，并调用 createPayLog 生成序列 ID 后向 xhy_pay_log 插入支付流水记录",
+      "condition": "仅在 !(Objects.equals(payStatus, -4)) 且 L2315 if (Integer.valueOf(1).equals(payStatus)) 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2315-2322",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/context/PayHandlerContext.java#L46-49",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/pay/handler/AbstractPayHandler.java#L411-412",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2013-2039",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-125"
+      ],
+      "order": 5,
+      "outcome": "完成订单到账后业务履约并落库支付流水 xhy_pay_log",
+      "targets": [
+        "AbstractPayHandler",
+        "xhy_pay_log"
+      ]
+    },
+    {
+      "action": "单笔事务提交后递增 successCount，并异步调用 subscribeTemplateService.push 推送驳回重填通知，内部读取用户、协会、登录及微信/模板配置并在满足条件时写入 xhy_user_message",
+      "condition": "无条件递增 successCount；异步推送仅在 L2372 if (rejected != null && rejected.getUserId() != null) 时触发；写 xhy_user_message 仅在 L151 if (messageType != null) 时触发；读 zp_wx_open_fans 仅在 L122 if (CommonUtil.isNotBlank(mpAppId) && CommonUtil.isNotBlank(openId) && CommonUtil.isNotBlank(login.getUn...)) 时触发",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/PayNotifyServiceImpl.java#L2370-2379",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L85-102",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateServiceImpl.java#L164",
+        "xhy-biz/xhy-biz-actor/src/main/java/com/shy/db/service/impl/UserQueryServiceImpl.java#L46",
+        "xhy-biz/xhy-biz-chamber/src/main/java/com/shy/db/chamber/spi/ChamberReadSpiImpl.java#L28",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L50",
+        "xhy-biz/xhy-biz-thirdparty/src/main/java/com/shy/db/thirdparty/spi/WxOpenReadSpiImpl.java#L63",
+        "xhy-biz/xhy-biz-member/src/main/java/com/shy/db/service/support/LoginQuerySupport.java#L42",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/SubscribeTemplateConfigServiceImpl.java#L30",
+        "xhy-biz/xhy-biz-message/src/main/java/com/shy/db/service/impl/ShortLinkServiceImpl.java#L36"
+      ],
+      "order": 6,
+      "outcome": "完成单笔通知异步触发（通知异常仅记日志不影响审核成功计数），全部订单循环结束后返回 OfflinePayAuditResultVo（HTTP 200, businessCode 0）",
+      "targets": [
+        "xhy_user",
+        "zp_chamber",
+        "zp_wx_mp_authorize",
+        "zp_wx_open_fans",
+        "zp_login",
+        "zp_subscribe_template",
+        "xhy_user_message"
+      ]
+    }
+  ],
+  "summary": "管理端对公转账/现场支付批量审核接口（POST /admin/pay_notify/batchAuditOfflinePay）。需经管理端鉴权、@AdminPerm(\"tranBuss.audit\")、@Idempotent(ttlSeconds=120) 与 @AdminOperateLog(OFFLINE_PAY_AUDIT) 拦截；校验 1~100 笔订单及目标状态（1/-3/-4）后，逐笔开启独立事务行锁查询 zp_pay_notify 并校验状态，按需更新 zp_pay_notify，确认到账（payStatus=1）时校验 xhy_global_config 凭证要求、执行 AbstractPayHandler 到账履约并写入 xhy_pay_log，驳回重填（payStatus=-4）提交后异步推送消息并按条件写入 xhy_user_message，最终返回成功数与逐笔失败原因。",
+  "uncertainties": [
+    "源码切片存在 SLICE_TRUNCATED（仅保留 24/41 个方法），AbstractPayHandler.doAfterOfflinePayRec 各订单类型的具体实现类及内部读写表情况、SubscribeTemplateServiceImpl.push(7参) 完整方法体以及 MailUtil/WxQrCodeUtil 的具体触发条件未完整展开。",
+    "AdminPayNotifyController 声明的 @Idempotent(ttlSeconds=120) 未在切片中展开具体的 key 生成与并发拦截切面实现。"
+  ]
+}

@@ -1,0 +1,170 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "新增发票记录时 SequenceUtils.getLongSequence() 检测到系统时钟回拨（nowTime < lastStamp）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L143-L145",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ],
+      "result": "抛出 RuntimeException(\"Clock moved backwards.  Refusing to generate id\") 并触发事务回滚"
+    },
+    {
+      "condition": "存在发票抬头或收票人表单答案时，FormServiceImpl#saveAnswers 校验 recordId/shId/formId/answers 为空、userId>0 且唯一性校验不通过，或选项计数扣减后小于 0",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3232-L3241",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1294-L1296"
+      ],
+      "result": "抛出 ValidateException（HTTP 200、businessCode 447）并回滚外层与内层 @Transactional 事务"
+    },
+    {
+      "condition": "开启发票抬头校验（globalConfig.getInvoiceHeaderCheck() == true）且 invoicingTo == 2 且税号非空时，外部企业查询返回空或企业名称与发票抬头不一致",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L125-L136"
+      ],
+      "result": "分别抛出 ValidateException(\"发票信息保存失败，无效的税号！\") 或 ValidateException(\"发票信息保存失败，发票抬头错误！\")（HTTP 200、businessCode 447）并回滚事务"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "若发票记录包含 invoiceHeaderAnswer 或 invoiceReceiverAnswer，调用 FormServiceImpl#saveAnswers 在事务内对 `xhy_form_answer` 执行批量新增或更新（batchInsertSelectiveWithoutGeneratedKeys / batchUpdateSelective / updateByExampleSelective）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L106-L123",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3253-L3259",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_form_answer`"
+    },
+    {
+      "detail": "InvoiceServiceImpl#saveRecord 根据 isAdd（id == null || id == 0）调用 invoiceRecordMapper.insertSelective 新增或 updateByPrimaryKeySelective 更新 `zp_invoice_record`",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L148-L165",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L154",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L164"
+      ],
+      "kind": "db_write",
+      "target": "`zp_invoice_record`"
+    },
+    {
+      "detail": "当 record.getOrderId() != null 时：新增发票路径下回写 invoiceRecordId 至 `xhy_chamber_order`，且在 saveInvoiceInfo 外层方法同步回写 payTicket 至订单 proofUrl，均调用 OrderWriteSupport#updateOrder（orderMapper.updateByPrimaryKeySelective）",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L156-L161",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperChamberPaymentService.java#L323-L328",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L29-L36"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_chamber_order`"
+    },
+    {
+      "detail": "保存表单答案期间若存在计数差值（diff != 0）则调用 redisUtil.incr 更新选项计数；因 updateUserInfo == true 发布 UserPersonInfoSyncEvent 事件；开启税号校验时通过 CompanyInfoQuery.searchByCompanyName 查询企业信息",
+      "evidence": [
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L1304-L1305",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3260-L3263",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L5221",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L126-L127"
+      ],
+      "kind": "cache_event_and_external_query",
+      "target": "Redis / SpringUtil 事件 / CompanyInfoQuery"
+    }
+  ],
+  "steps": [
+    {
+      "action": "经全局频控、Bearer 认证及超管主体校验后，反序列化 JSON 请求体 ZpInvoiceRecord record 并调用 SuperChamberPaymentService#saveInvoiceInfo（开启 @Transactional(rollbackFor = Exception.class) 事务）",
+      "condition": "客户端发起 POST /superAdmin/eleInvoice/saveInvoiceInfo 请求",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminEleInvoiceController.java#L116-L121",
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperChamberPaymentService.java#L318-L321"
+      ],
+      "order": 1,
+      "outcome": "进入带事务的发票保存与订单凭证回写流程",
+      "targets": [
+        "SuperAdminEleInvoiceController#saveInvoiceInfo",
+        "SuperChamberPaymentService#saveInvoiceInfo"
+      ]
+    },
+    {
+      "action": "调用 invoiceService.saveRecord(record, false)：若 record.getId() == null || record.getId() == 0 则判定为新增（isAdd = true），调用 SequenceUtils.getLongSequence() 生成主键 ID",
+      "condition": "进入 InvoiceServiceImpl#saveRecord 事务方法",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L139-L145",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L125"
+      ],
+      "order": 2,
+      "outcome": "确定新增/更新模式并生成主键；若发生时钟回拨则抛出 RuntimeException 并回滚事务",
+      "targets": [
+        "InvoiceServiceImpl#saveRecord",
+        "SequenceUtils#getLongSequence"
+      ]
+    },
+    {
+      "action": "执行 dealFormAnswer(record)：读取全局表单配置，若存在 invoiceHeaderAnswer 或 invoiceReceiverAnswer 则调用 formService.saveAnswers(..., true) 读写 `xhy_form_answer` 等表（含唯一性校验、选项计数更新与发布 UserPersonInfoSyncEvent）并反射回填 record 字段；随后读取全局配置，若开启抬头校验且为企业开票（invoicingTo == 2）且税号非空，则调用 CompanyInfoQuery.searchByCompanyName 校验税号与抬头一致性",
+      "condition": "写入发票记录前处理表单答案及抬头校验",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L103-L137",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3229-L3264",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3456",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3564",
+        "xhy-biz/xhy-biz-form/src/main/java/com/shy/db/service/impl/FormServiceImpl.java#L3572",
+        "xhy-common/src/main/java/com/shy/common/util/ReflectUtils.java#L33-L72"
+      ],
+      "order": 3,
+      "outcome": "表单答案落库 `xhy_form_answer` 并回填属性；若必填缺失、重复提交、选项已满或税号/抬头不匹配则抛出 ValidateException（businessCode 447）并回滚事务",
+      "targets": [
+        "InvoiceServiceImpl#dealFormAnswer",
+        "FormServiceImpl#saveAnswers",
+        "`xhy_form_answer`"
+      ]
+    },
+    {
+      "action": "根据 isAdd 分支写库：新增时初始化时间与默认状态后插入 `zp_invoice_record`（insertSelective），若 record.getOrderId() != null 则调用 orderWriteSupport.updateOrder 将 invoiceRecordId 更新至 `xhy_chamber_order`；非新增时更新时间并按主键选择性更新 `zp_invoice_record`",
+      "condition": "dealFormAnswer 校验与表单保存通过后",
+      "evidence": [
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/InvoiceServiceImpl.java#L148-L165",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L29-L36"
+      ],
+      "order": 4,
+      "outcome": "`zp_invoice_record` 落库成功，新增且关联订单时同步更新 `xhy_chamber_order` 的发票记录 ID",
+      "targets": [
+        "`zp_invoice_record`",
+        "`xhy_chamber_order`",
+        "OrderWriteSupport#updateOrder"
+      ]
+    },
+    {
+      "action": "若 record.getOrderId() != null，构造 XhyChamberOrder（设置 id 与 proofUrl = record.getPayTicket()）并调用 orderService.updateOrder(order, false) -> OrderWriteSupport#updateOrder 更新 `xhy_chamber_order`",
+      "condition": "invoiceService.saveRecord 返回至 SuperChamberPaymentService#saveInvoiceInfo 后",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/service/SuperChamberPaymentService.java#L323-L328",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/impl/OrderServiceImpl.java#L125-L130",
+        "xhy-biz/xhy-biz-order/src/main/java/com/shy/db/service/support/OrderWriteSupport.java#L29-L36"
+      ],
+      "order": 5,
+      "outcome": "将付款凭证地址同步更新至 `xhy_chamber_order` 表",
+      "targets": [
+        "OrderServiceImpl#updateOrder",
+        "`xhy_chamber_order`"
+      ]
+    },
+    {
+      "action": "提交事务，Controller 返回 ResponseUtil.ok()",
+      "condition": "服务层无异常完成执行",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/superAdmin/controller/SuperAdminEleInvoiceController.java#L118-L120"
+      ],
+      "order": 6,
+      "outcome": "返回 HTTP 200、businessCode 0 的成功响应",
+      "targets": [
+        "SuperAdminEleInvoiceController#saveInvoiceInfo"
+      ]
+    }
+  ],
+  "summary": "超管端保存发票信息接口：在事务内生成主键（新增时），先处理发票抬头与收票人表单答案（落库 `xhy_form_answer`、刷新选项计数并发布用户同步事件）及企业税号抬头校验，再新增或更新 `zp_invoice_record`，并在关联 orderId 时回写 `xhy_chamber_order` 的发票记录 ID 与付款凭证地址。",
+  "uncertainties": [
+    "SLICE_TRUNCATED：全闭包共 57 个方法，源码切片仅保留前 24 个（checkUniqueField、getAnsByRecordId、fillAnswerFields、dealSubFormAnswer、doUpdatePageAns、doAddPageAns、updateUserInfoByAnswers、ChamberConfigReadSpiImpl#getGlobalConfig、CompanyInfoQuery#searchByCompanyName 等未展开源码体）。",
+    "DEPTH_TRUNCATED：调用深度达到上限 8，跳过 FormServiceImpl.java#L3764 处 BizFormDtoToFieldAnswer#assembleAnswerMap() 调用。",
+    "XhyFormAnswerMapper.xml#L42-L48 使用了含 foreach/if/trim 的动态 SQL，实际查询条件依赖运行时输入。",
+    "CompanyInfoQuery#searchByCompanyName 的外部企业信息查询逻辑以及 xhy_global_config / xhy_global_form_config 运行时配置静态无法判定。"
+  ]
+}

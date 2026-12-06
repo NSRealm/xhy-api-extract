@@ -1,0 +1,113 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填参数 roundId 或类型转换失败",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L341"
+      ],
+      "result": "由全局异常处理器 GlobeExceptionHandler 捕获并返回 HTTP 200，缺参对应 businessCode=443，类型转换/绑定失败对应 businessCode=445（空白串会先转为 null）。"
+    },
+    {
+      "condition": "@RequestShId 注入的租户 shId 缺失",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L341"
+      ],
+      "result": "抛出 NoAuthorityException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode=426。"
+    },
+    {
+      "condition": "roundBo == null 或 !Objects.equals(shId, roundBo.getShId())",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L455-L458"
+      ],
+      "result": "抛出 BizException(\"参数错误\")，HTTP 200（具体 businessCode 取决于全局异常处理配置）。"
+    },
+    {
+      "condition": "组内所有专家均已提交评审或专家组下无成员，导致未提交专家列表 expertUserIds 为空",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2544-L2547"
+      ],
+      "result": "抛出 BizException(\"暂无可通知的专家\")，跳过 MessagePushClient.pushSubscribeTemplateBatch 推送。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "触发条件：reviewRoundDao.findById(roundId) 存在且 roundBo.getShId() 与当前租户 shId 一致。调用 ProcessClient#getGroupUsersByGroupId（GET /server/process/getGroupUsersByGroupId）查询评审专家组成员列表（只读远程调用）。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L455-L459"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.ProcessClient#getGroupUsersByGroupId (GET /server/process/getGroupUsersByGroupId)"
+    },
+    {
+      "detail": "触发条件：getUnCommitExpertUserIds 返回的未提交评审专家列表 expertUserIds 非空。调用 MessagePushClient#pushSubscribeTemplateBatch（POST /server/message/pushSubscribeTemplateBatch）批量发送 EXPERT_COMMENT 类型订阅消息。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2544-L2548"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.MessagePushClient#pushSubscribeTemplateBatch (POST /server/message/pushSubscribeTemplateBatch)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "执行前置横切拦截：缓存请求体并合并 JSON 参数、校验请求签名与防重放（/**）、进行 Bearer 令牌认证（或开发环境内网直连免登按 shId 注入租户身份）及管理端主体类型校验（/admin），通过 @RequestShId 注入必填租户 shId 并由 @RequestParam 解析必填参数 roundId（非 String 空白串转 null）",
+      "condition": "收到 POST /admin/declaration/noticeExpertComment 请求时",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L339-L341"
+      ],
+      "order": 1,
+      "outcome": "参数及身份有效则进入控制器；若 shId 缺失返回 HTTP 200、businessCode=426，若 roundId 缺失或类型转换失败分别返回 businessCode=443 或 445",
+      "targets": [
+        "AdminProjectDeclarationController#noticeExpertComment"
+      ]
+    },
+    {
+      "action": "调用 projectDeclarationService.noticeExpertComment(shId, roundId)，进而调用 expertReviewRoundService.getUnCommitExpertUserIds(shId, roundId) 查询评审轮次 xhy_expert_review_round 并校验租户归属",
+      "condition": "进入 Controller 与 Service 方法后",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L341-L342",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2543-L2544",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L454-L458"
+      ],
+      "order": 2,
+      "outcome": "读取表 xhy_expert_review_round；若 roundBo == null 或 roundBo.getShId() 与当前 shId 不等，抛出 BizException(\"参数错误\")",
+      "targets": [
+        "xhy_expert_review_round",
+        "ExpertReviewRoundServiceImpl#getUnCommitExpertUserIds"
+      ]
+    },
+    {
+      "action": "调用 Feign ProcessClient#getGroupUsersByGroupId（GET /server/process/getGroupUsersByGroupId）获取轮次关联专家组的所有成员，并查询 xhy_expert_review_submission 表（条件：roundId 匹配、shId 匹配且 submitStatus == SUBMITTED）获取已提交专家 ID，过滤得到未提交评审的专家 ID 列表 expertUserIds",
+      "condition": "评审轮次存在且归属当前租户 shId 时",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L459-L464",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyExpertReviewSubmissionDaoImpl.java#L34-L40",
+        "xhy-declare-service/src/main/java/com/declare/entity/common/XhyBaseDaoImpl.java#L63-L65"
+      ],
+      "order": 3,
+      "outcome": "通过远程过程查询及读取 xhy_expert_review_submission 计算出待通知专家 userId 集合",
+      "targets": [
+        "com.shy.common.client.ProcessClient#getGroupUsersByGroupId",
+        "xhy_expert_review_submission"
+      ]
+    },
+    {
+      "action": "校验 expertUserIds 是否为空，非空时调用 Feign MessagePushClient#pushSubscribeTemplateBatch（POST /server/message/pushSubscribeTemplateBatch）批量推送 EXPERT_COMMENT 订阅消息，最后返回 ResponseUtil.ok()",
+      "condition": "取得 expertUserIds 后（列表非空时触发推送，为空则抛出异常）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L2545-L2549",
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L343"
+      ],
+      "order": 4,
+      "outcome": "若 CollUtil.isEmpty(expertUserIds) 抛出 BizException(\"暂无可通知的专家\")；否则完成批量通知并返回 HTTP 200、businessCode=0",
+      "targets": [
+        "com.shy.common.client.MessagePushClient#pushSubscribeTemplateBatch"
+      ]
+    }
+  ],
+  "summary": "管理端通知专家评审接口（POST /admin/declaration/noticeExpertComment）：校验评审轮次归属当前租户后，通过流程服务获取专家组成员并比对已提交的评审记录，筛选出未提交评审的专家用户并批量推送订阅模板消息；无未提交专家时抛出业务异常。",
+  "uncertainties": [
+    "BizException 经全局异常处理器转换后的具体 businessCode 未在静态响应契约或源码切片中展开。",
+    "reviewRoundDao.findById 的具体实现（如是否过滤逻辑删除）以及 XhyBaseDaoImpl#selectList 中 entityTransPlus.listTrans 的字段转换逻辑未在切片中展开。",
+    "ProcessClient#getGroupUsersByGroupId 与 MessagePushClient#pushSubscribeTemplateBatch 在下游 xhy-api 服务中的内部实现、返回 null 边界及消息发送结果未在切片中展开。"
+  ]
+}

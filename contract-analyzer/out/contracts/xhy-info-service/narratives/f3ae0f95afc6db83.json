@@ -1,0 +1,110 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少或无法解析 @RequestShId 租户上下文（NoAuthorityException）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminChamberGuideController.java#L79"
+      ],
+      "result": "由全局异常处理器返回 HTTP 200，业务码 426"
+    },
+    {
+      "condition": "请求参数 guide.getId() == null",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminChamberGuideController.java#L82-L84"
+      ],
+      "result": "直接返回 ResponseUtil.badArgument()（HTTP 200，业务码 443）"
+    },
+    {
+      "condition": "目标文章不存在或所属 shId 与当前登录租户 shId 不一致",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleGuideServiceImpl.java#L120-L122"
+      ],
+      "result": "通过 AssertUtils.error 抛出 ValidateException(\"文章不存在或无操作权限\")，业务码 447，事务回滚"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "设置 syncEs=false、updateTime=new Date() 并调用 articleDao.updateById(article) 更新文章主表记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleGuideServiceImpl.java#L123-L125"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article"
+    },
+    {
+      "detail": "遍历 article.getCategoryIds()，更新对应栏目的 online（取自 publishStatus）与 categoryName",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleGuideServiceImpl.java#L127-L133"
+      ],
+      "kind": "db_write",
+      "target": "xhy_category"
+    },
+    {
+      "detail": "通过 SCAN + DELETE 批量清理前缀为 Constants.PC_WEB_NAVIGATION + article.getShId() + \":\" 的官网导航 Redis 缓存",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleGuideServiceImpl.java#L135",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L130"
+      ],
+      "kind": "redis_delete",
+      "target": "PC_WEB_NAVIGATION:{shId}:*"
+    }
+  ],
+  "steps": [
+    {
+      "action": "通过管理端认证、签名校验及请求体缓存过滤后，注入 @RequestShId Integer shId 并覆盖 guide.shId；检查 guide.getId() == null 则返回 badArgument()，若 branchId == null 则设为 0",
+      "condition": "收到 POST /admin/infoApp/chamber_guide/update 请求",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminChamberGuideController.java#L77-L87"
+      ],
+      "order": 1,
+      "outcome": "租户注入缺失返回业务码 426，id 为空返回业务码 443，否则进入修改服务",
+      "targets": [
+        "AdminChamberGuideController#update"
+      ]
+    },
+    {
+      "action": "进入 @Transactional(rollbackFor=Exception.class) 事务方法 ArticleGuideServiceImpl#update，调用 articleDao.findById(article.getId()) 查询 xhy_article 并校验归属当前租户",
+      "condition": "guide.getId() != null",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminChamberGuideController.java#L89",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleGuideServiceImpl.java#L116-L122"
+      ],
+      "order": 2,
+      "outcome": "文章不存在或跨租户时抛出 ValidateException(\"文章不存在或无操作权限\")（业务码 447）",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "设置 syncEs=false 与 updateTime，调用 articleDao.updateById 更新 xhy_article；遍历 article.getCategoryIds() 调用 categoryDao.updateById 同步更新 xhy_category 的 online 与 categoryName",
+      "condition": "租户归属校验通过",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleGuideServiceImpl.java#L123-L133"
+      ],
+      "order": 3,
+      "outcome": "完成 xhy_article 与 xhy_category 更新",
+      "targets": [
+        "xhy_article",
+        "xhy_category"
+      ]
+    },
+    {
+      "action": "调用 redisUtil.batchDel(Constants.PC_WEB_NAVIGATION + article.getShId() + \":\") 清理官网导航 Redis 缓存，返回 ResponseUtil.ok()",
+      "condition": "数据库更新完成且无异常",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleGuideServiceImpl.java#L135-L137",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L109-L130",
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminChamberGuideController.java#L90"
+      ],
+      "order": 4,
+      "outcome": "清理 Redis 缓存并返回 HTTP 200（业务码 0）",
+      "targets": [
+        "RedisUtil#batchDel"
+      ]
+    }
+  ],
+  "summary": "管理端修改【商会简介】接口：覆盖租户 shId 并校验主键 id 非空后，在事务内校验文章存在性与租户归属，更新 xhy_article 内容及 xhy_category 关联栏目的上线状态与名称，最后批量清理官网导航 Redis 缓存。",
+  "uncertainties": [
+    "若请求未传 categoryIds（为 null），Service 第 127 行直接调用 article.getCategoryIds().forEach(...) 是否存在前置校验或容错未在源码切片中体现。"
+  ]
+}

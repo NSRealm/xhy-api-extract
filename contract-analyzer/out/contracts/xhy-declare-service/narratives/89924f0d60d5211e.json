@@ -1,0 +1,220 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求对象 request 为 null 或 shId、recordId、processId、nodeId、nodeType 任一字段为空",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L666-L672"
+      ],
+      "result": "抛出 BizException(\"打开轮次参数不完整\")，全局异常处理返回 HTTP 200"
+    },
+    {
+      "condition": "在 allocateDefaultGroup 中生成雪花 ID 时发生系统时钟回拨（nowTime < lastStamp）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L102-L104"
+      ],
+      "result": "抛出 RuntimeException(\"Clock moved backwards.  Refusing to generate id\")，触发事务回滚"
+    },
+    {
+      "condition": "projectTypeService.getFormId 查询到的申报主体 declaration 为 null 或 declaration.getShId() 与请求 shId 不一致",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectTypeServiceImpl.java#L179-L181"
+      ],
+      "result": "通过 AssertUtils.error 抛出 ValidateException(\"项目申报不存在或无操作权限\")（HTTP 200，businessCode 447）并回滚事务"
+    },
+    {
+      "condition": "已存在评审轮次 existing 且其 shId 与请求 shId 不一致",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L106",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L858-L859"
+      ],
+      "result": "抛出 BizException(\"评审轮次不属于当前协会\")并回滚事务"
+    },
+    {
+      "condition": "已存在评审轮次 existing 的状态为 ExpertReviewRoundStatus.CANCELLED",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L107-L109"
+      ],
+      "result": "抛出 BizException(\"评审轮次已取消\")并回滚事务"
+    },
+    {
+      "condition": "allocateDefaultGroup 查询不到申报记录、已存在默认专家组记录或申报下无可用专家组",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L675-L686"
+      ],
+      "result": "静默返回跳过默认专家组分配，继续执行后续开轮次逻辑"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "当申报记录存在、尚无专家组记录且存在可用专家组时，插入默认专家组关联记录到表 xhy_project_expert_group_record",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L675-L692"
+      ],
+      "kind": "DB_WRITE",
+      "target": "xhy_project_expert_group_record"
+    },
+    {
+      "detail": "通过 com.shy.common.client.ProcessClient 无条件调用 GET /server/process/getNodeByNodeId（目标服务 xhy-api），获取流程节点默认表单配置",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectTypeServiceImpl.java#L183"
+      ],
+      "kind": "FEIGN_CALL",
+      "target": "com.shy.common.client.ProcessClient /server/process/getNodeByNodeId"
+    },
+    {
+      "detail": "当 request.getNodeType() 等于 ProcessNodeTypeEnum.EXPERT_SIGN.getCode() 时，通过 com.shy.common.client.ProcessClient 调用 GET /server/process/getNodesByTemplateId（目标服务 xhy-api），获取流程模板节点列表以定位上一评审节点",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L97-L99",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L368"
+      ],
+      "kind": "FEIGN_CALL",
+      "target": "com.shy.common.client.ProcessClient /server/process/getNodesByTemplateId"
+    },
+    {
+      "detail": "当已存在轮次处于终态（isTerminalRoundStatus(existing.getStatus()) 为 true）且归档中存在评审提交记录（CollUtil.isNotEmpty(submissions)）时，批量删除表 xhy_expert_review_submission 中的原提交记录",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L110-L111",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L149"
+      ],
+      "kind": "DB_WRITE",
+      "target": "xhy_expert_review_submission"
+    },
+    {
+      "detail": "向表 xhy_expert_review_round 写入或更新评审轮次：无现存轮次时直接插入；存在非终态且非取消轮次时按 ID 更新为 OPEN 状态；存在终态轮次时先删除原 xhy_expert_review_round 记录再插入新轮次记录",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L110-L135",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L153"
+      ],
+      "kind": "DB_WRITE",
+      "target": "xhy_expert_review_round"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 POST 请求并进入白名单链路（跳过认证与主体校验，经过请求体缓存与 JSON 参数合并过滤器），转发调用 expertGroupService.openRound(request)",
+      "condition": "收到 POST /admin/declaration/server/expertReview/openRound 请求",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/ServerController.java#L228-L232"
+      ],
+      "order": 1,
+      "outcome": "进入 ExpertGroupServiceImpl#openRound 事务（@Transactional(rollbackFor=Exception.class)）",
+      "targets": [
+        "ServerController#openExpertReviewRound",
+        "ExpertGroupServiceImpl#openRound"
+      ]
+    },
+    {
+      "action": "在 allocateDefaultGroup 中依次查询 xhy_project_declare_record、xhy_project_expert_group_record 和 xhy_project_expert_group；当未分配专家组且存在可用专家组时，通过 SequenceUtils.getLongSequence() 生成 ID 并向 xhy_project_expert_group_record 插入首条专家组关联记录",
+      "condition": "申报记录存在、未分配专家组记录且申报下存在可用专家组（否则提前返回跳过）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1423-L1425",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L673-L693",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L324-L330",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectExpertGroupRecordDaoImpl.java#L63-L70",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectExpertGroupDaoImpl.java#L21-L31",
+        "xhy-common/src/main/java/com/shy/common/util/SequenceUtils.java#L100-L104"
+      ],
+      "order": 2,
+      "outcome": "完成默认专家组分配或跳过；若时钟回拨则抛出 RuntimeException",
+      "targets": [
+        "xhy_project_declare_record",
+        "xhy_project_expert_group_record",
+        "xhy_project_expert_group"
+      ]
+    },
+    {
+      "action": "进入 ExpertReviewRoundServiceImpl#openRound 事务，调用 validateOpenRequest 校验 request、shId、recordId、processId、nodeId、nodeType 非空",
+      "condition": "完成默认专家组分配后执行 openRound",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertGroupServiceImpl.java#L1426",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L83-L85",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L666-L672"
+      ],
+      "order": 3,
+      "outcome": "参数缺失时抛出 BizException(\"打开轮次参数不完整\")；校验通过则继续",
+      "targets": [
+        "ExpertReviewRoundServiceImpl#validateOpenRequest"
+      ]
+    },
+    {
+      "action": "按 shId、processId、nodeId 查询 xhy_expert_review_round 获取已有轮次，并按 recordId 查询 xhy_project_declare_record",
+      "condition": "参数校验通过",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L86-L88",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L376-L384"
+      ],
+      "order": 4,
+      "outcome": "得到 existing（可为 null）和 recordBo",
+      "targets": [
+        "xhy_expert_review_round",
+        "xhy_project_declare_record"
+      ]
+    },
+    {
+      "action": "调用 projectTypeService.getFormId：先查 xhy_project_declaration 校验申报存在且归属当前 shId，再查 xhy_project_process_form，并无条件通过 Feign 客户端 com.shy.common.client.ProcessClient 调用 GET /server/process/getNodeByNodeId 获取节点表单 ID，若获取到有效 formId 则回填 request.setFormId(formId)",
+      "condition": "无条件执行（recordBo 非空后执行）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L90-L93",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectTypeServiceImpl.java#L176-L186"
+      ],
+      "order": 5,
+      "outcome": "申报不存在或无权限时抛出 ValidateException（HTTP 200，businessCode 447）；否则确定节点表单 ID",
+      "targets": [
+        "xhy_project_declaration",
+        "xhy_project_process_form",
+        "com.shy.common.client.ProcessClient /server/process/getNodeByNodeId"
+      ]
+    },
+    {
+      "action": "查询 xhy_project_declaration 获取流程模板 ID，通过 Feign 客户端 com.shy.common.client.ProcessClient 调用 GET /server/process/getNodesByTemplateId 获取模板节点列表并定位上一评审节点，再查询 xhy_expert_review_round 提取上一轮 summaryScore 作为 lastCommentScore（未匹配时取 0）",
+      "condition": "当 request.getNodeType().equals(ProcessNodeTypeEnum.EXPERT_SIGN.getCode()) 为 true 时触发",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L96-L101",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L365-L374",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L562",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L567"
+      ],
+      "order": 6,
+      "outcome": "得到 lastCommentScore（默认 BigDecimal.ZERO）",
+      "targets": [
+        "xhy_project_declaration",
+        "com.shy.common.client.ProcessClient /server/process/getNodesByTemplateId",
+        "xhy_expert_review_round"
+      ]
+    },
+    {
+      "action": "校验 existing 的协会归属及状态：非归属当前 shId 抛出 BizException；状态为 CANCELLED 抛出 BizException；若为终态则调用 archiveRoundAndSubmissions 在存在提交记录时批量删除 xhy_expert_review_submission 并删除原 xhy_expert_review_round 记录，随后构建并插入新轮次到 xhy_expert_review_round；若为非终态则将原 xhy_expert_review_round 更新为 OPEN（ASSIGNED 状态补充 openedAt）并更新 summaryScore",
+      "condition": "当 existing != null 时触发",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L105-L132",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L149",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L153",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L859"
+      ],
+      "order": 7,
+      "outcome": "终态重开返回 inserted=true；非终态激活返回 inserted=false，均返回 roundId 与 groupId（HTTP 200）",
+      "targets": [
+        "xhy_expert_review_submission",
+        "xhy_expert_review_round"
+      ]
+    },
+    {
+      "action": "构建新的评审轮次实体并插入 xhy_expert_review_round（reviewRoundDao.save(round)）",
+      "condition": "当 existing == null 时触发",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ExpertReviewRoundServiceImpl.java#L134-L139"
+      ],
+      "order": 8,
+      "outcome": "返回 ExpertReviewOpenRoundResult（inserted=true，含 roundId 与 groupId，HTTP 200）",
+      "targets": [
+        "xhy_expert_review_round"
+      ]
+    }
+  ],
+  "summary": "用于打开或重启项目申报的专家评审轮次（免认证白名单服务间接口）。先尝试为申报记录分配默认专家组并写入 xhy_project_expert_group_record；随后校验请求参数与协会权限、调用 xhy-api 获取节点与模板表单配置（会审节点额外拉取上一轮汇总得分），最后根据是否存在既有轮次及其状态，执行新建、更新为 OPEN 或归档清理旧轮次/提交记录后重开操作，返回轮次 ID、专家组 ID 及是否新建标识。",
+  "uncertainties": [
+    "archiveRoundAndSubmissions（含归档表或其余操作细节）、isTerminalRoundStatus、buildOpenRound、getByRecordIdAndNodeId 等辅助方法的完整源码未包含在切片中，仅能依据调用点与静态 dbOps 事实确认其对 xhy_expert_review_submission 与 xhy_expert_review_round 的删除及查询操作。",
+    "ExpertReviewRoundServiceImpl#openRound 第 89 行注释提示 recordBo 在事务不可见时可能查不到，但第 90 行直接调用了 recordBo.getDeclarationId() 未作判空处理，若 recordBo 为 null 将抛出 NullPointerException。",
+    "远程服务 xhy-api 中 /server/process/getNodeByNodeId 与 /server/process/getNodesByTemplateId 的内部实现不在本接口切片范围内。"
+  ]
+}

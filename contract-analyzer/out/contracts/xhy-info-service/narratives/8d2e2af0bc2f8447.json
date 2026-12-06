@@ -1,0 +1,183 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求未携带 Authorization Bearer token 或 Redis 中认证会话不存在/已过期",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L60",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L108-L138"
+      ],
+      "result": "TokenUtils#getPrincipal 抛出 AuthorityExpiredException"
+    },
+    {
+      "condition": "传入的 categoryIds 在 xhy_category 中存在 isList == 2 的栏目列表型记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L350",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L48-L56"
+      ],
+      "result": "抛出 ValidateException(\"文章栏目不合法！\")（HTTP 200，业务码 447），编程式事务回滚 xhy_article 插入"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在编程式事务内调用 articleDao.save(article) 插入新文章记录，并在 startProcess 中通过 articleDao.updateById 更新审核/发布状态以及（启动流程后）processId 到 xhy_article",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L328-L329",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L386",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L401"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article"
+    },
+    {
+      "detail": "当 article.getCategoryIds() 非空且过滤已存在关联后生成的 articleCategoryList != null 时，通过 articleCategoryDao.batchInsert 批量写入 xhy_article_category",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L332",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-L361"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article_category"
+    },
+    {
+      "detail": "触发条件：principal.getShId() > 0；通过 Feign 客户端 ChamberClient#getProcessConfig 调用 xhy-api 服务 GET /server/chamber/getProcessConfig 查询租户审核配置（按 mmsCommit=true 取 articleMember 流程模板）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L367-L372"
+      ],
+      "kind": "outbound_feign",
+      "target": "ChamberClient /server/chamber/getProcessConfig (xhy-api)"
+    },
+    {
+      "detail": "触发条件：needAudit && publishStatus == 1 && processTemplateId > 0（其中 needAudit = processTemplateId != 0 && principal.getIsAdmin() <= 1）；通过 Feign 客户端 ProcessClient#start 调用 xhy-api 服务 POST /server/process/start 启动文章审核流程",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L381-L396"
+      ],
+      "kind": "outbound_feign",
+      "target": "ProcessClient /server/process/start (xhy-api)"
+    },
+    {
+      "detail": "流程处理完成后，调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + article.getShId())（SCAN 通配符批量删除）与 redisUtil.del(Constants.WX_HOME_NEWS + article.getShId()) 清理缓存",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L340-L341",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L130"
+      ],
+      "kind": "cache_delete",
+      "target": "Redis (PC_ARTICLE_IDS + shId, WX_HOME_NEWS + shId)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 @RequestBody @Validated(Valid.Create.class) XhyArticleBo article（受 @Idempotent 幂等切面保护），调用 articleService.add(article, request, true)",
+      "condition": "请求进入 MmsArticleController#add",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/mms/MmsArticleController.java#L72-L75"
+      ],
+      "order": 1,
+      "outcome": "进入会员投稿新增文章流程",
+      "targets": [
+        "MmsArticleController#add"
+      ]
+    },
+    {
+      "action": "调用 tokenUtils.getPrincipal(request) 解析 Authorization 请求头 Bearer token 并从 Redis 读取 XhyPrincipal",
+      "condition": "进入 ArticleServiceImpl#add",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L324",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L108-L138"
+      ],
+      "order": 2,
+      "outcome": "未携带 token 或会话过期时抛出 AuthorityExpiredException",
+      "targets": [
+        "TokenUtils#getPrincipal"
+      ]
+    },
+    {
+      "action": "调用 article.initArticle() 初始化文章并设置 commitUser = principal.getUserId()，随后在 transactionTemplate.execute 事务内调用 articleDao.save(article) 插入 xhy_article",
+      "condition": "成功解析 XhyPrincipal",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L326-L330"
+      ],
+      "order": 3,
+      "outcome": "生成文章主键 id 并写入 xhy_article",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "在事务内调用 addArticleCategory：当 categoryIds 非空时先调用 categoryDao.checkCategory 查询 xhy_category 校验栏目（存在 isList==2 则抛 ValidateException），再查询并过滤已有栏目 ID，若 articleCategoryList != null 则调用 articleCategoryDao.batchInsert 批量插入 xhy_article_category",
+      "condition": "xhy_article 保存完成且 categoryIds 非空",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L332",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-L362",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L48-L56",
+        "xhy-info-service/src/main/java/com/info/entity/common/XhyBaseDaoImpl.java#L57-L61",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleCategoryDaoImpl.java#L75-L81"
+      ],
+      "order": 4,
+      "outcome": "栏目不合法时抛出 ValidateException（业务码 447）并回滚事务；否则完成 xhy_article_category 关联写入",
+      "targets": [
+        "xhy_category",
+        "xhy_article_category"
+      ]
+    },
+    {
+      "action": "调用 startProcess(article, principal, true)：当 principal.getShId() > 0 时调用 Feign 客户端 ChamberClient#getProcessConfig（GET /server/chamber/getProcessConfig，目标 xhy-api）获取审核配置并取 articleMember 模板 ID",
+      "condition": "事务提交后且 principal.getShId() > 0",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L338",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L364-L380"
+      ],
+      "order": 5,
+      "outcome": "确定会员投稿审核流程模板 processTemplateId",
+      "targets": [
+        "ChamberClient /server/chamber/getProcessConfig",
+        "xhy-api"
+      ]
+    },
+    {
+      "action": "计算 needAudit = processTemplateId != 0 && principal.getIsAdmin() <= 1，更新 article 的 auditStatus（需审为 0、否则为 1）与 publishStatus（需审为 0、否则保留原值），调用 articleDao.updateById(article) 更新 xhy_article",
+      "condition": "startProcess 确定审核模板后执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L381-L386"
+      ],
+      "order": 6,
+      "outcome": "持久化文章审核及发布状态至 xhy_article",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "调用 Feign 客户端 ProcessClient#start（POST /server/process/start，目标 xhy-api）启动 ARTICLE_AUDIT 审核流程，并将返回的 process.getId() 通过 articleDao.updateById 回写到 xhy_article",
+      "condition": "needAudit && publishStatus == 1 && processTemplateId > 0",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L389-L402"
+      ],
+      "order": 7,
+      "outcome": "启动审核流程并关联 processId 到 xhy_article",
+      "targets": [
+        "ProcessClient /server/process/start",
+        "xhy-api",
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + article.getShId()) 与 redisUtil.del(Constants.WX_HOME_NEWS + article.getShId()) 删除缓存，返回 article.getId() 并由控制器封装 ResponseUtil.ok(articleId) 返回",
+      "condition": "流程处理完毕后执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L340-L343",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L130",
+        "xhy-info-service/src/main/java/com/info/controller/mms/MmsArticleController.java#L75-L76"
+      ],
+      "order": 8,
+      "outcome": "清理文章相关缓存并返回新增文章 ID（HTTP 200，业务码 0）",
+      "targets": [
+        "Redis (PC_ARTICLE_IDS, WX_HOME_NEWS)",
+        "MmsArticleController#add"
+      ]
+    }
+  ],
+  "summary": "会员端新增文章（投稿）接口：受 @Idempotent 幂等保护与 Bearer Token 认证，在事务内写入 xhy_article 与 xhy_article_category 后，根据租户会员投稿审核配置决定是否发起审核流程，最后清理缓存并返回文章 ID。",
+  "uncertainties": [
+    "@Validated(Valid.Create.class) 的校验字段规则、@Idempotent 切面的锁实现及并发冲突返回码未在切片中展开。",
+    "article.initArticle() 的默认字段初始化逻辑，以及请求体 article.getShId() 是否由请求传入（控制器未以登录态 shId 覆盖）与 AuthorityExpiredException 映射业务码未在切片中展开。"
+  ]
+}

@@ -1,0 +1,100 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "@RequestShId 注入的租户 shId 缺失",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L96"
+      ],
+      "result": "抛出 NoAuthorityException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode=426。"
+    },
+    {
+      "condition": "必填 Query 参数 declareId、page 或 size 缺失或类型转换失败",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L96"
+      ],
+      "result": "由 GlobeExceptionHandler 处理，缺参返回 HTTP 200、businessCode=443，类型转换/绑定失败返回 HTTP 200、businessCode=445（空白串会先转为 null）。"
+    },
+    {
+      "condition": "当前租户与项目下不存在有效的非草稿、非撤回申报记录（effectiveRecords.isEmpty()）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3938-L3940"
+      ],
+      "result": "不调用 Feign ProcessClient#declareProcessLogs，Service 直接返回 null，Controller 返回 ResponseUtil.ok(null)（HTTP 200、businessCode=0）。"
+    },
+    {
+      "condition": "effectiveRecords 中存在重复的 processId、或 processId 为 null、或下游返回的 pageResult/pageResult.getList() 为 null",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3947-L3948"
+      ],
+      "result": "Collectors.toMap 未指定合并函数或键值空校验，可能抛出 IllegalStateException 或 NullPointerException。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "触发条件：effectiveRecords 非空（存在 shId 匹配、未删除、declarationId=declareId 且状态不为 DRAFT/REVOKE 的申报记录）。调用 ProcessClient#declareProcessLogs（POST /server/process/declareProcessLogs）分页查询流程日志（只读远程调用）。",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3937-L3946"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.ProcessClient#declareProcessLogs (POST /server/process/declareProcessLogs)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "执行前置横切拦截：校验请求签名与防重放（/**）、Bearer 令牌认证（或开发环境内网直连免登按 shId 注入租户身份）及管理端主体类型校验（/admin），通过 @RequestShId 注入必填租户 shId，并由 @RequestParam 解析必填 Query 参数 declareId、page、size（非 String 空白串转 null）",
+      "condition": "收到 GET /admin/declaration/processLogs 请求时",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L94-L96"
+      ],
+      "order": 1,
+      "outcome": "参数与身份解析成功则调用 projectDeclarationService.declareProcessLogs；shId 缺失返回 businessCode=426，参数缺失或类型错误分别返回 businessCode=443 或 445",
+      "targets": [
+        "AdminProjectDeclarationController#processLogs"
+      ]
+    },
+    {
+      "action": "调用 projectDeclareRecordDao.getEffectiveRecords(shId, declareId)，构造条件 shId 匹配、deleted=0、declarationId=declareId、status 不等于 DRAFT 且不等于 REVOKE，执行 this.selectList(wrapper) 查询有效申报记录列表",
+      "condition": "进入 ProjectDeclarationServiceImpl#declareProcessLogs 方法后",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L97",
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3936-L3937",
+        "xhy-declare-service/src/main/java/com/declare/dao/impl/XhyProjectDeclareRecordDaoImpl.java#L275-L283"
+      ],
+      "order": 2,
+      "outcome": "得到有效申报记录集合 effectiveRecords",
+      "targets": [
+        "XhyProjectDeclareRecordDaoImpl#getEffectiveRecords"
+      ]
+    },
+    {
+      "action": "判断 effectiveRecords 是否为空：若为空直接返回 null；若非空则提取 processIds 构造 ProcessIdsQueryDto(shId, processIds)，调用 Feign ProcessClient#declareProcessLogs（POST /server/process/declareProcessLogs）分页查询流程日志",
+      "condition": "获取 effectiveRecords 之后（非空分支触发远程 Feign 查询）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3938-L3946"
+      ],
+      "order": 3,
+      "outcome": "为空时短路返回 ResponseUtil.ok(null)；非空时获得分页流程日志 pageResult",
+      "targets": [
+        "com.shy.common.client.ProcessClient#declareProcessLogs"
+      ]
+    },
+    {
+      "action": "将 effectiveRecords 映射为 processId -> declarer 字典 declareMap，遍历 pageResult.getList() 将每条日志的 subjectName 回填为对应申报人名称，Controller 通过 ResponseUtil.ok(...) 返回分页结果",
+      "condition": "ProcessClient#declareProcessLogs 返回后",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/impl/ProjectDeclarationServiceImpl.java#L3947-L3949",
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminProjectDeclarationController.java#L97"
+      ],
+      "order": 4,
+      "outcome": "返回携带申报人名称（subjectName）的流程日志分页结果，HTTP 200、businessCode=0",
+      "targets": [
+        "PageResult<ProcessLogVo>"
+      ]
+    }
+  ],
+  "summary": "管理端申报最新动态查询接口（GET /admin/declaration/processLogs）：查询指定申报项目下当前租户的非草稿、非撤回有效申报记录，若无有效记录直接返回 null；否则提取流程 ID 列表调用流程服务（ProcessClient#declareProcessLogs）分页获取日志，并回填每条日志对应的申报人名称（subjectName）。",
+  "uncertainties": [
+    "staticFacts.tablesRead 为空，XhyProjectDeclareRecordDaoImpl#getEffectiveRecords 所调用的 this.selectList(wrapper) 底层表名映射及 entityTransPlus 转换逻辑未在当前接口切片中展开。",
+    "ProcessClient#declareProcessLogs 在下游 xhy-api 服务（ProcessServer#declareProcessLogs）中的具体过滤、排序与分页实现未在切片中展开。"
+  ]
+}

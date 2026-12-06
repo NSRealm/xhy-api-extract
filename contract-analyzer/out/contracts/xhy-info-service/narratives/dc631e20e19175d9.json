@@ -1,0 +1,258 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求体 article.getId() == null",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L72-L74"
+      ],
+      "result": "直接返回 ResponseUtil.badArgument()（HTTP 200，业务码 443）"
+    },
+    {
+      "condition": "未注入或缺失 @RequestShId 对应的租户上下文 shId",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L69"
+      ],
+      "result": "触发 NoAuthorityException，返回 HTTP 200、业务码 426"
+    },
+    {
+      "condition": "请求未携带 Bearer token 或 Redis 会话认证信息失效（authentication == null）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L60",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L135"
+      ],
+      "result": "TokenUtils 抛出 AuthorityExpiredException"
+    },
+    {
+      "condition": "根据 id 查询 xhy_article 不存在，或文章 shId 与登录态 shId 不一致",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L451-L453"
+      ],
+      "result": "AssertUtils.error 抛出 ValidateException(\"文章不存在或无操作权限\")，返回 HTTP 200、业务码 447"
+    },
+    {
+      "condition": "传入的 categoryIds 在 xhy_category 中存在 isList == 2 的栏目列表型记录",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L513",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L53"
+      ],
+      "result": "categoryDao.checkCategory 抛出 ValidateException(\"文章栏目不合法！\")（业务码 447），事务回滚"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "在编程式事务及高管免审分支中写入 xhy_article：包括 updateByIdSupportNull、questionnaireId==null 时 clearQuestionnaire、未开启外链/音频链接时 updateArticleOuterLinkToNull、高管直接发布时 updateById 更新 auditStatus=1，以及启动流程时 updateById 更新 auditStatus/publishStatus/processId",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L458-L469",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L485",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L386",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L401"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article"
+    },
+    {
+      "detail": "在 updateCategorySn（@Transactional）内先删除该文章原有栏目关联，并在新关联集合非空时批量插入 xhy_article_category",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L510-L519",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleCategoryDaoImpl.java#L42"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article_category"
+    },
+    {
+      "detail": "在 updateCategorySn 与事务提交后分别调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + shId)（SCAN 通配符批量删），以及调用 redisUtil.del(Constants.WX_HOME_NEWS + shId) 删除微信首页新闻缓存",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L520",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L476-L477",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L130"
+      ],
+      "kind": "cache_delete",
+      "target": "Redis (PC_ARTICLE_IDS + shId, WX_HOME_NEWS + shId)"
+    },
+    {
+      "detail": "触发条件：principal.getIsAdmin() < 2 且 articleBo.getProcessId() != null；通过 Feign 客户端 ProcessClient#getCurOperateUserInfoByProcessId 调用 xhy-api 服务 GET /server/process/getCurOperateUserInfoByProcessId 查询当前审批节点信息",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L480-L491",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L181"
+      ],
+      "kind": "outbound_feign",
+      "target": "ProcessClient /server/process/getCurOperateUserInfoByProcessId (xhy-api)"
+    },
+    {
+      "detail": "触发条件：principal.getIsAdmin() < 2、articleBo.getProcessId() == null || articleBo.processEnd()，且 principal.getShId() > 0；通过 Feign 客户端 ChamberClient#getProcessConfig 调用 xhy-api 服务 GET /server/chamber/getProcessConfig 查询租户审核流程配置",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L493-L494",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L369"
+      ],
+      "kind": "outbound_feign",
+      "target": "ChamberClient /server/chamber/getProcessConfig (xhy-api)"
+    },
+    {
+      "detail": "触发条件：principal.getIsAdmin() < 2、articleBo.getProcessId() == null || articleBo.processEnd()，且满足 needAudit && publishStatus == 1 && processTemplateId > 0；通过 Feign 客户端 ProcessClient#start 调用 xhy-api 服务 POST /server/process/start 发起文章审核流程",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L493-L494",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L396"
+      ],
+      "kind": "outbound_feign",
+      "target": "ProcessClient /server/process/start (xhy-api)"
+    },
+    {
+      "detail": "触发条件：principal.getIsAdmin() < 2、流程未结束（processId != null && !processEnd()）、articleBo.getProcessUserBo() != null 且当前节点类型为起始节点（ProcessNodeTypeEnum.START.getCode()）；通过 Feign 客户端 ProcessClient#audit 调用 xhy-api 服务 POST /server/process/audit 自动推进驳回重新提交审核",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L496-L506"
+      ],
+      "kind": "outbound_feign",
+      "target": "ProcessClient /server/process/audit (xhy-api)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 @RequestShId 注入的 shId 与请求体 XhyArticleBo article，强制覆盖 article.setShId(shId)；校验 article.getId() == null，为空则返回 ResponseUtil.badArgument()，否则调用 articleService.update(article, request, false)",
+      "condition": "请求进入 MinaNewsEventsController#update",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L69-L77"
+      ],
+      "order": 1,
+      "outcome": "id 为空时返回 HTTP 200、业务码 443；非空时进入更新服务逻辑",
+      "targets": [
+        "MinaNewsEventsController#update"
+      ]
+    },
+    {
+      "action": "调用 tokenUtils.getPrincipal(request) 从请求头提取 Bearer token 并读取 Redis 认证主体 XhyPrincipal",
+      "condition": "进入 ArticleServiceImpl#update",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L448",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L54-L62",
+        "xhy-common/src/main/java/com/shy/common/util/TokenUtils.java#L135"
+      ],
+      "order": 2,
+      "outcome": "若 token 缺失或 Redis 中认证失效，抛出 AuthorityExpiredException",
+      "targets": [
+        "TokenUtils#getPrincipal"
+      ]
+    },
+    {
+      "action": "通过 articleDao.findById(articleBo.getId()) 查询 xhy_article 并校验归属（existing == null || !Objects.equals(existing.getShId(), articleBo.getShId())）",
+      "condition": "成功获取当前登录主体 principal",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L451-L453"
+      ],
+      "order": 3,
+      "outcome": "文章不存在或跨租户越权时抛出 ValidateException（业务码 447）",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "在 transactionTemplate.execute 事务内执行 finalArticleBo.initArticle() 并更新 xhy_article：调用 updateByIdSupportNull；若 questionnaireId == null 调用 clearQuestionnaire；若 !isOpenOuterLink() && !isOpenAudioLink() 调用 updateArticleOuterLinkToNull",
+      "condition": "归属校验通过",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L458-L469",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L262-L336",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L95-L98",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L120-L123",
+        "xhy-info-service/src/main/java/com/info/mapper/xml/XhyArticleMapper.xml#L4-L6",
+        "xhy-info-service/src/main/java/com/info/mapper/xml/XhyArticleMapper.xml#L19-L24"
+      ],
+      "order": 4,
+      "outcome": "完成 xhy_article 主表及关联问卷/外链字段更新",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "仍在事务内调用 updateCategorySn（@Transactional）：先调用 categoryDao.checkCategory 查询 xhy_category 校验栏目合法性，再删除该文章在 xhy_article_category 中的旧关联；若新生成的 articleCategoryList 非空则批量写入 xhy_article_category，并调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + shId)",
+      "condition": "紧接 xhy_article 更新之后在事务内执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L471",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L510-L521",
+        "xhy-info-service/src/main/java/com/info/entity/common/XhyBaseDaoImpl.java#L59",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L53",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleCategoryDaoImpl.java#L42"
+      ],
+      "order": 5,
+      "outcome": "栏目不合法时抛出 ValidateException（业务码 447）并回滚事务；否则更新 xhy_article_category 关联记录",
+      "targets": [
+        "xhy_category",
+        "xhy_article_category"
+      ]
+    },
+    {
+      "action": "事务提交后调用 redisUtil.batchDel(Constants.PC_ARTICLE_IDS + articleBo.getShId()) 与 redisUtil.del(Constants.WX_HOME_NEWS + articleBo.getShId()) 清理缓存",
+      "condition": "编程式事务执行完毕",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L476-L477",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-L130"
+      ],
+      "order": 6,
+      "outcome": "清除 PC 端文章列表与小程序首页新闻缓存",
+      "targets": [
+        "Redis (PC_ARTICLE_IDS, WX_HOME_NEWS)"
+      ]
+    },
+    {
+      "action": "若 publishStatus == 1 && auditStatus == 0，置 auditStatus=1 并调用 articleDao.updateById 更新 xhy_article 后直接返回，控制器返回 ResponseUtil.ok()",
+      "condition": "principal.getIsAdmin() >= 2（高管及以上）",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L480-L488",
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L76-L77"
+      ],
+      "order": 7,
+      "outcome": "免审直接更新 xhy_article 为已审核并返回 HTTP 200、业务码 0",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "重新从 xhy_article 查询最新文章数据（articleDao.findById），并调用 setProcessUser(articleBo)：当 articleBo.getProcessId() != null 时调用 Feign 客户端 ProcessClient#getCurOperateUserInfoByProcessId（GET /server/process/getCurOperateUserInfoByProcessId，目标 xhy-api）获取当前审核节点信息",
+      "condition": "principal.getIsAdmin() < 2",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L489-L491",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L179-L184"
+      ],
+      "order": 8,
+      "outcome": "获取并填充文章当前审核流程节点状态",
+      "targets": [
+        "xhy_article",
+        "ProcessClient /server/process/getCurOperateUserInfoByProcessId",
+        "xhy-api"
+      ]
+    },
+    {
+      "action": "调用 startProcess(articleBo, principal, false)：当 principal.getShId() > 0 时调用 Feign 客户端 ChamberClient#getProcessConfig（GET /server/chamber/getProcessConfig，目标 xhy-api）获取审核配置并更新 xhy_article 审核/发布状态；当满足 needAudit && publishStatus == 1 && processTemplateId > 0 时调用 Feign 客户端 ProcessClient#start（POST /server/process/start，目标 xhy-api）发起新审核流程并回写 processId 到 xhy_article",
+      "condition": "principal.getIsAdmin() < 2 且 (articleBo.getProcessId() == null || articleBo.processEnd())",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L493-L494",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L364-L403"
+      ],
+      "order": 9,
+      "outcome": "开启新审核流程并将 processId 更新至 xhy_article（或无需启动流程时仅更新状态），控制器返回业务码 0",
+      "targets": [
+        "ChamberClient /server/chamber/getProcessConfig",
+        "ProcessClient /server/process/start",
+        "xhy-article -> xhy_article",
+        "xhy-api"
+      ]
+    },
+    {
+      "action": "当当前节点类型为起始节点（ProcessNodeTypeEnum.START.getCode()）时，构造 ProcessAuditDto（auditStatus=1，auditRemark=\"修改内容，重新提交\"）并调用 Feign 客户端 ProcessClient#audit（POST /server/process/audit，目标 xhy-api）重新提交审核；最终控制器返回 ResponseUtil.ok()",
+      "condition": "principal.getIsAdmin() < 2、流程未结束（processId != null && !processEnd()）且 articleBo.getProcessUserBo() != null",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L496-L507",
+        "xhy-info-service/src/main/java/com/info/controller/minaAdmin/MinaNewsEventsController.java#L76-L77"
+      ],
+      "order": 10,
+      "outcome": "驳回修改后重新提交审核流程，接口返回 HTTP 200、业务码 0",
+      "targets": [
+        "ProcessClient /server/process/audit",
+        "xhy-api"
+      ]
+    }
+  ],
+  "summary": "后台小程序管理端编辑文章接口：在编程式事务中更新 xhy_article 及 xhy_article_category 关联后清理缓存，随后根据操作人管理员级别与文章流程状态决定免审发布、发起新审核流程或重新提交被驳回流程。",
+  "uncertainties": [
+    "本接口切片中未展开 setProcessUser(XhyArticleBo)（L179-L184）、startProcess（L364-L403）、TokenUtils#getTokenKey（L124-L138）、XhyCategoryDaoImpl#checkCategory 及 XhyArticleMapper.xml（clearQuestionnaire、updateArticleOuterLinkToNull）的完整源码正文，相关行为依据 staticFacts 与方法签名/调用行确认。",
+    "finalArticleBo.initArticle()、articleBo.processEnd() 的内部逻辑，以及 AuthorityExpiredException 在全局异常处理中的具体业务码未在切片中展开。"
+  ]
+}

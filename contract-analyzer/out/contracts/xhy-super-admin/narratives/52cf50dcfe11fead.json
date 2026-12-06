@@ -1,0 +1,143 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "会审日志在所属流程模板节点列表中向前未找到类型为 EXPERT_COMMENT 的前置节点（preNodeId == null）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L905-L908"
+      ],
+      "result": "跳过前置专家评分查询、Feign 调用与平均分计算，直接将 processLog.finalScore 设为 processLog.getScore()"
+    },
+    {
+      "condition": "前置专家评分记录列表为空，或剔除无效记录（isChecker 为真、operateStatus 为 null 或 -1）后列表为空",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ExpertCommentScoreUtils.java#L35-L44"
+      ],
+      "result": "ExpertCommentScoreUtils.computeAvg 返回 BigDecimal.ZERO，finalScore 等于 processLog.getScore() + 0"
+    },
+    {
+      "condition": "needTrimMin 为 true 且专家评论日志数量大于 2",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/ExpertCommentScoreUtils.java#L21-L30"
+      ],
+      "result": "computeAvg 先调用 trimMean 各移除 1 条最高分与最低分记录，再移除无效记录后计算保留 2 位小数（四舍五入）的平均值"
+    },
+    {
+      "condition": "调用方未携带有效管理端 Bearer 会话（非开发环境内网直连免登场景）或主体非管理端类型",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L204-L207"
+      ],
+      "result": "由认证/授权横切逻辑拦截（静态事实 authLevel=admin_required）"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "当存在前置 EXPERT_COMMENT 节点（preNodeId != null）时，向 xhy-declare 服务发起同步 Feign GET 调用 com.shy.common.client.DeclareClient#getNeedTrimMin(java.lang.Long)（路径 /admin/declaration/server/getNeedTrimMin），查询该申报主题是否需要去掉最高/最低分",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L910"
+      ],
+      "kind": "outbound_http",
+      "target": "com.shy.common.client.DeclareClient#getNeedTrimMin(java.lang.Long) (/admin/declaration/server/getNeedTrimMin)"
+    },
+    {
+      "detail": "在遍历计算完所有会审日志的 finalScore 后，通过 processLogMapper.batchUpdateSelective(processLogs) 批量更新 `xhy_process_log` 表记录",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L914"
+      ],
+      "kind": "db_write",
+      "target": "`xhy_process_log`"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收 GET /admin/df/fillExpertSignScore 请求并调用 dateTransferService.fillExpertSignScore()",
+      "condition": "管理端认证与权限校验通过（admin_required）",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L204-L207"
+      ],
+      "order": 1,
+      "outcome": "进入专家会审得分补齐逻辑",
+      "targets": [
+        "AdminDataTransferController#fillExpertSignScore",
+        "DateTransferService#fillExpertSignScore"
+      ]
+    },
+    {
+      "action": "查询 `xhy_process_node` 中类型为 EXPERT_SIGN 的节点 ID，再按 nodeId IN (...) 且 deleted = 0 查询 `xhy_process_log` 获取待补齐的会审日志列表 processLogs",
+      "condition": "无条件执行",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L872-L878"
+      ],
+      "order": 2,
+      "outcome": "获取待处理的会审流程日志列表 processLogs",
+      "targets": [
+        "`xhy_process_node`",
+        "`xhy_process_log`"
+      ]
+    },
+    {
+      "action": "遍历 processLogs：按 processId 主键查询 `xhy_process`；若本地缓存 nodeMap 未命中该流程模板，则查询 `xhy_process_node`（deleted=false、onShow=true、按 sort_order 排序）并缓存；定位当前节点位置后向前查找最近的 EXPERT_COMMENT 节点 preNodeId",
+      "condition": "processLogs 存在记录时逐条执行；模板节点查询条件为 !(nodeMap.containsKey(process.getProcessTemplateId()))",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L880-L904",
+        "xhy-biz/xhy-biz-process/src/main/java/com/shy/db/service/impl/ProcessTemplateServiceImpl.java#L1357-L1375"
+      ],
+      "order": 3,
+      "outcome": "确定当前会审日志对应的前置专家评审节点 preNodeId（或为 null）",
+      "targets": [
+        "`xhy_process`",
+        "`xhy_process_node`"
+      ]
+    },
+    {
+      "action": "直接设置 processLog.setFinalScore(processLog.getScore()) 并跳过后续计算",
+      "condition": "preNodeId == null",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L905-L908"
+      ],
+      "order": 4,
+      "outcome": "仅使用会审自身得分作为 finalScore",
+      "targets": [
+        "XhyProcessLog#finalScore"
+      ]
+    },
+    {
+      "action": "调用 processMapper.getProcessLastExpertCommentLogs 关联查询 xhy_process_log、xhy_process_node、xhy_process_node_user、xhy_process_group_user、xhy_user 获取前置专家评审日志，随后调用 Feign 客户端 com.shy.common.client.DeclareClient#getNeedTrimMin(java.lang.Long)（GET /admin/declaration/server/getNeedTrimMin，目标服务 xhy-declare）获取 needTrimMin，通过 ExpertCommentScoreUtils.computeAvg 计算平均分并与 processLog.getScore() 相加写入 finalScore",
+      "condition": "preNodeId != null",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L909-L912",
+        "xhy-biz/xhy-biz-process/src/main/resources/com/shy/db/dao/XhyProcessMapper.xml#L477-L503",
+        "xhy-common/src/main/java/com/shy/common/util/ExpertCommentScoreUtils.java#L21-L49"
+      ],
+      "order": 5,
+      "outcome": "计算出汇总后的 finalScore 并写回内存对象 processLog",
+      "targets": [
+        "xhy_process_log",
+        "xhy_process_node",
+        "xhy_process_node_user",
+        "xhy_process_group_user",
+        "xhy_user",
+        "com.shy.common.client.DeclareClient#getNeedTrimMin(java.lang.Long)",
+        "/admin/declaration/server/getNeedTrimMin"
+      ]
+    },
+    {
+      "action": "调用 processLogMapper.batchUpdateSelective(processLogs) 批量更新 `xhy_process_log`，控制器返回 ResponseUtil.ok()",
+      "condition": "所有日志计算完成后执行",
+      "evidence": [
+        "xhy-super-admin/src/main/java/com/shy/db/service/impl/DateTransferService.java#L914",
+        "xhy-super-admin/src/main/java/com/shy/admin/controller/AdminDataTransferController.java#L207"
+      ],
+      "order": 6,
+      "outcome": "落库更新 `xhy_process_log` 并返回 HTTP 200 业务码 0",
+      "targets": [
+        "`xhy_process_log`"
+      ]
+    }
+  ],
+  "summary": "查询所有专家会审（EXPERT_SIGN）节点对应的有效流程日志，按模板向前匹配最近的专家评审（EXPERT_COMMENT）节点并远程查询是否去极值规则，汇总计算平均分后批量回写会审日志的 finalScore。",
+  "uncertainties": [
+    "XhyProcessMapper.xml#L477-503 中 getProcessLastExpertCommentLogs 的具体 SQL 片段未在源码切片中展开，仅从静态事实得知其涉及 foreach 动态标签及多表关联。",
+    "processLogMapper.batchUpdateSelective(processLogs) 的 XML/SQL 实现未展开；当 processNodes 或 processLogs 为空时的边界行为无法静态确认。",
+    "Feign 接口 com.shy.common.client.DeclareClient#getNeedTrimMin（GET /admin/declaration/server/getNeedTrimMin）的提供方内部实现、超时重试与降级策略未在切片中展开，且本接口无 @Transactional 声明。"
+  ]
+}

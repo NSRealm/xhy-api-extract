@@ -1,0 +1,143 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "缺少必填查询参数 recordId（含空白串转 null 后触发缺参）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationFormController.java#L57"
+      ],
+      "result": "由 Spring MVC 参数绑定及 GlobeExceptionHandler 处理，返回 HTTP 200、businessCode 443"
+    },
+    {
+      "condition": "查询参数 recordId 类型转换失败或绑定异常",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationFormController.java#L57"
+      ],
+      "result": "由 GlobeExceptionHandler 捕获，返回 HTTP 200、businessCode 445"
+    },
+    {
+      "condition": "@LoginInfo 登录主体上下文缺失",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationFormController.java#L58"
+      ],
+      "result": "抛出 NoAuthorityException，由 GlobeExceptionHandler 返回 HTTP 200、businessCode 426"
+    },
+    {
+      "condition": "record == null || Boolean.TRUE.equals(record.getDeleted()) || !Objects.equals(shId, record.getShId())",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L161-L162"
+      ],
+      "result": "AssertUtils.error 抛出 ValidateException(\"申报记录不存在或无查看权限\")，返回 HTTP 200、businessCode 447"
+    },
+    {
+      "condition": "record.getProcessId() == null",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L167-L169"
+      ],
+      "result": "不发起远程 ProcessClient 调用，getLogs 直接返回空列表，最终返回空文档列表"
+    },
+    {
+      "condition": "同一 ProcessLogBo 内存在相同 sourceType + \":\" + url 的文档或空白 URL",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L176",
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L194-L196"
+      ],
+      "result": "按单条日志粒度去重或跳过空白 URL，仅保留首个非空文档条目"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "读取申报记录表 xhy_project_declare_record 校验记录存在性、未删除状态与租户归属",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L160"
+      ],
+      "kind": "db_read",
+      "target": "xhy_project_declare_record"
+    },
+    {
+      "detail": "仅当 record.getProcessId() != null 时，调用远程接口 GET /server/process/getProcessDocumentLogs 获取流程文档日志列表",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L167-L170"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.ProcessClient (/server/process/getProcessDocumentLogs)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "接收必填查询参数 recordId（@RequestParam）与登录主体 XhyPrincipal（@LoginInfo），调用 nodeDocumentService.getConsoleDocuments(principal.getShId(), recordId)",
+      "condition": "进入 GET /admin/declaration/form/processDocuments 控制器入口",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationFormController.java#L55-L60"
+      ],
+      "order": 1,
+      "outcome": "进入控制台流程文档聚合逻辑",
+      "targets": [
+        "AdminDeclarationFormController#processDocuments",
+        "DeclarationNodeDocumentService#getConsoleDocuments"
+      ]
+    },
+    {
+      "action": "调用 requireRecord(shId, recordId) 读取 xhy_project_declare_record（recordDao.findById），校验记录非空、未逻辑删除且 shId 与当前登录租户一致",
+      "condition": "无条件执行",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L92-L93",
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L159-L164"
+      ],
+      "order": 2,
+      "outcome": "校验通过则继续；否则抛出 ValidateException(\"申报记录不存在或无查看权限\")（HTTP 200，businessCode 447）",
+      "targets": [
+        "xhy_project_declare_record",
+        "DeclarationNodeDocumentService#requireRecord"
+      ]
+    },
+    {
+      "action": "调用 getLogs(record)：若 record.getProcessId() == null 则返回空列表；若 record.getProcessId() != null 则调用 Feign 接口 ProcessClient#getProcessDocumentLogs（GET /server/process/getProcessDocumentLogs）传入 (record.getShId(), record.getProcessId())",
+      "condition": "申报记录校验通过后按 record.getProcessId() 是否为空分支执行",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L95",
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L166-L171"
+      ],
+      "order": 3,
+      "outcome": "获得流程文档日志列表 logs（或空列表）",
+      "targets": [
+        "ProcessClient (/server/process/getProcessDocumentLogs)",
+        "DeclarationNodeDocumentService#getLogs"
+      ]
+    },
+    {
+      "action": "调用 assembleDocuments(logs, true) 遍历每条日志，先通过 addDocument 以 sourceType=\"nodeForm\" 提取 log.getFormFile()；当节点类型为 ProcessNodeTypeEnum.UPLOAD_DECLARE_APPLY_DOC 时，再遍历 formPages -> pageFieldAnswers -> fields，筛选 fieldProperty=\"applyDoc\" 的字段及其 answerItems，以 sourceType=\"applyDoc\" 添加文档（单条日志内按 sourceType+\":\"+url 去重并忽略空白 URL）",
+      "condition": "获取 logs 后执行（其中 applyDoc 提取仅在 nodeType 匹配 UPLOAD_DECLARE_APPLY_DOC 时触发）",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L95",
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L173-L186",
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L192-L206"
+      ],
+      "order": 4,
+      "outcome": "生成去重后的 ProcessDocumentVo 文档条目集合",
+      "targets": [
+        "DeclarationNodeDocumentService#assembleDocuments",
+        "DeclarationNodeDocumentService#addDocument"
+      ]
+    },
+    {
+      "action": "将结果按 createTime 升序（nullsLast）再按 logId 升序排序，最终由控制器包装为 ApiResult.ok(...) 返回",
+      "condition": "文档集合组装完成后执行",
+      "evidence": [
+        "xhy-declare-service/src/main/java/com/declare/service/DeclarationNodeDocumentService.java#L187-L189",
+        "xhy-declare-service/src/main/java/com/declare/controller/AdminDeclarationFormController.java#L59"
+      ],
+      "order": 5,
+      "outcome": "返回排序后的流程文档列表（HTTP 200，businessCode 0）",
+      "targets": [
+        "DeclarationNodeDocumentService#assembleDocuments",
+        "AdminDeclarationFormController#processDocuments"
+      ]
+    }
+  ],
+  "summary": "管理员查看已上传流程文档接口（GET /admin/declaration/form/processDocuments）。校验申报记录存在性、未删除状态及租户权限后，若记录关联了流程 ID，则远程调用 ProcessClient 获取流程文档日志；随后聚合每条日志的节点审核表文件（nodeForm）以及上传申报表节点中 fieldProperty 为 applyDoc 的表单附件（applyDoc），按单条日志粒度去重并按 createTime 与 logId 排序返回（无本地数据库写入）。",
+  "uncertainties": [
+    "远程 Feign 接口 ProcessClient#getProcessDocumentLogs（/server/process/getProcessDocumentLogs）的下游实现细节未在当前切片中展开，且无法静态判定其是否可能返回 null（若返回 null，assembleDocuments 中的增强 for 循环会触发 NullPointerException）。",
+    "ProcessNodeTypeEnum.UPLOAD_DECLARE_APPLY_DOC 的具体枚举定义与 code 值未在切片中展开。",
+    "assembleDocuments 排序使用 Comparator.comparing(ProcessDocumentVo::getLogId)，若上游日志中 log.getId() 为 null 的边界情况未在切片中显式处理。"
+  ]
+}

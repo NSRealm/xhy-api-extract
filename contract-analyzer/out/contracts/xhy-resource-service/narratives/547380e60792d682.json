@@ -1,0 +1,174 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "url 为 null 或空白字符串（StringUtils.isBlank(filePath)）",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L571-L573",
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L40-L59"
+      ],
+      "result": "异步线程内 COSClientUtils.getFileBytesFromUrl 抛出 ValidateException(\"获取图片字节数组失败！\")（契约对应业务码 447）；因方法标有 @Async 且控制器已提前返回，该异常不会改变同步 HTTP 200 响应，finally 仍会删除 Redis 键。"
+    },
+    {
+      "condition": "getCosFileBytes 失败且兜底 HTTP 下载返回非 2xx、超限或出现异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L583-L607",
+        "xhy-common/src/main/java/com/shy/common/util/PdfUtils.java#L114-L138"
+      ],
+      "result": "getFileBytesFromUrl 返回空字节数组 new byte[0]，PdfUtils.pdfToImg 加载失败捕获异常并记录日志后返回空 File[]，导致拼接出的 img 为空串，仍会触发 PeriodicalClient.updatePdfImages 回调。"
+    },
+    {
+      "condition": "PDF 某一页渲染为 PNG 失败",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/PdfUtils.java#L131-L133"
+      ],
+      "result": "PdfUtils.pdfToImg 捕获单页异常并记录 error 日志，跳过该页继续渲染其余页面。"
+    },
+    {
+      "condition": "某页 PNG 上传 COS 抛出 CosClientException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L291-L295"
+      ],
+      "result": "COSClientUtils.uploadFile 记录异常日志并返回空字符串 \"\"，其余页继续上传，拼接结果 img 中可能出现空片段。"
+    },
+    {
+      "condition": "请求缺少必填参数（shId/url/title/id）或非 String 参数空白/类型转换失败",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/ResourceController.java#L35"
+      ],
+      "result": "依据静态响应契约，缺少必填参数返回业务码 443，参数类型转换或校验失败返回业务码 445。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "PdfUtils.pdfToImg 在系统临时目录创建与 PDF 页数对应的 PNG 临时文件（File.createTempFile）。",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/PdfUtils.java#L122-L130"
+      ],
+      "kind": "local_temp_file",
+      "target": "系统临时目录 PNG 文件"
+    },
+    {
+      "detail": "在 @Async(\"heavyTaskExecutor\") 异步任务中将每页生成的 PNG 图片通过 COSClient.putObject 上传至 COS 存储桶 config.getCosBucket()，路径格式为 \"shy/\" + shId + filePath.getPath() + title + no + \"-\" + timestamp + \".png\"。",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L48-L51",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153-L1156",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L290"
+      ],
+      "kind": "object_storage",
+      "target": "腾讯云 COS 存储桶 (config.getCosBucket())"
+    },
+    {
+      "detail": "触发条件：当异步方法 AsyncUtil.pdf2Images 中读取 PDF 字节、逐页转图及上传 COS 均未抛出未捕获异常并完成拼接后，调用 Feign 客户端 com.shy.common.client.PeriodicalClient#updatePdfImages(id, imgMap)（POST /server/periodical/updatePdfImages，目标应用 xhy-api）回传逗号分隔的封面/内页图片地址。",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L54-L56"
+      ],
+      "kind": "feign_call",
+      "target": "com.shy.common.client.PeriodicalClient -> POST /server/periodical/updatePdfImages (xhy-api)"
+    },
+    {
+      "detail": "触发条件：在 AsyncUtil.pdf2Images 的 finally 块中无条件执行；调用 redisUtil.del(Constants.PERIODICAL_IMG + shId) 删除 Redis 缓存键。",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L57-L59",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L102"
+      ],
+      "kind": "redis",
+      "target": "Constants.PERIODICAL_IMG + shId"
+    }
+  ],
+  "steps": [
+    {
+      "action": "调用 asyncUtil.pdf2Images(shId, url, title, id) 提交 @Async(\"heavyTaskExecutor\") 异步任务，并立即调用 ResponseUtil.ok()",
+      "condition": "GET /resource/pdf2Images 请求通过必填参数绑定（位于白名单 /resource/pdf2Images/**，跳过认证）",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/ResourceController.java#L34-L38",
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L40-L41"
+      ],
+      "order": 1,
+      "outcome": "同步接口立即返回 HTTP 200、业务码 0；转图与回调流程转入线程池异步执行",
+      "targets": [
+        "AsyncUtil.pdf2Images",
+        "ResponseUtil.ok"
+      ]
+    },
+    {
+      "action": "异步线程调用 cosClientUtils.getFileBytesFromUrl(url) 读取源文件字节：若非 http 开头则尝试 Base64 解码；若为 http 开头先 URL 解码后经 getCosFileBytes 从 COS 下载，失败则兜底用 HttpRequest.get 流式限长下载（仅接受 2xx 响应）",
+      "condition": "AsyncUtil.pdf2Images 异步任务开始执行",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L45",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L557-L559",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L569-L608",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L685-L711"
+      ],
+      "order": 2,
+      "outcome": "返回 PDF 文件字节数组 fileBytes（若 url 为空白串则抛出 ValidateException）",
+      "targets": [
+        "COSClientUtils.getFileBytesFromUrl",
+        "COSClientUtils.getCosFileBytes"
+      ]
+    },
+    {
+      "action": "调用 PdfUtils.pdfToImg(fileBytes) 通过 PDFBox 加载 PDF 并按页渲染（DPI 取 min(144f, MAX_RENDER_EDGE * 72f / maxSide)）写入临时 PNG 文件",
+      "condition": "获取到 fileBytes 后",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L46",
+        "xhy-common/src/main/java/com/shy/common/util/PdfUtils.java#L112-L139"
+      ],
+      "order": 3,
+      "outcome": "返回逐页生成的临时 PNG 文件数组 File[]",
+      "targets": [
+        "PdfUtils.pdfToImg"
+      ]
+    },
+    {
+      "action": "遍历临时图片数组，读取字节后依次调用 cosClientUtils.uploadFile(bytes, shId, title + no.getAndIncrement(), CosFilePathEnum.PERIODICAL, FileSuffixEnum.PNG)，清洗文件名特殊字符后通过 COSClient.putObject 上传并生成访问键，最终用 \",\" 拼接为字符串 img",
+      "condition": "生成临时 PNG 文件数组后",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L47-L51",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1153-L1156",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-L296",
+        "xhy-common/src/main/java/com/shy/common/util/CommonUtil.java#L812-L820"
+      ],
+      "order": 4,
+      "outcome": "所有分页 PNG 上传至 COS 并得到逗号分隔的图片地址串 img",
+      "targets": [
+        "COSClientUtils.uploadFile",
+        "CommonUtil.disposeFileName",
+        "COSClient.putObject"
+      ]
+    },
+    {
+      "action": "构造包含 \"img\" 的 imgMap 并调用 Feign 客户端 com.shy.common.client.PeriodicalClient#updatePdfImages(id, imgMap)（请求 POST /server/periodical/updatePdfImages，目标服务 xhy-api）",
+      "condition": "PDF 读取、渲染与图片上传流程未抛出未捕获异常且完成拼接后",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L54-L56"
+      ],
+      "order": 5,
+      "outcome": "通过 Feign 回调 xhy-api 服务更新对应会刊记录的 PDF 图片列表",
+      "targets": [
+        "com.shy.common.client.PeriodicalClient",
+        "/server/periodical/updatePdfImages"
+      ]
+    },
+    {
+      "action": "执行 redisUtil.del(Constants.PERIODICAL_IMG + shId)（调用 redisTemplate.delete 并解绑 Redis 连接）",
+      "condition": "AsyncUtil.pdf2Images 的 finally 块无条件触发（无论成功或抛出异常）",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/util/AsyncUtil.java#L57-L59",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L90-L102"
+      ],
+      "order": 6,
+      "outcome": "清理 Redis 中对应 shId 的电子会刊图片处理键",
+      "targets": [
+        "RedisUtil.del",
+        "Constants.PERIODICAL_IMG + shId"
+      ]
+    }
+  ],
+  "summary": "电子会刊 PDF 异步转图片接口（GET /resource/pdf2Images，白名单放行）：控制器提交 @Async(\"heavyTaskExecutor\") 异步任务后立即返回业务码 0；异步线程下载 PDF 并逐页渲染为 PNG 上传至 COS，完成后通过 Feign 调用 xhy-api 的 /server/periodical/updatePdfImages 更新会刊图片，最后在 finally 中删除 Redis 缓存键。",
+  "uncertainties": [
+    "线程池 heavyTaskExecutor 的线程数、队列容量及 AsyncUncaughtExceptionHandler 配置未在源码切片中展开。",
+    "Feign 下游接口 POST /server/periodical/updatePdfImages（xhy-api 中 PeriodicalServer#updatePdfImages）的具体数据库写入逻辑与响应处理未在当前切片中展开。",
+    "COSClientUtils.getKey、COSClientUtils.genKey、CommonUtil.trimSpecialChar、Constants.PERIODICAL_IMG、MAX_RENDER_EDGE 及 HttpTimeout.FILE_MS 的具体实现或常量值未在切片中展开。",
+    "GlobeExceptionHandler 对参数缺失/类型失败（业务码 443/445）及 ValidateException（业务码 447）的全局处理源码未在切片中展示，仅来自静态契约事实。"
+  ]
+}

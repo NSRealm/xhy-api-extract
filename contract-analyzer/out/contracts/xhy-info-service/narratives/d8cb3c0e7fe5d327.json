@@ -1,0 +1,120 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "请求参数 ids 为空列表",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/pcweb/PcArticleController.java#L64-66"
+      ],
+      "result": "直接返回 ResponseUtil.ok()（HTTP 200 / businessCode 0，无 data）"
+    },
+    {
+      "condition": "传入的部分文章 ID 在数据库中不存在或不属于 mappingShId 站点",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1287-1297"
+      ],
+      "result": "articleMap.get(e) 为 null，通过 filter(Objects::nonNull) 过滤跳过，仅返回存在的文章项"
+    },
+    {
+      "condition": "RedisUtil#hasKey 或 RedisUtil#set 发生异常",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L74-81",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L163-172"
+      ],
+      "result": "hasKey/set 捕获异常返回 false（此时 hasKey 返回 false 会降级查 ChamberClient）；而 RedisUtil#get 未捕获异常，发生异常会直接向上抛出"
+    },
+    {
+      "condition": "缺少必填参数 ids、参数绑定失败或上下文注入缺失",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/pcweb/PcArticleController.java#L63"
+      ],
+      "result": "由 GlobeExceptionHandler 返回 HTTP 200 及对应 businessCode（缺参 443、绑定失败 445、上下文注入缺失 426）"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "条件触发：当 ids 非空且查询到的文章存在（article != null）时，每次组装 HomeModuleItem 调用 getArticleNewFlag(shId)；若 Redis key Constants.ARTICLE_NEW_FLAG + shId 不存在，则调用 ChamberClient#getGlobalConfig (GET /server/chamber/getGlobalConfig) 获取全局配置",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1290-1292",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L289-294"
+      ],
+      "kind": "outbound_feign",
+      "target": "com.shy.common.client.ChamberClient (/server/chamber/getGlobalConfig)"
+    },
+    {
+      "detail": "条件触发：当 getArticleNewFlag(shId) 中 Redis key Constants.ARTICLE_NEW_FLAG + shId 不存在时，将 newFlag（默认 7 或 globalConfig.articleNewFlag）写入 Redis",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L291-299",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L163-173"
+      ],
+      "kind": "cache_write",
+      "target": "Redis (Constants.ARTICLE_NEW_FLAG + shId)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "校验必填查询参数 ids 并通过 @DomainMapping 注入 mappingShId，若 ids.isEmpty() 则提前返回",
+      "condition": "客户端发起 GET /pcWeb/infoApp/article/getListByIds 请求",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/pcweb/PcArticleController.java#L62-66"
+      ],
+      "order": 1,
+      "outcome": "ids 为空时直接返回 ResponseUtil.ok()（businessCode 0）；非空时调用 articleService.getHomeItemList(mappingShId, ids)",
+      "targets": [
+        "PcArticleController#getListByIds"
+      ]
+    },
+    {
+      "action": "调用 getByIds(shId, ids, true) -> articleDao.getByIdsWithOrderBy(shId, articleIds) 查询指定站点和 ID 列表的文章，并按 isTop、publishTime、id 降序获取列表",
+      "condition": "ids 非空",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1286",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1039-1044",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleDaoImpl.java#L180-187"
+      ],
+      "order": 2,
+      "outcome": "获取匹配的文章列表 articles",
+      "targets": [
+        "XhyArticleDaoImpl#getByIdsWithOrderBy"
+      ]
+    },
+    {
+      "action": "当 articles 非空时调用 setCategoryInfo -> articleCategoryDao.getCategoryInfoByArticleId 查询 xhy_article_category 与 xhy_category 关联栏目信息并回填至各文章对象",
+      "condition": "withCategoryInfo 为 true（本接口固定为 true）且 articleIds 非空",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1045-1047",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L303-319",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleCategoryDaoImpl.java#L33-36",
+        "xhy-info-service/src/main/java/com/info/mapper/xml/XhyArticleCategoryMapper.xml#L5-18"
+      ],
+      "order": 3,
+      "outcome": "为文章填充 categoryIds、categoryName、categorySn",
+      "targets": [
+        "xhy_article_category",
+        "xhy_category"
+      ]
+    },
+    {
+      "action": "按输入 ids 顺序遍历映射为 HomeModuleItem，并对每个非空文章调用 getArticleNewFlag(shId)：先查 Redis (Constants.ARTICLE_NEW_FLAG + shId)，未命中则调用 ChamberClient#getGlobalConfig (GET /server/chamber/getGlobalConfig) 并写回 Redis",
+      "condition": "articleMap.get(e) != null",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L1288-1297",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L289-301",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L68-82",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L134-146",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L156-174"
+      ],
+      "order": 4,
+      "outcome": "过滤空元素后按入参顺序返回 HomeModuleItem 列表，ResponseUtil.ok(list) 返回 HTTP 200 / businessCode 0",
+      "targets": [
+        "com.shy.common.client.ChamberClient (/server/chamber/getGlobalConfig)",
+        "Redis"
+      ]
+    }
+  ],
+  "summary": "PC 官网按文章 ID 列表批量获取首页展示文章列表（公开免登录接口），查询本站点文章及关联栏目信息，结合 Redis/全局配置计算新文章标识后按传入 ID 顺序返回。",
+  "uncertainties": [
+    "XhyArticleCategoryMapper.xml#L5-18 的具体 SQL 细节及 HomeModuleItem#fromArticle 内部字段转换逻辑未在源码切片中展开",
+    "XhyArticleDaoImpl#getByIdsWithOrderBy 涉及 XhyArticle 实体表查询，但其对应物理表名未在 staticFacts.tablesRead 中显式列出",
+    "@DomainMapping 解析器与 GlobeExceptionHandler 实现未在当前切片中展开"
+  ]
+}

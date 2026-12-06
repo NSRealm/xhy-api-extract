@@ -1,0 +1,148 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "源文章不存在、shId 为空或小于 0、等于当前 shId、已删除、branchId != 0、publishStatus != 1、publicStatus != 1、publishTime 为空或不在近 3 个月内",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L812-824"
+      ],
+      "result": "抛出 BizException(\"只能引用其他协会已公开的近三个月文章\")"
+    },
+    {
+      "condition": "COSClientUtils#uploadContent 上传富文本过程中发生 CosClientException",
+      "evidence": [
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L287-295"
+      ],
+      "result": "异常被捕获并记录错误日志，uploadFile 返回空串 \"\" 并写入 copy.contentUrl，不会中断保存流程"
+    },
+    {
+      "condition": "categoryIds 非空且在 xhy_category 表中存在 isList == 2 的栏目",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L347-350",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L49-55"
+      ],
+      "result": "抛出 ValidateException(\"文章栏目不合法！\")（业务码 447），事务回滚"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "将源文章富文本内容以 UTF-8 字节流上传至腾讯云 COS 路径 shy/{shId}/fullInput/txt/{yyyyMMdd}/{uuid}/fullInput-{ts}.txt",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L827",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1177-1180",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-295"
+      ],
+      "kind": "external_storage",
+      "target": "腾讯云 COS (config.getCosBucket())"
+    },
+    {
+      "detail": "在声明式事务内插入复制后的新文章记录到 xhy_article",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L808",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L829"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article"
+    },
+    {
+      "detail": "当 categoryIds 非空且过滤已存在栏目后仍有新增项时，批量插入文章与栏目关联记录到 xhy_article_category",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L831",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-362"
+      ],
+      "kind": "db_write",
+      "target": "xhy_article_category"
+    },
+    {
+      "detail": "按前缀扫描删除 Constants.PC_ARTICLE_IDS + shId 缓存键，并删除 Constants.WX_HOME_NEWS + shId 缓存键",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L832-833",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-130"
+      ],
+      "kind": "cache_delete",
+      "target": "Redis (PC_ARTICLE_IDS*, WX_HOME_NEWS)"
+    }
+  ],
+  "steps": [
+    {
+      "action": "注入登录态 @RequestShId 租户 ID 与查询参数（articleId、categoryIds、publishStatus 默认 1），调用 @Transactional(rollbackFor = Exception.class) 方法 articleService.copyNews",
+      "condition": "请求到达控制器且参数绑定完成",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleController.java#L207-210",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L807-809"
+      ],
+      "order": 1,
+      "outcome": "进入引用/复制新闻事务流程",
+      "targets": [
+        "AdminArticleController#copyNews",
+        "ArticleServiceImpl#copyNews"
+      ]
+    },
+    {
+      "action": "按 articleId 查询 xhy_article，校验目标文章存在、来自其他合法协会（shId >= 0 且 != 当前 shId）、未删除、总会发布（branchId == 0）、已发布且公开（publishStatus == 1 && publicStatus == 1）且 publishTime 在近 3 个月内",
+      "condition": "无条件执行",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L810-824"
+      ],
+      "order": 2,
+      "outcome": "任一条件不满足则抛出 BizException(\"只能引用其他协会已公开的近三个月文章\")",
+      "targets": [
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "调用 article.toCopy(shId, publishStatus) 生成副本，读取原正文并通过 COSClientUtils#uploadContent 上传至 COS，将返回地址写入 copy.contentUrl 后插入 xhy_article",
+      "condition": "源文章引用条件校验通过",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L825-829",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L1177-1180",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L273-295",
+        "xhy-common/src/main/java/com/shy/common/util/DateUtils.java#L40-50",
+        "xhy-common/src/main/java/com/shy/common/util/UUIDGen.java#L16-18",
+        "xhy-common/src/main/java/com/shy/common/util/CommonUtil.java#L812-820"
+      ],
+      "order": 3,
+      "outcome": "完成富文本转存 COS 并写入副本文章到 xhy_article",
+      "targets": [
+        "腾讯云 COS",
+        "xhy_article"
+      ]
+    },
+    {
+      "action": "调用 addArticleCategory 校验栏目合法性（查询 xhy_category，若存在 isList == 2 抛 ValidateException 447），查询 xhy_article_category 去重后批量插入新文章栏目关联到 xhy_article_category",
+      "condition": "categoryIds 非空",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L831",
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L346-362",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyCategoryDaoImpl.java#L48-56",
+        "xhy-info-service/src/main/java/com/info/dao/impl/XhyArticleCategoryDaoImpl.java#L75-81"
+      ],
+      "order": 4,
+      "outcome": "栏目关联写入 xhy_article_category；若栏目不合法则事务回滚并返回业务码 447",
+      "targets": [
+        "xhy_category",
+        "xhy_article_category"
+      ]
+    },
+    {
+      "action": "扫描删除 PC 端文章缓存前缀与微信首页新闻缓存，返回 ResponseUtil.ok()",
+      "condition": "文章与栏目入库成功",
+      "evidence": [
+        "xhy-info-service/src/main/java/com/info/service/impl/ArticleServiceImpl.java#L832-833",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L84-130",
+        "xhy-info-service/src/main/java/com/info/controller/admin/AdminArticleController.java#L211"
+      ],
+      "order": 5,
+      "outcome": "缓存清理完成，返回业务码 0",
+      "targets": [
+        "Redis",
+        "AdminArticleController#copyNews"
+      ]
+    }
+  ],
+  "summary": "管理端引用/复制其他协会公开新闻接口：校验源文章为其他协会近三个月内已公开总会文章后，在事务内将其富文本转存 COS 并保存副本至 xhy_article，校验 xhy_category 关联写入 xhy_article_category，最后清理当前租户文章相关 Redis 缓存。",
+  "uncertainties": [
+    "XhyArticleBo#toCopy 与 XhyArticleBo#articleContent 的具体字段复制及正文拉取逻辑未在源码切片中展开。",
+    "BizException 经全局异常处理器映射后的最终业务码在 staticFacts.businessThrows 中未给出（businessCode 为 null）。",
+    "COSClientUtils#genKey 与 CommonUtil#trimSpecialChar 的内部实现及 COS 配置（config.getCosBucket）未在切片中展开。"
+  ]
+}

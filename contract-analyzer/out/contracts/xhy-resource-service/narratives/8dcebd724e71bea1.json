@@ -1,0 +1,146 @@
+{
+  "edgeCasesAndErrors": [
+    {
+      "condition": "同一 userId 在 60 秒窗口内累计请求次数 count > 10",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L325-L327"
+      ],
+      "result": "触发频控限制，直接返回业务码 456“操作过于频繁，请稍后再试”。"
+    },
+    {
+      "condition": "URLDecoder.decode 后的 videoUrl 为空白串、URI 解析异常、host 为 null，或 host 不在可信域名白名单内",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L331-L334",
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L352-L370"
+      ],
+      "result": "记录 warn 日志，返回业务码 456“非法的视频地址”。"
+    },
+    {
+      "condition": "执行过程中抛出任意 Exception（例如 videoUrl 或 seconds 为 null 引发空指针、URL 解码失败、split(\"/shy/\")[1] 数组越界、videoUrl 不含 \"/\" 或 COSClient.generateSnapshot 抛出异常）",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L329-L346",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L187-L188"
+      ],
+      "result": "被外层 catch (Exception e) 捕获，记录 error 日志，返回业务码 558“网络有点忙”。"
+    },
+    {
+      "condition": "请求参数类型转换/校验失败，或 @RequestUser 上下文注入缺失抛出 NoAuthorityException",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L318"
+      ],
+      "result": "依据静态响应契约，参数校验/类型绑定失败由全局异常处理器返回业务码 445，上下文注入缺失返回业务码 426。"
+    }
+  ],
+  "sideEffects": [
+    {
+      "detail": "对 Redis 键 snapshot_rate:{userId} 执行增量计数 incr(rateKey, 1)，且在首次计数 count == 1 时设置 60 秒过期时间。",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L321-L324",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L207-L212",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L40-L50"
+      ],
+      "kind": "redis",
+      "target": "snapshot_rate:{userId}"
+    },
+    {
+      "detail": "调用 COSClient.generateSnapshot(SnapshotRequest) 在配置桶 config.getCosBucket() 中根据源视频对象键 videoUrl 及时间点 seconds 生成 .jpg 截图文件，输出至目标对象键 prefix + UUID + \".jpg\"。",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L339-L341",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L179-L190"
+      ],
+      "kind": "object_storage",
+      "target": "腾讯云 COS 存储桶 (config.getCosBucket())"
+    }
+  ],
+  "steps": [
+    {
+      "action": "构造限流键 \"snapshot_rate:\" + userId 并调用 redisUtil.incr(rateKey, 1) 自增计数（底层通过 redisTemplate.opsForValue().increment 执行并在 finally 解绑连接）",
+      "condition": "POST /resource/cos/snapshot 请求到达（匹配白名单 /resource/cos/**，由 @RequestUser 注入 userId）进入 try 块",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L317-L322",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L207-L212"
+      ],
+      "order": 1,
+      "outcome": "获得当前用户 60 秒窗口内的请求次数 count",
+      "targets": [
+        "RedisUtil.incr",
+        "snapshot_rate:{userId}"
+      ]
+    },
+    {
+      "action": "当 count == 1 时调用 redisUtil.expire(rateKey, 60) 设置 60 秒过期时间；当 count > 10 时直接终止并返回 ResponseUtil.fail(456, \"操作过于频繁，请稍后再试\")",
+      "condition": "count != null 且 count == 1 或 count > 10",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L323-L327",
+        "xhy-common/src/main/java/com/shy/common/util/RedisUtil.java#L40-L50"
+      ],
+      "order": 2,
+      "outcome": "首次请求设置限流 TTL；超过每分钟 10 次时返回 HTTP 200、业务码 456",
+      "targets": [
+        "RedisUtil.expire",
+        "ResponseUtil.fail"
+      ]
+    },
+    {
+      "action": "对 videoUrl 执行 UTF-8 URL 解码，并调用 isTrustedVideoUrl(videoUrl) 校验域名是否属于 cos.shanghuiyidisk.com 或 .xiehuiyi.com、.shanghuiyi.com、.shanghuiyidisk.com、.qcloud.com、.myqcloud.com 白名单",
+      "condition": "频控校验通过",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L329-L334",
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L352-L370"
+      ],
+      "order": 3,
+      "outcome": "若不合法则记录 warn 日志并返回 HTTP 200、业务码 456（“非法的视频地址”）；合法则进入后续处理",
+      "targets": [
+        "URLDecoder.decode",
+        "CosController.isTrustedVideoUrl"
+      ]
+    },
+    {
+      "action": "若 videoUrl 包含 \"/shy/\" 则截断为 \"shy/\" + videoUrl.split(\"/shy/\")[1]，取最后一个 \"/\" 之前的前缀拼接 UUIDGen.getUUID() + \".jpg\" 生成目标对象键 snapshotKey",
+      "condition": "videoUrl 域名校验通过",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L335-L339",
+        "xhy-common/src/main/java/com/shy/common/util/UUIDGen.java#L16-L18"
+      ],
+      "order": 4,
+      "outcome": "确定源视频 COS 对象键与输出截图 COS 对象键 snapshotKey",
+      "targets": [
+        "UUIDGen.getUUID"
+      ]
+    },
+    {
+      "action": "调用 cosClientUtils.snapshot(videoUrl, snapshotKey, seconds) 组装 SnapshotRequest 并调用 client.generateSnapshot(request)",
+      "condition": "已生成 snapshotKey",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L341",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L142-L144",
+        "xhy-common/src/main/java/com/shy/common/util/COSClientUtils.java#L179-L190"
+      ],
+      "order": 5,
+      "outcome": "向腾讯云 COS 发起视频截图请求，未抛异常时固定返回 true",
+      "targets": [
+        "COSClientUtils.snapshot",
+        "COSClient.generateSnapshot"
+      ]
+    },
+    {
+      "action": "依据返回值调用 ResponseUtil.ok(cosConfig.getCdnAddress() + snapshotKey) 或 ResponseUtil.fail(-1, \"视频截图失败！\")；若 try 块内发生任意 Exception，在 catch 块记录 error 日志并调用 ResponseUtil.fail(558, \"网络有点忙\")",
+      "condition": "COS 截图完成或发生未捕获异常",
+      "evidence": [
+        "xhy-resource-service/src/main/java/com/shy/resource/controller/CosController.java#L342-L346"
+      ],
+      "order": 6,
+      "outcome": "正常返回 HTTP 200、业务码 0 及拼接后的 CDN 截图地址（若返回 false 则对应业务码 -1）；异常时返回业务码 558",
+      "targets": [
+        "ResponseUtil.ok",
+        "ResponseUtil.fail"
+      ]
+    }
+  ],
+  "summary": "视频截图接口（POST /resource/cos/snapshot，白名单放行但注入当前用户 ID）：先基于 Redis 对 userId 进行每分钟 10 次频控，再对 videoUrl 做 UTF-8 解码与可信域名白名单校验（防 SSRF），随后调用腾讯云 COS 截图接口生成 .jpg 截图并返回拼接后的 CDN 访问地址。",
+  "uncertainties": [
+    "cosConfig.getCdnAddress()、config.getCosBucket() 与 config.getCosRegion() 的配置值来源于外部配置，静态切片无法确定具体值。",
+    "COSClientUtils.snapshot 在未抛异常时固定返回 true，ResponseUtil.fail(-1, \"视频截图失败！\") 分支在当前实现下不可达；COSClient.generateSnapshot 的远程网络行为及可能抛出的 SDK 异常类型未在切片中展开。",
+    "@RequestUser 参数解析及全局异常处理器（GlobeExceptionHandler 对业务码 445/426 的映射）源码未包含在当前切片中，仅来自静态契约事实。"
+  ]
+}
