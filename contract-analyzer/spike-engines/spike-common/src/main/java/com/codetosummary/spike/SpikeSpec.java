@@ -4,7 +4,6 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 
-import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -174,11 +173,18 @@ public class SpikeSpec {
         if (classpathFile == null || !Files.exists(classpathFile)) {
             return Collections.emptyList();
         }
+        Path directory = classpathFile.toAbsolutePath().getParent();
         List<String> jars = new ArrayList<>();
         for (String line : Files.readAllLines(classpathFile, StandardCharsets.UTF_8)) {
             String s = line.trim();
-            if (!s.isEmpty() && new File(s).exists()) {
-                jars.add(s);
+            if (!s.isEmpty()) {
+                Path jar = directory.resolve(s).normalize();
+                if (!Files.exists(jar)) {
+                    jar = Paths.get(s).toAbsolutePath().normalize();
+                }
+                if (Files.exists(jar)) {
+                    jars.add(jar.toString());
+                }
             }
         }
         return jars;

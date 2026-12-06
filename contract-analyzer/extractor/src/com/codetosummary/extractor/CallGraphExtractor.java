@@ -102,9 +102,15 @@ public class CallGraphExtractor {
         for (Path p : roots) spList.add(p.toString());
         sourcepath = spList.stream().distinct().toArray(String[]::new);
 
-        classpath = Files.readAllLines(Paths.get(a.get("classpath-file")), StandardCharsets.UTF_8).stream()
+        Path classpathFile = Paths.get(a.get("classpath-file")).toAbsolutePath();
+        classpath = Files.readAllLines(classpathFile, StandardCharsets.UTF_8).stream()
                 .flatMap(l -> Arrays.stream(l.split(";"))).map(String::trim)
-                .filter(s -> s.endsWith(".jar") && new File(s).exists()).distinct().toArray(String[]::new);
+                .filter(s -> s.endsWith(".jar"))
+                .map(s -> {
+                    Path jar = classpathFile.getParent().resolve(s).normalize();
+                    return Files.exists(jar) ? jar : Paths.get(s).toAbsolutePath().normalize();
+                })
+                .filter(Files::exists).map(Path::toString).distinct().toArray(String[]::new);
         compilerOptions = JavaCore.getOptions();
         JavaCore.setComplianceOptions(JavaCore.VERSION_1_8, compilerOptions);
 

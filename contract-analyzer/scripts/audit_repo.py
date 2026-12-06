@@ -5,7 +5,8 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from pathlib import Path
 
-ROOT = Path(r"e:\CodeToSummary\xhy-5.11\xhy")
+BASE = Path(__file__).resolve().parents[1]
+ROOT = BASE.parent / "xhy-5.11" / "xhy"
 
 def strip_ns(tag):
     return tag.split("}", 1)[-1] if "}" in tag else tag
@@ -185,7 +186,7 @@ def main():
         "poms": audit_poms(),
         "java_features": audit_java_features(),
     }
-    out_path = Path(r"e:\CodeToSummary\contract-analyzer\reports\xhy-5.11-env-audit.json")
+    out_path = BASE / "reports" / "xhy-5.11-env-audit.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Saved audit report to {out_path}")

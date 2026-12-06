@@ -31,10 +31,10 @@
 python benchmark/test_contract_examples.py
 ```
 
-上面的 Python 命令同样适用于 Windows PowerShell 5.1。若 python 命令尚未加入 PATH，可直接调用已安装的解释器，例如本次验证使用的路径。
+上面的 Python 命令同样适用于 Windows PowerShell 5.1。若 `python` 尚未加入 PATH，可使用已安装的 Windows Python 启动器。
 
 ```powershell
-& "$env:USERPROFILE/AppData/Local/Python/pythoncore-3.14-64/python.exe" benchmark/test_contract_examples.py
+py -3 benchmark/test_contract_examples.py
 ```
 
 允许执行本地 ps1 的环境还可使用兼容入口，或用 `-Python` 指定解释器。Python 的退出码会传回调用端。
@@ -53,6 +53,8 @@ python benchmark/test_contract_examples.py
 对 2A/2B 新生成的契约，使用 `--case mark-leader --candidate <文件>` 或 `--case expert-stat --candidate <文件>` 独立指定预期接口和待验文件。断言按事实结构匹配，引用在文件内解引用。
 
 已有申报服务 classpath 时，可在 JDK 11 下编译原始 LongToJsonConfig、序列化器和日期工具，用真实 Jackson 检查 Boolean、Date、LocalDate 及 Double 的 13 项行为。[配置探针](test_jackson_rules.py)
+
+`classpaths/*.classpath.txt` 中的相对路径以清单所在目录为基准。需要读取业务源码的命令默认使用项目目录旁的 `../xhy-5.11/xhy`。
 
 ```powershell
 python benchmark/test_jackson_rules.py

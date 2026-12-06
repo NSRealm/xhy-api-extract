@@ -1,8 +1,10 @@
 import json
 from pathlib import Path
 
-BASE = Path(r"e:\CodeToSummary\contract-analyzer")
-REPO = Path(r"e:\CodeToSummary\xhy-5.11\xhy")
+BASE = Path(__file__).resolve().parents[1] if "__file__" in globals() else Path.cwd()
+if (BASE / "contract-analyzer").is_dir():
+    BASE /= "contract-analyzer"
+REPO = BASE.parent / "xhy-5.11" / "xhy"
 MANIFEST = BASE / "benchmark" / "golden-100" / "manifest.json"
 GT_DIR = BASE / "benchmark" / "golden-100" / "ground-truth"
 GT_DIR.mkdir(parents=True, exist_ok=True)
@@ -87,17 +89,17 @@ BATCH_SCHEMA = {
     },
 }
 
-PROMPT_PREFIX = r"""你是独立的代码审计与基准标注专家。你的任务是**只阅读原始 Java 与 MyBatis XML 源码（根目录：e:\CodeToSummary\xhy-5.11\xhy）**，为下面给出的 Spring Boot HTTP 接口制作独立的黄金基准标注（Ground Truth）。
+PROMPT_PREFIX = f"""你是独立的代码审计与基准标注专家。你的任务是**只阅读原始 Java 与 MyBatis XML 源码（根目录：{REPO}）**，为下面给出的 Spring Boot HTTP 接口制作独立的黄金基准标注（Ground Truth）。
 
 严格隔离规则（必须遵守）：
-- **禁止**读取 `e:\CodeToSummary\contract-analyzer\out\`、`reports\`、`benchmark\` 下的任何文件！你必须独立追踪 `e:\CodeToSummary\xhy-5.11\xhy` 下的 Controller、Service/ServiceImpl、DAO/Mapper、Entity（`@TableName`/`@Table`）和 `*Mapper.xml` 来确认事实。
+- **禁止**读取 `{BASE / "out"}`、`{BASE / "reports"}`、`{BASE / "benchmark"}` 下的任何文件！你必须独立追踪 `{REPO}` 下的 Controller、Service/ServiceImpl、DAO/Mapper、Entity（`@TableName`/`@Table`）和 `*Mapper.xml` 来确认事实。
 - 可以并发 read_file 提高效率，但每个接口都要实实在在读过 Controller 方法及核心下游 Service/DAO 源码再标注，不可猜测。
 
 标注口径规范：
 1. `route`:
    - `methods`: 合并类与方法映射，如 `["GET"]`、`["POST"]`；未限定 HTTP 动词的 `@RequestMapping` 写 `["ANY"]`。
-   - `declaredPath`: 类路径与方法路径合并后的规范化声明模板（以 `/` 开头、无多余双斜杠、**保留 `${...}` 占位符原文**）；若控制器方法有多个路径别名，以 `targetHint.declaredPath` 指定的那个为准。
-   - `hasPlaceholder`: `declaredPath` 是否包含 `${...}`。
+   - `declaredPath`: 类路径与方法路径合并后的规范化声明模板（以 `/` 开头、无多余双斜杠、**保留 `${{...}}` 占位符原文**）；若控制器方法有多个路径别名，以 `targetHint.declaredPath` 指定的那个为准。
+   - `hasPlaceholder`: `declaredPath` 是否包含 `${{...}}`。
 2. `inputs`: 列出方法上除纯 Servlet/Spring 框架对象（`HttpServletRequest`/`HttpServletResponse`/`BindingResult`/`Model` 等）之外的全部参数：
    - `@RequestShId` / `@RequestUser` / `@LoginInfo` / `@DomainMapping` -> `in="context"`, `clientRequired=false`, `wireName` 为 Java 参数名。
    - `Pageable` -> `in="query"`, `wireName="page,size,sort"`, `clientRequired=false`。

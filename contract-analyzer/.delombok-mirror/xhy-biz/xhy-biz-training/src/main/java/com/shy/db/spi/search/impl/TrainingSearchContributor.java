@@ -1,0 +1,32 @@
+package com.shy.db.spi.search.impl;
+
+import com.shy.common.vo.SearchResultVO;
+import com.shy.db.service.TrainingService;
+import com.shy.db.spi.search.SearchContributorSpi;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+import java.util.List;
+
+/**
+ * 培训域综合搜索贡献：在线培训标题搜索（mina）。
+ * 综合搜索 SPI-ize 后由培训域提供本域搜索结果，kernel 分发器统一聚合。
+ */
+@Component
+public class TrainingSearchContributor implements SearchContributorSpi {
+
+    @Autowired
+    private TrainingService trainingService;
+
+    @Override
+    public void contributeMina(Integer shId, String keyword, Integer roleCode, List<SearchResultVO> sink) {
+        // 搜在线培训
+        sink.addAll(trainingService.searchTitle(shId, keyword));
+    }
+
+    @Override
+    public Integer minaOrder() {
+        // 原 mina 顺序：动态1 活动2 企业3 分支4 供求5 培训6 课堂7
+        return 6;
+    }
+}

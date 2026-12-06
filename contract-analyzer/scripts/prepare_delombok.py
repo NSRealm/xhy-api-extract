@@ -1,17 +1,24 @@
+import os
 import subprocess
 import time
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 
-SRC_ROOT = Path(r"e:\CodeToSummary\xhy-5.11\xhy")
-OUT_ROOT = Path(r"e:\CodeToSummary\contract-analyzer\.delombok-mirror")
-M2_REPO = Path(r"e:\CodeToSummary\contract-analyzer\.m2")
-CP_FILE = Path(r"e:\CodeToSummary\contract-analyzer\classpaths\all-thirdparty.classpath.txt")
-PATHING_JAR = Path(r"e:\CodeToSummary\contract-analyzer\classpaths\pathing-cp.jar")
+BASE = Path(__file__).resolve().parents[1]
+SRC_ROOT = BASE.parent / "xhy-5.11" / "xhy"
+OUT_ROOT = BASE / ".delombok-mirror"
+M2_REPO = BASE / ".m2"
+CP_FILE = BASE / "classpaths" / "all-thirdparty.classpath.txt"
+PATHING_JAR = CP_FILE.with_name("pathing-cp.jar")
 
 def build_pathing_jar(jars):
     # Create a manifest-only JAR listing all 460 external JARs via Class-Path (avoids Win32 32KB cmdline limit)
-    uris = [Path(j).resolve().as_uri() for j in jars]
+    uris = []
+    for jar in jars:
+        path = (CP_FILE.parent / jar).resolve()
+        relative = Path(os.path.relpath(path, PATHING_JAR.parent)).as_posix()
+        uris.append(quote(relative))
     cp_line = "Class-Path: " + " ".join(uris)
     # Wrap lines at 70 bytes per JAR manifest spec
     wrapped = []
@@ -46,7 +53,7 @@ def main():
     t0 = time.time()
     ok = 0
     failed = []
-    sourcepath = ";".join(str(r) for r in src_roots)
+    sourcepath = os.pathsep.join(str(r) for r in src_roots)
     for sr in src_roots:
         rel = sr.relative_to(SRC_ROOT)
         dst = OUT_ROOT / rel

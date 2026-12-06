@@ -3,7 +3,8 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-GT_PATH = Path(r"e:\CodeToSummary\contract-analyzer\benchmark\ground-truth-15.json")
+BASE = Path(__file__).resolve().parents[1]
+GT_PATH = BASE / "benchmark" / "ground-truth-15.json"
 
 # Known legitimate supertype declarations for interface/inheritance methods where compilers report
 # the declaring supertype instead of the concrete receiver class.
@@ -153,7 +154,7 @@ def evaluate_file(report_path: Path, gt: dict):
 
 def main():
     gt = json.loads(GT_PATH.read_text(encoding="utf-8"))
-    out_dir = Path(r"e:\CodeToSummary\contract-analyzer\reports\spike-results")
+    out_dir = BASE / "reports" / "spike-results"
     files = sorted(out_dir.glob("*-benchmark.json"))
     if len(sys.argv) > 1:
         files = [Path(a) for a in sys.argv[1:]]

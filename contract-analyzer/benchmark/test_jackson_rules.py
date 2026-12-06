@@ -44,9 +44,11 @@ class RulesProbe {
 
 
 def main():
-    jars = (ROOT / "classpaths/xhy-declare-service.classpath.txt").read_text(encoding="utf-8-sig").splitlines()
-    classpath = os.pathsep.join(Path(jar).as_posix() for jar in jars if jar.strip())
-    lombok = next(Path(jar).as_posix() for jar in jars if Path(jar).name.startswith("lombok-"))
+    classpath_file = ROOT / "classpaths/xhy-declare-service.classpath.txt"
+    jars = [(classpath_file.parent / line.strip()).resolve()
+            for line in classpath_file.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+    classpath = os.pathsep.join(jar.as_posix() for jar in jars)
+    lombok = next(jar.as_posix() for jar in jars if jar.name.startswith("lombok-"))
     sources = [COMMON / path for path in ("config/LongToJsonConfig.java", "config/CustomLongSerializer.java",
                                            "util/DateUtils.java", "enums/Constants.java")]
     with tempfile.TemporaryDirectory(prefix="xhy-jackson-") as folder:

@@ -352,7 +352,7 @@ def export_canary_l2(out_dir: Path):
             "path": bundle["route"]["declaredPath"],
             "complexity": bundle["staticFacts"]["complexity"],
             "sliceCount": len(bundle["sourceSlices"]),
-            "bundlePath": str(out_path),
+            "bundlePath": out_path.relative_to(BASE).as_posix(),
             "suggestedOutputRelPath": f"{svc}/narratives/{rid}.json",
         })
 
@@ -410,8 +410,8 @@ def main():
             "path": bundle["route"]["declaredPath"],
             "complexity": bundle["staticFacts"]["complexity"],
             "sliceCount": len(bundle["sourceSlices"]),
-            "bundlePath": str(out_path),
-            "narrativePath": str(CONTRACTS / svc / "narratives" / f"{rid}.json"),
+            "bundlePath": out_path.relative_to(BASE).as_posix(),
+            "narrativePath": (CONTRACTS / svc / "narratives" / f"{rid}.json").relative_to(BASE).as_posix(),
         })
 
     BUNDLES.mkdir(parents=True, exist_ok=True)

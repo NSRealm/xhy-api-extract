@@ -1,7 +1,7 @@
 # `xhy-api` 剩余 3,345 条路由分布式 LLM 行为说明生成指南
 
 > **适用对象**：接收分片任务并执行 `xhy-api` 接口行为说明生成的外部大模型、API 批处理脚本或多 Agent Worker。  
-> **工作区根目录**：`e:\CodeToSummary\contract-analyzer`（只读业务源码位于 `e:\CodeToSummary\xhy-5.11\xhy`）  
+> **工作区根目录**：`contract-analyzer`（只读业务源码位于 `../xhy-5.11/xhy`）\
 > **当前基线**：7 个微服务共 4,186 条路由已完成静态契约与确定性行为闭包；6 个中小型服务（803/803）与 `xhy-api` 38 条（含 Golden-100 全量 37 条）已完成行为说明并通过 100% 严格核验（`841/841 PASS, 0 condition_conflicts`）。本文指导如何先用 **30 接口准入试跑包（Canary L2-30）** 评估候选外部模型，再将剩余 **3,345 条** `xhy-api` 路由按 10 个互斥分片分发执行并严格验收回收。
 
 ---
@@ -48,7 +48,7 @@
 
 ### 2.1 一键导出数据包、Canary-30 准入试跑包与 S01~S10 分片清单
 
-在 `e:\CodeToSummary\contract-analyzer` 目录下执行（Windows PowerShell 5.1）：
+在 `contract-analyzer` 目录下执行（Windows PowerShell 5.1）：
 
 ```powershell
 # 1) 全量打包 xhy-api（3,383 份）并同步导出 30 接口 / 54 条 L2 断言的外部模型准入试跑包（out/llm-bundles/canary-l2-30/）
@@ -60,7 +60,7 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-BASE = Path(r"e:\CodeToSummary\contract-analyzer")
+BASE = Path.cwd()
 MANIFEST = json.loads((BASE / "out/llm-bundles/manifest.json").read_text(encoding="utf-8"))
 DONE = {p.stem for p in (BASE / "out/contracts/xhy-api/narratives").glob("*.json")}
 SHARD_DIR = BASE / "out/llm-bundles/shards"
@@ -86,7 +86,7 @@ shards = defaultdict(list)
 for item in MANIFEST:
     if item["service"] != "xhy-api" or item["routeId"] in DONE:
         continue
-    b = json.loads(Path(item["bundlePath"]).read_text(encoding="utf-8"))
+    b = json.loads((BASE / item["bundlePath"]).read_text(encoding="utf-8"))
     ctrl = b["handler"]["signature"].split("#", 1)[0].rsplit(".", 1)[-1]
     sid = pick_shard(item["path"], ctrl)
     item["controller"] = ctrl
@@ -108,7 +108,7 @@ for sid, rows in sorted(shards.items()):
 
 - `route` / `handler`：HTTP 方法、`declaredPath`、`resolvedPath`、处理方法签名、控制器文件路径与注释摘要。
 - `authLevel` & `authEvidence`：访问边界（如 `admin_required`、`mina_member_or_compat_anonymous`、`public_ignore_path`）以及对应的安全链配置源码行（如 `SecurityConfig.java#L66-L85`）。
-- `keyCrosscutting[]`：命中的鉴权、签名、限流、幂等、租户注入、参数解析、脱敏等横切规则，**每条均附带经核验的 `evidence` 源码位置**（来自 [rules-merged.json](file:///e:/CodeToSummary/contract-analyzer/out/rules-merged.json)）。
+- `keyCrosscutting[]`：命中的鉴权、签名、限流、幂等、租户注入、参数解析、脱敏等横切规则，**每条均附带经核验的 `evidence` 源码位置**（来自 [rules-merged.json](../out/rules-merged.json)）。
 - `requestParams[]`：每个入参的 `wireName`、`in`、`javaType`、`clientRequired`、`defaultValue`、`contextKey`。
 - `responses[]`：已知返回与异常映射分支（`trigger`、`httpStatus`、`businessCode`、`bodyKind`、`mediaType`、`description`），**并已注入全局异常处理器与返回码定义的精确 `evidence`**（如 `GlobeExceptionHandler.java#L73-L76`、`ResponseUtil.java#L83-L85` 等，核验器已放行，不会产生闭包外警告）。
 - `staticFacts`（**硬约束事实来源**）：
@@ -129,7 +129,7 @@ for sid, rows in sorted(shards.items()):
 
 ## 三、标准 Prompt（直接复制使用）
 
-> **说明**：下方 Prompt 已与 `llm-behavior-bundle/0.2` 及 [10-behavior-narrative.schema.json](file:///e:/CodeToSummary/contract-analyzer/docs/10-behavior-narrative.schema.json) 完全对齐。**不同外部模型对指令遵循与条件推理能力差异很大**，分发大规模分片前必须先按 **第五节（Canary L2-30 准入试跑）** 实测该目标模型本身的得分，切勿用原仓既有样本的历史分数代替外部模型评估。
+> **说明**：下方 Prompt 已与 `llm-behavior-bundle/0.2` 及 [10-behavior-narrative.schema.json](10-behavior-narrative.schema.json) 完全对齐。**不同外部模型对指令遵循与条件推理能力差异很大**，分发大规模分片前必须先按 **第五节（Canary L2-30 准入试跑）** 实测该目标模型本身的得分，切勿用原仓既有样本的历史分数代替外部模型评估。
 
 ### 3.1 批量模式 System Prompt（每次 1~8 个接口）
 
@@ -170,7 +170,7 @@ for sid, rows in sorted(shards.items()):
 
 ### 4.1 落盘规范
 
-- **正式文件路径**：`e:\CodeToSummary\contract-analyzer\out\contracts\xhy-api\narratives\<routeId>.json`
+- **正式文件路径**：`out/contracts/xhy-api/narratives/<routeId>.json`
 - **隔离验收路径（推荐）**：
   - 准入试跑：`out/canary-eval/<model>/<service>/narratives/<routeId>.json`
   - 分片暂存：`out/staging/<Sxx>/xhy-api/narratives/<routeId>.json`（验收通过后再拷贝至 `out/contracts/xhy-api/narratives/`）
@@ -179,7 +179,7 @@ for sid, rows in sorted(shards.items()):
 
 ### 4.2 单接口输出 JSON Schema（权威文件）
 
-权威 Draft 2020-12 Schema 文件已固化于 **[docs/10-behavior-narrative.schema.json](file:///e:/CodeToSummary/contract-analyzer/docs/10-behavior-narrative.schema.json)**，并由 `scripts/verify_narratives.py` 强制全量校验（`additionalProperties: false`，所有必填字段、非空约束、`evidence` 正则均直接生效）：
+权威 Draft 2020-12 Schema 文件已固化于 **[docs/10-behavior-narrative.schema.json](10-behavior-narrative.schema.json)**，并由 `scripts/verify_narratives.py` 强制全量校验（`additionalProperties: false`，所有必填字段、非空约束、`evidence` 正则均直接生效）：
 
 - 顶层必填且仅允许 5 键：`summary`（非空 string）、`steps`（非空 array）、`sideEffects`（array）、`edgeCasesAndErrors`（array）、`uncertainties`（string array）。
 - `steps[i]` 必填且仅允许 6 键：`order`（`>=1` 整数且必须从 `1` 连续编号）、`condition`、`action`、`targets`（string array）、`outcome`、`evidence`（非空 `file#Lx[-Ly]` 数组）。
@@ -188,7 +188,7 @@ for sid, rows in sorted(shards.items()):
 
 ### 4.3 已通过核验的 `xhy-api` 标杆样例（节选）
 
-对应文件：[out/contracts/xhy-api/narratives/0345ad1e7d285d10.json](file:///e:/CodeToSummary/contract-analyzer/out/contracts/xhy-api/narratives/0345ad1e7d285d10.json)（`GET /${minaCp.name}/wx/point/activeList`），注意 443/445 错误分支同时引用了控制器参数行（证明参数必填/类型）与 `GlobeExceptionHandler.java` / `ResponseUtil.java`（证明映射至 443/445）：
+对应文件：[out/contracts/xhy-api/narratives/0345ad1e7d285d10.json](../out/contracts/xhy-api/narratives/0345ad1e7d285d10.json)（`GET /${minaCp.name}/wx/point/activeList`），注意 443/445 错误分支同时引用了控制器参数行（证明参数必填/类型）与 `GlobeExceptionHandler.java` / `ResponseUtil.java`（证明映射至 443/445）：
 
 ```json
 {
@@ -257,7 +257,7 @@ for sid, rows in sorted(shards.items()):
 **为什么必须单独做准入试跑？**  
 此前报告中的 L2 召回率（全库 30 接口 / 54 条断言 74.1%；其中 `xhy-api` 仅占 7 接口 / 11 条断言）全部测自**已有 841 份说明**，若在生产派发时跳过已有文件，则外部模型（如 DeepSeek 等）新生成的 3,345 份说明**永远不会进入原有 Golden L2 评测**，即使新模型质量退化也无法被发现。
 
-因此，任何外部模型在领取 `S01`–`S10` 之前，必须先用已导出的 **[out/llm-bundles/canary-l2-30/manifest.json](file:///e:/CodeToSummary/contract-analyzer/out/llm-bundles/canary-l2-30/manifest.json)**（覆盖 5 个服务、30 个代表性接口、54 条源码级条件与顺序断言）把产物生成到**独立隔离目录**（例如 `out/canary-eval/deepseek/`），再执行以下两条门禁命令：
+因此，任何外部模型在领取 `S01`–`S10` 之前，必须先用已导出的 **[out/llm-bundles/canary-l2-30/manifest.json](../out/llm-bundles/canary-l2-30/manifest.json)**（覆盖 5 个服务、30 个代表性接口、54 条源码级条件与顺序断言）把产物生成到**独立隔离目录**（例如 `out/canary-eval/deepseek/`），再执行以下两条门禁命令：
 
 ```powershell
 # 1) 结构、证据、sideEffects、条件冲突与 30/30 完整度硬核验
@@ -283,11 +283,11 @@ python scripts/evaluate_golden_behavior.py `
 
 ### 5.2 自动核验的 6 条硬红线与高频踩坑清单
 
-所有回收的 JSON 都会经过加固后的 [verify_narratives.py](file:///e:/CodeToSummary/contract-analyzer/scripts/verify_narratives.py) 强制核验，**任意一条不通过即判定 `FAIL`**：
+所有回收的 JSON 都会经过加固后的 [verify_narratives.py](../scripts/verify_narratives.py) 强制核验，**任意一条不通过即判定 `FAIL`**：
 
 | 红线 | 校验器精确规则 | 历史高频踩坑与避坑方式 |
 | --- | --- | --- |
-| **1. 严格 JSON Schema** | 通过离线 Draft 2020-12 校验器全量校验 [10-behavior-narrative.schema.json](file:///e:/CodeToSummary/contract-analyzer/docs/10-behavior-narrative.schema.json)（`additionalProperties: false`），并校验 `steps[i].order` 从 `1` 连续递增 | 严禁遗漏 `order`/`condition`/`targets`/`outcome`，严禁保留临时键 `handlerKey`，无内容数组必须写 `[]` |
+| **1. 严格 JSON Schema** | 通过离线 Draft 2020-12 校验器全量校验 [10-behavior-narrative.schema.json](10-behavior-narrative.schema.json)（`additionalProperties: false`），并校验 `steps[i].order` 从 `1` 连续递增 | 严禁遗漏 `order`/`condition`/`targets`/`outcome`，严禁保留临时键 `handlerKey`，无内容数组必须写 `[]` |
 | **2. 证据真实且不越界** | 匹配正则 `^([^#]+)#L(\d+)(?:-L?(\d+))?$`；文件真实存在于 `xhy-5.11/xhy`；`1 <= start <= end <= 总行数`；静态闭包文件及 `rules-merged.json` 全局规则文件均免警告放行 | **第一大高频错误**：手拼路径把 `xhy-biz/xhy-db-kernel/` 错写成 `xhy-biz/xhy-biz-kernel/`，或把 `xhy-biz/xhy-biz-member/` 写成 `xhy-biz-chamber/`；或手误写成 `#L313-L37`。**务必原样复制输入 Bundle 中的 `file` 和 `evidence`！** |
 | **3. 写库表强约束 `sideEffects`（含 `kind` 与完整表名）** | `behaviorClosure.tablesWritten` 中每张表名必须在 **`narrative["sideEffects"]` 的 `db_write` 类条目中按完整标识符边界命中**（`xhy_practitioner` 不会被 `xhy_practitioner_apply` 子串放行；仅写在 `steps`/`summary`、清空 `sideEffects` 或误标为 `redis`/`db_read` 均判 `FAIL`） | 深层切片未展示源码的表也在 `staticFacts.tablesWritten` 中——必须在 `sideEffects` 补齐 `kind="db_write"` 条目（可在 `uncertainties` 注明具体源码在切片外） |
 | **4. Feign 远调强约束 `sideEffects`（含 `kind` 与逐条组合/完整路径）** | `behaviorClosure.outboundFeign` 中每条调用必须在**同一条 `outbound_feign` 类条目**的 `target`/`detail` 中命中**完整调用路径**（按路径边界）或**同时命中客户端短名与方法名**（同客户端另一方法无法代为放行） | 统一逐条写入 `sideEffects`（`kind="outbound_feign"`，`target` 写 `ClientShort.methodName (/full/path)`） |
@@ -327,7 +327,7 @@ Copy-Item -Path out/staging/S01/xhy-api/narratives/*.json -Destination out/contr
 @'
 import json
 from pathlib import Path
-BASE = Path(r"e:\CodeToSummary\contract-analyzer")
+BASE = Path.cwd()
 # 若验收隔离暂存目录，请改为 BASE / "out/staging/S01/narrative-verification.json"
 nv = json.loads((BASE / "out/contracts/narrative-verification.json").read_text(encoding="utf-8"))
 fails = [x for x in nv["items"] if not x["passed"]]
@@ -347,7 +347,7 @@ print("Wrote repair queue ->", out)
 @'
 import json
 from pathlib import Path
-BASE = Path(r"e:\CodeToSummary\contract-analyzer")
+BASE = Path.cwd()
 done = {p.stem for p in (BASE / "out/contracts/xhy-api/narratives").glob("*.json")}
 for sf in sorted((BASE / "out/llm-bundles/shards").glob("S*.json")):
     rows = json.loads(sf.read_text(encoding="utf-8"))

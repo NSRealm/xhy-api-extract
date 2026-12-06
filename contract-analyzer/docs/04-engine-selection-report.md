@@ -1,6 +1,6 @@
 # Java 静态语义分析引擎选型与可行性验证报告（Phase 0 Spike）
 
-> 评估日期：2026-12-05 | 业务源码：`e:\CodeToSummary\xhy-5.11\xhy`（严格只读，零修改）
+> 评估日期：2026-12-05 | 业务源码：`../xhy-5.11/xhy`（严格只读，零修改）
 > 候选引擎：**JavaParser + SymbolSolver 3.26.2** vs **Spoon 10.1.1 (JDT 3.29.0)** vs **Eclipse JDT 3.30.0**
 
 ---

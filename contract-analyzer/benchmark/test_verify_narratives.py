@@ -215,7 +215,7 @@ class VerifyNarrativesHardeningTest(unittest.TestCase):
         self.assertEqual(len(manifest), 30)
         for item in manifest:
             svc = item["service"]
-            bundle = json.loads(Path(item["bundlePath"]).read_text(encoding="utf-8"))
+            bundle = json.loads((BASE / item["bundlePath"]).read_text(encoding="utf-8"))
             for cc in bundle.get("keyCrosscutting") or []:
                 for ev in cc.get("evidence") or []:
                     top = ev.split("/", 1)[0]

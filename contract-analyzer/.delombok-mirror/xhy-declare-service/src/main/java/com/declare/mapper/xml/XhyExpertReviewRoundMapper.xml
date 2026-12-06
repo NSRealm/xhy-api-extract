@@ -1,0 +1,220 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.declare.mapper.XhyExpertReviewRoundMapper">
+
+    <select id="getExpertUserTodoNum" resultType="java.lang.Integer">
+        select count(1) from xhy_declare.xhy_expert_review_round r
+        <!-- 只有调用方传了 publishStatus 才关联主题表；不传就完全不管上下线 -->
+        <if test="publishStatus != null">
+            left join xhy_declare.xhy_project_declaration d on d.id = r.declare_id and d.deleted = 0
+        </if>
+        where r.sh_id = #{shId} and r.deleted = 0
+         and r.group_id in
+            <foreach collection="groupIds" close=")" item="groupId" open="(" separator=",">
+                #{groupId}
+            </foreach>
+        and r.`status` = 1
+        and not exists(select 1 from xhy_declare.xhy_expert_review_submission
+                where round_id = r.id and expert_user_id = #{userId} and submit_status = 1 and r.deleted = 0)
+        <!-- MMS 首页「专家待评审」与列表同口径：调用方传 publishStatus=1 时排除已下线主题 -->
+        <if test="publishStatus != null">
+            and (d.publish_status is null or d.publish_status = #{publishStatus})
+        </if>
+    </select>
+    <sql id="expertSubmittedExists">
+        exists(select 1 from xhy_declare.xhy_expert_review_submission
+            where round_id = r.id and expert_user_id = #{userId}
+            and submit_status = 1 and deleted = 0
+            <if test="auditResult != null and auditResult != ''">
+                and audit_result_type like concat('%',#{auditResult},'%')
+            </if>
+        )
+    </sql>
+    <!-- 本人是否已提交（不带评审结果关键词），给「全部」页区分有提交/无提交用 -->
+    <sql id="expertSubmittedExistsPlain">
+        exists(select 1 from xhy_declare.xhy_expert_review_submission
+            where round_id = r.id and expert_user_id = #{userId}
+            and submit_status = 1 and deleted = 0
+        )
+    </sql>
+    <!--
+      页签状态条件（完整口径见 getExpertUserReviewRound 上方注释）。
+      history 三态，决定是否按「当前节点」收窄：
+        null —— 老口径，非 MMS 调用方（小程序专家评审列表）用：已评审 = 本人提交过的所有节点；
+        0    —— MMS 已评审/全部：只看当前节点（status=1）；
+        1    —— MMS 历史记录：本人已提交且已离开当前节点（status<>1）。
+    -->
+    <sql id="expertReviewStatusCond">
+        <choose>
+            <when test="history != null and history == 1">
+                and r.`status` != 1 and <include refid="expertSubmittedExists"/>
+            </when>
+            <when test="history != null and history == 0">
+                <choose>
+                    <when test="reviewStatus == 1">
+                        and r.`status` = 1 and <include refid="expertSubmittedExists"/>
+                    </when>
+                    <when test="reviewStatus == 0">
+                        and r.`status` = 1 and not <include refid="expertSubmittedExists"/>
+                    </when>
+                    <otherwise>
+                        and r.`status` = 1
+                    </otherwise>
+                </choose>
+            </when>
+            <otherwise>
+                <choose>
+                    <when test="reviewStatus == 1">
+                        and <include refid="expertSubmittedExists"/>
+                    </when>
+                    <when test="reviewStatus == 0">
+                        and r.`status` = 1 and not <include refid="expertSubmittedExists"/>
+                    </when>
+                    <otherwise>
+                        and (
+                            (r.`status` = 1 and not <include refid="expertSubmittedExistsPlain"/>)
+                            or <include refid="expertSubmittedExists"/>
+                        )
+                    </otherwise>
+                </choose>
+            </otherwise>
+        </choose>
+    </sql>
+    <!--
+      专家评审列表的数据口径（MMS /project/expertView，另外小程序专家评审列表 /wx/declaration/getExpertRecords 也走这条 SQL）：
+      1. 一行 = 一个评审轮次（申报记录 × 评审节点 × 评审小组），不按申报记录去重；
+         同一记录在专家评审、专家审核、会审多个节点都提交过，就会有对应行。
+      2. 「当前节点」直接看轮次状态 r.status：进入节点时 openRound 置 1，离开节点时 closeRound 置 2，
+         所以 status=1 就等价于「流程还停在这个节点」。这里不去跨服务取流程表当前 node_id，避免多一次 RPC。
+      3. history 三态控制是否收窄（小程序没有历史记录入口，不能跟着收窄）：
+         - history = 0（MMS）：
+             待评审 status=1 且本人无提交；已评审 status=1 且本人有提交；全部 status=1；
+         - history = 1（MMS）：历史记录 = 本人有提交且 status<>1，即已离开节点的那些节点；
+         - history = null（小程序等老调用方）：保持原口径，已评审 = 本人提交过的所有节点，
+           全部 = 待评审 或 已评审；
+         - status=0（已分配但流程还没进节点）任何口径都不显示。
+      4. 流程走到结束节点（END）后，该记录所有轮次都是 2，于是 MMS 端整体归入历史记录；
+         明确不按「最后一个专家节点」回算成当前节点。
+      5. 申报主题上下线由调用方通过 publishStatus 决定：MMS 传 1，只显示上线主题的评审记录
+         （历史记录、卡片数字、首页「专家待评审」同一口径）；不传则完全不过滤，小程序等老调用方行为不变。
+         用 left join 关联主题，主题行缺失或 publish_status 为空时照常显示，避免误伤本该显示的记录。
+    -->
+    <select id="getExpertUserReviewRound" resultType="com.declare.entity.bo.XhyExpertReviewRoundBo">
+        select
+            r.*
+        from xhy_declare.xhy_expert_review_round r
+        inner join xhy_declare.xhy_project_declare_record dr on dr.id = r.record_id and dr.deleted = 0
+        <!-- 只有调用方传了 publishStatus 才关联主题表；不传就完全不管上下线 -->
+        <if test="publishStatus != null">
+            left join xhy_declare.xhy_project_declaration d on d.id = dr.declaration_id and d.deleted = 0
+        </if>
+        <if test="sortField == 'score'">
+            left join xhy_declare.xhy_expert_review_submission s
+                on s.round_id = r.id and s.expert_user_id = #{userId} and s.deleted = 0 and s.submit_status = 1
+        </if>
+         where r.sh_id = #{shId} and r.deleted = 0
+        and r.group_id in
+        <foreach collection="groupIds" close=")" item="groupId" open="(" separator=",">
+            #{groupId}
+        </foreach>
+        <!--
+          申报主题上下线由调用方决定：传了 publishStatus（MMS 传 1）就按它过滤，不传就完全不管。
+          用 left join，主题行缺失或 publish_status 为空时照常显示，避免把本该显示的记录一起藏掉。
+        -->
+        <if test="publishStatus != null">
+            and (d.publish_status is null or d.publish_status = #{publishStatus})
+        </if>
+        <if test="declarationId != null">
+            and r.declare_id = #{declarationId}
+         </if>
+        <if test="title != null and title != ''">
+            and ( dr.project_name like concat('%',#{title},'%') or dr.declarer like concat('%',#{title},'%'))
+        </if>
+        <include refid="expertReviewStatusCond"/>
+        <choose>
+            <when test="sortField == 'recordNo' and sortOrder == 'asc'">
+                order by dr.record_no asc, r.id
+            </when>
+            <when test="sortField == 'recordNo' and sortOrder == 'desc'">
+                order by dr.record_no desc, r.id
+            </when>
+            <when test="sortField == 'createTime' and sortOrder == 'asc'">
+                order by dr.create_time asc, r.id
+            </when>
+            <when test="sortField == 'createTime' and sortOrder == 'desc'">
+                order by dr.create_time desc, r.id
+            </when>
+            <when test="sortField == 'score' and sortOrder == 'asc'">
+                order by (case when r.node_type = 'expertSign' then s.final_score else s.corrected_score end) is null,
+                         (case when r.node_type = 'expertSign' then s.final_score else s.corrected_score end) asc, r.id
+            </when>
+            <when test="sortField == 'score' and sortOrder == 'desc'">
+                order by (case when r.node_type = 'expertSign' then s.final_score else s.corrected_score end) is null,
+                         (case when r.node_type = 'expertSign' then s.final_score else s.corrected_score end) desc, r.id
+            </when>
+            <when test="reviewStatus == 1">
+                order by r.closed_at desc, r.id
+            </when>
+            <when test="reviewStatus == 0">
+                order by r.assigned_at desc, r.id
+            </when>
+            <otherwise>
+                order by dr.create_time desc, r.id
+            </otherwise>
+        </choose>
+    </select>
+    <!-- 卡片数字（待评审/已评审）与上面列表同一口径：同一批 join、同一批筛选、同一个状态条件 -->
+    <select id="getExpertUserReviewRoundCount" resultType="java.lang.Integer">
+        select
+            count(1)
+        from xhy_declare.xhy_expert_review_round r
+        inner join xhy_declare.xhy_project_declare_record dr on dr.id = r.record_id and dr.deleted = 0
+        <!-- 只有调用方传了 publishStatus 才关联主题表；不传就完全不管上下线 -->
+        <if test="publishStatus != null">
+            left join xhy_declare.xhy_project_declaration d on d.id = dr.declaration_id and d.deleted = 0
+        </if>
+        where r.sh_id = #{shId} and r.deleted = 0
+        <if test="publishStatus != null">
+            and (d.publish_status is null or d.publish_status = #{publishStatus})
+        </if>
+        and r.group_id in
+        <foreach collection="groupIds" close=")" item="groupId" open="(" separator=",">
+            #{groupId}
+        </foreach>
+        <if test="declarationId != null">
+            and r.declare_id = #{declarationId}
+        </if>
+        <if test="title != null and title != ''">
+            and ( dr.project_name like concat('%',#{title},'%') or dr.declarer like concat('%',#{title},'%'))
+        </if>
+        <include refid="expertReviewStatusCond"/>
+    </select>
+    <!-- 汇总分原子重算：一条 UPDATE 直接聚合，避免并发提交时「读-算-写」互相覆盖成少一个人的均分 -->
+    <update id="recalcSummaryScore">
+        update xhy_declare.xhy_expert_review_round r
+        left join (
+            select t.round_id,
+                   round((t.total_score - if(#{trimMean} = 1 and t.score_count &gt; 2, t.max_score + t.min_score, 0))
+                                 / (t.score_count - if(#{trimMean} = 1 and t.score_count &gt; 2, 2, 0)), 2) as summary_score
+              from (
+                    select round_id,
+                           count(1) as score_count,
+                           sum(coalesce(final_score, corrected_score)) as total_score,
+                           max(coalesce(final_score, corrected_score)) as max_score,
+                           min(coalesce(final_score, corrected_score)) as min_score
+                      from xhy_declare.xhy_expert_review_submission
+                     where round_id = #{roundId}
+                       and sh_id = #{shId}
+                       and submit_status = 1
+                       and is_checker = b'0'
+                       and deleted = 0
+                       and coalesce(final_score, corrected_score) is not null
+                     group by round_id
+              ) t
+        ) s on s.round_id = r.id
+           set r.summary_score = ifnull(s.summary_score, 0)
+         where r.id = #{roundId}
+           and r.sh_id = #{shId}
+           and r.deleted = 0
+    </update>
+</mapper>

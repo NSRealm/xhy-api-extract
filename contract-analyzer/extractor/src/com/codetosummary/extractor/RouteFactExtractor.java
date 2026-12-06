@@ -18,8 +18,8 @@ import java.util.stream.Stream;
  * 原始源码用于解析 AST（保证行号精确），Delombok 镜像置于 sourcepath 前置以解析 Lombok 合成方法。
  *
  * 用法:
- *   --service xhy-api --repo-root E:\..\xhy --own-root xhy-api/src/main/java
- *   --source-roots a;b;c (相对 repo-root) --delombok-root E:\..\.delombok-mirror
+ *   --service xhy-api --repo-root ../xhy-5.11/xhy --own-root xhy-api/src/main/java
+ *   --source-roots a;b;c (相对 repo-root) --delombok-root .delombok-mirror
  *   --classpath-file cp.txt --output facts.json
  */
 public class RouteFactExtractor {
@@ -94,9 +94,15 @@ public class RouteFactExtractor {
         for (Path p : roots) spList.add(p.toString());
         sourcepath = spList.stream().distinct().toArray(String[]::new);
 
-        classpath = Files.readAllLines(Paths.get(a.get("classpath-file")), StandardCharsets.UTF_8).stream()
+        Path classpathFile = Paths.get(a.get("classpath-file")).toAbsolutePath();
+        classpath = Files.readAllLines(classpathFile, StandardCharsets.UTF_8).stream()
                 .flatMap(l -> Arrays.stream(l.split(";"))).map(String::trim)
-                .filter(s -> s.endsWith(".jar") && new File(s).exists()).distinct().toArray(String[]::new);
+                .filter(s -> s.endsWith(".jar"))
+                .map(s -> {
+                    Path jar = classpathFile.getParent().resolve(s).normalize();
+                    return Files.exists(jar) ? jar : Paths.get(s).toAbsolutePath().normalize();
+                })
+                .filter(Files::exists).map(Path::toString).distinct().toArray(String[]::new);
         compilerOptions = JavaCore.getOptions();
         JavaCore.setComplianceOptions(JavaCore.VERSION_1_8, compilerOptions);
 
@@ -135,10 +141,14 @@ public class RouteFactExtractor {
         stats.put("typesEmitted", types.size());
         List<String> missing = wantedTypes.stream().filter(t -> !emittedTypes.contains(t)).sorted().collect(Collectors.toList());
 
+        Path output = Paths.get(a.get("output")).toAbsolutePath().normalize();
+        Path outputDir = output.getParent();
+        Path sourceLocation = outputDir.getRoot().equals(repoRoot.getRoot())
+                ? outputDir.relativize(repoRoot) : repoRoot;
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("schema", "route-facts/0.2");
         out.put("service", service);
-        out.put("repoRoot", repoRoot.toString());
+        out.put("repoRoot", sourceLocation.toString().replace('\\', '/'));
         out.put("delombokActive", delombokRoot != null);
         out.put("ownRoot", rel(ownRoot));
         out.put("sourceRoots", roots.stream().map(this::rel).collect(Collectors.toList()));
@@ -149,9 +159,8 @@ public class RouteFactExtractor {
         out.put("types", types);
         out.put("unlocatedTypes", missing);
         out.put("diagnostics", diagnostics);
-        Path o = Paths.get(a.get("output"));
-        Files.createDirectories(o.toAbsolutePath().getParent());
-        MAPPER.writeValue(o.toFile(), out);
+        Files.createDirectories(outputDir);
+        MAPPER.writeValue(output.toFile(), out);
         System.out.printf("[%s] entries=%d types=%d files=%d elapsed=%dms%n", service, entries.size(), types.size(),
                 parsedFiles.size(), System.currentTimeMillis() - t0);
     }

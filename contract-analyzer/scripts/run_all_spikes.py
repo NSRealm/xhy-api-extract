@@ -2,8 +2,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-BASE = Path(r"e:\CodeToSummary\contract-analyzer")
-SRC_RAW = Path(r"e:\CodeToSummary\xhy-5.11\xhy")
+BASE = Path(__file__).resolve().parents[1]
+SRC_RAW = BASE.parent / "xhy-5.11" / "xhy"
 SRC_DELOMBOK = BASE / ".delombok-mirror"
 GT_FILE = BASE / "benchmark" / "ground-truth-15.json"
 CP_FULL = BASE / "classpaths" / "all-thirdparty.classpath.txt"

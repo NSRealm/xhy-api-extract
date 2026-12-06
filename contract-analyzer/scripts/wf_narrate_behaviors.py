@@ -2,7 +2,9 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-BASE = Path(r"e:\CodeToSummary\contract-analyzer")
+BASE = Path(__file__).resolve().parents[1] if "__file__" in globals() else Path.cwd()
+if (BASE / "contract-analyzer").is_dir():
+    BASE /= "contract-analyzer"
 MANIFEST_PATH = BASE / "out" / "llm-bundles" / "manifest.json"
 CONTRACTS = BASE / "out" / "contracts"
 
@@ -145,10 +147,10 @@ for item in manifest:
         continue
     if target_route_ids and rid not in target_route_ids:
         continue
-    npath = Path(item["narrativePath"])
+    npath = BASE / item["narrativePath"]
     if npath.is_file() and not overwrite and rid not in target_route_ids:
         continue
-    bundle = json.loads(Path(item["bundlePath"]).read_text(encoding="utf-8"))
+    bundle = json.loads((BASE / item["bundlePath"]).read_text(encoding="utf-8"))
     sig = bundle["handler"]["signature"]
     hkey = f"{svc}::{rid}"
     groups[(svc, sig)].append((item, bundle, hkey))
@@ -225,7 +227,7 @@ async def run_one_batch(batch_idx: int, svc: str, batch_items: list):
                     continue
                 clean_nar = {k: v for k, v in nar.items() if k != "handlerKey"}
                 for item, _, _ in members:
-                    npath = Path(item["narrativePath"])
+                    npath = BASE / item["narrativePath"]
                     npath.parent.mkdir(parents=True, exist_ok=True)
                     npath.write_text(json.dumps(clean_nar, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                     saved += 1

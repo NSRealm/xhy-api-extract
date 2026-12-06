@@ -1,6 +1,6 @@
 # `xhy-5.11` 环境、依赖、Lombok 与 Classpath 盘点报告
 
-> 盘点时间：2026-12-05 | 业务源码路径：`e:\CodeToSummary\xhy-5.11\xhy`（严格只读，未做任何修改）
+> 盘点时间：2026-12-05 | 业务源码路径：`../xhy-5.11/xhy`（严格只读，未做任何修改）
 
 ## 1. 运行与编译环境
 
@@ -62,4 +62,4 @@
 
 - **持久层三栈并存**：377 个 Mapper XML + 300 个文件使用 `QueryWrapper`/`LambdaQueryWrapper`/`tk.mybatis Example` + MyBatis-Plus `BaseMapper` / `IService`。
 - **切面与安全机制**：12 个 `@Aspect` 类、`SecurityConfig.ignorePath()`、`SignValidInterceptor`、`RateLimitConfig`、`GlobeExceptionHandler`、自定义参数解析器（`@RequestShId`、`@RequestUser`、`@LoginInfo`）及 `shId` 多租户路由。
-- **原始盘点数据**：见 [xhy-5.11-env-audit.json](file:///e:/CodeToSummary/contract-analyzer/reports/xhy-5.11-env-audit.json)。
+- **原始盘点数据**：见 [xhy-5.11-env-audit.json](../reports/xhy-5.11-env-audit.json)。
