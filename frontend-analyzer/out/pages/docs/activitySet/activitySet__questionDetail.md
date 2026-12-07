@@ -63,7 +63,28 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__questionDetail__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c057...` | - | `src/views/activity/question/questionDetail.vue#L287-L290` |
+| `activitySet__questionDetail__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c0575ef23f1ca3bc79e087dcc52dcdbfb34be8ebe36b87a430c7e3199f` | - | `src/views/activity/question/questionDetail.vue#L287-L290` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__questionDetail__c001__detailList` | `data.publishTime` | `publishTime` | 是 | - | `src/views/activity/question/questionDetail.vue#L294` |
+| `activitySet__questionDetail__c001__detailList` | `data.endTime` | `endTime` | 是 | - | `src/views/activity/question/questionDetail.vue#L295` |
+| `activitySet__questionDetail__c001__detailList` | `data.publishStatus` | `publishStatus` | 是 | - | `src/views/activity/question/questionDetail.vue#L296` |
+| `activitySet__questionDetail__c001__detailList` | `data.title` | `title` | 是 | - | `src/views/activity/question/questionDetail.vue#L297` |
+| `activitySet__questionDetail__c001__detailList` | `data.note` | `note` | 是 | - | `src/views/activity/question/questionDetail.vue#L298` |
+| `activitySet__questionDetail__c001__detailList` | `data.introduction` | `introduction` | 是 | - | `src/views/activity/question/questionDetail.vue#L299` |
+| `activitySet__questionDetail__c001__detailList` | `data.conclusion` | `conclusion` | 是 | - | `src/views/activity/question/questionDetail.vue#L300` |
+| `activitySet__questionDetail__c001__detailList` | `data.announcement` | `announcement` | 是 | - | `src/views/activity/question/questionDetail.vue#L301` |
+| `activitySet__questionDetail__c001__detailList` | `data.pointRuleId` | `pointRuleId` | 是 | - | `src/views/activity/question/questionDetail.vue#L302` |
+| `activitySet__questionDetail__c001__detailList` | `data.cover` | `cover` | 是 | - | `src/views/activity/question/questionDetail.vue#L303` |
+| `activitySet__questionDetail__c001__detailList` | `data.allowModify` | `allowModify` | 是 | - | `src/views/activity/question/questionDetail.vue#L304` |
+| `activitySet__questionDetail__c001__detailList` | `data.thumbImg` | `thumbImg` | 是 | - | `src/views/activity/question/questionDetail.vue#L305` |
+| `activitySet__questionDetail__c001__detailList` | `data.backgroundImg` | `backgroundImg` | 是 | - | `src/views/activity/question/questionDetail.vue#L307` |
+| `activitySet__questionDetail__c001__detailList` | `data.pageShowStyle` | `pageShowStyle` | 是 | - | `src/views/activity/question/questionDetail.vue#L308` |
+| `activitySet__questionDetail__c001__detailList` | `data.commitLimit` | `commitLimit` | 是 | - | `src/views/activity/question/questionDetail.vue#L310` |
+| `activitySet__questionDetail__c001__detailList` | `data.partakeRole` | `partakeRole` | 是 | - | `src/views/activity/question/questionDetail.vue#L312` |
 
 ## 六、共享组件与跨页跳转
 

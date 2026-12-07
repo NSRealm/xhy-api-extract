@@ -96,15 +96,28 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__answerList__c001__getNotCommit` | 初始化/加载 | `POST /admin/questionnaire/getNotCommit` | `062ea551f0...` | - | `src/views/activity/dataReport/notCommitList.vue#L103-L108` |
-| `activitySet__answerList__c002__exportNotCommit` | 导出 | `POST /admin/questionnaire/exportNotCommit` | `9179455717...` | - | `src/views/activity/dataReport/notCommitList.vue#L128-L133` |
-| `activitySet__answerList__c003__getLatestCommit` | 复制提交 | `POST /admin/questionnaire/getLatestCommit` | `3004a294ef...` | - | `src/views/activity/dataReport/notCommitList.vue#L156-L161` |
-| `activitySet__answerList__c004__questionnaireCommit` | 保存 | `POST /admin/questionnaire/questionnaireCommit` | `71102497d7...` | if (!this.commitForm.userId) return this.$message.warning('请选择提交人'); ; if (answer === -1) return; | `src/views/activity/question/answerList.vue#L342` |
-| `activitySet__answerList__c005__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c057...` | - | `src/views/activity/question/answerList.vue#L490-L493` |
-| `activitySet__answerList__c006__deleteAnswer` | 删除 | `POST /admin/questionnaire/deleteAnswer` | `06e28d0b86...` | if (!this.canDeleteCurrentRecord) return this.$message.warning('暂无记录删除权限') | `src/views/activity/question/answerList.vue#L510` |
-| `activitySet__answerList__c007__answerList` | el-date-picker | `POST /admin/questionnaire/getUserListByQuestionnaireId` | `c1691a2ff4...` | - | `src/views/activity/question/answerList.vue#L528-L537` |
-| `activitySet__answerList__c008__answerExport` | exportExcel | `GET /admin/form/export` | `efcc185c00...` | - | `src/views/activity/question/answerList.vue#L656` |
-| `activitySet__answerList__c009__exportCommitRecordWithSearch` | exportExcelWithSearch | `POST /admin/questionnaire/exportCommitRecordWithSearch` | `b316aacc39...` | - | `src/views/activity/question/answerList.vue#L715` |
+| `activitySet__answerList__c001__getNotCommit` | 初始化/加载 | `POST /admin/questionnaire/getNotCommit` | `062ea551f06e51786e2f9b6519f2757ca914b931b32b8768290cc85b109b7f8a` | - | `src/views/activity/dataReport/notCommitList.vue#L103-L108` |
+| `activitySet__answerList__c002__exportNotCommit` | 导出 | `POST /admin/questionnaire/exportNotCommit` | `9179455717106be0d47d25463d773bc6f0829efc291559a6df68bfe4e567bb25` | - | `src/views/activity/dataReport/notCommitList.vue#L128-L133` |
+| `activitySet__answerList__c003__getLatestCommit` | 复制提交 | `POST /admin/questionnaire/getLatestCommit` | `3004a294ef6ecc6fbc230018bb03682b55d1580bc4d14837ab08a2d0623a60da` | - | `src/views/activity/dataReport/notCommitList.vue#L156-L161` |
+| `activitySet__answerList__c004__questionnaireCommit` | 保存 | `POST /admin/questionnaire/questionnaireCommit` | `71102497d75a47c5293a74d9de8f40de2a105d576eb05585ede0334d6bd07018` | if (!this.commitForm.userId) return this.$message.warning('请选择提交人'); ; if (answer === -1) return; | `src/views/activity/question/answerList.vue#L342` |
+| `activitySet__answerList__c005__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c0575ef23f1ca3bc79e087dcc52dcdbfb34be8ebe36b87a430c7e3199f` | - | `src/views/activity/question/answerList.vue#L490-L493` |
+| `activitySet__answerList__c006__deleteAnswer` | 删除 | `POST /admin/questionnaire/deleteAnswer` | `06e28d0b868147680ce0cb3492b24fe81f1c9e356ae3a30783550c05ad32a657` | if (!this.canDeleteCurrentRecord) return this.$message.warning('暂无记录删除权限') | `src/views/activity/question/answerList.vue#L510` |
+| `activitySet__answerList__c007__answerList` | el-date-picker | `POST /admin/questionnaire/getUserListByQuestionnaireId` | `c1691a2ff4dda9e45b063218f94f06a1f69a11995956ef1a51dfa0e1c6a36e4d` | - | `src/views/activity/question/answerList.vue#L528-L537` |
+| `activitySet__answerList__c008__answerExport` | exportExcel | `GET /admin/form/export` | `efcc185c0076924d578b9725b5bc3a61baedc592948023f780ceff6aa78a781f` | - | `src/views/activity/question/answerList.vue#L656` |
+| `activitySet__answerList__c009__exportCommitRecordWithSearch` | exportExcelWithSearch | `POST /admin/questionnaire/exportCommitRecordWithSearch` | `b316aacc3906ee2234d8d0b7c4e9e202e3c20142dcd47f2a40cbbb0452306e52` | - | `src/views/activity/question/answerList.vue#L715` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__answerList__c003__getLatestCommit` | `data.id` | `id` | 是 | - | `src/views/activity/dataReport/notCommitList.vue#L166` |
+| `activitySet__answerList__c003__getLatestCommit` | `data.recordId` | `recordId` | 是 | - | `src/views/activity/dataReport/notCommitList.vue#L177` |
+| `activitySet__answerList__c003__getLatestCommit` | `data.pageFieldAnswers` | `pageFieldAnswers` | 是 | - | `src/views/activity/dataReport/notCommitList.vue#L178` |
+| `activitySet__answerList__c005__detailList` | `data.title` | `title` | 是 | - | `src/views/activity/question/answerList.vue#L496` |
+| `activitySet__answerList__c005__detailList` | `data.formId` | `formId` | 是 | - | `src/views/activity/question/answerList.vue#L497` |
+| `activitySet__answerList__c007__answerList` | `data.list` | `list` | 是 | - | `src/views/activity/question/answerList.vue#L541` |
+| `activitySet__answerList__c007__answerList` | `data.notCommitList` | `notCommitList` | 是 | - | `src/views/activity/question/answerList.vue#L542` |
+| `activitySet__answerList__c007__answerList` | `data.count` | `count` | 是 | - | `src/views/activity/question/answerList.vue#L553` |
 
 ## 六、共享组件与跨页跳转
 

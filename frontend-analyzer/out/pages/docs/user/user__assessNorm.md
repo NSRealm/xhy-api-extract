@@ -89,16 +89,30 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__assessNorm__c001__getIndicators` | getIndicators | `GET /admin/honesty/indicators` | `79a9a9f74b...` | - | `src/views/member/assess/assessNorm.vue#L196-L198` |
-| `user__assessNorm__c002__getIndicators` | 添加指标 | `GET /admin/honesty/indicators` | `79a9a9f74b...` | - | `src/views/member/assess/assessNorm.vue#L241-L244` |
-| `user__assessNorm__c003__getIndicators` | 编辑 | `GET /admin/honesty/indicators` | `79a9a9f74b...` | - | `src/views/member/assess/assessNorm.vue#L254-L257` |
-| `user__assessNorm__c004__getIndicators` | 编辑 | `GET /admin/honesty/indicators` | `79a9a9f74b...` | if (item.id) | `src/views/member/assess/assessNorm.vue#L262-L266` |
-| `user__assessNorm__c005__getIndicators` | 请输入或选择一级指标 | `GET /admin/honesty/indicators` | `79a9a9f74b...` | if (!val) return ; if (item.id) | `src/views/member/assess/assessNorm.vue#L282-L286` |
-| `user__assessNorm__c006__addIndicator` | 请输入或选择一级指标 | `POST /admin/honesty/addIndicator` | `f39b3b1a11...` | if (!val) return ; else of if (item.id) | `src/views/member/assess/assessNorm.vue#L298` |
-| `user__assessNorm__c007__getIndicators` | 请输入或选择一级指标 | `GET /admin/honesty/indicators` | `79a9a9f74b...` | if (!val) return ; else of if (item.id) | `src/views/member/assess/assessNorm.vue#L301-L304` |
-| `user__assessNorm__c008__addIndicator` | 请输入或选择二级指标 | `POST /admin/honesty/addIndicator` | `f39b3b1a11...` | if (!val) return ; if (!item2.id) | `src/views/member/assess/assessNorm.vue#L325` |
-| `user__assessNorm__c009__getIndicators` | 请输入或选择二级指标 | `GET /admin/honesty/indicators` | `79a9a9f74b...` | if (!val) return ; if (!item2.id) | `src/views/member/assess/assessNorm.vue#L328-L332` |
-| `user__assessNorm__c010__updateIndicator` | updateIndicator | `POST /admin/honesty/updateIndicator` | `97fb03ced2...` | - | `src/views/member/assess/assessNorm.vue#L398` |
+| `user__assessNorm__c001__getIndicators` | getIndicators | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | - | `src/views/member/assess/assessNorm.vue#L196-L198` |
+| `user__assessNorm__c002__getIndicators` | 添加指标 | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | - | `src/views/member/assess/assessNorm.vue#L241-L244` |
+| `user__assessNorm__c003__getIndicators` | 编辑 | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | - | `src/views/member/assess/assessNorm.vue#L254-L257` |
+| `user__assessNorm__c004__getIndicators` | 编辑 | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | if (item.id) | `src/views/member/assess/assessNorm.vue#L262-L266` |
+| `user__assessNorm__c005__getIndicators` | 请输入或选择一级指标 | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | if (!val) return ; if (item.id) | `src/views/member/assess/assessNorm.vue#L282-L286` |
+| `user__assessNorm__c006__addIndicator` | 请输入或选择一级指标 | `POST /admin/honesty/addIndicator` | `f39b3b1a11d9e195e3ac9aaf229f27c79aa950d2ba70246fa120fa554449a638` | if (!val) return ; else of if (item.id) | `src/views/member/assess/assessNorm.vue#L298` |
+| `user__assessNorm__c007__getIndicators` | 请输入或选择一级指标 | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | if (!val) return ; else of if (item.id) | `src/views/member/assess/assessNorm.vue#L301-L304` |
+| `user__assessNorm__c008__addIndicator` | 请输入或选择二级指标 | `POST /admin/honesty/addIndicator` | `f39b3b1a11d9e195e3ac9aaf229f27c79aa950d2ba70246fa120fa554449a638` | if (!val) return ; if (!item2.id) | `src/views/member/assess/assessNorm.vue#L325` |
+| `user__assessNorm__c009__getIndicators` | 请输入或选择二级指标 | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | if (!val) return ; if (!item2.id) | `src/views/member/assess/assessNorm.vue#L328-L332` |
+| `user__assessNorm__c010__updateIndicator` | updateIndicator | `POST /admin/honesty/updateIndicator` | `97fb03ced237b1e622d6417f1f3cacef4427b3ba076571dde0e2247793f6e3b8` | - | `src/views/member/assess/assessNorm.vue#L398` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__assessNorm__c001__getIndicators` | `data.list` | `list` | 是 | - | `src/views/member/assess/assessNorm.vue#L201` |
+| `user__assessNorm__c001__getIndicators` | `data.enableCount` | `enableCount` | 是 | - | `src/views/member/assess/assessNorm.vue#L203` |
+| `user__assessNorm__c001__getIndicators` | `data.total` | `total` | 是 | - | `src/views/member/assess/assessNorm.vue#L204` |
+| `user__assessNorm__c002__getIndicators` | `data.list` | `list` | 是 | - | `src/views/member/assess/assessNorm.vue#L246` |
+| `user__assessNorm__c003__getIndicators` | `data.list` | `list` | 是 | - | `src/views/member/assess/assessNorm.vue#L259` |
+| `user__assessNorm__c004__getIndicators` | `data.list` | `list` | 是 | - | `src/views/member/assess/assessNorm.vue#L268` |
+| `user__assessNorm__c005__getIndicators` | `data.list` | `list` | 是 | - | `src/views/member/assess/assessNorm.vue#L288` |
+| `user__assessNorm__c007__getIndicators` | `data.list` | `list` | 是 | - | `src/views/member/assess/assessNorm.vue#L306` |
+| `user__assessNorm__c009__getIndicators` | `data.list` | `list` | 是 | - | `src/views/member/assess/assessNorm.vue#L334` |
 
 ## 六、共享组件与跨页跳转
 

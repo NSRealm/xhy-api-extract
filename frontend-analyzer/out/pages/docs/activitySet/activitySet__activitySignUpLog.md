@@ -50,7 +50,14 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activitySignUpLog__c001__getActivityLog` | getSignUpLog | `GET /admin/activity_user/listIntendedUser` | `bd0904364c...` | - | `src/views/activity/activityList/sign/activitySignUpLog.vue#L66` |
+| `activitySet__activitySignUpLog__c001__getActivityLog` | getSignUpLog | `GET /admin/activity_user/listIntendedUser` | `bd0904364c897a0604ee11b312fa657e270d8111462f98c3a76a00c452db5ad7` | - | `src/views/activity/activityList/sign/activitySignUpLog.vue#L66` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__activitySignUpLog__c001__getActivityLog` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/sign/activitySignUpLog.vue#L70` |
+| `activitySet__activitySignUpLog__c001__getActivityLog` | `data.count` | `count` | 是 | - | `src/views/activity/activityList/sign/activitySignUpLog.vue#L71` |
 
 ## 六、共享组件与跨页跳转
 

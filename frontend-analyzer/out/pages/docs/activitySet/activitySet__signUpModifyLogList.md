@@ -59,8 +59,8 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__signUpModifyLogList__c001__signUpModifyLogs` | getModifyLogs | `GET /admin/signUp/signUpModifyLogs` | `aa772d358d...` | - | `src/views/activity/activityList/sign/signUpModifyLogList.vue#L99` |
-| `activitySet__signUpModifyLogList__c002__logDetailList` | editDetail | `GET /admin/modifyLog/logDetailList` | `787296ca29...` | - | `src/views/activity/activityList/sign/signUpModifyLogList.vue#L132-L135` |
+| `activitySet__signUpModifyLogList__c001__signUpModifyLogs` | getModifyLogs | `GET /admin/signUp/signUpModifyLogs` | `aa772d358d036166c132ffcc6a92dcd9c26937c5b05ea53b4d26caee38b13fa0` | - | `src/views/activity/activityList/sign/signUpModifyLogList.vue#L99` |
+| `activitySet__signUpModifyLogList__c002__logDetailList` | editDetail | `GET /admin/modifyLog/logDetailList` | `787296ca29dce61dab51a9086e92d25a06ae8ccaf8b72b78361893240e73f137` | - | `src/views/activity/activityList/sign/signUpModifyLogList.vue#L132-L135` |
 
 ## 六、共享组件与跨页跳转
 

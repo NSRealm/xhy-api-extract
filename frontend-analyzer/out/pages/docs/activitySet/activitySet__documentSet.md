@@ -29,13 +29,12 @@
 - 挂载 `<xhy-form>` 时固定传入 `:subject-type="0"`、`:showAddFieldBtn="true"`、`:show-columns="[]"`、`:defaultRequired="false"`、`:addfieldType="['expand']"`。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：4 · 观测鉴权级别：`allowlist`, `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页经局部混入 `requestDataMixins` 关联 4 个 `xhy-api` 后端接口（其中首屏实际触发 `GET /admin/chamberConfig/formConfig`），鉴权级别包含 `allowlist` 与 Spring Security `AuthenticationFilter` + `TokenAuthenticationManager` Bearer Token 校验；Axios 封装自动注入 `shId` / `branchId` 及 MD5 请求签名。
+- 命中后端路由数：1 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页直接关联 1 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：无条件调用 `getFormConfigMixin()`；仅当 Vuex `requestDataObj.formConfig` 缓存未命中时发起后端请求 → 调用 `requestDataMixins.getFormConfigMixin()`，在 Vuex 无缓存时经 `RequestCacheDecorator(getFormConfig, {cacheTimeSec: 1})` 携带 `shId` 请求 `GET /admin/chamberConfig/formConfig`，并将结果写入 Vuex `REQUEST_DATA_Obj`；随后提取 `activityDocForm` 赋值给 `this.formConfig`。（覆盖 `callId`: activitySet__documentSet__c001__getFormConfig）；结果：当返回的 `activityDocForm` 非空时，`v-if="formConfig[selectObj.category]"` 成立，渲染 `<xhy-form>`（`comp__components__xhyForm__xhyForm`）加载并编辑活动文档自定义表单配置。 （证据：`src/views/pc/documentSet/documentSet.vue#L3-L8`, `src/views/pc/documentSet/documentSet.vue#L33-L36`, `src/common/mixins/requestDataMixins.js#L27-L37`）
-2. **[mixin_hook]** 条件：仅在通过局部混入 `requestDataMixins` 按需调用 `getAreaPhoneMixin`、`getRegionListMixin` 或 `getMemberLabelListMixin` 且对应 Vuex 缓存未命中时（`documentSet.vue` 页面自身未直接调用这 3 个混入方法） → 由于页面通过 `mixins: [mixin, requestDataMixins]` 引入全局字典混入，组件实例一并挂载了带 1 秒并发去重缓存（`RequestCacheDecorator`）与 Vuex 回填逻辑的国际区号、省市区与会员标签拉取方法。（覆盖 `callId`: activitySet__documentSet__c002__getPhoneArea, activitySet__documentSet__c003__regionList, activitySet__documentSet__c004__getTagGroupList）；结果：若调用则在未命中 Vuex 缓存时请求后端并分别回填 `REQUEST_DATA_Obj`（`phoneOptions`、`memberLabelOptions`）或 `regionList`；本页业务交互本身仅依赖 `getFormConfigMixin` 及 `<xhy-form>` 内部实现。 （证据：`src/views/pc/documentSet/documentSet.vue#L18`, `src/common/mixins/requestDataMixins.js#L40-L86`）
 
 ## 四、用户核心交互流
 
@@ -45,10 +44,7 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__documentSet__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
-| `activitySet__documentSet__c002__getPhoneArea` | getAreaPhoneMixin | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L46` |
-| `activitySet__documentSet__c003__regionList` | getRegionListMixin | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/common/mixins/requestDataMixins.js#L59` |
-| `activitySet__documentSet__c004__getTagGroupList` | getMemberLabelListMixin | `GET /admin/tag/groupList` | `27d8d26078...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L77-L81` |
+| `activitySet__documentSet__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
 
 ## 六、共享组件与跨页跳转
 

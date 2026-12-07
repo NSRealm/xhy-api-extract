@@ -65,9 +65,20 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__ActivityVote__c001__activityDetail` | getActivityName | `GET /admin/activity/{*}/detailV3` | `675ee4dc95...` | - | `src/views/activity/activityVote/activityVoteList.vue#L115` |
-| `activitySet__ActivityVote__c002__activityVoteTaskList` | 初始化/加载 | `GET /admin/activityVote/list` | `20eb1ca6e0...` | - | `src/views/activity/activityVote/activityVoteList.vue#L127-L131` |
-| `activitySet__ActivityVote__c003__syncActivityVoteAttendees` | 确定 | `POST /admin/activityVote/sync` | `9b5e1270c9...` | if (!row?.taskId) return | `src/views/activity/activityVote/activityVoteList.vue#L200` |
+| `activitySet__ActivityVote__c001__activityDetail` | getActivityName | `GET /admin/activity/{*}/detailV3` | `675ee4dc9551bc3916c62ba16a89e963407f02b37dcd060eae934284721e76fc` | - | `src/views/activity/activityVote/activityVoteList.vue#L115` |
+| `activitySet__ActivityVote__c002__activityVoteTaskList` | 初始化/加载 | `GET /admin/activityVote/list` | `20eb1ca6e0add96422bc880089740712b406ca903d995827e69d7b6528a78ea8` | - | `src/views/activity/activityVote/activityVoteList.vue#L127-L131` |
+| `activitySet__ActivityVote__c003__syncActivityVoteAttendees` | 确定 | `POST /admin/activityVote/sync` | `9b5e1270c95a648332a51f61bede3de9037292b013e24fcbf435788a45dc2514` | if (!row?.taskId) return | `src/views/activity/activityVote/activityVoteList.vue#L200` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__ActivityVote__c001__activityDetail` | `<untraceable>` | `title` | 否 | `src/views/activity/activityList/constants/activityEditConstants.js#flattenActivityDetailVo` | `src/views/activity/activityVote/activityVoteList.vue#L117` |
+| `activitySet__ActivityVote__c002__activityVoteTaskList` | `data.total` | `total` | 是 | - | `src/views/activity/activityVote/activityVoteList.vue#L137` |
+| `activitySet__ActivityVote__c002__activityVoteTaskList` | `data.list` | `list` | 是 | - | `src/views/activity/activityVote/activityVoteList.vue#L138` |
+| `activitySet__ActivityVote__c003__syncActivityVoteAttendees` | `data.addedCount` | `addedCount` | 是 | - | `src/views/activity/activityVote/activityVoteList.vue#L206` |
+| `activitySet__ActivityVote__c003__syncActivityVoteAttendees` | `data.noticeSkipped` | `noticeSkipped` | 是 | - | `src/views/activity/activityVote/activityVoteList.vue#L209` |
+| `activitySet__ActivityVote__c003__syncActivityVoteAttendees` | `data.noticeSent` | `noticeSent` | 是 | - | `src/views/activity/activityVote/activityVoteList.vue#L211` |
 
 ## 六、共享组件与跨页跳转
 

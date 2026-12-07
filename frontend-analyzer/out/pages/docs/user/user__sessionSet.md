@@ -76,10 +76,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__sessionSet__c001__organizationSessions` | getPastMemberTime | `GET /admin/organization/sessions` | `bc1d569a35...` | if (this.orgMode) | `src/views/member/memberList/pastMember/sessionSet.vue#L260-L263` |
-| `user__sessionSet__c002__chamberSession` | getPastMemberTime | `GET /admin/chamberSession/list` | `e281e5fb2f...` | else of if (this.orgMode) | `src/views/member/memberList/pastMember/sessionSet.vue#L287-L291` |
-| `user__sessionSet__c003__organizationSetCurrentSession` | 设为当前届 | `POST /admin/organization/setCurrentSession` | `1e1230fe1d...` | - | `src/views/member/memberList/pastMember/sessionSet.vue#L339-L342` |
-| `user__sessionSet__c004__chamberSessionDelete` | 删除 | `POST /admin/chamberSession/delete` | `d04f508cfa...` | if (!row.id) return this.$message.warning('数据丢失删除失败') | `src/views/member/memberList/pastMember/sessionSet.vue#L423-L425` |
+| `user__sessionSet__c001__organizationSessions` | getPastMemberTime | `GET /admin/organization/sessions` | `bc1d569a35188bc4f6424e797508fd9b35453f3fc8af4230f43b88608be1a81a` | if (this.orgMode) | `src/views/member/memberList/pastMember/sessionSet.vue#L260-L263` |
+| `user__sessionSet__c002__chamberSession` | getPastMemberTime | `GET /admin/chamberSession/list` | `e281e5fb2fb07f988413097caf77a42a8f7b912faaeec70e6271ed27d83e0374` | else of if (this.orgMode) | `src/views/member/memberList/pastMember/sessionSet.vue#L287-L291` |
+| `user__sessionSet__c003__organizationSetCurrentSession` | 设为当前届 | `POST /admin/organization/setCurrentSession` | `1e1230fe1d7920baee30453ab57e71b0dfe54b68ab2a3ff1f0bb8a61ab312d7d` | - | `src/views/member/memberList/pastMember/sessionSet.vue#L339-L342` |
+| `user__sessionSet__c004__chamberSessionDelete` | 删除 | `POST /admin/chamberSession/delete` | `d04f508cfaa500afbf62441daf1ae99012bd9db5ca8899982a35612593656501` | if (!row.id) return this.$message.warning('数据丢失删除失败') | `src/views/member/memberList/pastMember/sessionSet.vue#L423-L425` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__sessionSet__c002__chamberSession` | `data.total` | `total` | 是 | - | `src/views/member/memberList/pastMember/sessionSet.vue#L294` |
+| `user__sessionSet__c002__chamberSession` | `data.list` | `list` | 是 | - | `src/views/member/memberList/pastMember/sessionSet.vue#L295` |
 
 ## 六、共享组件与跨页跳转
 

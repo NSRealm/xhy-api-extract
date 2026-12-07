@@ -62,10 +62,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activityMatchList__c001__activityDetail` | 初始化/加载 | `GET /admin/activity/{*}/detailV3` | `675ee4dc95...` | - | `src/views/activity/activityList/sports/activityMatchList.vue#L135-L137` |
-| `activitySet__activityMatchList__c002__getActivityGroupList` | getGroupList | `GET /admin/activity/groupList` | `0e326d6310...` | - | `src/views/activity/activityList/sports/activityMatchList.vue#L144-L146` |
-| `activitySet__activityMatchList__c003__getActivityRoundInfoList` | getRoundInfoList | `GET /admin/activity/getActivityRoundInfoList` | `13e6af8b80...` | - | `src/views/activity/activityList/sports/activityMatchList.vue#L155-L159` |
-| `activitySet__activityMatchList__c004__getActivityMatchTableList` | 请选择轮次 | `GET /admin/activity/getActivityMatchTableList` | `d2373597bf...` | - | `src/views/activity/activityList/sports/activityMatchList.vue#L178` |
+| `activitySet__activityMatchList__c001__activityDetail` | 初始化/加载 | `GET /admin/activity/{*}/detailV3` | `675ee4dc9551bc3916c62ba16a89e963407f02b37dcd060eae934284721e76fc` | - | `src/views/activity/activityList/sports/activityMatchList.vue#L135-L137` |
+| `activitySet__activityMatchList__c002__getActivityGroupList` | getGroupList | `GET /admin/activity/groupList` | `0e326d6310125a82b742a54d2a29095c03559efb8a2b320b71442140e2393b2c` | - | `src/views/activity/activityList/sports/activityMatchList.vue#L144-L146` |
+| `activitySet__activityMatchList__c003__getActivityRoundInfoList` | getRoundInfoList | `GET /admin/activity/getActivityRoundInfoList` | `13e6af8b80b4a71bb73e2e4b16cf1d175231c3b62b1e5a337e53432c14fafa4e` | - | `src/views/activity/activityList/sports/activityMatchList.vue#L155-L159` |
+| `activitySet__activityMatchList__c004__getActivityMatchTableList` | 请选择轮次 | `GET /admin/activity/getActivityMatchTableList` | `d2373597bfdd514080eb66c7d40f9d1fc3d5731fe2507d4a56f39c78a95b5974` | - | `src/views/activity/activityList/sports/activityMatchList.vue#L178` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__activityMatchList__c004__getActivityMatchTableList` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/sports/activityMatchList.vue#L180` |
+| `activitySet__activityMatchList__c004__getActivityMatchTableList` | `data.total` | `total` | 是 | - | `src/views/activity/activityList/sports/activityMatchList.vue#L181` |
 
 ## 六、共享组件与跨页跳转
 

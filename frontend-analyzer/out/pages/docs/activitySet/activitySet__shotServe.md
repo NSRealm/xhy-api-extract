@@ -54,9 +54,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__shotServe__c001__createOrder` | 立即支付 | `POST /admin/pay/create` | `3ab3bebbf2...` | if(!this.selectedGoodsIds.length) return this.$message.warning("请先选择拍摄服务！") | `src/views/activity/activityList/shotServe.vue#L88` |
-| `activitySet__shotServe__c002__aliPrePay` | 立即支付 | `POST /admin/pay/ali-prePay` | `7cb2d666b2...` | if (res.errno === 0) | `src/views/activity/activityList/shotServe.vue#L94` |
-| `activitySet__shotServe__c003__getGoods` | smsRecharge | `GET /admin/pay/goodsList` | `59b036e941...` | - | `src/views/activity/activityList/shotServe.vue#L127` |
+| `activitySet__shotServe__c001__createOrder` | 立即支付 | `POST /admin/pay/create` | `3ab3bebbf2095bc7d468aa8057310ac77387dc28b60df4ceb6c6cb2ac6ebeab3` | if(!this.selectedGoodsIds.length) return this.$message.warning("请先选择拍摄服务！") | `src/views/activity/activityList/shotServe.vue#L88` |
+| `activitySet__shotServe__c002__aliPrePay` | 立即支付 | `POST /admin/pay/ali-prePay` | `7cb2d666b23e2ea59205bdd5bc2d96fd3654b0b3d3a658fbc09c82226e5a2098` | if (res.errno === 0) | `src/views/activity/activityList/shotServe.vue#L94` |
+| `activitySet__shotServe__c003__getGoods` | smsRecharge | `GET /admin/pay/goodsList` | `59b036e941bf068ef81f153753627c34fe9e4fd5aa0418f16b4d6bd6fec91c3b` | - | `src/views/activity/activityList/shotServe.vue#L127` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__shotServe__c001__createOrder` | `data.orderSn` | `orderSn` | 是 | - | `src/views/activity/activityList/shotServe.vue#L92` |
 
 ## 六、共享组件与跨页跳转
 

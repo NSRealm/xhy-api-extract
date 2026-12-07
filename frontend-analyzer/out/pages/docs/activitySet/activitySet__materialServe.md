@@ -63,10 +63,10 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__materialServe__c001__deleteMaterials` | 删除 | `POST /admin/signUp/deleteMaterials` | `75ccfea355...` | if(!materialId) return; | `src/views/activity/activityList/materialServe.vue#L151-L153` |
-| `activitySet__materialServe__c002__materials` | 初始化/加载 | `GET /admin/signUp/materials` | `b1edd1d609...` | - | `src/views/activity/activityList/materialServe.vue#L218-L221` |
-| `activitySet__materialServe__c003__getCheckFees` | getCheckFeesList | `GET /admin/signUp/getCheckFees` | `14ac8b17e4...` | - | `src/views/activity/activityList/materialServe.vue#L231-L234` |
-| `activitySet__materialServe__c004__getCheckAgendas` | getCheckAgendasList | `GET /admin/signUp/getCheckAgendas` | `f949a3b497...` | - | `src/views/activity/activityList/materialServe.vue#L240-L243` |
+| `activitySet__materialServe__c001__deleteMaterials` | 删除 | `POST /admin/signUp/deleteMaterials` | `75ccfea3552ef446b1dd43895f13710a958a9f8269c638d247879d3cd0b22e67` | if(!materialId) return; | `src/views/activity/activityList/materialServe.vue#L151-L153` |
+| `activitySet__materialServe__c002__materials` | 初始化/加载 | `GET /admin/signUp/materials` | `b1edd1d60944ad192e45d4396e2ef5c89f28527b3c18441814f12a300fd53e90` | - | `src/views/activity/activityList/materialServe.vue#L218-L221` |
+| `activitySet__materialServe__c003__getCheckFees` | getCheckFeesList | `GET /admin/signUp/getCheckFees` | `14ac8b17e446deb9768ca98dc3d4994acf83e44db3525603aa698b68a857e4ff` | - | `src/views/activity/activityList/materialServe.vue#L231-L234` |
+| `activitySet__materialServe__c004__getCheckAgendas` | getCheckAgendasList | `GET /admin/signUp/getCheckAgendas` | `f949a3b49716e03b553db561634b0b2b40e5a925ba3ca517683abd09210134db` | - | `src/views/activity/activityList/materialServe.vue#L240-L243` |
 
 ## 六、共享组件与跨页跳转
 

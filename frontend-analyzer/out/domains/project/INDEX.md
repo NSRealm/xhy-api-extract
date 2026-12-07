@@ -25,5 +25,5 @@
 | `project__finalCommentManagement` | `page` | `/project/finalCommentManagement` | 项目评审 > 综评管理 | `COMPLEX` | 10 | 7 | 2/5 |
 | `project__finalCommentVote` | `page` | `/project/finalCommentVote` | 项目评审 > 表决历史 | `BRANCHED` | 5 | 0 | 3/2 |
 | `project__finalCommentVoteResult` | `page` | `/project/finalCommentVoteResult` | 项目评审 > 表决结果 | `COMPLEX` | 10 | 2 | 1/4 |
-| `project__recordAudit` | `page` | `/project/recordAudit` | 项目评审 > 申报审核 | `COMPLEX` | 11 | 7 | 3/0 |
-| `project__recordDetail` | `page` | `/project/recordDetail` | 项目评审 > 申报详情 | `COMPLEX` | 12 | 5 | 4/1 |
+| `project__recordAudit` | `page` | `/project/recordAudit` | 项目评审 > 申报审核 | `COMPLEX` | 7 | 7 | 3/0 |
+| `project__recordDetail` | `page` | `/project/recordDetail` | 项目评审 > 申报详情 | `COMPLEX` | 8 | 5 | 4/1 |

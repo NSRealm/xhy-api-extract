@@ -1,6 +1,6 @@
 # `/user/applyOfferFormList` — 会员管理 > 任职申请字段
 
-- **`pageId`**：`user__applyOfferFormList` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`COMPLEX`
+- **`pageId`**：`user__applyOfferFormList` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`BRANCHED`
 - **入口组件**：`src/views/member/memberOffer/applyOfferFormList.vue`
 - **生成方式**：`llm` · **横切规则**：`FE-ROUTE-01`, `FE-HTTP-01`, `FE-HTTP-02`, `FE-HTTP-03`, `FE-HTTP-04`, `FE-CACHE-01`
 - **源码证据**：`src/router/index.js#L1289-L1297`
@@ -30,43 +30,33 @@
 - 组件向 `<xhy-form>` 固定传入 `:showAddPageBtn="false"`、`:showEditPageBtn="false"`、`:openSort="false"`、`:openEdit="false"`、`:canClosePage="false"`、`:isRefField="true"`、`:addfieldType="['join']"`，关闭了分页增改、排序与关闭页能力，并注入 `updateApplyFieldRequired` 与 `deleteApplyField` 作为字段必填切换/删除接口。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：7 · 观测鉴权级别：`allowlist`, `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页直接调用及混入 `requestDataMixins` 关联的 7 个后端接口均位于 `xhy-api` 服务，其中基础区域字典类接口存在 `allowlist` 放行，其余接口经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：4 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页直接关联 4 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：无条件（内部仅在 Vuex `requestDataObj.formConfig` 未缓存时发起真实网络请求） → 调用 `requestDataMixins` 提供的 `getFormConfigMixin()`，若 Vuex 缓存未命中则通过 `RequestCacheDecorator(getFormConfig, { cacheTimeSec: 1 })` 携带 `shId` 请求 `/admin/chamberConfig/formConfig` 并回填 Vuex `REQUEST_DATA_Obj`。（覆盖 `callId`: user__applyOfferFormList__c001__getFormConfig）；结果：从返回配置中提取 `res?.offerForm || ''` 写入 `this.formId`；当 `formId` 非空时挂载 `<xhy-form>` 组件。 （证据：`src/views/member/memberOffer/applyOfferFormList.vue#L3-L11`, `src/views/member/memberOffer/applyOfferFormList.vue#L79-L83`, `src/common/mixins/requestDataMixins.js#L27-L37`）
-2. **[mounted]** 条件：仅在 `formId` 非空且 `<xhy-form>` 挂载并调用注入属性 `:InjectGetPagesList="getApplyFields"` 时 → 共享组件 `xhy-form` 回调页面注入的 `getApplyFields()`，携带 `shId` 调用 `getOfferApplyFields` 拉取任职申请表单页面与字段列表。（覆盖 `callId`: user__applyOfferFormList__c005__getOfferApplyFields）；结果：返回任职申请字段/分页数据（空时兜底为 `[]`）供 `xhy-form` 渲染配置界面。 （证据：`src/views/member/memberOffer/applyOfferFormList.vue#L3-L7`, `src/views/member/memberOffer/applyOfferFormList.vue#L87-L90`）
+2. **[mounted]** 条件：仅在 `formId` 非空且 `<xhy-form>` 挂载并调用注入属性 `:InjectGetPagesList="getApplyFields"` 时 → 共享组件 `xhy-form` 回调页面注入的 `getApplyFields()`，携带 `shId` 调用 `getOfferApplyFields` 拉取任职申请表单页面与字段列表。（覆盖 `callId`: user__applyOfferFormList__c002__getOfferApplyFields）；结果：返回任职申请字段/分页数据（空时兜底为 `[]`）供 `xhy-form` 渲染配置界面。 （证据：`src/views/member/memberOffer/applyOfferFormList.vue#L3-L7`, `src/views/member/memberOffer/applyOfferFormList.vue#L87-L90`）
 
 ## 四、用户核心交互流
 
 ### 查看、上传并保存任职申请扫描件模版（`manage_apply_doc_template`）
 - **触发入口**：`申请扫描件模版 / 上传模板（或重新上传）/ 文件预览条 / 确 定 / 取 消` / `@click="applyTempSet" / :before-upload="beforeUploadFile" / :http-request="httpRequestCos" / :on-success="handleUploadSuccess" / @click="handleOpenFile" / @click="handleSave" / @close="handleClose"`（`src/views/member/memberOffer/applyOfferFormList.vue#L9`, `src/views/member/memberOffer/applyOfferFormList.vue#L13-L42`）
 - **前置条件**：`formId` 非空使得 `<xhy-form>` 顶部插槽按钮可见。；上传文件扩展名必须为 `.doc` 或 `.docx`；点击「确 定」保存时 `docTemplate` 不可为空。
-  1. 条件：点击右上角「申请扫描件模版」按钮时 → 执行 `applyTempSet()` 调用 `getOfferApplyDocTemplate()` 拉取已保存的模板地址，再调用 `getFileNameByUrlMixin(res)` 解析展示文件名，并打开弹窗（`docTemplateVis = true`）。（`callId`: user__applyOfferFormList__c006__getOfferApplyDocTemplate） → 结果：弹窗展示当前已配置模板文件名（若未配置则仅显示「上传模板」按钮）。 （`src/views/member/memberOffer/applyOfferFormList.vue#L92-L97`）
+  1. 条件：点击右上角「申请扫描件模版」按钮时 → 执行 `applyTempSet()` 调用 `getOfferApplyDocTemplate()` 拉取已保存的模板地址，再调用 `getFileNameByUrlMixin(res)` 解析展示文件名，并打开弹窗（`docTemplateVis = true`）。（`callId`: user__applyOfferFormList__c003__getOfferApplyDocTemplate） → 结果：弹窗展示当前已配置模板文件名（若未配置则仅显示「上传模板」按钮）。 （`src/views/member/memberOffer/applyOfferFormList.vue#L92-L97`）
   2. 条件：选择本地 Word 文件上传且 `beforeUploadFile` 校验后缀为 `doc` 或 `docx` 时 → 通过 `httpRequestCos` 调用 `cosUploadFileObj({ filePath: file, typeName: 'offer', type: 'applyTemp' })` 上传文件至腾讯云 COS，成功后在 `handleUploadSuccess` 中更新 `docTemplate`、异步解析 `fileName` 并提示「上传成功」。 → 结果：新上传的模板 URL 写入页面状态并展示可点击预览的文件条。 （`src/views/member/memberOffer/applyOfferFormList.vue#L16-L32`, `src/views/member/memberOffer/applyOfferFormList.vue#L100-L126`）
   3. 条件：点击文件预览条（`docTemplate` 非空）时 → 执行 `handleOpenFile()` 调用 `downloadFileMixin({ fileUrl: this.docTemplate })` 打开或下载该模板文件（`consoleH5` iframe 环境下复制链接并提示浏览器下载）。 → 结果：触发模板文件新窗口打开/下载或链接复制。 （`src/views/member/memberOffer/applyOfferFormList.vue#L28-L32`, `src/views/member/memberOffer/applyOfferFormList.vue#L158-L162`, `src/common/mixin.js#L365-L380`）
-  4. 条件：点击「确 定」且 `this.docTemplate` 非空时 → 开启 `saveing = true`，调用 `saveOffeApplyDocTemplate({ docTemplate: this.docTemplate })` 保存扫描件模板配置。（`callId`: user__applyOfferFormList__c007__saveOffeApplyDocTemplate） → 结果：成功时提示「保存成功」、关闭弹窗（`@close` 触发 `handleClose` 清空 `docTemplate` 和 `fileName`）并 `$emit('success')`；失败捕获异常提示「保存失败：...」并在 `finally` 中复位 `saveing`。 （`src/views/member/memberOffer/applyOfferFormList.vue#L129-L155`）
-
-### 混入 requestDataMixins 提供的按需 Vuex 字典缓存方法（`mixin_cached_dictionary_helpers`）
-- **触发入口**：`组件实例经 requestDataMixins 继承的字典方法（本页脚本未直接调用，仅挂在实例上按需可用）` / `requestDataMixins -> getAreaPhoneMixin / getRegionListMixin / getMemberLabelListMixin`（`src/views/member/memberOffer/applyOfferFormList.vue#L55`, `src/common/mixins/requestDataMixins.js#L40-L86`）
-- **前置条件**：仅当组件实例或外部通过实例引用显式调用相应混入方法且对应 Vuex 缓存未命中时触发。
-  1. 条件：仅在调用 `getAreaPhoneMixin()` 且 Vuex `requestDataObj.phoneOptions` 未缓存时 → 经 `RequestCacheDecorator(getPhoneArea, { cacheTimeSec: 1 })` 请求 `GET /admin/region/allAreaMobileCode` 并回填 Vuex `REQUEST_DATA_Obj`。（`callId`: user__applyOfferFormList__c002__getPhoneArea） → 结果：返回并缓存国际手机号区号列表。 （`src/common/mixins/requestDataMixins.js#L40-L50`）
-  2. 条件：仅在调用 `getRegionListMixin()` 且 Vuex `state.regionList.length === 0` 时 → 经 `RequestCacheDecorator(regionList, { cacheTimeSec: 1 })` 请求 `GET /admin/region/regionList`，成功时提交 `regionList` 写入 Vuex。（`callId`: user__applyOfferFormList__c003__regionList） → 结果：返回并缓存省市区行政区划字典。 （`src/common/mixins/requestDataMixins.js#L53-L67`）
-  3. 条件：仅在调用 `getMemberLabelListMixin()` 且 Vuex `requestDataObj.memberLabelOptions` 未缓存时 → 经 `RequestCacheDecorator(getTagGroupList, { cacheTimeSec: 1 })` 携带 `page: 1`、`size: 0`、`shId` 请求 `GET /admin/tag/groupList`，提取 `data.list` 并回填 Vuex `REQUEST_DATA_Obj`。（`callId`: user__applyOfferFormList__c004__getTagGroupList） → 结果：返回并缓存会员标签分组列表。 （`src/common/mixins/requestDataMixins.js#L71-L86`）
+  4. 条件：点击「确 定」且 `this.docTemplate` 非空时 → 开启 `saveing = true`，调用 `saveOffeApplyDocTemplate({ docTemplate: this.docTemplate })` 保存扫描件模板配置。（`callId`: user__applyOfferFormList__c004__saveOffeApplyDocTemplate） → 结果：成功时提示「保存成功」、关闭弹窗（`@close` 触发 `handleClose` 清空 `docTemplate` 和 `fileName`）并 `$emit('success')`；失败捕获异常提示「保存失败：...」并在 `finally` 中复位 `saveing`。 （`src/views/member/memberOffer/applyOfferFormList.vue#L129-L155`）
 
 
 ## 五、后端接口调用与消费字段契约
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__applyOfferFormList__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
-| `user__applyOfferFormList__c002__getPhoneArea` | getAreaPhoneMixin | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L46` |
-| `user__applyOfferFormList__c003__regionList` | getRegionListMixin | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/common/mixins/requestDataMixins.js#L59` |
-| `user__applyOfferFormList__c004__getTagGroupList` | getMemberLabelListMixin | `GET /admin/tag/groupList` | `27d8d26078...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L77-L81` |
-| `user__applyOfferFormList__c005__getOfferApplyFields` | getApplyFields | `GET /admin/memberOffer/getApplyFields` | `6e7a2f999f...` | - | `src/views/member/memberOffer/applyOfferFormList.vue#L88` |
-| `user__applyOfferFormList__c006__getOfferApplyDocTemplate` | 申请扫描件模版 | `GET /admin/memberOffer/getApplyDocTemplate` | `4c3751a95a...` | - | `src/views/member/memberOffer/applyOfferFormList.vue#L93` |
-| `user__applyOfferFormList__c007__saveOffeApplyDocTemplate` | 确 定 | `POST /admin/memberOffer/saveApplyDocTemplate` | `4c1cadbb97...` | if (!this.docTemplate) { this.$message.warning('请先上传模板'); return; } | `src/views/member/memberOffer/applyOfferFormList.vue#L137-L139` |
+| `user__applyOfferFormList__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
+| `user__applyOfferFormList__c002__getOfferApplyFields` | getApplyFields | `GET /admin/memberOffer/getApplyFields` | `6e7a2f999f7cd672251e362319355d22280e62e418b3dd89a27b49a1af030c06` | - | `src/views/member/memberOffer/applyOfferFormList.vue#L88` |
+| `user__applyOfferFormList__c003__getOfferApplyDocTemplate` | 申请扫描件模版 | `GET /admin/memberOffer/getApplyDocTemplate` | `4c3751a95a65bd35fe77bce10c8e29af17264e80e2091125cbd6e10b2f337f44` | - | `src/views/member/memberOffer/applyOfferFormList.vue#L93` |
+| `user__applyOfferFormList__c004__saveOffeApplyDocTemplate` | 确 定 | `POST /admin/memberOffer/saveApplyDocTemplate` | `4c1cadbb973a2e4d9dcd3d7e0704afd04729ce22d1c86c6068f019b518ca494a` | if (!this.docTemplate) { this.$message.warning('请先上传模板'); return; } | `src/views/member/memberOffer/applyOfferFormList.vue#L137-L139` |
 
 ## 六、共享组件与跨页跳转
 

@@ -47,10 +47,36 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `constant__certAutoForNode__c001__certDetail` | 初始化/加载 | `GET /server/cert/certDetail` | `c351ca705b...` | - | `src/views/cert/certAutoForNode.vue#L168-L172` |
-| `constant__certAutoForNode__c002__genCertQrCode` | getMemberCertMinaCode | `GET /server/cert/genCertQrCode` | `152e0fcebd...` | - | `src/views/cert/certAutoForNode.vue#L281` |
-| `constant__certAutoForNode__c003__genCertQrCode` | getQrCode | `GET /server/cert/genCertQrCode` | `152e0fcebd...` | - | `src/views/cert/certAutoForNode.vue#L360-L363` |
-| `constant__certAutoForNode__c004__getCertLevelPages` | getCertPageId | `GET /server/cert/getCertLevelPages` | `5c3319c361...` | - | `src/views/cert/certAutoForNode.vue#L397` |
+| `constant__certAutoForNode__c001__certDetail` | 初始化/加载 | `GET /server/cert/certDetail` | `c351ca705b4a7733386e4c97c3ec8c28f67f3b8a7d503709439380619c6e4230` | - | `src/views/cert/certAutoForNode.vue#L168-L172` |
+| `constant__certAutoForNode__c002__genCertQrCode` | getMemberCertMinaCode | `GET /server/cert/genCertQrCode` | `152e0fcebd83d374c7ec73cbb78592c5f2de838d087baf8e1301299cc4515cae` | - | `src/views/cert/certAutoForNode.vue#L281` |
+| `constant__certAutoForNode__c003__genCertQrCode` | getQrCode | `GET /server/cert/genCertQrCode` | `152e0fcebd83d374c7ec73cbb78592c5f2de838d087baf8e1301299cc4515cae` | - | `src/views/cert/certAutoForNode.vue#L360-L363` |
+| `constant__certAutoForNode__c004__getCertLevelPages` | getCertPageId | `GET /server/cert/getCertLevelPages` | `5c3319c361e814d481e8ca11195390d6f7e17ce9ad6e1800ff18ea65328845c9` | - | `src/views/cert/certAutoForNode.vue#L397` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `constant__certAutoForNode__c001__certDetail` | `data.certId` | `certId` | 是 | - | `src/views/cert/certAutoForNode.vue#L187` |
+| `constant__certAutoForNode__c001__certDetail` | `data.certId` | `certId` | 是 | - | `src/views/cert/certAutoForNode.vue#L188` |
+| `constant__certAutoForNode__c001__certDetail` | `data.formAnswers` | `formAnswers` | 是 | - | `src/views/cert/certAutoForNode.vue#L190` |
+| `constant__certAutoForNode__c001__certDetail` | `data.pages` | `pages` | 是 | - | `src/views/cert/certAutoForNode.vue#L192` |
+| `constant__certAutoForNode__c001__certDetail` | `data.pages.length` | `pages.length` | 是 | - | `src/views/cert/certAutoForNode.vue#L192` |
+| `constant__certAutoForNode__c001__certDetail` | `data.certId` | `certId` | 是 | - | `src/views/cert/certAutoForNode.vue#L194` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multiTemplate` | `multiTemplate` | 是 | - | `src/views/cert/certAutoForNode.vue#L195` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multiType` | `multiType` | 是 | - | `src/views/cert/certAutoForNode.vue#L196` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multPageIds` | `multPageIds` | 是 | - | `src/views/cert/certAutoForNode.vue#L197` |
+| `constant__certAutoForNode__c001__certDetail` | `data.pages` | `pages` | 是 | - | `src/views/cert/certAutoForNode.vue#L202` |
+| `constant__certAutoForNode__c001__certDetail` | `data.pages.length` | `pages.length` | 是 | - | `src/views/cert/certAutoForNode.vue#L205` |
+| `constant__certAutoForNode__c001__certDetail` | `data.qrCode` | `qrCode` | 是 | - | `src/views/cert/certAutoForNode.vue#L209` |
+| `constant__certAutoForNode__c001__certDetail` | `data.pages` | `pages` | 是 | - | `src/views/cert/certAutoForNode.vue#L219` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multiTemplate` | `multiTemplate` | 是 | - | `src/views/cert/certAutoForNode.vue#L221` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multiType` | `multiType` | 是 | - | `src/views/cert/certAutoForNode.vue#L233` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multPageIds` | `multPageIds` | 是 | - | `src/views/cert/certAutoForNode.vue#L236` |
+| `constant__certAutoForNode__c001__certDetail` | `data.pages` | `pages` | 是 | - | `src/views/cert/certAutoForNode.vue#L238` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multPageIds` | `multPageIds` | 是 | - | `src/views/cert/certAutoForNode.vue#L243` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multPageIds` | `multPageIds` | 是 | - | `src/views/cert/certAutoForNode.vue#L244` |
+| `constant__certAutoForNode__c001__certDetail` | `data.multPageIds` | `multPageIds` | 是 | - | `src/views/cert/certAutoForNode.vue#L260` |
+| `constant__certAutoForNode__c001__certDetail` | `data.pages` | `pages` | 是 | - | `src/views/cert/certAutoForNode.vue#L261` |
 
 ## 六、共享组件与跨页跳转
 

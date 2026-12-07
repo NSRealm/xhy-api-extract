@@ -9,4 +9,4 @@
 | --- | --- | --- | --- | --- | ---: | ---: | ---: |
 | `database` | `layout` | `/database` | 行业数据库 | `BRANCHED` | 0 | 1 | 0/0 |
 | `database__productLib` | `page` | `/database/productLib` | 行业数据库 > 产品库 | `COMPLEX` | 6 | 5 | 1/2 |
-| `database__productLibEdit` | `page` | `/database/productLibEdit` | 行业数据库 > 编辑产品 | `COMPLEX` | 7 | 2 | 1/1 |
+| `database__productLibEdit` | `page` | `/database/productLibEdit` | 行业数据库 > 编辑产品 | `BRANCHED` | 4 | 2 | 1/1 |

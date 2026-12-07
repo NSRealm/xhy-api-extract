@@ -2,7 +2,7 @@
 
 - **`pageId`**：`user__memberOfferView` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`COMPLEX`
 - **入口组件**：`src/views/member/memberOffer/memberOfferView.vue`
-- **生成方式**：`llm` · **横切规则**：`FE-ROUTE-01`, `FE-HTTP-01`, `FE-HTTP-02`, `FE-HTTP-03`, `FE-HTTP-04`, `FE-CACHE-01`
+- **生成方式**：`llm` · **横切规则**：`FE-ROUTE-01`, `FE-HTTP-01`, `FE-HTTP-02`, `FE-HTTP-03`, `FE-HTTP-04`
 - **源码证据**：`src/router/index.js#L1322-L1330`
 
 ## 一、页面概览
@@ -32,28 +32,27 @@
 - 右侧证书卡片组件 `member-cert` 仅在 `v-if="memberType"` 时渲染。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：11 · 观测鉴权级别：`allowlist`, `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页直接调用及混入 `requestDataMixins` 涉及的 11 个后端接口均位于 `xhy-api` 服务，其中任职查询、修改、编号生成、导出等业务接口经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token，静态地区/区号字典接口处于后端 `allowlist`；所有请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：7 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页直接关联 7 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
 
 ## 三、首屏初始化序列
 
-1. **[created]** 条件：当 `query.id` 非空（`if (this.offerId)`）时 → 读取并清理 `sessionStorage.getItem('memberView-rep')`（若存在则预置 `memberType = 2`、`offerSource = '单位会员'`），过滤 `branchListMixin` 构建分会列表，随后执行 `requestDetail()` 调用 `getOfferDetail` 拉取任职详情、关联身份 `indentityList`、证书参数与表单页结构。（覆盖 `callId`: user__memberOfferView__c008__getOfferDetail）；结果：填充 `offerSource`、`memberType`、`companyId`、`userId`、`memberInfo`、`indentityList`、`isLunarCalendar` 等核心状态。 （证据：`src/views/member/memberOffer/memberOfferView.vue#L206-L221`, `src/views/member/memberOffer/memberOfferView.vue#L370-L389`）
-2. **[created]** 条件：在 `getOfferDetail` 返回后（`requestDetail()` 内串联执行） → 调用 `getMemberJobList(this.memberInfo.branchId)` 携带 `shId`、`forbidden: false`、`type: 2`、`branchId: -1` 与对应 `branchType` 请求 `memberJobList`，随后经 `handleForm()` 禁用 `flag === 24` 页的 `branchId` 字段并渲染 `multForm` 与右侧 `member-cert`。（覆盖 `callId`: user__memberOfferView__c011__memberJobList）；结果：将职务选项写入 `optionMap.applyJob` 与 `optionMap.jobId`，展示多页任职表单与右侧任职证书面板。 （证据：`src/views/member/memberOffer/memberOfferView.vue#L44-L90`, `src/views/member/memberOffer/memberOfferView.vue#L390-L411`, `src/views/member/memberOffer/memberOfferView.vue#L451-L462`）
-3. **[mixin_hook]** 条件：由本地混入 `requestDataMixins.js` 提供的公共字典方法（仅在被调用且对应 Vuex 缓存未命中时发起请求；本页脚本未直接调用以下 4 个混入方法） → `requestDataMixins` 向组件混入 `getFormConfigMixin`（`GET /admin/chamberConfig/formConfig`）、`getAreaPhoneMixin`（`GET /admin/region/allAreaMobileCode`）、`getRegionListMixin`（`GET /admin/region/regionList`）与 `getMemberLabelListMixin`（`GET /admin/tag/groupList`），均带 Vuex 缓存及 1 秒 `RequestCacheDecorator` 去重。（覆盖 `callId`: user__memberOfferView__c001__getFormConfig, user__memberOfferView__c002__getPhoneArea, user__memberOfferView__c003__regionList, user__memberOfferView__c004__getTagGroupList）；结果：为混入调用方提供带 Vuex 缓存的全局表单配置、国际区号、省市区及会员标签字典。 （证据：`src/views/member/memberOffer/memberOfferView.vue#L132`, `src/common/mixins/requestDataMixins.js#L27-L86`）
+1. **[created]** 条件：当 `query.id` 非空（`if (this.offerId)`）时 → 读取并清理 `sessionStorage.getItem('memberView-rep')`（若存在则预置 `memberType = 2`、`offerSource = '单位会员'`），过滤 `branchListMixin` 构建分会列表，随后执行 `requestDetail()` 调用 `getOfferDetail` 拉取任职详情、关联身份 `indentityList`、证书参数与表单页结构。（覆盖 `callId`: user__memberOfferView__c004__getOfferDetail）；结果：填充 `offerSource`、`memberType`、`companyId`、`userId`、`memberInfo`、`indentityList`、`isLunarCalendar` 等核心状态。 （证据：`src/views/member/memberOffer/memberOfferView.vue#L206-L221`, `src/views/member/memberOffer/memberOfferView.vue#L370-L389`）
+2. **[created]** 条件：在 `getOfferDetail` 返回后（`requestDetail()` 内串联执行） → 调用 `getMemberJobList(this.memberInfo.branchId)` 携带 `shId`、`forbidden: false`、`type: 2`、`branchId: -1` 与对应 `branchType` 请求 `memberJobList`，随后经 `handleForm()` 禁用 `flag === 24` 页的 `branchId` 字段并渲染 `multForm` 与右侧 `member-cert`。（覆盖 `callId`: user__memberOfferView__c007__memberJobList）；结果：将职务选项写入 `optionMap.applyJob` 与 `optionMap.jobId`，展示多页任职表单与右侧任职证书面板。 （证据：`src/views/member/memberOffer/memberOfferView.vue#L44-L90`, `src/views/member/memberOffer/memberOfferView.vue#L390-L411`, `src/views/member/memberOffer/memberOfferView.vue#L451-L462`）
 
 ## 四、用户核心交互流
 
 ### 自动生成并保存任职编号（`generate_offer_no`）
 - **触发入口**：`生成（任职编号字段旁）` / `@click="generateOfferNo(item || memberNoItem, configList)"`（`src/views/member/memberOffer/memberOfferView.vue#L68-L72`）
 - **前置条件**：当前账号具备 `memberOfferList.edit` 权限且当前任职编号为空（`!hasOfferNo(item || memberNoItem)`）。；事件函数经 `debounce` 防抖，按钮附带 `v-prevent-re-click`。
-  1. 条件：点击「生成」按钮时 → 从 `configList` 提取当前 `jobId`，调用 `getCurrentOfferNo` 传入 `shId`、`branchId`、`jobId`、`offerId` 向后端申请新任职编号。（`callId`: user__memberOfferView__c005__getCurrentOfferNo） → 结果：返回 `errno === 0` 且 `res.data` 非空时获取可用编号；否则弹出 warning 提示并中止。 （`src/views/member/memberOffer/memberOfferView.vue#L266-L276`）
-  2. 条件：仅在 `getCurrentOfferNo` 成功返回非空 `res.data` 时 → 调用 `updateOfferNo` 传入 `shId`、`offerId`、`memberNo: res.data` 保存编号；成功后使用 `this.$set` 就地回填 `field.answerItems` 与 `field.answer` 并弹出成功提示。（`callId`: user__memberOfferView__c006__updateOfferNo） → 结果：持久化新任职编号并即时更新字段显示，隐藏「生成」按钮（无需整页刷新）。 （`src/views/member/memberOffer/memberOfferView.vue#L277-L287`）
+  1. 条件：点击「生成」按钮时 → 从 `configList` 提取当前 `jobId`，调用 `getCurrentOfferNo` 传入 `shId`、`branchId`、`jobId`、`offerId` 向后端申请新任职编号。（`callId`: user__memberOfferView__c001__getCurrentOfferNo） → 结果：返回 `errno === 0` 且 `res.data` 非空时获取可用编号；否则弹出 warning 提示并中止。 （`src/views/member/memberOffer/memberOfferView.vue#L266-L276`）
+  2. 条件：仅在 `getCurrentOfferNo` 成功返回非空 `res.data` 时 → 调用 `updateOfferNo` 传入 `shId`、`offerId`、`memberNo: res.data` 保存编号；成功后使用 `this.$set` 就地回填 `field.answerItems` 与 `field.answer` 并弹出成功提示。（`callId`: user__memberOfferView__c002__updateOfferNo） → 结果：持久化新任职编号并即时更新字段显示，隐藏「生成」按钮（无需整页刷新）。 （`src/views/member/memberOffer/memberOfferView.vue#L277-L287`）
 
 ### 修改任职关联会籍（`update_linked_member`）
 - **触发入口**：`身份栏编辑图标 / 「修改会籍」弹窗「保存」` / `@click="editMember" / @change="handleChange" / @click="submitUpdate()"`（`src/views/member/memberOffer/memberOfferView.vue#L31-L33`, `src/views/member/memberOffer/memberOfferView.vue#L100-L113`）
 - **前置条件**：打开弹窗入口受 `v-perm="'memberOfferList.edit'"` 控制。
   1. 条件：点击身份栏编辑图标时 → 打开「修改会籍」弹窗（`updateMemberVis = true`），通过共享组件 `chose-member-user` 搜索并选择目标会员，将选中 `memberId` 写入 `updateMemberId`。 → 结果：确认待绑定的目标会籍 `memberId`。 （`src/views/member/memberOffer/memberOfferView.vue#L100-L108`, `src/views/member/memberOffer/memberOfferView.vue#L289-L294`）
-  2. 条件：点击弹窗「保存」时 → 调用 `updateOfferLink({ offerId, memberId: updateMemberId })` 保存关联关系，关闭弹窗并重新执行 `requestDetail()`（串联调用 `getOfferDetail` 与 `memberJobList`）刷新页面数据。（`callId`: user__memberOfferView__c007__updateOfferLink, user__memberOfferView__c008__getOfferDetail, user__memberOfferView__c011__memberJobList） → 结果：弹出「成功！」提示，更新身份列表、来源类型与表单详情。 （`src/views/member/memberOffer/memberOfferView.vue#L111`, `src/views/member/memberOffer/memberOfferView.vue#L295-L300`）
+  2. 条件：点击弹窗「保存」时 → 调用 `updateOfferLink({ offerId, memberId: updateMemberId })` 保存关联关系，关闭弹窗并重新执行 `requestDetail()`（串联调用 `getOfferDetail` 与 `memberJobList`）刷新页面数据。（`callId`: user__memberOfferView__c003__updateOfferLink, user__memberOfferView__c004__getOfferDetail, user__memberOfferView__c007__memberJobList） → 结果：弹出「成功！」提示，更新身份列表、来源类型与表单详情。 （`src/views/member/memberOffer/memberOfferView.vue#L111`, `src/views/member/memberOffer/memberOfferView.vue#L295-L300`）
 
 ### 任职转会或更换单位会员任职人员（`transfer_branch_or_replace_offer_user`）
 - **触发入口**：`分会字段旁编辑图标（转会）/ 更换任职人员` / `@click="transfer" / @click="replaceOfferUser"`（`src/views/member/memberOffer/memberOfferView.vue#L38`, `src/views/member/memberOffer/memberOfferView.vue#L52`, `src/views/member/memberOffer/memberOfferView.vue#L61-L65`）
@@ -64,8 +63,8 @@
 ### 切换生日阴历标记、导出任职信息表或返回（`toggle_birthday_lunar_and_export_info`）
 - **触发入口**：`阴历开关 / 信息导出 / 返回` / `@change="changeDateType" / @click="infoExport()" / @click="returnBack()"`（`src/views/member/memberOffer/memberOfferView.vue#L39-L40`, `src/views/member/memberOffer/memberOfferView.vue#L74-L80`）
 - **前置条件**：阴历开关需 `memberOfferList.edit` 权限；信息导出需通过 `$confirm('是否导出此信息表?')` 二次确认。
-  1. 条件：切换生日「阴历」开关（`changeDateType`）时 → 调用 `updateDelegateBirthdayLunar` 提交 `userId` 与 `isLunarCalendar`（`1` 阴历 / `0` 阳历）；若返回非 0 `errno` 则弹出 warning 提示。（`callId`: user__memberOfferView__c009__updateDelegateBirthdayLunar） → 结果：更新当前任职人的生日历法标记。 （`src/views/member/memberOffer/memberOfferView.vue#L418-L425`）
-  2. 条件：点击「信息导出」（`infoExport`）并确认弹窗后 → 携带 `shId` 与 `offerId` 调用 `exportOfferInfo`；返回 `errno === 0` 且存在 `res.data` 时通过 `window.location.href = res.data` 下载导出文件。（`callId`: user__memberOfferView__c010__exportOfferInfo） → 结果：触发浏览器下载任职信息表，或展示错误提示。 （`src/views/member/memberOffer/memberOfferView.vue#L435-L448`）
+  1. 条件：切换生日「阴历」开关（`changeDateType`）时 → 调用 `updateDelegateBirthdayLunar` 提交 `userId` 与 `isLunarCalendar`（`1` 阴历 / `0` 阳历）；若返回非 0 `errno` 则弹出 warning 提示。（`callId`: user__memberOfferView__c005__updateDelegateBirthdayLunar） → 结果：更新当前任职人的生日历法标记。 （`src/views/member/memberOffer/memberOfferView.vue#L418-L425`）
+  2. 条件：点击「信息导出」（`infoExport`）并确认弹窗后 → 携带 `shId` 与 `offerId` 调用 `exportOfferInfo`；返回 `errno === 0` 且存在 `res.data` 时通过 `window.location.href = res.data` 下载导出文件。（`callId`: user__memberOfferView__c006__exportOfferInfo） → 结果：触发浏览器下载任职信息表，或展示错误提示。 （`src/views/member/memberOffer/memberOfferView.vue#L435-L448`）
   3. 条件：点击「返回」（`returnBack`）时 → 执行 `mixin.js` 的 `returnBack()` 关闭当前页签并返回上一页。 → 结果：返回上游列表页。 （`src/views/member/memberOffer/memberOfferView.vue#L40`, `src/common/mixin.js#L423-L426`）
 
 ### 点击身份标签跳转关联会员视图或企业视图（`switch_related_identity_view`）
@@ -79,17 +78,20 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__memberOfferView__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
-| `user__memberOfferView__c002__getPhoneArea` | getAreaPhoneMixin | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L46` |
-| `user__memberOfferView__c003__regionList` | getRegionListMixin | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/common/mixins/requestDataMixins.js#L59` |
-| `user__memberOfferView__c004__getTagGroupList` | getMemberLabelListMixin | `GET /admin/tag/groupList` | `27d8d26078...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L77-L81` |
-| `user__memberOfferView__c005__getCurrentOfferNo` | <top_level> | `POST /admin/memberOffer/getCurrentOfferNo` | `d03cb5d2be...` | - | `src/views/member/memberOffer/memberOfferView.vue#L269-L274` |
-| `user__memberOfferView__c006__updateOfferNo` | <top_level> | `POST /admin/memberOffer/updateOfferNo` | `47f38e8e3a...` | - | `src/views/member/memberOffer/memberOfferView.vue#L277` |
-| `user__memberOfferView__c007__updateOfferLink` | 保存 | `POST /admin/memberOffer/updateOfferLink` | `14027a41bf...` | - | `src/views/member/memberOffer/memberOfferView.vue#L296` |
-| `user__memberOfferView__c008__getOfferDetail` | requestDetail | `GET /admin/memberOffer/offerDetail` | `6d5d76c44e...` | - | `src/views/member/memberOffer/memberOfferView.vue#L371` |
-| `user__memberOfferView__c009__updateDelegateBirthdayLunar` | el-switch | `POST /admin/user/updateDelegateBirthdayLunar` | `5bd7715540...` | - | `src/views/member/memberOffer/memberOfferView.vue#L419-L422` |
-| `user__memberOfferView__c010__exportOfferInfo` | 信息导出 | `GET /admin/memberOffer/exportOfferInfo` | `ecd387a24a...` | - | `src/views/member/memberOffer/memberOfferView.vue#L440-L443` |
-| `user__memberOfferView__c011__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/memberOffer/memberOfferView.vue#L459` |
+| `user__memberOfferView__c001__getCurrentOfferNo` | <top_level> | `POST /admin/memberOffer/getCurrentOfferNo` | `d03cb5d2be5cd0cbcdc1b1583d1b48ed15608ee7a06cb962b33e785d39fa1ad8` | - | `src/views/member/memberOffer/memberOfferView.vue#L269-L274` |
+| `user__memberOfferView__c002__updateOfferNo` | <top_level> | `POST /admin/memberOffer/updateOfferNo` | `47f38e8e3a3fc9f51ebe099f7e928a27577a3cc0a0faa753d96e312d385dfdcf` | - | `src/views/member/memberOffer/memberOfferView.vue#L277` |
+| `user__memberOfferView__c003__updateOfferLink` | 保存 | `POST /admin/memberOffer/updateOfferLink` | `14027a41bffeb80b191be7d25580dffa192443cc5f21aeea44735419e5e5fbff` | - | `src/views/member/memberOffer/memberOfferView.vue#L296` |
+| `user__memberOfferView__c004__getOfferDetail` | requestDetail | `GET /admin/memberOffer/offerDetail` | `6d5d76c44ed836d13d17d1b6b805e67536ef5406bd784451d75cc1d4dfe87cc6` | - | `src/views/member/memberOffer/memberOfferView.vue#L371` |
+| `user__memberOfferView__c005__updateDelegateBirthdayLunar` | el-switch | `POST /admin/user/updateDelegateBirthdayLunar` | `5bd7715540d225cf1d33f6b2c73a11c92bc72dfba5947f393d8a9c2a203a321e` | - | `src/views/member/memberOffer/memberOfferView.vue#L419-L422` |
+| `user__memberOfferView__c006__exportOfferInfo` | 信息导出 | `GET /admin/memberOffer/exportOfferInfo` | `ecd387a24ab9a8011aca01471520d9de509a6ec85cb0e33562da3bec189a39fb` | - | `src/views/member/memberOffer/memberOfferView.vue#L440-L443` |
+| `user__memberOfferView__c007__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/memberOffer/memberOfferView.vue#L459` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__memberOfferView__c007__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberOffer/memberOfferView.vue#L460` |
+| `user__memberOfferView__c007__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberOffer/memberOfferView.vue#L461` |
 
 ## 六、共享组件与跨页跳转
 

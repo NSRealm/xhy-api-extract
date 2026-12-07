@@ -69,12 +69,18 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__resource__c001__resourceList` | 初始化/加载 | `GET /admin/banquet/resourceList` | `7609d6db00...` | - | `src/views/activity/activityList/banquet/resource.vue#L123-L126` |
-| `activitySet__resource__c002__needChosenAgenda` | getNeedChosenAgenda | `GET /admin/activity/needChosenAgenda` | `cd0931a2fb...` | - | `src/views/activity/activityList/banquet/resource.vue#L133-L135` |
-| `activitySet__resource__c003__updateResource` | toggleVisibility | `POST /admin/banquet/updateResource` | `becaf324ca...` | - | `src/views/activity/activityList/banquet/resource.vue#L148` |
-| `activitySet__resource__c004__updateResource` | map-dialog | `POST /admin/banquet/updateResource` | `becaf324ca...` | - | `src/views/activity/activityList/banquet/resource.vue#L182` |
-| `activitySet__resource__c005__getDistinctList` | querySearchAsync | `GET /admin/infoApp/article/getDistinctList` | `d6410cee70...` | if (!queryString.trim()) return; | `src/views/activity/activityList/banquet/resource.vue#L221` |
-| `activitySet__resource__c006__articleListByIds` | getArticleListByIds | `GET /admin/infoApp/article/getListByIds` | `65b2107502...` | if(!this.row.resourceLink) return | `src/views/activity/activityList/banquet/resource.vue#L229` |
+| `activitySet__resource__c001__resourceList` | 初始化/加载 | `GET /admin/banquet/resourceList` | `7609d6db009183592c6af6aa929ab46b37b8b5378ff414a6333d2ee5cac7bffd` | - | `src/views/activity/activityList/banquet/resource.vue#L123-L126` |
+| `activitySet__resource__c002__needChosenAgenda` | getNeedChosenAgenda | `GET /admin/activity/needChosenAgenda` | `cd0931a2fb8a652142d88593c5ce68ef0f009752b1ffe1ee78115e6cc77db5c0` | - | `src/views/activity/activityList/banquet/resource.vue#L133-L135` |
+| `activitySet__resource__c003__updateResource` | toggleVisibility | `POST /admin/banquet/updateResource` | `becaf324caa9808cbf4fbe2ce37260463125654f1f1c3466ca164ba7bd7580a3` | - | `src/views/activity/activityList/banquet/resource.vue#L148` |
+| `activitySet__resource__c004__updateResource` | map-dialog | `POST /admin/banquet/updateResource` | `becaf324caa9808cbf4fbe2ce37260463125654f1f1c3466ca164ba7bd7580a3` | - | `src/views/activity/activityList/banquet/resource.vue#L182` |
+| `activitySet__resource__c005__getDistinctList` | querySearchAsync | `GET /admin/infoApp/article/getDistinctList` | `d6410cee7076e153a9237b6abc277ab8d98f29a982df2b87e642a148bab02c19` | if (!queryString.trim()) return; | `src/views/activity/activityList/banquet/resource.vue#L221` |
+| `activitySet__resource__c006__articleListByIds` | getArticleListByIds | `GET /admin/infoApp/article/getListByIds` | `65b2107502a2113cac4bec97e7b6242581a4db2dbfd860cfb47358f634fbdf5f` | if(!this.row.resourceLink) return | `src/views/activity/activityList/banquet/resource.vue#L229` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__resource__c005__getDistinctList` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/banquet/resource.vue#L223` |
 
 ## 六、共享组件与跨页跳转
 

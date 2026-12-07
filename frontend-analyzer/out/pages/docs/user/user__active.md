@@ -70,8 +70,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__active__c001__pointExcelExport` | 批量操作 导入当前类型积分 导出当前类型积分 | `GET /admin/point/excelExport` | `09f9699536...` | - | `src/views/member/memberList/active/active.vue#L223-L227` |
-| `user__active__c002__getPointList` | getPointList | `GET /admin/point/pointList` | `2ae3566e23...` | - | `src/views/member/memberList/active/active.vue#L271` |
+| `user__active__c001__pointExcelExport` | 批量操作 导入当前类型积分 导出当前类型积分 | `GET /admin/point/excelExport` | `09f9699536ac85fb4fe924ff21f7ffcbc3f35ca1ee3a201c70fa709a497807a4` | - | `src/views/member/memberList/active/active.vue#L223-L227` |
+| `user__active__c002__getPointList` | getPointList | `GET /admin/point/pointList` | `2ae3566e235c0fdd01873e9b554b94d06e483c937ff7da7f62fe51ce5d7a50f1` | - | `src/views/member/memberList/active/active.vue#L271` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__active__c002__getPointList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/active/active.vue#L275` |
+| `user__active__c002__getPointList` | `data.count` | `count` | 是 | - | `src/views/member/memberList/active/active.vue#L280` |
 
 ## 六、共享组件与跨页跳转
 

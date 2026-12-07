@@ -110,23 +110,34 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__ChamberActivity__c001__batchUpdateManage` | 确 定 | `POST /admin/activity/batchUpdateManage` | `5a5be94ec5...` | if (!this.selectedRowList.length) { this.$message.warning('请选择要设置的活动'); return; } ; if (this.batchManageForm.independentManage && !this.batchManageForm.adminUserList.length) { t... | `src/views/activity/activityList/chamberActivity.vue#L699` |
-| `activitySet__ChamberActivity__c002__getShortLink` | 短链接 | `GET /admin/sms/getShortLink` | `a7353e1a60...` | - | `src/views/activity/activityList/chamberActivity.vue#L750` |
-| `activitySet__ChamberActivity__c003__updateActivityViewDisplay` | saveViewDisplay | `POST /admin/activity/updateActivityViewDisplay` | `89263cc1d2...` | if (!row.id) { this.activityDisplayCount = ''; return; } ; if (this.activityDisplayCount === row.viewDisplay) { this.activityDisplayCount = ''; return; } | `src/views/activity/activityList/chamberActivity.vue#L786-L790` |
-| `activitySet__ChamberActivity__c004__classificationList` | getClassificationList | `GET /admin/classification/getList` | `965f01305c...` | - | `src/views/activity/activityList/chamberActivity.vue#L811-L816` |
-| `activitySet__ChamberActivity__c005__activityOnTop` | {{ row.onTop ? "已置顶" : "未置顶" }} | `POST /admin/activity/{*}/onTop` | `28aa6e548a...` | - | `src/views/activity/activityList/chamberActivity.vue#L840` |
-| `activitySet__ChamberActivity__c006__getChamberDiscount` | _getChamberDiscount | `GET /admin/chamber/getChamberDiscount` | `eec9167dc3...` | - | `src/views/activity/activityList/chamberActivity.vue#L859` |
-| `activitySet__ChamberActivity__c007__memberJobsByBranch` | getJobs | `GET /admin/job/memberJobs` | `76a17e9ba2...` | - | `src/views/activity/activityList/chamberActivity.vue#L879` |
-| `activitySet__ChamberActivity__c008__activitySettingTemplateList` | 创建活动 | `GET /admin/activitySettingTemplate/list` | `2f8ef2729d...` | if (!path) return; | `src/views/activity/activityList/chamberActivity.vue#L905-L908` |
-| `activitySet__ChamberActivity__c009__addHeadLines` | 上头条 | `POST /admin/infoApp/headline/toHomeHeadline` | `7707081f25...` | - | `src/views/activity/activityList/chamberActivity.vue#L958` |
-| `activitySet__ChamberActivity__c010__activityHot` | {{ row.onHot ? '下热门' : '上热门' }} | `POST /admin/activity/{*}/onHot` | `e9d5310ffe...` | - | `src/views/activity/activityList/chamberActivity.vue#L975` |
-| `activitySet__ChamberActivity__c011__activityList` | 活动类型 | `GET /admin/activity/list` | `3a50866f0a...` | - | `src/views/activity/activityList/chamberActivity.vue#L1045` |
-| `activitySet__ChamberActivity__c012__delete` | requestDelete | `POST /admin/activity/{*}/delete` | `3f48c1f527...` | - | `src/views/activity/activityList/chamberActivity.vue#L1121-L1123` |
-| `activitySet__ChamberActivity__c013__memberActivityStatExport` | 导出 | `GET /admin/stat/memberActivityStatExport` | `9896587d1c...` | - | `src/views/activity/activityList/chamberActivity.vue#L1264-L1267` |
-| `activitySet__ChamberActivity__c014__activityStatus` | change_status | `POST /admin/activity/online` | `8b72e43a7d...` | - | `src/views/activity/activityList/chamberActivity.vue#L1368` |
-| `activitySet__ChamberActivity__c015__addHomeSlide` | 确 定 | `POST /admin/infoApp/homeSlide/add` | `9031d33138...` | if (!params.articleId) return; ; if (!params.slideImg) return this.$message.warning('请上传配图！'); | `src/views/activity/activityList/chamberActivity.vue#L1393` |
-| `activitySet__ChamberActivity__c016__copyActivity` | 复制 | `GET /admin/activity/copyActivity` | `e3a02f495d...` | - | `src/views/activity/activityList/chamberActivity.vue#L1457` |
-| `activitySet__ChamberActivity__c017__getSignUpCode` | i | `GET /admin/activity/getSignUpCode` | `23dbd6501f...` | - | `src/views/activity/activityList/chamberActivity.vue#L1509-L1512` |
+| `activitySet__ChamberActivity__c001__batchUpdateManage` | 确 定 | `POST /admin/activity/batchUpdateManage` | `5a5be94ec5a21e03b33feece44e756081e0b83a022f0395fe30a96727cd42dc8` | if (!this.selectedRowList.length) { this.$message.warning('请选择要设置的活动'); return; } ; if (this.batchManageForm.independentManage && !this.batchManageForm.adminUserList.length) { t... | `src/views/activity/activityList/chamberActivity.vue#L699` |
+| `activitySet__ChamberActivity__c002__getShortLink` | 短链接 | `GET /admin/sms/getShortLink` | `a7353e1a607247881daeaf7d327f12df71930fbe8cffd9b878733b88d3628032` | - | `src/views/activity/activityList/chamberActivity.vue#L750` |
+| `activitySet__ChamberActivity__c003__updateActivityViewDisplay` | saveViewDisplay | `POST /admin/activity/updateActivityViewDisplay` | `89263cc1d205d39e919659e5c6a0ccde04246822b7b13113ecb290de3b147e0f` | if (!row.id) { this.activityDisplayCount = ''; return; } ; if (this.activityDisplayCount === row.viewDisplay) { this.activityDisplayCount = ''; return; } | `src/views/activity/activityList/chamberActivity.vue#L786-L790` |
+| `activitySet__ChamberActivity__c004__classificationList` | getClassificationList | `GET /admin/classification/getList` | `965f01305ce57eca1eed12ea263c3adaeace41e3e5ee142ae1e3a17804b2c62b` | - | `src/views/activity/activityList/chamberActivity.vue#L811-L816` |
+| `activitySet__ChamberActivity__c005__activityOnTop` | {{ row.onTop ? "已置顶" : "未置顶" }} | `POST /admin/activity/{*}/onTop` | `28aa6e548a407e464c8b0f32c1fdf41f11035e637d6f180bbef796b3af60bf11` | - | `src/views/activity/activityList/chamberActivity.vue#L840` |
+| `activitySet__ChamberActivity__c006__getChamberDiscount` | _getChamberDiscount | `GET /admin/chamber/getChamberDiscount` | `eec9167dc36e1f5ea3242afc4ceb5b66d677e3a07cd50002c70a2492848e844f` | - | `src/views/activity/activityList/chamberActivity.vue#L859` |
+| `activitySet__ChamberActivity__c007__memberJobsByBranch` | getJobs | `GET /admin/job/memberJobs` | `76a17e9ba23705c7bbd1195a89960993d84b0e6f8de95bb530512c2915793dcf` | - | `src/views/activity/activityList/chamberActivity.vue#L879` |
+| `activitySet__ChamberActivity__c008__activitySettingTemplateList` | 创建活动 | `GET /admin/activitySettingTemplate/list` | `2f8ef2729d0e0a4d43b7cf98669916f7c72e571489fba71c7668c2cb294a9800` | if (!path) return; | `src/views/activity/activityList/chamberActivity.vue#L905-L908` |
+| `activitySet__ChamberActivity__c009__addHeadLines` | 上头条 | `POST /admin/infoApp/headline/toHomeHeadline` | `7707081f250b58fce747b69861cfeade4b3d5257b811206496bbcfd993c3c20c` | - | `src/views/activity/activityList/chamberActivity.vue#L958` |
+| `activitySet__ChamberActivity__c010__activityHot` | {{ row.onHot ? '下热门' : '上热门' }} | `POST /admin/activity/{*}/onHot` | `e9d5310ffe950c765efff03668d1c0366c777e8f0a7b8a4a1bcbaca02a46f177` | - | `src/views/activity/activityList/chamberActivity.vue#L975` |
+| `activitySet__ChamberActivity__c011__activityList` | 活动类型 | `GET /admin/activity/list` | `3a50866f0ab4e6086e04e825f2c7213cbf7865b9b33c20e740742dafb5d38005` | - | `src/views/activity/activityList/chamberActivity.vue#L1045` |
+| `activitySet__ChamberActivity__c012__delete` | requestDelete | `POST /admin/activity/{*}/delete` | `3f48c1f5271827cef96172706497e0ba19a216e867cacea2dc26461a540bf2fe` | - | `src/views/activity/activityList/chamberActivity.vue#L1121-L1123` |
+| `activitySet__ChamberActivity__c013__memberActivityStatExport` | 导出 | `GET /admin/stat/memberActivityStatExport` | `9896587d1c55041a1c6cb2d78475e845b8ef479140b3cdfcc73c3d185a108223` | - | `src/views/activity/activityList/chamberActivity.vue#L1264-L1267` |
+| `activitySet__ChamberActivity__c014__activityStatus` | change_status | `POST /admin/activity/online` | `8b72e43a7d6d3c5c6a01803ad3147b664e512aa2dc96fa1b8fc4ba9f15d30ad8` | - | `src/views/activity/activityList/chamberActivity.vue#L1368` |
+| `activitySet__ChamberActivity__c015__addHomeSlide` | 确 定 | `POST /admin/infoApp/homeSlide/add` | `9031d33138f122426fc4504a7078925fa70f6b153e84cb6ae50b2d88b99f7b4e` | if (!params.articleId) return; ; if (!params.slideImg) return this.$message.warning('请上传配图！'); | `src/views/activity/activityList/chamberActivity.vue#L1393` |
+| `activitySet__ChamberActivity__c016__copyActivity` | 复制 | `GET /admin/activity/copyActivity` | `e3a02f495d574111d7781f1ff759b7ff17b87d0c805daca1d9e8255aa2159367` | - | `src/views/activity/activityList/chamberActivity.vue#L1457` |
+| `activitySet__ChamberActivity__c017__getSignUpCode` | i | `GET /admin/activity/getSignUpCode` | `23dbd6501f312d4205a126d40cc4365b0ad46d222a7f4edd4c62016a2b04f606` | - | `src/views/activity/activityList/chamberActivity.vue#L1509-L1512` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__ChamberActivity__c004__classificationList` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/chamberActivity.vue#L818` |
+| `activitySet__ChamberActivity__c006__getChamberDiscount` | `data.config` | `config` | 是 | - | `src/views/activity/activityList/chamberActivity.vue#L860` |
+| `activitySet__ChamberActivity__c006__getChamberDiscount` | `data.id` | `id` | 是 | - | `src/views/activity/activityList/chamberActivity.vue#L860` |
+| `activitySet__ChamberActivity__c006__getChamberDiscount` | `data.config` | `config` | 是 | - | `src/views/activity/activityList/chamberActivity.vue#L861` |
+| `activitySet__ChamberActivity__c011__activityList` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/chamberActivity.vue#L1052` |
+| `activitySet__ChamberActivity__c011__activityList` | `data.total` | `total` | 是 | - | `src/views/activity/activityList/chamberActivity.vue#L1053` |
 
 ## 六、共享组件与跨页跳转
 

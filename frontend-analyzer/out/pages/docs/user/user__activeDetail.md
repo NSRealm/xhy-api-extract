@@ -90,13 +90,22 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__activeDetail__c001__getSelfMemberPointList` | getActiveDetailList | `GET /admin/point/searchPoint` | `fb79f3244d...` | - | `src/views/member/memberList/active/activeDetail.vue#L258` |
-| `user__activeDetail__c002__deletePoint` | 删除 | `POST /admin/point/deletePoint` | `8e84306bb1...` | - | `src/views/member/memberList/active/activeDetail.vue#L331` |
-| `user__activeDetail__c003__deletePoint` | 删除 | `POST /admin/point/deletePoint` | `8e84306bb1...` | - | `src/views/member/memberList/active/activeDetail.vue#L353` |
-| `user__activeDetail__c004__updatePointExpire` | 确 定 | `POST /admin/point/updatePointExpire` | `e22436c1dc...` | if (!this.pointExpireIds.length) return this.$message.warning('请选择至少1条记录！'); | `src/views/member/memberList/active/activeDetail.vue#L405` |
-| `user__activeDetail__c005__pointRuleList` | getRuleList | `GET /admin/point/ruleList` | `36c190292d...` | - | `src/views/member/memberList/active/activeDetail.vue#L450` |
-| `user__activeDetail__c006__calPoint` | <top_level> | `POST /admin/point/calPoint` | `8a3f1d1532...` | - | `src/views/member/memberList/active/activeDetail.vue#L473` |
-| `user__activeDetail__c007__updatePointContent` | saveEdit | `POST /admin/point/updatePointContent` | `7d545c010e...` | if (!row.editContent \|\| row.editContent.trim() === '') { this.$message.warning('积分事项不能为空！'); return; ; if (row.editContent === row.content) { row.isEditing = false; return; } | `src/views/member/memberList/active/activeDetail.vue#L555` |
+| `user__activeDetail__c001__getSelfMemberPointList` | getActiveDetailList | `GET /admin/point/searchPoint` | `fb79f3244db51c3827b27016f0cb78fbeef6c2580d5b7d3af04b0d2eac34ef82` | - | `src/views/member/memberList/active/activeDetail.vue#L258` |
+| `user__activeDetail__c002__deletePoint` | 删除 | `POST /admin/point/deletePoint` | `8e84306bb107d990319111aa5ada928eb82fdfb2f6ee01dce0e7664a219b5d4d` | - | `src/views/member/memberList/active/activeDetail.vue#L331` |
+| `user__activeDetail__c003__deletePoint` | 删除 | `POST /admin/point/deletePoint` | `8e84306bb107d990319111aa5ada928eb82fdfb2f6ee01dce0e7664a219b5d4d` | - | `src/views/member/memberList/active/activeDetail.vue#L353` |
+| `user__activeDetail__c004__updatePointExpire` | 确 定 | `POST /admin/point/updatePointExpire` | `e22436c1dc866125be7e31978c89eb3a533103cf5a404c71c7ca6d857a271ac7` | if (!this.pointExpireIds.length) return this.$message.warning('请选择至少1条记录！'); | `src/views/member/memberList/active/activeDetail.vue#L405` |
+| `user__activeDetail__c005__pointRuleList` | getRuleList | `GET /admin/point/ruleList` | `36c190292db3f772f3588ce4a05f74374815b86e6ba37b191282a40b6cdf7263` | - | `src/views/member/memberList/active/activeDetail.vue#L450` |
+| `user__activeDetail__c006__calPoint` | <top_level> | `POST /admin/point/calPoint` | `8a3f1d15328db4025b513159b3815a11c2b462ce4e1694512483c4247fab43c2` | - | `src/views/member/memberList/active/activeDetail.vue#L473` |
+| `user__activeDetail__c007__updatePointContent` | saveEdit | `POST /admin/point/updatePointContent` | `7d545c010e0542adf33833fa88b37565c63a12c37bedac749dd5a3b5c08a9f73` | if (!row.editContent \|\| row.editContent.trim() === '') { this.$message.warning('积分事项不能为空！'); return; ; if (row.editContent === row.content) { row.isEditing = false; return; } | `src/views/member/memberList/active/activeDetail.vue#L555` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__activeDetail__c001__getSelfMemberPointList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L261` |
+| `user__activeDetail__c001__getSelfMemberPointList` | `data.count` | `count` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L266` |
+| `user__activeDetail__c001__getSelfMemberPointList` | `data.pointSum` | `pointSum` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L267` |
+| `user__activeDetail__c005__pointRuleList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L453` |
 
 ## 六、共享组件与跨页跳转
 

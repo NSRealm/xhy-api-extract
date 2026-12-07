@@ -76,10 +76,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__electionList__c001__electionList` | 初始化/加载 | `GET /admin/election/list` | `97556b092a...` | - | `src/views/activity/election/electionList.vue#L103-L107` |
-| `activitySet__electionList__c002__electionCopy` | 复制 | `POST /admin/election/copy` | `768af74f36...` | - | `src/views/activity/election/electionList.vue#L127` |
-| `activitySet__electionList__c003__electionDelete` | 删除 | `POST /admin/election/delete` | `e1c7eed99b...` | - | `src/views/activity/election/electionList.vue#L143` |
-| `activitySet__electionList__c004__sendElection` | el-button | `GET /admin/election/sendMessage` | `5e3759f939...` | - | `src/views/activity/election/electionList.vue#L191` |
+| `activitySet__electionList__c001__electionList` | 初始化/加载 | `GET /admin/election/list` | `97556b092a36a5a020d7cfcc8b2c3f779a67ef6e863c811688314fe77215a22c` | - | `src/views/activity/election/electionList.vue#L103-L107` |
+| `activitySet__electionList__c002__electionCopy` | 复制 | `POST /admin/election/copy` | `768af74f36b5cc52986a5f34f417d61e891eca816a593735f846e8d4d916befc` | - | `src/views/activity/election/electionList.vue#L127` |
+| `activitySet__electionList__c003__electionDelete` | 删除 | `POST /admin/election/delete` | `e1c7eed99bda8015407890c3ea265dffcfa22f36a4787837c57ef10b70187c31` | - | `src/views/activity/election/electionList.vue#L143` |
+| `activitySet__electionList__c004__sendElection` | el-button | `GET /admin/election/sendMessage` | `5e3759f939d7aba7ad01350bd757f5133f80cef2faa6caa3ce5f78215e88b5a3` | - | `src/views/activity/election/electionList.vue#L191` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__electionList__c001__electionList` | `data.list` | `list` | 是 | - | `src/views/activity/election/electionList.vue#L110` |
+| `activitySet__electionList__c001__electionList` | `data.count` | `count` | 是 | - | `src/views/activity/election/electionList.vue#L111` |
 
 ## 六、共享组件与跨页跳转
 

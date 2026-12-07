@@ -65,9 +65,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__pointRules__c001__pointRuleList` | getPointRuleList | `GET /admin/point/ruleList` | `36c190292d...` | - | `src/views/member/memberList/active/pointRules.vue#L290` |
-| `user__pointRules__c002__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/memberList/active/pointRules.vue#L307` |
-| `user__pointRules__c003__pointRuleDel` | 删除 | `POST /admin/point/deleteRule` | `facd6781bb...` | - | `src/views/member/memberList/active/pointRules.vue#L314` |
+| `user__pointRules__c001__pointRuleList` | getPointRuleList | `GET /admin/point/ruleList` | `36c190292db3f772f3588ce4a05f74374815b86e6ba37b191282a40b6cdf7263` | - | `src/views/member/memberList/active/pointRules.vue#L290` |
+| `user__pointRules__c002__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/memberList/active/pointRules.vue#L307` |
+| `user__pointRules__c003__pointRuleDel` | 删除 | `POST /admin/point/deleteRule` | `facd6781bb69acb9d4055a1662a05d176e01e2e89f12edc1dee7acfab966b280` | - | `src/views/member/memberList/active/pointRules.vue#L314` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__pointRules__c001__pointRuleList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/active/pointRules.vue#L293` |
+| `user__pointRules__c001__pointRuleList` | `data.total` | `total` | 是 | - | `src/views/member/memberList/active/pointRules.vue#L294` |
+| `user__pointRules__c002__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/active/pointRules.vue#L309` |
 
 ## 六、共享组件与跨页跳转
 

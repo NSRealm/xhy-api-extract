@@ -68,11 +68,20 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__relationList__c001__relationUserList` | 初始化/加载 | `GET /admin/relation/user/relations` | `05154a079e...` | - | `src/views/member/relation/relationList.vue#L222` |
-| `user__relationList__c002__relationUserDelete` | 删除 | `POST /admin/relation/user/delete` | `fe3ed66fae...` | - | `src/views/member/relation/relationList.vue#L239` |
-| `user__relationList__c003__relationUserCreate` | 确 定 | `POST /admin/relation/user/create` | `afbee9ca14...` | if (!params.r1) return this.$message.warning('请选择A方！') ; if (!params.r2) return this.$message.warning('请选择B方！') | `src/views/member/relation/relationList.vue#L270` |
-| `user__relationList__c004__relationList` | getRelationList | `GET /admin/relation/list` | `7f10fa3e78...` | - | `src/views/member/relation/relationList.vue#L288` |
-| `user__relationList__c005__relationUpdate` | 删除 | `POST /admin/relation/update` | `e9e38f8df0...` | - | `src/views/member/relation/relationList.vue#L342` |
+| `user__relationList__c001__relationUserList` | 初始化/加载 | `GET /admin/relation/user/relations` | `05154a079e9eee0b01a983be1a6bb648bcb1cf1b1e83986b0d2ddef41364bdb9` | - | `src/views/member/relation/relationList.vue#L222` |
+| `user__relationList__c002__relationUserDelete` | 删除 | `POST /admin/relation/user/delete` | `fe3ed66faea37fe311f7f59051b257aa21468fd2b75134a65ec4541eed65fd02` | - | `src/views/member/relation/relationList.vue#L239` |
+| `user__relationList__c003__relationUserCreate` | 确 定 | `POST /admin/relation/user/create` | `afbee9ca147dffe37c7528e458259d25cdf0a8904c9b0f798c092cc6024241db` | if (!params.r1) return this.$message.warning('请选择A方！') ; if (!params.r2) return this.$message.warning('请选择B方！') | `src/views/member/relation/relationList.vue#L270` |
+| `user__relationList__c004__relationList` | getRelationList | `GET /admin/relation/list` | `7f10fa3e783680c16bce57561ec34a0289b140070f82daecc3694dd0c88e743a` | - | `src/views/member/relation/relationList.vue#L288` |
+| `user__relationList__c005__relationUpdate` | 删除 | `POST /admin/relation/update` | `e9e38f8df0e4a382c0ed462de3461cb07cbddbde7bf2ca775fcb5cb9ce668968` | - | `src/views/member/relation/relationList.vue#L342` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__relationList__c001__relationUserList` | `data.list` | `list` | 是 | - | `src/views/member/relation/relationList.vue#L225` |
+| `user__relationList__c001__relationUserList` | `data.total` | `total` | 是 | - | `src/views/member/relation/relationList.vue#L226` |
+| `user__relationList__c004__relationList` | `data.list` | `list` | 是 | - | `src/views/member/relation/relationList.vue#L291` |
+| `user__relationList__c004__relationList` | `data.total` | `total` | 是 | - | `src/views/member/relation/relationList.vue#L292` |
 
 ## 六、共享组件与跨页跳转
 

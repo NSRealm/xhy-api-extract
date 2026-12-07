@@ -1,6 +1,6 @@
 # `/user/memberOfferAdd` — 会员管理 > 添加任职
 
-- **`pageId`**：`user__memberOfferAdd` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`COMPLEX`
+- **`pageId`**：`user__memberOfferAdd` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`BRANCHED`
 - **入口组件**：`src/views/member/memberOffer/memberOfferAdd.vue`
 - **生成方式**：`llm` · **横切规则**：`FE-ROUTE-01`, `FE-HTTP-01`, `FE-HTTP-02`, `FE-HTTP-03`, `FE-HTTP-04`, `FE-CACHE-01`
 - **源码证据**：`src/router/index.js#L1330-L1338`
@@ -30,14 +30,13 @@
 - 底部 `fixed-bottom-btn` 中的「提 交」按钮受 `v-perm="'memberOfferList.edit'"` 权限指令控制，同时绑定 `v-prevent-re-click` 防重复提交与 `:loading="loading"`；「返 回」按钮无权限限制。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：6 · 观测鉴权级别：`allowlist`, `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页直接调用及混入 `requestDataMixins` 涉及的 6 个后端接口均位于 `xhy-api` 服务，其中业务写/读接口经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token，静态地区/区号等公共字典接口按后端策略处于 `allowlist`；所有请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页直接关联 3 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
 
 ## 三、首屏初始化序列
 
-1. **[created]** 条件：无条件 → 解析 `query.branchId` 与 `query.memberType`，基于 `branchListMixin` 构建分会列表（剔除 `branchType === 3`），从 `xhyStorage` 读取草稿缓存 `memberOfferAddDataCache-${memberType}` 写入 `memberDataCache`，并调用 `getMemberJobList()` 按对应 `branchType` 请求 `memberJobList`（`type: 2, jobLevel: 0, branchId: -1`）。（覆盖 `callId`: user__memberOfferAdd__c005__memberJobList）；结果：将职务选项写入 `optionMap.jobId` 与 `optionMap.applyJob`，并准备已缓存的未提交草稿答案。 （证据：`src/views/member/memberOffer/memberOfferAdd.vue#L90-L106`, `src/views/member/memberOffer/memberOfferAdd.vue#L122-L124`, `src/views/member/memberOffer/memberOfferAdd.vue#L180-L197`）
+1. **[created]** 条件：无条件 → 解析 `query.branchId` 与 `query.memberType`，基于 `branchListMixin` 构建分会列表（剔除 `branchType === 3`），从 `xhyStorage` 读取草稿缓存 `memberOfferAddDataCache-${memberType}` 写入 `memberDataCache`，并调用 `getMemberJobList()` 按对应 `branchType` 请求 `memberJobList`（`type: 2, jobLevel: 0, branchId: -1`）。（覆盖 `callId`: user__memberOfferAdd__c002__memberJobList）；结果：将职务选项写入 `optionMap.jobId` 与 `optionMap.applyJob`，并准备已缓存的未提交草稿答案。 （证据：`src/views/member/memberOffer/memberOfferAdd.vue#L90-L106`, `src/views/member/memberOffer/memberOfferAdd.vue#L122-L124`, `src/views/member/memberOffer/memberOfferAdd.vue#L180-L197`）
 2. **[created]** 条件：在 `getMemberJobList()` 完成后执行 `getMemberFields()` → 调用 `requestDataMixins` 的 `getFormConfigMixin()`（若 Vuex `requestDataObj.formConfig` 未命中则经 `RequestCacheDecorator` 请求 `getFormConfig`）获取 `offerForm` 表单 ID，随后通过 `FormUtils.getFormPageList({ formId })` 拉取动态表单页，并在 `flag === 24` 页中为 `branchId` 字段回填默认分会名称与值。（覆盖 `callId`: user__memberOfferAdd__c001__getFormConfig）；结果：填充 `formPages` 并渲染多页动态任职表单 `multForm`。 （证据：`src/views/member/memberOffer/memberOfferAdd.vue#L108`, `src/views/member/memberOffer/memberOfferAdd.vue#L134-L159`, `src/common/mixins/requestDataMixins.js#L27-L37`）
-3. **[mixin_hook]** 条件：由本地混入 `requestDataMixins.js` 提供的公共字典方法（仅在被调用且对应 Vuex 缓存未命中时发起请求；本页脚本仅直接调用 `getFormConfigMixin`） → `requestDataMixins` 同时向组件注入 `getAreaPhoneMixin`（`GET /admin/region/allAreaMobileCode`）、`getRegionListMixin`（`GET /admin/region/regionList`）与 `getMemberLabelListMixin`（`GET /admin/tag/groupList`），均优先读取 Vuex 缓存，未命中时经 `RequestCacheDecorator(1s)` 请求后写回 Vuex。（覆盖 `callId`: user__memberOfferAdd__c002__getPhoneArea, user__memberOfferAdd__c003__regionList, user__memberOfferAdd__c004__getTagGroupList）；结果：在需要国际区号、省市区或会员标签字典且缓存缺失时按需加载并持久化到 Vuex。 （证据：`src/views/member/memberOffer/memberOfferAdd.vue#L50`, `src/common/mixins/requestDataMixins.js#L40-L86`）
 
 ## 四、用户核心交互流
 
@@ -45,7 +44,7 @@
 - **触发入口**：`选择会籍搜索框 / 表单内分会选择器 / 阴历开关` / `@change="changeMemberUser" / @changeBranchId="changeBranchId" / v-model="isLunarCalendar"`（`src/views/member/memberOffer/memberOfferAdd.vue#L5-L6`, `src/views/member/memberOffer/memberOfferAdd.vue#L11-L25`）
 - **前置条件**：当前账号具备 `memberOfferList.edit` 权限（否则控件处于禁用状态）。
   1. 条件：在 `chose-member-user` 中选择或清空会籍时 → 执行 `changeMemberUser(val)`，将 `val?.memberId || ''` 写入 `offerMemberId`（提交时作为 `linkId`）。 → 结果：绑定或解除该任职记录关联的既有会员 ID。 （`src/views/member/memberOffer/memberOfferAdd.vue#L168-L170`）
-  2. 条件：在 `multForm` 内切换分会触发 `changeBranchId(val, pageFirstId)` 时 → 更新 `memberBranchId = val`，调用 `getMemberJobList()`（若新分会的 `branchType` 与当前不同则重新请求 `memberJobList` 更新 `optionMap.jobId` / `optionMap.applyJob`），再调用 `this.$refs.memberFormPageRef.getJobIdOption(pageFirstId)` 联动刷新并清空表单中的职务选项。（`callId`: user__memberOfferAdd__c005__memberJobList） → 结果：表单职务下拉切换为新分会类型对应的职务列表。 （`src/views/member/memberOffer/memberOfferAdd.vue#L173-L197`）
+  2. 条件：在 `multForm` 内切换分会触发 `changeBranchId(val, pageFirstId)` 时 → 更新 `memberBranchId = val`，调用 `getMemberJobList()`（若新分会的 `branchType` 与当前不同则重新请求 `memberJobList` 更新 `optionMap.jobId` / `optionMap.applyJob`），再调用 `this.$refs.memberFormPageRef.getJobIdOption(pageFirstId)` 联动刷新并清空表单中的职务选项。（`callId`: user__memberOfferAdd__c002__memberJobList） → 结果：表单职务下拉切换为新分会类型对应的职务列表。 （`src/views/member/memberOffer/memberOfferAdd.vue#L173-L197`）
 
 ### 跳转所属行业管理页（`navigate_to_industry_management`）
 - **触发入口**：`行业` / `@click="goIndustryList"`（`src/views/member/memberOffer/memberOfferAdd.vue#L14-L16`）
@@ -56,7 +55,7 @@
 - **触发入口**：`提 交` / `@click="save()"`（`src/views/member/memberOffer/memberOfferAdd.vue#L30`）
 - **前置条件**：当前账号具备 `memberOfferList.edit` 按钮权限。；`multForm.getPageAnswer(false)` 必须通过表单校验（返回值不为 `-1`）。；个人信息页（`flag === 26`）中的 `user.mobile` 手机号码不能为空。
   1. 条件：点击「提 交」后 → 调用 `memberFormPageRef.getPageAnswer(false)` 采集并校验各页答案，经 `FormUtils.convertFormPagesToFlagMap` 拆分出 `flag=24`（`member` 基本信息）与 `flag=26`（`user` 个人信息，附带 `isLunarCalendar`）；校验 `user.mobile` 非空（为空则警告并自动展开 `flag=26` 面板）。 → 结果：组装 `shId`、`user`、`member`、`linkId: offerMemberId || -1` 请求体。 （`src/views/member/memberOffer/memberOfferAdd.vue#L200-L238`）
-  2. 条件：前端校验通过后执行 `addRequest(params)` → 开启 `loading`，移除本地草稿缓存（`xhyStorage.remove`），调用 `addOffer(params)` 创建任职记录。（`callId`: user__memberOfferAdd__c006__addOffer） → 结果：保存返回的 `offerId`，关闭 `loading` 并弹出成功确认框（仅显示「返回上级」按钮）。 （`src/views/member/memberOffer/memberOfferAdd.vue#L241-L253`）
+  2. 条件：前端校验通过后执行 `addRequest(params)` → 开启 `loading`，移除本地草稿缓存（`xhyStorage.remove`），调用 `addOffer(params)` 创建任职记录。（`callId`: user__memberOfferAdd__c003__addOffer） → 结果：保存返回的 `offerId`，关闭 `loading` 并弹出成功确认框（仅显示「返回上级」按钮）。 （`src/views/member/memberOffer/memberOfferAdd.vue#L241-L253`）
   3. 条件：成功弹窗中点击「返回上级」或关闭弹窗时 → 点击「返回上级」执行 `returnBack()` 关闭页签并返回上一页；若关闭/取消弹窗（进入 `.catch()`）则跳转 `/user/memberOfferView?id=<offerId>` 并调用 `this.$router.go(0)` 强制刷新。 → 结果：完成新增后返回任职列表或进入新建任职的详情视图页。 （`src/views/member/memberOffer/memberOfferAdd.vue#L249-L264`, `src/common/mixin.js#L423-L426`）
 
 ### 点击返回关闭当前页签（`return_previous_page`）
@@ -69,12 +68,16 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__memberOfferAdd__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
-| `user__memberOfferAdd__c002__getPhoneArea` | getAreaPhoneMixin | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L46` |
-| `user__memberOfferAdd__c003__regionList` | getRegionListMixin | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/common/mixins/requestDataMixins.js#L59` |
-| `user__memberOfferAdd__c004__getTagGroupList` | getMemberLabelListMixin | `GET /admin/tag/groupList` | `27d8d26078...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L77-L81` |
-| `user__memberOfferAdd__c005__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed9...` | if (this.branchType === branchType) return; | `src/views/member/memberOffer/memberOfferAdd.vue#L193` |
-| `user__memberOfferAdd__c006__addOffer` | addRequest | `POST /admin/memberOffer/addOffer` | `971eec0ad0...` | - | `src/views/member/memberOffer/memberOfferAdd.vue#L245` |
+| `user__memberOfferAdd__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
+| `user__memberOfferAdd__c002__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | if (this.branchType === branchType) return; | `src/views/member/memberOffer/memberOfferAdd.vue#L193` |
+| `user__memberOfferAdd__c003__addOffer` | addRequest | `POST /admin/memberOffer/addOffer` | `971eec0ad012d4a6a21fee7c9a545cfaa8bc777103727ee024b312b8637aaad3` | - | `src/views/member/memberOffer/memberOfferAdd.vue#L245` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__memberOfferAdd__c002__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberOffer/memberOfferAdd.vue#L195` |
+| `user__memberOfferAdd__c002__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberOffer/memberOfferAdd.vue#L196` |
 
 ## 六、共享组件与跨页跳转
 

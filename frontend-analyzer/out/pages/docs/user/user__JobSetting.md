@@ -91,21 +91,36 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__JobSetting__c001__updateRole` | 确 定 | `POST /admin/role/updateRole` | `abfffe76fb...` | - | `src/views/member/jobSetting.vue#L651` |
-| `user__JobSetting__c002__getRoleList` | getRoleList | `GET /admin/role/list` | `d0b11412a1...` | - | `src/views/member/jobSetting.vue#L679-L682` |
-| `user__JobSetting__c003__classificationList` | getMemberNoTagList | `GET /admin/classification/getList` | `965f01305c...` | - | `src/views/member/jobSetting.vue#L691-L696` |
-| `user__JobSetting__c004__memberJobList` | getMemberLevelList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/jobSetting.vue#L704-L708` |
-| `user__JobSetting__c005__memberJobList` | 请选择角色等级 | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/jobSetting.vue#L759` |
-| `user__JobSetting__c006__memberJobDelete` | requestDelete | `POST /admin/job/delete` | `0d892442e8...` | - | `src/views/member/jobSetting.vue#L778-L781` |
-| `user__JobSetting__c007__memberJobForbid` | requestforbidden | `POST /admin/job/forbid` | `0c89fba026...` | - | `src/views/member/jobSetting.vue#L789-L793` |
-| `user__JobSetting__c008__memberJobUpdate` | requestUpdate | `POST /admin/job/{*}/update` | `3ce53077b7...` | - | `src/views/member/jobSetting.vue#L801` |
-| `user__JobSetting__c009__memberJobAdd` | requestAdd | `POST /admin/job/add` | `a394614354...` | - | `src/views/member/jobSetting.vue#L809` |
-| `user__JobSetting__c010__resetJobSort` | 重置排序 | `GET /admin/job/resetJobSort` | `c4323bd506...` | - | `src/views/member/jobSetting.vue#L818` |
-| `user__JobSetting__c011__memberJobList` | getDiscountJobs | `GET /admin/job/listV2` | `ec6caabed9...` | if (this.jobType === 2) | `src/views/member/jobSetting.vue#L1066` |
-| `user__JobSetting__c012__memberJobsByBranch` | getDiscountJobs | `GET /admin/job/memberJobs` | `76a17e9ba2...` | if (this.jobType === 2) { // 任职职务数据库固定 branch_id=0；branchType 传 0 表示不按机构类型过滤，一次取全部 let res = await memberJobLi | `src/views/member/jobSetting.vue#L1076` |
-| `user__JobSetting__c013__globalConfig` | getCouponConfig | `GET /admin/chamberConfig/globalConfig` | `c74ce41a79...` | if (!couponConfig) | `src/views/member/jobSetting.vue#L1094` |
-| `user__JobSetting__c014__getChamberDiscount` | _getChamberDiscount | `GET /admin/chamber/getChamberDiscount` | `eec9167dc3...` | - | `src/views/member/jobSetting.vue#L1109` |
-| `user__JobSetting__c015__saveChamberDiscount` | 确 定 | `POST /admin/chamber/saveChamberDiscount` | `8e2bf96f87...` | - | `src/views/member/jobSetting.vue#L1129-L1136` |
+| `user__JobSetting__c001__updateRole` | 确 定 | `POST /admin/role/updateRole` | `abfffe76fbacbbe9f86febd8cb6a29b25a99379e128580140af2caee06d3fabd` | - | `src/views/member/jobSetting.vue#L651` |
+| `user__JobSetting__c002__getRoleList` | getRoleList | `GET /admin/role/list` | `d0b11412a10fcaef187b58b5550194a47a6e5eed96e6a7aa4df7ade6a0f55b25` | - | `src/views/member/jobSetting.vue#L679-L682` |
+| `user__JobSetting__c003__classificationList` | getMemberNoTagList | `GET /admin/classification/getList` | `965f01305ce57eca1eed12ea263c3adaeace41e3e5ee142ae1e3a17804b2c62b` | - | `src/views/member/jobSetting.vue#L691-L696` |
+| `user__JobSetting__c004__memberJobList` | getMemberLevelList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/jobSetting.vue#L704-L708` |
+| `user__JobSetting__c005__memberJobList` | 请选择角色等级 | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/jobSetting.vue#L759` |
+| `user__JobSetting__c006__memberJobDelete` | requestDelete | `POST /admin/job/delete` | `0d892442e837c57f23a13b2eef8d7040a39bcb260331b95ab24a525a6c964563` | - | `src/views/member/jobSetting.vue#L778-L781` |
+| `user__JobSetting__c007__memberJobForbid` | requestforbidden | `POST /admin/job/forbid` | `0c89fba0265068bf740eb491e855d120f2aaa357af714b1aa978214b219cd8b1` | - | `src/views/member/jobSetting.vue#L789-L793` |
+| `user__JobSetting__c008__memberJobUpdate` | requestUpdate | `POST /admin/job/{*}/update` | `3ce53077b7121e564a7d9510c39a05370e5e32f678417d876a281afe959ca2c2` | - | `src/views/member/jobSetting.vue#L801` |
+| `user__JobSetting__c009__memberJobAdd` | requestAdd | `POST /admin/job/add` | `a394614354d77a6b61cf654edebeaae9f7c27cd42a9b6f1cde33b4977fc22b62` | - | `src/views/member/jobSetting.vue#L809` |
+| `user__JobSetting__c010__resetJobSort` | 重置排序 | `GET /admin/job/resetJobSort` | `c4323bd50662c238d7799b5ed3a6bba46b60a55304076ab3cac618ea7b80033b` | - | `src/views/member/jobSetting.vue#L818` |
+| `user__JobSetting__c011__memberJobList` | getDiscountJobs | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | if (this.jobType === 2) | `src/views/member/jobSetting.vue#L1066` |
+| `user__JobSetting__c012__memberJobsByBranch` | getDiscountJobs | `GET /admin/job/memberJobs` | `76a17e9ba23705c7bbd1195a89960993d84b0e6f8de95bb530512c2915793dcf` | if (this.jobType === 2) { // 任职职务数据库固定 branch_id=0；branchType 传 0 表示不按机构类型过滤，一次取全部 let res = await memberJobLi | `src/views/member/jobSetting.vue#L1076` |
+| `user__JobSetting__c013__globalConfig` | getCouponConfig | `GET /admin/chamberConfig/globalConfig` | `c74ce41a7914b00ea3ed122f9cda336b7918befc211c639d58d2204ac9f20fd0` | if (!couponConfig) | `src/views/member/jobSetting.vue#L1094` |
+| `user__JobSetting__c014__getChamberDiscount` | _getChamberDiscount | `GET /admin/chamber/getChamberDiscount` | `eec9167dc36e1f5ea3242afc4ceb5b66d677e3a07cd50002c70a2492848e844f` | - | `src/views/member/jobSetting.vue#L1109` |
+| `user__JobSetting__c015__saveChamberDiscount` | 确 定 | `POST /admin/chamber/saveChamberDiscount` | `8e2bf96f8725015335ff1f386e31c83e7c1240f6eee27e2f6396d20d00bf6c9a` | - | `src/views/member/jobSetting.vue#L1129-L1136` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__JobSetting__c003__classificationList` | `data.list` | `list` | 是 | - | `src/views/member/jobSetting.vue#L699` |
+| `user__JobSetting__c004__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/jobSetting.vue#L710` |
+| `user__JobSetting__c005__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/jobSetting.vue#L763` |
+| `user__JobSetting__c005__memberJobList` | `data.count` | `count` | 是 | - | `src/views/member/jobSetting.vue#L764` |
+| `user__JobSetting__c011__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/jobSetting.vue#L1067` |
+| `user__JobSetting__c013__globalConfig` | `data.couponConfig` | `couponConfig` | 是 | - | `src/views/member/jobSetting.vue#L1099` |
+| `user__JobSetting__c013__globalConfig` | `data.couponConfig` | `couponConfig` | 是 | - | `src/views/member/jobSetting.vue#L1100` |
+| `user__JobSetting__c014__getChamberDiscount` | `data.config` | `config` | 是 | - | `src/views/member/jobSetting.vue#L1110` |
+| `user__JobSetting__c014__getChamberDiscount` | `data.id` | `id` | 是 | - | `src/views/member/jobSetting.vue#L1110` |
+| `user__JobSetting__c014__getChamberDiscount` | `data.config` | `config` | 是 | - | `src/views/member/jobSetting.vue#L1111` |
 
 ## 六、共享组件与跨页跳转
 

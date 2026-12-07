@@ -64,13 +64,23 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__pastMemberAdd__c001__classificationList` | 初始化 | `GET /admin/classification/getList` | `965f01305c...` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L422` |
-| `user__pastMemberAdd__c002__regionList` | getRegionList | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L491` |
-| `user__pastMemberAdd__c003__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L548-L555` |
-| `user__pastMemberAdd__c004__sessionDetail` | requestDetail | `GET /admin/chamberSession/sessionDetail` | `62bebef6d7...` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L571` |
-| `user__pastMemberAdd__c005__updateSession` | updateUser | `POST /admin/chamberSession/updateSession` | `6eb95f5502...` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L654` |
-| `user__pastMemberAdd__c006__addSession` | addUser | `POST /admin/chamberSession/addSession` | `dc538051ef...` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L673` |
-| `user__pastMemberAdd__c007__getPhoneArea` | getAreaPhone | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L698` |
+| `user__pastMemberAdd__c001__classificationList` | 初始化 | `GET /admin/classification/getList` | `965f01305ce57eca1eed12ea263c3adaeace41e3e5ee142ae1e3a17804b2c62b` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L422` |
+| `user__pastMemberAdd__c002__regionList` | getRegionList | `GET /admin/region/regionList` | `c5a9e598ea4806caf3c3079800e3f3aa12b79326d4ef7f052db3dd00c3519d39` | else of if (this.$store.state.regionList.length) | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L491` |
+| `user__pastMemberAdd__c003__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L548-L555` |
+| `user__pastMemberAdd__c004__sessionDetail` | requestDetail | `GET /admin/chamberSession/sessionDetail` | `62bebef6d7453f3ac2fed8beb54f4bd8bb3751009fa5ed8fcede9e2bbe3f2434` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L571` |
+| `user__pastMemberAdd__c005__updateSession` | updateUser | `POST /admin/chamberSession/updateSession` | `6eb95f5502337737a9d4331366e4ec4f0d211ebfe3e3c2ff08b9cde88b74da05` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L654` |
+| `user__pastMemberAdd__c006__addSession` | addUser | `POST /admin/chamberSession/addSession` | `dc538051ef839a99e259e3422dd18d99cd559e406455f0cc8a901582c95d65a5` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L673` |
+| `user__pastMemberAdd__c007__getPhoneArea` | getAreaPhone | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba57530c3601b3cafa30fc041f90e5729348bb61d6bfcbe49c2d67ed` | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L698` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__pastMemberAdd__c003__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L558` |
+| `user__pastMemberAdd__c003__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L560` |
+| `user__pastMemberAdd__c004__sessionDetail` | `data.memberSession` | `memberSession` | 是 | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L574` |
+| `user__pastMemberAdd__c004__sessionDetail` | `data.memberSessionExpandFieldValue` | `memberSessionExpandFieldValue` | 是 | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L579` |
+| `user__pastMemberAdd__c004__sessionDetail` | `data.memberSession.memberType` | `memberSession.memberType` | 是 | - | `src/views/member/memberList/pastMember/pastMemberAdd.vue#L580` |
 
 ## 六、共享组件与跨页跳转
 

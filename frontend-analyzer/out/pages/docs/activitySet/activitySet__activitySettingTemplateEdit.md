@@ -92,11 +92,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activitySettingTemplateEdit__c001__activitySettingTemplateDetail` | 初始化/加载 | `GET /admin/activitySettingTemplate/{*}` | `cf3af1ddce...` | if (XhyUtils.isIdEmpty(id)) { this.$message.warning('模板不存在') return this.returnBack() } | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L840` |
-| `activitySet__activitySettingTemplateEdit__c002__activitySettingTemplateDefaults` | 初始化/加载 | `GET /admin/activitySettingTemplate/defaults` | `3d0f04f580...` | if (XhyUtils.isIdEmpty(id)) { this.$message.warning('模板不存在') return this.returnBack() } | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L841` |
-| `activitySet__activitySettingTemplateEdit__c003__getTagGroupList` | fetchTagGroups | `GET /admin/tag/groupList` | `27d8d26078...` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L882` |
-| `activitySet__activitySettingTemplateEdit__c004__serveList` | fetchMemberServiceList | `GET /admin/member/service/list` | `a5c2af4a4c...` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L891` |
-| `activitySet__activitySettingTemplateEdit__c005__activitySettingTemplateSaveSettings` | 保 存 | `POST /admin/activitySettingTemplate/{*}/saveSettings` | `79499bab96...` | if (!this.validateCompanyDiscount()) return | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L1113-L1115` |
+| `activitySet__activitySettingTemplateEdit__c001__activitySettingTemplateDetail` | 初始化/加载 | `GET /admin/activitySettingTemplate/{*}` | `cf3af1ddce7dabb32253ea9d9b8ef2c7ef34748b0a1179c3b340c47e9633a85d` | if (XhyUtils.isIdEmpty(id)) { this.$message.warning('模板不存在') return this.returnBack() } | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L840` |
+| `activitySet__activitySettingTemplateEdit__c002__activitySettingTemplateDefaults` | 初始化/加载 | `GET /admin/activitySettingTemplate/defaults` | `3d0f04f5807262c28ed87c28c043b7c83867c6c606c1a998f38f50e279a6cae3` | if (XhyUtils.isIdEmpty(id)) { this.$message.warning('模板不存在') return this.returnBack() } | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L841` |
+| `activitySet__activitySettingTemplateEdit__c003__getTagGroupList` | fetchTagGroups | `GET /admin/tag/groupList` | `27d8d26078a403b8fce0c37488d0581ee3acbe1df9017b69fbd41ebb97d09bc4` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L882` |
+| `activitySet__activitySettingTemplateEdit__c004__serveList` | fetchMemberServiceList | `GET /admin/member/service/list` | `a5c2af4a4c7ce105a1065ddd802fe9dff8ef9b991a1d7a4aee3bba73e30055a2` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L891` |
+| `activitySet__activitySettingTemplateEdit__c005__activitySettingTemplateSaveSettings` | 保 存 | `POST /admin/activitySettingTemplate/{*}/saveSettings` | `79499bab9636fff57b4498e95fc58fa49d8800ba67c3d167033df4732fb85c99` | if (!this.validateCompanyDiscount()) return | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L1113-L1115` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__activitySettingTemplateEdit__c003__getTagGroupList` | `data.list` | `list` | 是 | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateEdit.vue#L884` |
 
 ## 六、共享组件与跨页跳转
 

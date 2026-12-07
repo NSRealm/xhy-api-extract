@@ -87,14 +87,27 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__worksList__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c057...` | - | `src/views/activity/contribute/worksList.vue#L313-L316` |
-| `activitySet__worksList__c002__updateViewAndLikeDisplay` | saveViewAndLikeDisplay | `GET /admin/worksCommission/updateViewAndLikeDisplay` | `0b6cc86eb3...` | if (type === 'saveViewDisplay' && this.viewDisplay === row.viewDisplay) { this.viewDisplay = '' return ; if (type === 'saveLikeDisplay' && this.likeDisplay === row.likeDisplay) ... | `src/views/activity/contribute/worksList.vue#L346` |
-| `activitySet__worksList__c003__exportWorkCommissions` | 导出 带附件 不带附件 | `GET /admin/worksCommission/exportWorkCommissions` | `6f572fb5eb...` | if(!command) return; | `src/views/activity/contribute/worksList.vue#L381` |
-| `activitySet__worksList__c004__worksCommissionList` | 初始化/加载 | `GET /admin/worksCommission/list` | `f739d3b2a1...` | if (!this.questionnaireId) return; | `src/views/activity/contribute/worksList.vue#L405` |
-| `activitySet__worksList__c005__worksCommissionDelete` | 删除 | `POST /admin/worksCommission/delete` | `42a78b4294...` | - | `src/views/activity/contribute/worksList.vue#L440` |
-| `activitySet__worksList__c006__worksCommissionDetail` | workDetail | `GET /admin/worksCommission/detail` | `92be4f8e1d...` | - | `src/views/activity/contribute/worksList.vue#L464` |
-| `activitySet__worksList__c007__worksCommissionAudit` | 提交 | `POST /admin/worksCommission/audit` | `5750a0e7b0...` | if(remark.length > 500) return this.$message.warning('作品点评不能超过500字'); | `src/views/activity/contribute/worksList.vue#L483` |
-| `activitySet__worksList__c008__worksCommissionList` | getCurrentWork | `GET /admin/worksCommission/list` | `f739d3b2a1...` | - | `src/views/activity/contribute/worksList.vue#L514` |
+| `activitySet__worksList__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c0575ef23f1ca3bc79e087dcc52dcdbfb34be8ebe36b87a430c7e3199f` | - | `src/views/activity/contribute/worksList.vue#L313-L316` |
+| `activitySet__worksList__c002__updateViewAndLikeDisplay` | saveViewAndLikeDisplay | `GET /admin/worksCommission/updateViewAndLikeDisplay` | `0b6cc86eb3b006140eb9d7bbb26275e62e3ee08e5d0ac6a586abb14e532810fb` | if (type === 'saveViewDisplay' && this.viewDisplay === row.viewDisplay) { this.viewDisplay = '' return ; if (type === 'saveLikeDisplay' && this.likeDisplay === row.likeDisplay) ... | `src/views/activity/contribute/worksList.vue#L346` |
+| `activitySet__worksList__c003__exportWorkCommissions` | 导出 带附件 不带附件 | `GET /admin/worksCommission/exportWorkCommissions` | `6f572fb5ebaa486c10c3431d4854c931bede54ab4eb16449b94c51b115e9e076` | if(!command) return; | `src/views/activity/contribute/worksList.vue#L381` |
+| `activitySet__worksList__c004__worksCommissionList` | 初始化/加载 | `GET /admin/worksCommission/list` | `f739d3b2a1988e8a9cbc2854055e8da5a312a57a852073de54cd652236dc3687` | if (!this.questionnaireId) return; | `src/views/activity/contribute/worksList.vue#L405` |
+| `activitySet__worksList__c005__worksCommissionDelete` | 删除 | `POST /admin/worksCommission/delete` | `42a78b4294f365d6a855f6a34f50fc3827496b3ef6fa3c28e3f2fce6f5020d2d` | - | `src/views/activity/contribute/worksList.vue#L440` |
+| `activitySet__worksList__c006__worksCommissionDetail` | workDetail | `GET /admin/worksCommission/detail` | `92be4f8e1db6c2d50395b54fbdf2afc5cb4ae111d9346cd012f3a1df27f3ad79` | - | `src/views/activity/contribute/worksList.vue#L464` |
+| `activitySet__worksList__c007__worksCommissionAudit` | 提交 | `POST /admin/worksCommission/audit` | `5750a0e7b048c6a767394820124d7baa723c7e66d845a495f6d8a4e5faf29a67` | if(remark.length > 500) return this.$message.warning('作品点评不能超过500字'); | `src/views/activity/contribute/worksList.vue#L483` |
+| `activitySet__worksList__c008__worksCommissionList` | getCurrentWork | `GET /admin/worksCommission/list` | `f739d3b2a1988e8a9cbc2854055e8da5a312a57a852073de54cd652236dc3687` | - | `src/views/activity/contribute/worksList.vue#L514` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__worksList__c001__detailList` | `data.formId` | `formId` | 是 | - | `src/views/activity/contribute/worksList.vue#L319` |
+| `activitySet__worksList__c004__worksCommissionList` | `data.list` | `list` | 是 | - | `src/views/activity/contribute/worksList.vue#L408` |
+| `activitySet__worksList__c004__worksCommissionList` | `data.total` | `total` | 是 | - | `src/views/activity/contribute/worksList.vue#L409` |
+| `activitySet__worksList__c006__worksCommissionDetail` | `data.auditStatus` | `auditStatus` | 是 | - | `src/views/activity/contribute/worksList.vue#L468` |
+| `activitySet__worksList__c006__worksCommissionDetail` | `data.auditStatus` | `auditStatus` | 是 | - | `src/views/activity/contribute/worksList.vue#L471` |
+| `activitySet__worksList__c006__worksCommissionDetail` | `data.prizeResult` | `prizeResult` | 是 | - | `src/views/activity/contribute/worksList.vue#L472` |
+| `activitySet__worksList__c008__worksCommissionList` | `data.list` | `list` | 是 | - | `src/views/activity/contribute/worksList.vue#L517` |
+| `activitySet__worksList__c008__worksCommissionList` | `data.total` | `total` | 是 | - | `src/views/activity/contribute/worksList.vue#L523` |
 
 ## 六、共享组件与跨页跳转
 

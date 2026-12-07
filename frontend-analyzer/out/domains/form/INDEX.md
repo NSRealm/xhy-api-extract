@@ -8,7 +8,7 @@
 | `pageId` | 类型 | 路由路径 | 菜单标题 | 复杂度 | API数 | 共享组件 | 入/出度 |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: |
 | `form` | `layout` | `/form` | - | `BRANCHED` | 0 | 1 | 0/0 |
-| `form__fieldIntegration` | `page` | `/form/fieldIntegration` | 字段管理 | `COMPLEX` | 10 | 7 | 10/1 |
+| `form__fieldIntegration` | `page` | `/form/fieldIntegration` | 字段管理 | `COMPLEX` | 4 | 7 | 10/1 |
 | `form__fieldLayoutSort` | `page` | `/form/fieldLayoutSort` | 字段排版 | `BRANCHED` | 1 | 1 | 0/0 |
-| `form__setFormField` | `page` | `/form/setFormField` | 表单字段设置 | `BRANCHED` | 4 | 2 | 1/0 |
+| `form__setFormField` | `page` | `/form/setFormField` | 表单字段设置 | `BRANCHED` | 1 | 2 | 1/0 |
 | `form__subFormList` | `page` | `/form/subFormList` | 子表单设置 | `BRANCHED` | 0 | 1 | 0/0 |

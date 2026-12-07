@@ -30,13 +30,12 @@
 - 底部固定操作栏 `<fixed-bottom-btn>` 中的「保 存」按钮在提交期间通过 `:loading="loading"` 展示加载态。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：4 · 观测鉴权级别：`allowlist`, `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页经局部混入 `requestDataMixins` 关联的 4 个已匹配后端接口均归属 `xhy-api` 服务，后端鉴权覆盖 `allowlist` 与 Spring Security `AuthenticationFilter` + `TokenAuthenticationManager`（Bearer Token 校验）；请求经全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名，并叠加 1 秒防并发缓存 `RequestCacheDecorator` 与 Vuex 字典缓存。
+- 命中后端路由数：1 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页直接关联 1 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：无条件（若 Vuex `requestDataObj.formConfig` 未命中缓存则发起后端请求） → 读取 `this.$route.query.id` 赋值 `actRowId`，调用 `getUserDetail()` -> `this.getFormConfigMixin()`（经 `RequestCacheDecorator` 请求 `getFormConfig` 并写回 Vuex `REQUEST_DATA_Obj`）获取 `formRes.activityDocForm` 作为 `actFormId`，随后调用 `FormUtils.getFirstFieldList({ shId, formId, recordId })` 拉取动态字段配置并在 `finally` 中关闭 `requestLoading`。（覆盖 `callId`: activitySet__documentSetEdit__c001__getFormConfig）；结果：填充 `actFormContent` 满足 `v-if="actFormContent.length"` 条件并挂载 `form-list` 展示可编辑文档字段，同时底部挂载 `fixed-bottom-btn` 操作条。 （证据：`src/views/pc/documentSet/documentSetEdit.vue#L6-L18`, `src/views/pc/documentSet/documentSetEdit.vue#L58-L82`, `src/common/mixins/requestDataMixins.js#L27-L37`）
-2. **[mixin_hook]** 条件：当通过局部混入 `src/common/mixins/requestDataMixins.js` 暴露的字典加载方法被调用且对应 Vuex 缓存未命中时（国际区号 `phoneOptions`、省市区 `regionList.length === 0`、会员标签 `memberLabelOptions`） → 分别经 `RequestCacheDecorator(apiFn, {cacheTimeSec: 1})` 按需请求 `getPhoneArea`、`regionList`、`getTagGroupList` 并将结果提交至 Vuex（`REQUEST_DATA_Obj` 或 `regionList`）缓存。（覆盖 `callId`: activitySet__documentSetEdit__c002__getPhoneArea, activitySet__documentSetEdit__c003__regionList, activitySet__documentSetEdit__c004__getTagGroupList）；结果：为动态表单字段（手机号区号、省市区、会员标签等）提供去重且会话内复用的静态字典缓存。 （证据：`src/views/pc/documentSet/documentSetEdit.vue#L24`, `src/views/pc/documentSet/documentSetEdit.vue#L33`, `src/common/mixins/requestDataMixins.js#L40-L86`）
 
 ## 四、用户核心交互流
 
@@ -55,10 +54,7 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__documentSetEdit__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
-| `activitySet__documentSetEdit__c002__getPhoneArea` | getAreaPhoneMixin | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L46` |
-| `activitySet__documentSetEdit__c003__regionList` | getRegionListMixin | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/common/mixins/requestDataMixins.js#L59` |
-| `activitySet__documentSetEdit__c004__getTagGroupList` | getMemberLabelListMixin | `GET /admin/tag/groupList` | `27d8d26078...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L77-L81` |
+| `activitySet__documentSetEdit__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
 
 ## 六、共享组件与跨页跳转
 

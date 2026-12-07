@@ -8,7 +8,7 @@
 | `pageId` | 类型 | 路由路径 | 菜单标题 | 复杂度 | API数 | 共享组件 | 入/出度 |
 | --- | --- | --- | --- | --- | ---: | ---: | ---: |
 | `finance` | `layout` | `/finance` | 财务管理 | `BRANCHED` | 0 | 1 | 0/0 |
-| `finance__PayRecord` | `page` | `/finance/PayRecord` | 财务管理 > 会费缴纳 | `COMPLEX` | 11 | 4 | 0/4 |
+| `finance__PayRecord` | `page` | `/finance/PayRecord` | 财务管理 > 会费缴纳 | `COMPLEX` | 8 | 4 | 0/4 |
 | `finance__donateList` | `page` | `/finance/donateList` | 财务管理 > 捐款列表 | `COMPLEX` | 6 | 0 | 1/1 |
 | `finance__goldCoupons` | `page` | `/finance/goldCoupons` | 财务管理 > 代金券 | `BRANCHED` | 4 | 4 | 1/1 |
 | `finance__invoiceOperateLog` | `page` | `/finance/invoiceOperateLog` | 财务管理 > 发票流水 | `BRANCHED` | 2 | 0 | 1/0 |

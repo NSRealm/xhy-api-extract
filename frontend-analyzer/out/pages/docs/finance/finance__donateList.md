@@ -79,12 +79,19 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `finance__donateList__c001__donateExport` | 导出 | `GET /admin/activity_donate/export` | `fd5ff31c69...` | - | `src/views/finance/donate/donateList.vue#L168-L171` |
-| `finance__donateList__c002__people_member` | remoteMethod | `GET /admin/user/getUserListByKeyword` | `21500c76e2...` | if (!query) { this.userList = []; return } | `src/views/finance/donate/donateList.vue#L207` |
-| `finance__donateList__c003__list` | requestList | `GET /admin/activity_donate/list` | `36162d06dc...` | - | `src/views/finance/donate/donateList.vue#L249-L254` |
-| `finance__donateList__c004__add` | _add | `POST /admin/activity_donate/add` | `b7d63e66b4...` | - | `src/views/finance/donate/donateList.vue#L314` |
-| `finance__donateList__c005__delete` | 删除 | `POST /admin/activity_donate/delete` | `3b26a582bd...` | - | `src/views/finance/donate/donateList.vue#L336-L339` |
-| `finance__donateList__c006__update` | _updateD | `POST /admin/activity_donate/update` | `9d238f60c5...` | - | `src/views/finance/donate/donateList.vue#L385` |
+| `finance__donateList__c001__donateExport` | 导出 | `GET /admin/activity_donate/export` | `fd5ff31c6981abb4fb997d70e6d0f38a1f4285c425c44cb9f21d5c119fdef14c` | - | `src/views/finance/donate/donateList.vue#L168-L171` |
+| `finance__donateList__c002__people_member` | remoteMethod | `GET /admin/user/getUserListByKeyword` | `21500c76e2bfcdabac53952a94a3b71708974087b2aac3c05061a9a128eb85fe` | if (!query) { this.userList = []; return } | `src/views/finance/donate/donateList.vue#L207` |
+| `finance__donateList__c003__list` | requestList | `GET /admin/activity_donate/list` | `36162d06dc206dc74643eb32076d490dfa5c0fabfc50cbc8a7b364ff44f24c43` | - | `src/views/finance/donate/donateList.vue#L249-L254` |
+| `finance__donateList__c004__add` | _add | `POST /admin/activity_donate/add` | `b7d63e66b4ebec18b978f26ae918ef6f6deb8ace01e5dd7159528769b5bc127a` | - | `src/views/finance/donate/donateList.vue#L314` |
+| `finance__donateList__c005__delete` | 删除 | `POST /admin/activity_donate/delete` | `3b26a582bd837357c3c5a94d70e3fed3647bef3a550064d8becaa0ce73ff8104` | - | `src/views/finance/donate/donateList.vue#L336-L339` |
+| `finance__donateList__c006__update` | _updateD | `POST /admin/activity_donate/update` | `9d238f60c53c39e82d1f4a2ff6e496a014096ccfd22596d1660774b2da9d69e9` | - | `src/views/finance/donate/donateList.vue#L385` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `finance__donateList__c003__list` | `data.list` | `list` | 是 | - | `src/views/finance/donate/donateList.vue#L257` |
+| `finance__donateList__c003__list` | `data.count` | `count` | 是 | - | `src/views/finance/donate/donateList.vue#L263` |
 
 ## 六、共享组件与跨页跳转
 

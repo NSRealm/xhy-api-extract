@@ -54,8 +54,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__answerPercent__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c057...` | - | `src/views/activity/question/answerPercent.vue#L89-L92` |
-| `activitySet__answerPercent__c002__answerStats` | getPercent | `GET /admin/form/answerStat` | `f63c8783ce...` | - | `src/views/activity/question/answerPercent.vue#L128-L132` |
+| `activitySet__answerPercent__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c0575ef23f1ca3bc79e087dcc52dcdbfb34be8ebe36b87a430c7e3199f` | - | `src/views/activity/question/answerPercent.vue#L89-L92` |
+| `activitySet__answerPercent__c002__answerStats` | getPercent | `GET /admin/form/answerStat` | `f63c8783ce0a8ad166fbb73ce517b78a73c75db7b9371e95cb01ecd97f60f06d` | - | `src/views/activity/question/answerPercent.vue#L128-L132` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__answerPercent__c001__detailList` | `data.title` | `title` | 是 | - | `src/views/activity/question/answerPercent.vue#L95` |
+| `activitySet__answerPercent__c001__detailList` | `data.formId` | `formId` | 是 | - | `src/views/activity/question/answerPercent.vue#L96` |
 
 ## 六、共享组件与跨页跳转
 

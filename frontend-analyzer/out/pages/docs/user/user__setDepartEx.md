@@ -31,27 +31,26 @@
 - 「添加入会字段」弹窗中候选字段多选区按 `v-if="allFields.length"` 与 `v-else`（「暂无数据」）切换展示。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：9 · 观测鉴权级别：`allowlist`, `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页在契约中关联的 9 个后端接口均位于 `xhy-api` 服务：其中省市区及国际区号查询接口（`/admin/region/regionList`、`/admin/region/allAreaMobileCode`）允许匿名白名单访问（`allowlist`），其余 7 个表单配置、标签分组、会员职务及入会字段/等级配置接口均经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：6 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页直接关联 6 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
 
 ## 三、首屏初始化序列
 
-1. **[created]** 条件：解析 `query` 参数；仅在 `Number(applyType) === 12`（`hasSettle`）时调用 `getFormConfigMixin()`；仅在 `!this.isDepartMode` 时调用 `getJobList()` → 读取 `applyType`、`memberType`、`formId`：若 `hasSettle` 为真则调用 `requestDataMixins.getFormConfigMixin()`（优先读 Vuex `requestDataObj.formConfig`，未命中时经 `RequestCacheDecorator` 请求 `getFormConfig`）取 `settleApplyForm` 作为 `formId`，否则直接使用 `query.formId` 并挂载共享组件 `xhy-form`（`comp__components__xhyForm__xhyForm`）；在共享组件的非退会模式（`!isDepartMode`）下还会初始化调用 `getJobList()` 拉取会员等级列表 `memberJobList`。（覆盖 `callId`: user__setDepartEx__c001__getFormConfig, user__setDepartEx__c007__memberJobList）；结果：确定 `formId` 与 `showType`，当 `formId` 非空时渲染 `xhy-form` 执行退会表单字段可视化配置；在非退会模式下同步初始化候选会员等级 `allJobList`。 （证据：`src/views/member/audit/setJoinEx.vue#L3-L6`, `src/views/member/audit/setJoinEx.vue#L202-L223`, `src/views/member/audit/setJoinEx.vue#L262-L273`, `src/common/mixins/requestDataMixins.js#L27-L37`）
-2. **[mixin_hook]** 条件：局部混入 `src/common/mixins/requestDataMixins.js` 提供的缓存字典读取能力；仅在对应方法被调用且 Vuex 缓存未命中时发起实际请求 → 提供 `getAreaPhoneMixin`（调用 `getPhoneArea`）、`getRegionListMixin`（当 `state.regionList` 为空时调用 `regionList`）与 `getMemberLabelListMixin`（调用 `getTagGroupList`），均经 `RequestCacheDecorator(..., { cacheTimeSec: 1 })` 防并发重复请求并将结果回填至 Vuex（`REQUEST_DATA_Obj` / `regionList`）。（覆盖 `callId`: user__setDepartEx__c002__getPhoneArea, user__setDepartEx__c003__regionList, user__setDepartEx__c004__getTagGroupList）；结果：为表单组件与页面复用逻辑按需提供国际区号、省市区及会员标签分组的 Vuex 级字典缓存。 （证据：`src/views/member/audit/setJoinEx.vue#L97-L102`, `src/common/mixins/requestDataMixins.js#L40-L86`）
+1. **[created]** 条件：解析 `query` 参数；仅在 `Number(applyType) === 12`（`hasSettle`）时调用 `getFormConfigMixin()`；仅在 `!this.isDepartMode` 时调用 `getJobList()` → 读取 `applyType`、`memberType`、`formId`：若 `hasSettle` 为真则调用 `requestDataMixins.getFormConfigMixin()`（优先读 Vuex `requestDataObj.formConfig`，未命中时经 `RequestCacheDecorator` 请求 `getFormConfig`）取 `settleApplyForm` 作为 `formId`，否则直接使用 `query.formId` 并挂载共享组件 `xhy-form`（`comp__components__xhyForm__xhyForm`）；在共享组件的非退会模式（`!isDepartMode`）下还会初始化调用 `getJobList()` 拉取会员等级列表 `memberJobList`。（覆盖 `callId`: user__setDepartEx__c001__getFormConfig, user__setDepartEx__c004__memberJobList）；结果：确定 `formId` 与 `showType`，当 `formId` 非空时渲染 `xhy-form` 执行退会表单字段可视化配置；在非退会模式下同步初始化候选会员等级 `allJobList`。 （证据：`src/views/member/audit/setJoinEx.vue#L3-L6`, `src/views/member/audit/setJoinEx.vue#L202-L223`, `src/views/member/audit/setJoinEx.vue#L262-L273`, `src/common/mixins/requestDataMixins.js#L27-L37`）
 
 ## 四、用户核心交互流
 
 ### 复用组件内的申请等级设置（切换分会、新增及删除可申请等级）（`manage_apply_jobs_in_shared_component`）
 - **触发入口**：`等级设置 -> 分支机构下拉 / 选择等级 -> 确定 / 等级标签关闭图标` / `@click.stop="setUpdateNoteVis" / @change="handleChangeBranch" / @click="choseDialog" / @click="confirmChoseJob()" / @close="handleClose(item)"`（`src/views/member/audit/setJoinEx.vue#L14-L62`）
 - **前置条件**：入口按钮受 `v-if="!isDepartMode"` 与 `v-if="formId"` 控制：在 `/user/setDepartEx` 退会模式下不展示，仅在共享组件 `setJoinEx.vue` 用于非退会路由时可触发。；「分支机构」筛选下拉仅在 `v-if="$independentBranch"` 成立时显示。；确认添加等级前必须至少勾选一个等级（`choseJobs.length > 0`）；删除等级需通过 `$confirm` 二次确认。
-  1. 条件：点击「等级设置」打开弹窗或切换独立分会下拉（`handleChangeBranch`）时 → 并行调用 `getJobList()`（`memberJobList`）与 `getApplyJobs()`（`applyJobs`），按当前 `branchId`、`showType` 拉取全部候选等级与当前已配置申请等级。（`callId`: user__setDepartEx__c007__memberJobList, user__setDepartEx__c008__applyJobs） → 结果：更新 `allJobList` 与 `applyJobList`，并通过计算属性 `choseJobList` 过滤出尚未添加且匹配会员类型的可选等级。 （`src/views/member/audit/setJoinEx.vue#L189-L199`, `src/views/member/audit/setJoinEx.vue#L252-L285`）
-  2. 条件：点击「选择等级」并勾选 `choseJobs` 后点击「确定」（未勾选则警告「请选择等级！」） → 调用 `confirmChoseJob()` 将逗号拼接的 `jobIds`、`showType`、`branchId` 提交至 `updateApplyJobs`；返回 `errno === 0` 时关闭选择弹窗并重新调用 `getApplyJobs()`。（`callId`: user__setDepartEx__c006__updateApplyJobs, user__setDepartEx__c008__applyJobs） → 结果：新增申请等级生效并刷新弹窗内已选等级标签列表。 （`src/views/member/audit/setJoinEx.vue#L232-L250`）
-  3. 条件：点击已配置等级标签关闭按钮并确认 `$confirm` 弹窗后 → 调用 `handleClose(row)` 提交 `deleteApplyJob`（`jobId`、`showType`、`branchId`）；返回 `errno === 0` 时重新调用 `getApplyJobs()`。（`callId`: user__setDepartEx__c005__deleteApplyJob, user__setDepartEx__c008__applyJobs） → 结果：移除目标申请等级并同步刷新已配置列表。 （`src/views/member/audit/setJoinEx.vue#L226-L231`）
+  1. 条件：点击「等级设置」打开弹窗或切换独立分会下拉（`handleChangeBranch`）时 → 并行调用 `getJobList()`（`memberJobList`）与 `getApplyJobs()`（`applyJobs`），按当前 `branchId`、`showType` 拉取全部候选等级与当前已配置申请等级。（`callId`: user__setDepartEx__c004__memberJobList, user__setDepartEx__c005__applyJobs） → 结果：更新 `allJobList` 与 `applyJobList`，并通过计算属性 `choseJobList` 过滤出尚未添加且匹配会员类型的可选等级。 （`src/views/member/audit/setJoinEx.vue#L189-L199`, `src/views/member/audit/setJoinEx.vue#L252-L285`）
+  2. 条件：点击「选择等级」并勾选 `choseJobs` 后点击「确定」（未勾选则警告「请选择等级！」） → 调用 `confirmChoseJob()` 将逗号拼接的 `jobIds`、`showType`、`branchId` 提交至 `updateApplyJobs`；返回 `errno === 0` 时关闭选择弹窗并重新调用 `getApplyJobs()`。（`callId`: user__setDepartEx__c003__updateApplyJobs, user__setDepartEx__c005__applyJobs） → 结果：新增申请等级生效并刷新弹窗内已选等级标签列表。 （`src/views/member/audit/setJoinEx.vue#L232-L250`）
+  3. 条件：点击已配置等级标签关闭按钮并确认 `$confirm` 弹窗后 → 调用 `handleClose(row)` 提交 `deleteApplyJob`（`jobId`、`showType`、`branchId`）；返回 `errno === 0` 时重新调用 `getApplyJobs()`。（`callId`: user__setDepartEx__c002__deleteApplyJob, user__setDepartEx__c005__applyJobs） → 结果：移除目标申请等级并同步刷新已配置列表。 （`src/views/member/audit/setJoinEx.vue#L226-L231`）
 
 ### 复用组件内「添加入会字段」弹窗批量提交字段（`add_apply_fields_dialog`）
 - **触发入口**：`添加入会字段弹窗「确 定 / 取 消」` / `@click="addFields" / @click="closeAddFields"`（`src/views/member/audit/setJoinEx.vue#L64-L82`）
 - **前置条件**：弹窗 `addFieldsVis` 处于打开状态；点击「确 定」前必须至少勾选一项字段（`allFieldsVal.length > 0`）。
-  1. 条件：点击「确 定」且 `allFieldsVal.length > 0` 时（未勾选则警告「请至少选择一项进行添加！」） → 调用 `addFields()` 携带 `shId`、`fieldIds`（逗号拼接）、`memberType: this.showType` 与 `fieldType` 提交 `addApplyField`；成功时关闭弹窗并调用 `$refs.xhyFormRef.getConfigList()` 刷新 `xhy-form` 配置（点击「取 消」则清空勾选、关闭弹窗并刷新 `xhyFormRef.getConfigList()`）。（`callId`: user__setDepartEx__c009__addApplyField） → 结果：所选字段添加至表单配置并刷新共享表单设计器视图。 （`src/views/member/audit/setJoinEx.vue#L287-L306`）
+  1. 条件：点击「确 定」且 `allFieldsVal.length > 0` 时（未勾选则警告「请至少选择一项进行添加！」） → 调用 `addFields()` 携带 `shId`、`fieldIds`（逗号拼接）、`memberType: this.showType` 与 `fieldType` 提交 `addApplyField`；成功时关闭弹窗并调用 `$refs.xhyFormRef.getConfigList()` 刷新 `xhy-form` 配置（点击「取 消」则清空勾选、关闭弹窗并刷新 `xhyFormRef.getConfigList()`）。（`callId`: user__setDepartEx__c006__addApplyField） → 结果：所选字段添加至表单配置并刷新共享表单设计器视图。 （`src/views/member/audit/setJoinEx.vue#L287-L306`）
 
 ### 复用组件内跳转会员字段管理页（`navigate_to_member_field_config`）
 - **触发入口**：`会员字段` / `@click="goMemberForm()"`（`src/views/member/audit/setJoinEx.vue#L8-L12`）
@@ -63,15 +62,18 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__setDepartEx__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
-| `user__setDepartEx__c002__getPhoneArea` | getAreaPhoneMixin | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L46` |
-| `user__setDepartEx__c003__regionList` | getRegionListMixin | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/common/mixins/requestDataMixins.js#L59` |
-| `user__setDepartEx__c004__getTagGroupList` | getMemberLabelListMixin | `GET /admin/tag/groupList` | `27d8d26078...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L77-L81` |
-| `user__setDepartEx__c005__deleteApplyJob` | handleClose | `POST /admin/job/deleteApplyJob` | `f5a47fcde5...` | - | `src/views/member/audit/setJoinEx.vue#L228` |
-| `user__setDepartEx__c006__updateApplyJobs` | 确定 | `POST /admin/job/updateApplyJobs` | `9f2eb01469...` | if (!this.choseJobs.length) return this.$message.warning('请选择等级！') | `src/views/member/audit/setJoinEx.vue#L239-L243` |
-| `user__setDepartEx__c007__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/audit/setJoinEx.vue#L263-L269` |
-| `user__setDepartEx__c008__applyJobs` | getApplyJobs | `GET /admin/job/applyJobs` | `9798cdb33f...` | - | `src/views/member/audit/setJoinEx.vue#L276-L280` |
-| `user__setDepartEx__c009__addApplyField` | 确 定 | `POST /admin/form/addApplyField` | `34c4ee9862...` | if(!this.allFieldsVal.length) return this.$message.warning('请至少选择一项进行添加！') | `src/views/member/audit/setJoinEx.vue#L295` |
+| `user__setDepartEx__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
+| `user__setDepartEx__c002__deleteApplyJob` | handleClose | `POST /admin/job/deleteApplyJob` | `f5a47fcde5f32dc4da0364c3ffa56fba6507eb86283c77200ae47cafea230861` | - | `src/views/member/audit/setJoinEx.vue#L228` |
+| `user__setDepartEx__c003__updateApplyJobs` | 确定 | `POST /admin/job/updateApplyJobs` | `9f2eb014696ac5db95caa018e5c2461d2932ca4089d8a7db3fa3739ad9d6ec28` | if (!this.choseJobs.length) return this.$message.warning('请选择等级！') | `src/views/member/audit/setJoinEx.vue#L239-L243` |
+| `user__setDepartEx__c004__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/audit/setJoinEx.vue#L263-L269` |
+| `user__setDepartEx__c005__applyJobs` | getApplyJobs | `GET /admin/job/applyJobs` | `9798cdb33fb56d231a666011b442aedfc4c3af2016c1292089c4b124ec530899` | - | `src/views/member/audit/setJoinEx.vue#L276-L280` |
+| `user__setDepartEx__c006__addApplyField` | 确 定 | `POST /admin/form/addApplyField` | `34c4ee98625eda0cf2cd28e7cbb862962426b00638a3830515fb8f70265c7ece` | if(!this.allFieldsVal.length) return this.$message.warning('请至少选择一项进行添加！') | `src/views/member/audit/setJoinEx.vue#L295` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__setDepartEx__c004__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/audit/setJoinEx.vue#L271` |
 
 ## 六、共享组件与跨页跳转
 

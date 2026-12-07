@@ -73,16 +73,31 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__electionEdit__c001__electionDetail` | getElection | `GET /admin/election/detail` | `bfd55cabca...` | - | `src/views/activity/election/electionEdit.vue#L260` |
-| `activitySet__electionEdit__c002__getSendUserInfos` | getShowUserList | `GET /admin/receiptMessage/getSendUserInfos` | `b5b3126582...` | if (!userList \|\| userList.length === 0) { this.showUserList = []; return; } | `src/views/activity/election/electionEdit.vue#L288` |
-| `activitySet__electionEdit__c003__saveElectionOptions` | 确 定 | `POST /admin/election/saveElectionOptions` | `35f69d0113...` | if (!this.$numVerify.nonnegative(this.option.electionNum)) { return this.$message.warning('评选数量应为正整数'); ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L323` |
-| `activitySet__electionEdit__c004__deleteElectionOptions` | el-button | `POST /admin/election/deleteElectionOptions` | `d1a5cc39b5...` | if (this.electionOpt.length === 1) return this.$message.warning('至少保留一个') ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L343` |
-| `activitySet__electionEdit__c005__saveElectionSubject` | 确 定 | `POST /admin/election/saveElectionSubject` | `3a788cc0cc...` | if (this.sub.subjectDesc.length > 5000) return this.$message.warning('详细太长，请缩短一些！') ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L378` |
-| `activitySet__electionEdit__c006__deleteElectionSubject` | el-button | `POST /admin/election/deleteElectionSubject` | `5dc53f0721...` | if (this.subjects.length === 1) return this.$message.warning('至少保留一个') ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L398` |
-| `activitySet__electionEdit__c007__saveElectionUsers` | 确 定 | `POST /admin/election/saveElectionUsers` | `5067594062...` | if (!this.sendUserList.length) return this.$message.warning('请选择投票人！') ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L422` |
-| `activitySet__electionEdit__c008__electionCreate` | 提交 | `POST /admin/election/create` | `f43e13b0da...` | if (!this.subjects.length) return this.$message.warning('请添加候选对象！') ; if (this.election.isLimitUser && !userIds.length) return this.$message.warning('请选择投票人！'); | `src/views/activity/election/electionEdit.vue#L449` |
-| `activitySet__electionEdit__c009__saveElection` | 保存基本信息 | `POST /admin/election/saveElection` | `deb9fe8df4...` | if (election === -1) return; | `src/views/activity/election/electionEdit.vue#L475` |
-| `activitySet__electionEdit__c010__updateIsLimitUser` | updateIsLimitUserStatus | `GET /admin/election/updateIsLimitUser` | `a9cd4f1ad1...` | if (!this.election.id) { // 如果是新建选举，不需要调用API return; } | `src/views/activity/election/electionEdit.vue#L491` |
+| `activitySet__electionEdit__c001__electionDetail` | getElection | `GET /admin/election/detail` | `bfd55cabcacc37a0b4229d802dbedf3068e899734359b4e07e2280da37a60455` | - | `src/views/activity/election/electionEdit.vue#L260` |
+| `activitySet__electionEdit__c002__getSendUserInfos` | getShowUserList | `GET /admin/receiptMessage/getSendUserInfos` | `b5b3126582777209a179657fd5b0738d5eceb5c5ef7306ad0db4fb5d94f58a4c` | if (!userList \|\| userList.length === 0) { this.showUserList = []; return; } | `src/views/activity/election/electionEdit.vue#L288` |
+| `activitySet__electionEdit__c003__saveElectionOptions` | 确 定 | `POST /admin/election/saveElectionOptions` | `35f69d0113af7708698aa41df8f079ad4198350a2ccb3c8fab0e75d453e29cc4` | if (!this.$numVerify.nonnegative(this.option.electionNum)) { return this.$message.warning('评选数量应为正整数'); ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L323` |
+| `activitySet__electionEdit__c004__deleteElectionOptions` | el-button | `POST /admin/election/deleteElectionOptions` | `d1a5cc39b58eadf104ac4be2300c02e53a712d74fc3f0ee5e1d9c76a8ee96b79` | if (this.electionOpt.length === 1) return this.$message.warning('至少保留一个') ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L343` |
+| `activitySet__electionEdit__c005__saveElectionSubject` | 确 定 | `POST /admin/election/saveElectionSubject` | `3a788cc0cc60e7f64103c3abec94a99117725582c43783a1f69a641903e0adaa` | if (this.sub.subjectDesc.length > 5000) return this.$message.warning('详细太长，请缩短一些！') ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L378` |
+| `activitySet__electionEdit__c006__deleteElectionSubject` | el-button | `POST /admin/election/deleteElectionSubject` | `5dc53f07218bb16f05d6449af5f6d6c77ae79c783fe1b7915a2a7889965e9dc3` | if (this.subjects.length === 1) return this.$message.warning('至少保留一个') ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L398` |
+| `activitySet__electionEdit__c007__saveElectionUsers` | 确 定 | `POST /admin/election/saveElectionUsers` | `506759406255a59f0328d22bf591508ce2bfd583c8a10122b1a4f5cf2f65eff4` | if (!this.sendUserList.length) return this.$message.warning('请选择投票人！') ; if (this.election.id) | `src/views/activity/election/electionEdit.vue#L422` |
+| `activitySet__electionEdit__c008__electionCreate` | 提交 | `POST /admin/election/create` | `f43e13b0da13421496db01c14d47a06d32e8e22f8e8bf24b4742641a276bbf48` | if (!this.subjects.length) return this.$message.warning('请添加候选对象！') ; if (this.election.isLimitUser && !userIds.length) return this.$message.warning('请选择投票人！'); | `src/views/activity/election/electionEdit.vue#L449` |
+| `activitySet__electionEdit__c009__saveElection` | 保存基本信息 | `POST /admin/election/saveElection` | `deb9fe8df43eabcb90df47db69b70ffe9648750264e7e40999d59759d528ccb6` | if (election === -1) return; | `src/views/activity/election/electionEdit.vue#L475` |
+| `activitySet__electionEdit__c010__updateIsLimitUser` | updateIsLimitUserStatus | `GET /admin/election/updateIsLimitUser` | `a9cd4f1ad1a42176da2baf6d1781793c17cc26ec2216ca4e6f198b453e578a0c` | if (!this.election.id) { // 如果是新建选举，不需要调用API return; } | `src/views/activity/election/electionEdit.vue#L491` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__electionEdit__c001__electionDetail` | `data.election.id` | `election.id` | 是 | - | `src/views/activity/election/electionEdit.vue#L264` |
+| `activitySet__electionEdit__c001__electionDetail` | `data.election.title` | `election.title` | 是 | - | `src/views/activity/election/electionEdit.vue#L265` |
+| `activitySet__electionEdit__c001__electionDetail` | `data.election.startTime` | `election.startTime` | 是 | - | `src/views/activity/election/electionEdit.vue#L266` |
+| `activitySet__electionEdit__c001__electionDetail` | `data.election.endTime` | `election.endTime` | 是 | - | `src/views/activity/election/electionEdit.vue#L267` |
+| `activitySet__electionEdit__c001__electionDetail` | `data.election.handSigned` | `election.handSigned` | 是 | - | `src/views/activity/election/electionEdit.vue#L268` |
+| `activitySet__electionEdit__c001__electionDetail` | `data.election.isLimitUser` | `election.isLimitUser` | 是 | - | `src/views/activity/election/electionEdit.vue#L269` |
+| `activitySet__electionEdit__c001__electionDetail` | `data.electionOptions` | `electionOptions` | 是 | - | `src/views/activity/election/electionEdit.vue#L272` |
+| `activitySet__electionEdit__c001__electionDetail` | `data.electionSubjects` | `electionSubjects` | 是 | - | `src/views/activity/election/electionEdit.vue#L273` |
+| `activitySet__electionEdit__c001__electionDetail` | `data.userIds` | `userIds` | 是 | - | `src/views/activity/election/electionEdit.vue#L274` |
+| `activitySet__electionEdit__c005__saveElectionSubject` | `data.id` | `id` | 是 | - | `src/views/activity/election/electionEdit.vue#L381` |
 
 ## 六、共享组件与跨页跳转
 

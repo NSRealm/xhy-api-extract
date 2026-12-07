@@ -59,8 +59,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__userRank__c001__userRank` | 初始化/加载 | `GET /admin/dailyAnswer/userRank` | `9d59c2fe1d...` | - | `src/views/activity/dailyQuestion/userRank.vue#L73` |
-| `activitySet__userRank__c002__exportUserRank` | 导出 | `GET /admin/dailyAnswer/exportUserRank` | `3bdf8718f4...` | - | `src/views/activity/dailyQuestion/userRank.vue#L96-L99` |
+| `activitySet__userRank__c001__userRank` | 初始化/加载 | `GET /admin/dailyAnswer/userRank` | `9d59c2fe1d2fa51e62863031bdb69f51023260f53a5ada6badda25e0050f784c` | - | `src/views/activity/dailyQuestion/userRank.vue#L73` |
+| `activitySet__userRank__c002__exportUserRank` | 导出 | `GET /admin/dailyAnswer/exportUserRank` | `3bdf8718f47230384da5b9eeefa5cc375309a17943bd5064856b17fdd9d211fa` | - | `src/views/activity/dailyQuestion/userRank.vue#L96-L99` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__userRank__c001__userRank` | `data.list` | `list` | 是 | - | `src/views/activity/dailyQuestion/userRank.vue#L77` |
+| `activitySet__userRank__c001__userRank` | `data.total` | `total` | 是 | - | `src/views/activity/dailyQuestion/userRank.vue#L78` |
 
 ## 六、共享组件与跨页跳转
 

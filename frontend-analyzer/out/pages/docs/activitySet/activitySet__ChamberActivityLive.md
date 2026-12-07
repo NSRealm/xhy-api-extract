@@ -54,7 +54,13 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__ChamberActivityLive__c001__activityDetail` | 初始化/加载 | `GET /admin/activity/{*}/detailV3` | `675ee4dc95...` | if (!this.id) return; | `src/views/activity/activityList/chamberActivityLive.vue#L90` |
+| `activitySet__ChamberActivityLive__c001__activityDetail` | 初始化/加载 | `GET /admin/activity/{*}/detailV3` | `675ee4dc9551bc3916c62ba16a89e963407f02b37dcd060eae934284721e76fc` | if (!this.id) return; | `src/views/activity/activityList/chamberActivityLive.vue#L90` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__ChamberActivityLive__c001__activityDetail` | `<untraceable>` | `activityType` | 否 | `src/views/activity/activityList/constants/activityEditConstants.js#flattenActivityDetailVo` | `src/views/activity/activityList/chamberActivityLive.vue#L95` |
 
 ## 六、共享组件与跨页跳转
 

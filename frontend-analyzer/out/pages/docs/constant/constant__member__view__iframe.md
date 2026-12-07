@@ -62,9 +62,27 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `constant__member__view__iframe__c001__memberDetail` | 初始化/加载 | `GET /admin/user/memberDetail` | `b5bfb22c7b...` | - | `src/views/iframe/MemberViewIframe.vue#L172-L175` |
-| `constant__member__view__iframe__c002__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/iframe/MemberViewIframe.vue#L239-L246` |
-| `constant__member__view__iframe__c003__applyJobs` | getMemberJobList | `GET /admin/job/applyJobs` | `9798cdb33f...` | - | `src/views/iframe/MemberViewIframe.vue#L250-L254` |
+| `constant__member__view__iframe__c001__memberDetail` | 初始化/加载 | `GET /admin/user/memberDetail` | `b5bfb22c7b9e697d5a1cb9d97b3d8a8c149521005b8ff577112b3211973c6ba1` | - | `src/views/iframe/MemberViewIframe.vue#L172-L175` |
+| `constant__member__view__iframe__c002__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/iframe/MemberViewIframe.vue#L239-L246` |
+| `constant__member__view__iframe__c003__applyJobs` | getMemberJobList | `GET /admin/job/applyJobs` | `9798cdb33fb56d231a666011b442aedfc4c3af2016c1292089c4b124ec530899` | - | `src/views/iframe/MemberViewIframe.vue#L250-L254` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `constant__member__view__iframe__c001__memberDetail` | `data.memberType` | `memberType` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L180` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.companyId` | `companyId` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L181` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.userId` | `userId` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L182` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.branchId` | `branchId` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L184` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.showType` | `showType` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L185` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.mcId` | `mcId` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L186` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.fee` | `fee` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L187` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.certId` | `certId` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L188` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.indentityList` | `indentityList` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L190` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.isLunarCalendar` | `isLunarCalendar` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L191` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.contactTagMap` | `contactTagMap` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L192` |
+| `constant__member__view__iframe__c001__memberDetail` | `data.formPages` | `formPages` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L195` |
+| `constant__member__view__iframe__c002__memberJobList` | `data.list` | `list` | 是 | - | `src/views/iframe/MemberViewIframe.vue#L248` |
 
 ## 六、共享组件与跨页跳转
 

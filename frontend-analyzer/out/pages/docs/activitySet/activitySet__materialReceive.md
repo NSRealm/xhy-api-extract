@@ -59,7 +59,14 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__materialReceive__c001__materialReceives` | 初始化/加载 | `GET /admin/signUp/materialReceives` | `f30b56b43e...` | - | `src/views/activity/activityList/materialReceive.vue#L123` |
+| `activitySet__materialReceive__c001__materialReceives` | 初始化/加载 | `GET /admin/signUp/materialReceives` | `f30b56b43e5c9d73b777acfdf9577a01da53c89399428957f4aee9a0617c35c7` | - | `src/views/activity/activityList/materialReceive.vue#L123` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__materialReceive__c001__materialReceives` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/materialReceive.vue#L126` |
+| `activitySet__materialReceive__c001__materialReceives` | `data.total` | `total` | 是 | - | `src/views/activity/activityList/materialReceive.vue#L127` |
 
 ## 六、共享组件与跨页跳转
 

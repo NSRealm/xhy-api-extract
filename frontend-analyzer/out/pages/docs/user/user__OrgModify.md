@@ -71,10 +71,16 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__OrgModify__c001__organizationDetail` | requestDetail | `GET /admin/organization/detail` | `3616732f94...` | if (!this.currentOrgId) return; | `src/views/member/organization/orgModify.vue#L156-L159` |
-| `user__OrgModify__c002__memberJobList` | 选择{{ showJobName }} | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/organization/orgModify.vue#L204` |
-| `user__OrgModify__c003__organizationUpdate` | 提 交 | `POST /admin/organization/update` | `05d23c366e...` | if (this.loading) return; ; if (this.currentOrgId) | `src/views/member/organization/orgModify.vue#L250` |
-| `user__OrgModify__c004__organizationAdd` | 提 交 | `POST /admin/organization/add` | `43dd190cf6...` | if (this.loading) return; ; else of if (this.currentOrgId) | `src/views/member/organization/orgModify.vue#L252` |
+| `user__OrgModify__c001__organizationDetail` | requestDetail | `GET /admin/organization/detail` | `3616732f94caa77887878c131d269950dfd22e905c396db4010f0b472eaa70ba` | if (!this.currentOrgId) return; | `src/views/member/organization/orgModify.vue#L156-L159` |
+| `user__OrgModify__c002__memberJobList` | 选择{{ showJobName }} | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/organization/orgModify.vue#L204` |
+| `user__OrgModify__c003__organizationUpdate` | 提 交 | `POST /admin/organization/update` | `05d23c366e1da15706a2d5f63675acbfb373f494a792eea3a13924abb0b47896` | if (this.loading) return; ; if (this.currentOrgId) | `src/views/member/organization/orgModify.vue#L250` |
+| `user__OrgModify__c004__organizationAdd` | 提 交 | `POST /admin/organization/add` | `43dd190cf6b129057501a9f99e53b2d792244788576798f88982bcb043ea3bd5` | if (this.loading) return; ; else of if (this.currentOrgId) | `src/views/member/organization/orgModify.vue#L252` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__OrgModify__c002__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/organization/orgModify.vue#L208` |
 
 ## 六、共享组件与跨页跳转
 

@@ -64,13 +64,15 @@
     - 四层权限作用域准确率 **≥ 95%**（0 例把“菜单隐藏”误判为“禁止 URL 直达”）；
     - L2 条件与交互顺序断言精确率 **≥ 98%**（0 严重幻觉）、召回率 **≥ 85%**。
 
-### Phase 3：全量分片扩跑（剩余 ~19 域 + 共享组件摘要）（2~4 天）
-- 按复杂度分级（`COMPLEX` / `BRANCHED` / `SIMPLE_CRUD` / `TRIVIAL`）与 8~10 个互斥分片（`F01 ~ F10`）并行生成；`redirect` / 纯 `layout` 已由 Phase 1 确定性生成，无需进 LLM 队列。
-- 先写隔离暂存区 `out/staging/<shard>/`，通过 `--shard --exact-shard --strict` 后合入 `out/pages/narratives/`。
-- **退出门禁**：全量 ~450 路由 + 共享组件契约卡 **100% 严格核验通过**，渲染全量 `CATALOG.md` 与逐页 Markdown。
+### Phase 3：全量分片扩跑（剩余 20 域 284 页路由行为说明）（2~4 天）
+- 按业务域内聚与复杂度均衡切分为 **10 个互斥分片（`F01 ~ F10`）** 及 37 个子分片并行生成（详见 [06-phase3-execution-guide.md](06-phase3-execution-guide.md)）；`redirect` 与共享 `Home.vue` 壳 `layout`（共 33 条）已由 Phase 1 确定性生成，无需进 LLM 队列。
+- 先写隔离暂存区 `out/staging/<shard>/`，通过 `verify_frontend_narratives.py --exact-shard --strict` 与 `audit_phase3_shard.py --strict` 后，经幂等合入脚本 `merge_phase3_shard.py` 合入 `out/pages/narratives/`。
+- **共享组件范围口径（方案 A）**：全量 272 张共享业务组件契约卡（`out/components/*.json`）已在 Phase 1 完成 100% 确定性提取与 `jschon` 强校验；为防止 Phase 3 范围膨胀，共享组件卡的可选 LLM `behaviorSummary` 明确延期至 **Phase 4 按需补充（优先 Top-51 `apiCalls >= 5` 核心共享组件）**，不作为 Phase 3 阻塞门禁。
+- **退出门禁**：全量 458 条路由行为说明 **100% 严格核验通过**，渲染全量 458 篇逐页 Markdown 与 22 域 `CATALOG.md`，通过 `scripts/verify_phase3_exit.py` 一键终审（含 `console-main` 源码 SHA-256 密码学只读复核）。
 
-### Phase 4：前端 v1 冻结 + 二期跨页旅程与 RAG 联合评测
-- 冻结产出 `out/RELEASE-fe-v1.json`（含 SHA-256、`console-main` 源码快照指纹、锁定的后端 `RELEASE-v1.json` snapshot）与 `docs/05-release-fe-v1-freeze.md`。
+### Phase 4：前端 v1 冻结 + 共享组件核心摘要（按需）+ 二期跨页旅程与 RAG 联合评测
+- 冻结产出 `out/RELEASE-fe-v1.json`（含 SHA-256、`console-main` 源码快照指纹、锁定的后端 `RELEASE-v1.json` snapshot）与 `docs/07-release-fe-v1-freeze.md`。
+- 按需为 Top-51 核心共享业务组件（`apiCalls >= 5`）补充经证据校验的 `behaviorSummary`。
 - 二期基于已验证的逐页文档与 `nav-graph.json`，为 Top-6 核心业务域（活动、会员、财务/发票、申报、培训/证书、系统设置）生成 LLM 跨页旅程文档，并与后端 v1 语料开展端到端 RAG 联合检索回归评测。
 
 ---

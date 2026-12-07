@@ -71,9 +71,16 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__cardPrintConfig__c001__getPrinterSetting` | getConfig | `GET /admin/activity/getPrinterSetting` | `2bdc190c33...` | - | `src/views/activity/activityList/sign/cardPrintConfig.vue#L361-L364` |
-| `activitySet__cardPrintConfig__c002__savePrinterSetting` | 保存配置 | `POST /admin/activity/savePrinterSetting` | `30577cdac9...` | - | `src/views/activity/activityList/sign/cardPrintConfig.vue#L396-L400` |
-| `activitySet__cardPrintConfig__c003__resourceList` | getResourceList | `GET /admin/banquet/resourceList` | `7609d6db00...` | - | `src/views/activity/activityList/sign/cardPrintConfig.vue#L450-L453` |
+| `activitySet__cardPrintConfig__c001__getPrinterSetting` | getConfig | `GET /admin/activity/getPrinterSetting` | `2bdc190c33aaa10d9b6432d592881649eaeee141ae9ed51afe287ae57d2d1849` | - | `src/views/activity/activityList/sign/cardPrintConfig.vue#L361-L364` |
+| `activitySet__cardPrintConfig__c002__savePrinterSetting` | 保存配置 | `POST /admin/activity/savePrinterSetting` | `30577cdac909d2c4148c86c6091148bb715a103f258babc5fb5a72c4d42e724e` | - | `src/views/activity/activityList/sign/cardPrintConfig.vue#L396-L400` |
+| `activitySet__cardPrintConfig__c003__resourceList` | getResourceList | `GET /admin/banquet/resourceList` | `7609d6db009183592c6af6aa929ab46b37b8b5378ff414a6333d2ee5cac7bffd` | - | `src/views/activity/activityList/sign/cardPrintConfig.vue#L450-L453` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__cardPrintConfig__c001__getPrinterSetting` | `data.nameCardConfig` | `nameCardConfig` | 是 | - | `src/views/activity/activityList/sign/cardPrintConfig.vue#L367` |
+| `activitySet__cardPrintConfig__c001__getPrinterSetting` | `data.nameCardConfig` | `nameCardConfig` | 是 | - | `src/views/activity/activityList/sign/cardPrintConfig.vue#L368` |
 
 ## 六、共享组件与跨页跳转
 

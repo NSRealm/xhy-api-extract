@@ -64,13 +64,21 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__pastMemberCat__c001__classificationList` | 初始化 | `GET /admin/classification/getList` | `965f01305c...` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L403` |
-| `user__pastMemberCat__c002__regionList` | getRegionList | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/views/member/memberList/pastMember/pastMemberCat.vue#L470` |
-| `user__pastMemberCat__c003__exportMemberInfo` | infoExport | `GET /admin/user/exportMemberInfo` | `e5b5f3db9c...` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L523-L526` |
-| `user__pastMemberCat__c004__sessionDetail` | requestDetail | `GET /admin/chamberSession/sessionDetail` | `62bebef6d7...` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L543` |
-| `user__pastMemberCat__c005__updateSession` | updateUser | `POST /admin/chamberSession/updateSession` | `6eb95f5502...` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L629` |
-| `user__pastMemberCat__c006__addSession` | addUser | `POST /admin/chamberSession/addSession` | `dc538051ef...` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L649` |
-| `user__pastMemberCat__c007__getPhoneArea` | getAreaPhone | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L670` |
+| `user__pastMemberCat__c001__classificationList` | 初始化 | `GET /admin/classification/getList` | `965f01305ce57eca1eed12ea263c3adaeace41e3e5ee142ae1e3a17804b2c62b` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L403` |
+| `user__pastMemberCat__c002__regionList` | getRegionList | `GET /admin/region/regionList` | `c5a9e598ea4806caf3c3079800e3f3aa12b79326d4ef7f052db3dd00c3519d39` | else of if (this.$store.state.regionList.length) | `src/views/member/memberList/pastMember/pastMemberCat.vue#L470` |
+| `user__pastMemberCat__c003__exportMemberInfo` | infoExport | `GET /admin/user/exportMemberInfo` | `e5b5f3db9c7c83a41fb9703ca509f70f3e9cdd2bf9d0922977a08a36a9b92be6` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L523-L526` |
+| `user__pastMemberCat__c004__sessionDetail` | requestDetail | `GET /admin/chamberSession/sessionDetail` | `62bebef6d7453f3ac2fed8beb54f4bd8bb3751009fa5ed8fcede9e2bbe3f2434` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L543` |
+| `user__pastMemberCat__c005__updateSession` | updateUser | `POST /admin/chamberSession/updateSession` | `6eb95f5502337737a9d4331366e4ec4f0d211ebfe3e3c2ff08b9cde88b74da05` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L629` |
+| `user__pastMemberCat__c006__addSession` | addUser | `POST /admin/chamberSession/addSession` | `dc538051ef839a99e259e3422dd18d99cd559e406455f0cc8a901582c95d65a5` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L649` |
+| `user__pastMemberCat__c007__getPhoneArea` | getAreaPhone | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba57530c3601b3cafa30fc041f90e5729348bb61d6bfcbe49c2d67ed` | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L670` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__pastMemberCat__c004__sessionDetail` | `data.memberSession` | `memberSession` | 是 | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L546` |
+| `user__pastMemberCat__c004__sessionDetail` | `data.memberSession.memberType` | `memberSession.memberType` | 是 | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L551` |
+| `user__pastMemberCat__c004__sessionDetail` | `data.memberSessionExpandFieldValue` | `memberSessionExpandFieldValue` | 是 | - | `src/views/member/memberList/pastMember/pastMemberCat.vue#L552` |
 
 ## 六、共享组件与跨页跳转
 

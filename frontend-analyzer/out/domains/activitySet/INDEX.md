@@ -43,8 +43,8 @@
 | `activitySet__dataReport` | `page` | `/activitySet/dataReport` | 活动管理 > 数据上报 | `BRANCHED` | 0 | 1 | 0/0 |
 | `activitySet__dataStatistics` | `page` | `/activitySet/dataStatistics` | 活动管理 > 数据统计 | `BRANCHED` | 5 | 0 | 2/1 |
 | `activitySet__defaultSignForm` | `redirect` | `/activitySet/defaultSignForm` | 活动管理 > 活动模板配置 | `TRIVIAL` | 0 | 0 | 0/1 |
-| `activitySet__documentSet` | `page` | `/activitySet/documentSet` | 活动管理 > 活动文档配置 | `BRANCHED` | 4 | 1 | 1/0 |
-| `activitySet__documentSetEdit` | `page` | `/activitySet/documentSetEdit` | 活动管理 > 活动文档详情 | `BRANCHED` | 4 | 2 | 1/0 |
+| `activitySet__documentSet` | `page` | `/activitySet/documentSet` | 活动管理 > 活动文档配置 | `BRANCHED` | 1 | 1 | 1/0 |
+| `activitySet__documentSetEdit` | `page` | `/activitySet/documentSetEdit` | 活动管理 > 活动文档详情 | `BRANCHED` | 1 | 2 | 1/0 |
 | `activitySet__electionEdit` | `page` | `/activitySet/electionEdit` | 活动管理 > 选举详情 | `COMPLEX` | 10 | 4 | 2/0 |
 | `activitySet__electionList` | `page` | `/activitySet/electionList` | 活动管理 > 差额选举 | `BRANCHED` | 4 | 1 | 0/3 |
 | `activitySet__electionRes` | `page` | `/activitySet/electionRes` | 活动管理 > 选举结果 | `BRANCHED` | 2 | 1 | 1/1 |

@@ -75,11 +75,23 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activitySportsResult__c001__activityDetail` | 初始化 | `GET /admin/activity/{*}/detailV3` | `675ee4dc95...` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L165-L167` |
-| `activitySet__activitySportsResult__c002__getActivityGroupList` | getGroupList | `GET /admin/activity/groupList` | `0e326d6310...` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L191-L193` |
-| `activitySet__activitySportsResult__c003__needChosenAgenda` | getNeedChosenAgenda | `GET /admin/activity/needChosenAgenda` | `cd0931a2fb...` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L235-L237` |
-| `activitySet__activitySportsResult__c004__getActivityAgendaUsers` | 请选择排序方式 | `GET /admin/activity/agendaUsers` | `75039ecaf4...` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L262` |
-| `activitySet__activitySportsResult__c005__updateActivityAgendaUser` | 确 定 | `POST /admin/activity/updateAgendaUser` | `c38bd658e2...` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L294-L299` |
+| `activitySet__activitySportsResult__c001__activityDetail` | 初始化 | `GET /admin/activity/{*}/detailV3` | `675ee4dc9551bc3916c62ba16a89e963407f02b37dcd060eae934284721e76fc` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L165-L167` |
+| `activitySet__activitySportsResult__c002__getActivityGroupList` | getGroupList | `GET /admin/activity/groupList` | `0e326d6310125a82b742a54d2a29095c03559efb8a2b320b71442140e2393b2c` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L191-L193` |
+| `activitySet__activitySportsResult__c003__needChosenAgenda` | getNeedChosenAgenda | `GET /admin/activity/needChosenAgenda` | `cd0931a2fb8a652142d88593c5ce68ef0f009752b1ffe1ee78115e6cc77db5c0` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L235-L237` |
+| `activitySet__activitySportsResult__c004__getActivityAgendaUsers` | 请选择排序方式 | `GET /admin/activity/agendaUsers` | `75039ecaf464578c2e229aff926374a987408f3e4104b6211d677e2d78915276` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L262` |
+| `activitySet__activitySportsResult__c005__updateActivityAgendaUser` | 确 定 | `POST /admin/activity/updateAgendaUser` | `c38bd658e2313490e85f5b17dd58bc31a9d2b086627782cdb5c7ce4f934c3844` | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L294-L299` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__activitySportsResult__c001__activityDetail` | `<untraceable>` | `activityJump.path` | 否 | `src/views/activity/activityList/constants/activityEditConstants.js#flattenActivityDetailVo` | `src/views/activity/activityList/sports/activitySportsResult.vue#L172` |
+| `activitySet__activitySportsResult__c001__activityDetail` | `data.signUpInfo.id` | `suId` | 是 | `src/views/activity/activityList/constants/activityEditConstants.js#flattenActivityDetailVo` | `src/views/activity/activityList/sports/activitySportsResult.vue#L178`, `src/views/activity/activityList/constants/activityEditConstants.js#L327`, `src/views/activity/activityList/constants/activityEditConstants.js#L343` |
+| `activitySet__activitySportsResult__c001__activityDetail` | `<untraceable>` | `title` | 否 | `src/views/activity/activityList/constants/activityEditConstants.js#flattenActivityDetailVo` | `src/views/activity/activityList/sports/activitySportsResult.vue#L179` |
+| `activitySet__activitySportsResult__c001__activityDetail` | `<untraceable>` | `activityType` | 否 | `src/views/activity/activityList/constants/activityEditConstants.js#flattenActivityDetailVo` | `src/views/activity/activityList/sports/activitySportsResult.vue#L180` |
+| `activitySet__activitySportsResult__c001__activityDetail` | `<untraceable>` | `certId` | 否 | `src/views/activity/activityList/constants/activityEditConstants.js#flattenActivityDetailVo` | `src/views/activity/activityList/sports/activitySportsResult.vue#L181` |
+| `activitySet__activitySportsResult__c004__getActivityAgendaUsers` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L265` |
+| `activitySet__activitySportsResult__c004__getActivityAgendaUsers` | `data.total` | `total` | 是 | - | `src/views/activity/activityList/sports/activitySportsResult.vue#L282` |
 
 ## 六、共享组件与跨页跳转
 

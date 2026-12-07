@@ -76,11 +76,18 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__knowledgeRaceList__c001__getKnowledgeRaceList` | 初始化/加载 | `GET /admin/knowledgeRace/getKnowledgeRaceList` | `1fdef716af...` | - | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L138` |
-| `activitySet__knowledgeRaceList__c002__updateRacePublishStatus` | 已下线 | `POST /admin/knowledgeRace/updateRacePublishStatus` | `8e90103daf...` | - | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L154-L158` |
-| `activitySet__knowledgeRaceList__c003__deleteKnowledgeRace` | 删除 | `POST /admin/knowledgeRace/deleteKnowledgeRace` | `08d1747b30...` | - | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L184` |
-| `activitySet__knowledgeRaceList__c004__getKnowledgeRaceSignUpCode` | div | `GET /admin/knowledgeRace/getSignUpCode` | `eba817c77b...` | if (!row.id) return; | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L225` |
-| `activitySet__knowledgeRaceList__c005__getShortLink` | 短链接 | `GET /admin/sms/getShortLink` | `a7353e1a60...` | if (!id) return | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L252-L256` |
+| `activitySet__knowledgeRaceList__c001__getKnowledgeRaceList` | 初始化/加载 | `GET /admin/knowledgeRace/getKnowledgeRaceList` | `1fdef716afe9035847ec77c620796e6a077f9291acf02afa137715ea1492a483` | - | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L138` |
+| `activitySet__knowledgeRaceList__c002__updateRacePublishStatus` | 已下线 | `POST /admin/knowledgeRace/updateRacePublishStatus` | `8e90103daf5474c54b28537b18ce11577a557eb3fc7bbb964dd86565304cadb0` | - | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L154-L158` |
+| `activitySet__knowledgeRaceList__c003__deleteKnowledgeRace` | 删除 | `POST /admin/knowledgeRace/deleteKnowledgeRace` | `08d1747b3087ca7958e99129f3a5bd1fee2ed3bacf0509ad6947bf0526bfabc2` | - | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L184` |
+| `activitySet__knowledgeRaceList__c004__getKnowledgeRaceSignUpCode` | div | `GET /admin/knowledgeRace/getSignUpCode` | `eba817c77b9c05ce918628271ee2d7a36b59f45a4382905e387abefd247c82f6` | if (!row.id) return; | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L225` |
+| `activitySet__knowledgeRaceList__c005__getShortLink` | 短链接 | `GET /admin/sms/getShortLink` | `a7353e1a607247881daeaf7d327f12df71930fbe8cffd9b878733b88d3628032` | if (!id) return | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L252-L256` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__knowledgeRaceList__c001__getKnowledgeRaceList` | `data.list` | `list` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L142` |
+| `activitySet__knowledgeRaceList__c001__getKnowledgeRaceList` | `data.total` | `total` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceList.vue#L143` |
 
 ## 六、共享组件与跨页跳转
 

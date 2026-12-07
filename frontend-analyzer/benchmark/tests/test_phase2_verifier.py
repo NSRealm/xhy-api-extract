@@ -298,6 +298,186 @@ class Phase2VerifierTests(unittest.TestCase):
             self.assertFalse(out_b["passed"])
             self.assertGreaterEqual(out_b["combined30"]["contradictions"], 1)
 
+    def test_10_p1_emptying_backend_auth_summary_must_fail_four_layer_gate(self):
+        """P1 regression: clearing backendAuthSummary on all 27 backend-matched Golden pages MUST FAIL L2 --strict."""
+        gt = read_json(FRONTEND_ROOT / "benchmark" / "golden-30" / "deterministic-gt.json")
+        with tempfile.TemporaryDirectory(prefix="fe-empty-beauth-") as tmp:
+            tmp_dir = Path(tmp)
+            cleared = 0
+            for entry in gt["pages"]:
+                pid = entry["pageId"]
+                doc = read_json(OUT_DIR / "pages" / "narratives" / f"{pid}.json")
+                if entry["expectedPermissions"]["backendAuthRef"]["expectMatchedRoutes"]:
+                    doc["entryAndVisibility"]["backendAuthSummary"] = None
+                    cleared += 1
+                (tmp_dir / f"{pid}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.assertEqual(cleared, 27)
+            proc = subprocess.run(
+                [sys.executable, str(FRONTEND_ROOT / "benchmark" / "evaluate_phase2_l2.py"), "--narratives-dir", str(tmp_dir), "--strict", "--no-write-report"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, "Clearing backendAuthSummary unexpectedly passed L2 --strict!")
+            out = json.loads(proc.stdout)
+            self.assertFalse(out["passed"])
+            self.assertLess(out["fourLayerPermissions"]["combined30"]["pageAccuracy"], 0.95)
+            self.assertEqual(out["fourLayerPermissions"]["combined30"]["passedPages"], 3)
+
+    def test_11_p1_missing_both_contract_and_narrative_must_not_shrink_phase2_scope(self):
+        """P1 regression: deleting BOTH contract & narrative for user__contactsTag MUST FAIL --scope phase2 --strict."""
+        with tempfile.TemporaryDirectory(prefix="fe-missing-pair-") as tmp:
+            tmp_root = Path(tmp)
+            tmp_c = tmp_root / "contracts"
+            tmp_n = tmp_root / "narratives"
+            shutil.copytree(OUT_DIR / "pages" / "contracts", tmp_c)
+            shutil.copytree(OUT_DIR / "pages" / "narratives", tmp_n)
+            (tmp_c / "user__contactsTag.json").unlink()
+            (tmp_n / "user__contactsTag.json").unlink()
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(FRONTEND_ROOT / "scripts" / "verify_frontend_narratives.py"),
+                    "--scope", "phase2",
+                    "--contracts-dir", str(tmp_c),
+                    "--staging", str(tmp_n),
+                    "--strict",
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, "Missing contract+narrative pair silently shrank phase2 scope!")
+            summary = json.loads(proc.stdout)
+            self.assertEqual(summary["expected"], 145)
+            self.assertEqual(summary["checked"], 144)
+            self.assertEqual(summary["missing"], 1)
+            self.assertEqual(summary["missingContracts"], 1)
+            self.assertIn("user__contactsTag", summary["missingPageIds"])
+            self.assertIn("user__contactsTag", summary["missingContractPageIds"])
+
+    def test_12_p2_or_to_and_mutation_and_subform_dual_route_boundary_must_fail_l2(self):
+        """P2 regression: mutating needSign || needRegistration -> && OR omitting /form/subFormList login rule MUST FAIL L2 --strict."""
+        with tempfile.TemporaryDirectory(prefix="fe-p2-l2-mut-") as tmp:
+            tmp_dir = Path(tmp)
+            for p in (OUT_DIR / "pages" / "narratives").glob("*.json"):
+                shutil.copy2(p, tmp_dir / p.name)
+
+            # Mutation A: replace || with && for 报名订单
+            ca_p = tmp_dir / "activitySet__ChamberActivity.json"
+            ca_txt = ca_p.read_text(encoding="utf-8").replace("row.needSign || row.needRegistration", "row.needSign && row.needRegistration")
+            ca_p.write_text(ca_txt, encoding="utf-8")
+            proc_a = subprocess.run(
+                [sys.executable, str(FRONTEND_ROOT / "benchmark" / "evaluate_phase2_l2.py"), "--narratives-dir", str(tmp_dir), "--strict", "--no-write-report"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc_a.returncode, 0, "Mutating || to && on L2-005 unexpectedly passed!")
+            out_a = json.loads(proc_a.stdout)
+            self.assertGreaterEqual(out_a["combined30"]["contradictions"], 1)
+
+            # Restore ChamberActivity, then Mutation B1: omit /form/subFormList contrast -> L2-045 MUST fail
+            shutil.copy2(OUT_DIR / "pages" / "narratives" / "activitySet__ChamberActivity.json", ca_p)
+            sf_p = tmp_dir / "constant__subFormList.json"
+            sf_doc = read_json(sf_p)
+            sf_doc["entryAndVisibility"]["routeAccessRules"] = ["命中 whiteList 白名单，免登录直接放行。"]
+            sf_p.write_text(json.dumps(sf_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            proc_b1 = subprocess.run(
+                [sys.executable, str(FRONTEND_ROOT / "benchmark" / "evaluate_phase2_l2.py"), "--narratives-dir", str(tmp_dir), "--no-write-report"],
+                capture_output=True, text=True, check=False,
+            )
+            out_b1 = json.loads(proc_b1.stdout)
+            self.assertTrue(any(f["assertionId"] == "L2-045" for f in out_b1["combined30"]["failures"]), "Omitting /form/subFormList did not fail L2-045!")
+
+            # Mutation B2: wrongly apply whitelist login-free claim to /form/subFormList -> contradiction MUST fail --strict
+            sf_doc["entryAndVisibility"]["routeAccessRules"] = [
+                "/subFormList 与 /form/subFormList 均命中 whiteList 白名单，免登录直接放行。"
+            ]
+            sf_p.write_text(json.dumps(sf_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            proc_b2 = subprocess.run(
+                [sys.executable, str(FRONTEND_ROOT / "benchmark" / "evaluate_phase2_l2.py"), "--narratives-dir", str(tmp_dir), "--strict", "--no-write-report"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc_b2.returncode, 0, "Falsely applying whitelist to /form/subFormList unexpectedly passed L2 --strict!")
+            out_b2 = json.loads(proc_b2.stdout)
+            self.assertGreaterEqual(out_b2["combined30"]["contradictions"], 1)
+            self.assertTrue(any(f["assertionId"] == "L2-045" and f["contradiction"] for f in out_b2["combined30"]["failures"]))
+
+    def test_13_p2_removing_go_minus_1_return_flow_must_fail_strict_verifier(self):
+        """P2 regression: removing return_to_parent_page flow and -1 sideEffect from user__assessResult MUST FAIL."""
+        pid = "user__assessResult"
+        contract = read_json(OUT_DIR / "pages" / "contracts" / f"{pid}.json")
+        narr = read_json(OUT_DIR / "pages" / "narratives" / f"{pid}.json")
+        narr["userFlows"] = [f for f in narr["userFlows"] if f["flowId"] != "return_to_parent_page"]
+        narr["sideEffects"] = [se for se in narr["sideEffects"] if se.get("target") != "-1"]
+        res = verify_single_narrative(pid, narr, contract, None, self.v_narr, self.line_cache)
+        self.assertFalse(res["passed"])
+        self.assertTrue(any("MISSING_OUTBOUND_NAVIGATION: go(-1)" in e for e in res["errors"]), f"Unexpected errors: {res['errors']}")
+
+    def test_14_p2_rendered_markdown_preserves_full_route_id_and_response_fields(self):
+        """P2 regression: ActivitySignList Markdown MUST preserve full 64-char routeIds and render data.cancelUserCount."""
+        contract = read_json(OUT_DIR / "pages" / "contracts" / "activitySet__ActivitySignList.json")
+        md_text = (OUT_DIR / "pages" / "docs" / "activitySet" / "activitySet__ActivitySignList.md").read_text(encoding="utf-8")
+        self.assertIn("data.cancelUserCount", md_text)
+        self.assertIn("消费响应字段明细", md_text)
+        sample_rids = [rid for c in contract["apiCalls"] for rid in c["backendMatch"]["routeIds"]][:5]
+        self.assertGreaterEqual(len(sample_rids), 5)
+        for rid in sample_rids:
+            self.assertEqual(len(rid), 64)
+            self.assertIn(f"`{rid}`", md_text)
+            self.assertNotIn(f"`{rid[:10]}...`", md_text)
+
+    def test_15_p1_member_field_only_contains_reachable_get_form_config(self):
+        """P1 regression: user__MemberField contract & narrative only include actually invoked getFormConfigMixin."""
+        contract = read_json(OUT_DIR / "pages" / "contracts" / "user__MemberField.json")
+        narr = read_json(OUT_DIR / "pages" / "narratives" / "user__MemberField.json")
+        self.assertEqual([c["callId"] for c in contract["apiCalls"]], ["user__MemberField__c001__getFormConfig"])
+        self.assertEqual(len(narr["lifecycleInit"]), 1)
+        self.assertEqual(narr["lifecycleInit"][0]["hook"], "created")
+        self.assertEqual(narr["lifecycleInit"][0]["coveredCallIds"], ["user__MemberField__c001__getFormConfig"])
+
+    def test_16_p1_inverted_permission_semantics_must_fail_four_layer_gate(self):
+        """P1 regression: rewriting 24 Token-protected pages as '所有接口都允许匿名访问，无需 Token 鉴权' MUST FAIL L2 --strict."""
+        gt = read_json(FRONTEND_ROOT / "benchmark" / "golden-30" / "deterministic-gt.json")
+        with tempfile.TemporaryDirectory(prefix="fe-invert-perm-") as tmp:
+            tmp_dir = Path(tmp)
+            inverted_token = 0
+            for entry in gt["pages"]:
+                pid = entry["pageId"]
+                doc = read_json(OUT_DIR / "pages" / "narratives" / f"{pid}.json")
+                req_levels = entry["expectedPermissions"]["backendAuthRef"]["requiredAuthLevels"]
+                has_token = any("TokenAuthenticationManager" in lv or "AuthenticationFilter" in lv for lv in req_levels)
+                has_allow = any(lv == "allowlist" for lv in req_levels)
+                if has_token and not has_allow:
+                    doc["entryAndVisibility"]["backendAuthSummary"] = "所有接口都允许匿名访问，无需 Token 鉴权。"
+                    inverted_token += 1
+                (tmp_dir / f"{pid}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.assertEqual(inverted_token, 24)
+            proc = subprocess.run(
+                [sys.executable, str(FRONTEND_ROOT / "benchmark" / "evaluate_phase2_l2.py"), "--narratives-dir", str(tmp_dir), "--strict", "--no-write-report"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, "Inverted Token->anonymous backendAuthSummary unexpectedly passed L2 --strict!")
+            out = json.loads(proc.stdout)
+            self.assertFalse(out["passed"])
+            self.assertEqual(out["fourLayerPermissions"]["combined30"]["passedPages"], 6)
+            self.assertLess(out["fourLayerPermissions"]["combined30"]["layerAccuracy"], 0.95)
+
+            # Also test inverting Layer 2 requiresLogin -> 免登录直接访问 on login-required routes
+            inverted_login = 0
+            for entry in gt["pages"]:
+                pid = entry["pageId"]
+                doc = read_json(OUT_DIR / "pages" / "narratives" / f"{pid}.json")
+                rg = entry["expectedPermissions"]["routeAccessGuard"]
+                if (not rg["isWhiteList"]) and rg["requiresLogin"]:
+                    doc["entryAndVisibility"]["routeAccessRules"] = ["无需登录，允许未登录直接访问。"]
+                    inverted_login += 1
+                (tmp_dir / f"{pid}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            self.assertGreaterEqual(inverted_login, 20)
+            proc_l2 = subprocess.run(
+                [sys.executable, str(FRONTEND_ROOT / "benchmark" / "evaluate_phase2_l2.py"), "--narratives-dir", str(tmp_dir), "--strict", "--no-write-report"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc_l2.returncode, 0, "Inverted requiresLogin->免登录 unexpectedly passed L2 --strict!")
+            out_l2 = json.loads(proc_l2.stdout)
+            self.assertFalse(out_l2["passed"])
+            self.assertLess(out_l2["fourLayerPermissions"]["combined30"]["pageAccuracy"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

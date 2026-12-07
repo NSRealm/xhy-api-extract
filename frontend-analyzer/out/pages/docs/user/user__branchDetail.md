@@ -86,17 +86,29 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__branchDetail__c001__organizationBranchInfo` | loadBranchInfo | `GET /admin/organization/branchInfo` | `4ef15d6211...` | - | `src/views/member/organization/branchDetail.vue#L273` |
-| `user__branchDetail__c002__getChamberGuideList` | loadGuide | `GET /admin/infoApp/chamber_guide/list` | `371cf397a3...` | - | `src/views/member/organization/branchDetail.vue#L296` |
-| `user__branchDetail__c003__chamberGuideDetail` | loadGuide | `GET /admin/infoApp/chamber_guide/{*}/detail` | `6662c7dff9...` | - | `src/views/member/organization/branchDetail.vue#L298-L300` |
-| `user__branchDetail__c004__organizationSessions` | loadSessions | `GET /admin/organization/sessions` | `bc1d569a35...` | - | `src/views/member/organization/branchDetail.vue#L306-L309` |
-| `user__branchDetail__c005__organizationSessionMembers` | 按届查看 | `GET /admin/organization/sessionMembers` | `d9e99a0859...` | if (!this.sessionId) { return this.loadBranchOffers() } | `src/views/member/organization/branchDetail.vue#L340-L346` |
-| `user__branchDetail__c006__offerList` | loadBranchOffers | `POST /admin/memberOffer/offerList` | `3d0ae08e3b...` | - | `src/views/member/organization/branchDetail.vue#L359-L365` |
-| `user__branchDetail__c007__organizationImportSessionMembers` | 开始导入 | `POST /admin/organization/importSessionMembers` | `4fbb7c692e...` | if (!this.offerImportData.file) { this.$message.warning('请先上传导入文件') return } ; if (!this.sessionId) { this.$message.warning('届期信息已失效，请关闭后重新打开') return } | `src/views/member/organization/branchDetail.vue#L415-L419` |
-| `user__branchDetail__c008__organizationBranchProgress` | loadProgress | `GET /admin/organization/branchProgress` | `4c21decd81...` | - | `src/views/member/organization/branchDetail.vue#L430-L435` |
-| `user__branchDetail__c009__organizationUpdateBranchProgress` | 确定 | `POST /admin/organization/updateBranchProgress` | `ed1d7258f0...` | if (!this.progressForm.occurTime \|\| !this.progressForm.content) { return this.$message.warning('请填写发生时间和内容') } ; if (this.progressEditId) | `src/views/member/organization/branchDetail.vue#L519-L524` |
-| `user__branchDetail__c010__organizationAddBranchProgress` | 确定 | `POST /admin/organization/addBranchProgress` | `7676941db1...` | if (!this.progressForm.occurTime \|\| !this.progressForm.content) { return this.$message.warning('请填写发生时间和内容') } ; else of if (this.progressEditId) | `src/views/member/organization/branchDetail.vue#L526-L532` |
-| `user__branchDetail__c011__organizationDeleteBranchProgress` | 删除 | `POST /admin/organization/deleteBranchProgress` | `ae6ad6e2e7...` | - | `src/views/member/organization/branchDetail.vue#L543` |
+| `user__branchDetail__c001__organizationBranchInfo` | loadBranchInfo | `GET /admin/organization/branchInfo` | `4ef15d62112c318efb4889805637dd0da94e17c8f2f1d6f597f3584b21360fc6` | - | `src/views/member/organization/branchDetail.vue#L273` |
+| `user__branchDetail__c002__getChamberGuideList` | loadGuide | `GET /admin/infoApp/chamber_guide/list` | `371cf397a3b1fb31bdd4c4452708d35b54c6278a94a86343e81fa1fbb33973df` | - | `src/views/member/organization/branchDetail.vue#L296` |
+| `user__branchDetail__c003__chamberGuideDetail` | loadGuide | `GET /admin/infoApp/chamber_guide/{*}/detail` | `6662c7dff91455a8c904eceb5a4aa59a3cd8b4f5c7a223692ebfc2b960e5c5a1` | - | `src/views/member/organization/branchDetail.vue#L298-L300` |
+| `user__branchDetail__c004__organizationSessions` | loadSessions | `GET /admin/organization/sessions` | `bc1d569a35188bc4f6424e797508fd9b35453f3fc8af4230f43b88608be1a81a` | - | `src/views/member/organization/branchDetail.vue#L306-L309` |
+| `user__branchDetail__c005__organizationSessionMembers` | 按届查看 | `GET /admin/organization/sessionMembers` | `d9e99a0859ef418e7d65f1291191f42414f01531dcccb30e4529cac855a27108` | if (!this.sessionId) { return this.loadBranchOffers() } | `src/views/member/organization/branchDetail.vue#L340-L346` |
+| `user__branchDetail__c006__offerList` | loadBranchOffers | `POST /admin/memberOffer/offerList` | `3d0ae08e3b4f8455abf5d26abff4cad2976f070d62e3c361966f28d25017580f` | - | `src/views/member/organization/branchDetail.vue#L359-L365` |
+| `user__branchDetail__c007__organizationImportSessionMembers` | 开始导入 | `POST /admin/organization/importSessionMembers` | `4fbb7c692e51716417f5245f9f37c52e9799ce6af0955dd15ab5cfb0cf86f690` | if (!this.offerImportData.file) { this.$message.warning('请先上传导入文件') return } ; if (!this.sessionId) { this.$message.warning('届期信息已失效，请关闭后重新打开') return } | `src/views/member/organization/branchDetail.vue#L415-L419` |
+| `user__branchDetail__c008__organizationBranchProgress` | loadProgress | `GET /admin/organization/branchProgress` | `4c21decd813a627de6c2273d3d608a6f3d4c3189a6e1217941870dd742b29bc7` | - | `src/views/member/organization/branchDetail.vue#L430-L435` |
+| `user__branchDetail__c009__organizationUpdateBranchProgress` | 确定 | `POST /admin/organization/updateBranchProgress` | `ed1d7258f07e558929e062d6588cd254377fe00b3c5420880996e098b2bdeb08` | if (!this.progressForm.occurTime \|\| !this.progressForm.content) { return this.$message.warning('请填写发生时间和内容') } ; if (this.progressEditId) | `src/views/member/organization/branchDetail.vue#L519-L524` |
+| `user__branchDetail__c010__organizationAddBranchProgress` | 确定 | `POST /admin/organization/addBranchProgress` | `7676941db1f4e93413f58d0a677c97598422ef8b9179a0f9c05c0f78c6755540` | if (!this.progressForm.occurTime \|\| !this.progressForm.content) { return this.$message.warning('请填写发生时间和内容') } ; else of if (this.progressEditId) | `src/views/member/organization/branchDetail.vue#L526-L532` |
+| `user__branchDetail__c011__organizationDeleteBranchProgress` | 删除 | `POST /admin/organization/deleteBranchProgress` | `ae6ad6e2e7adeb6e4c03c99aebc2a55d684b1b670dd38c4f5ceb70dc41d1a84c` | - | `src/views/member/organization/branchDetail.vue#L543` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__branchDetail__c001__organizationBranchInfo` | `data.changeoverStatus` | `changeoverStatus` | 是 | - | `src/views/member/organization/branchDetail.vue#L275` |
+| `user__branchDetail__c001__organizationBranchInfo` | `data.branchName` | `branchName` | 是 | - | `src/views/member/organization/branchDetail.vue#L276` |
+| `user__branchDetail__c003__chamberGuideDetail` | `data.article` | `article` | 是 | - | `src/views/member/organization/branchDetail.vue#L301` |
+| `user__branchDetail__c005__organizationSessionMembers` | `data.list` | `list` | 是 | - | `src/views/member/organization/branchDetail.vue#L348` |
+| `user__branchDetail__c005__organizationSessionMembers` | `data.total` | `total` | 是 | - | `src/views/member/organization/branchDetail.vue#L349` |
+| `user__branchDetail__c008__organizationBranchProgress` | `data.list` | `list` | 是 | - | `src/views/member/organization/branchDetail.vue#L437` |
+| `user__branchDetail__c008__organizationBranchProgress` | `data.total` | `total` | 是 | - | `src/views/member/organization/branchDetail.vue#L438` |
 
 ## 六、共享组件与跨页跳转
 

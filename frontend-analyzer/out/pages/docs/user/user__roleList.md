@@ -68,12 +68,12 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__roleList__c001__getPermissionList` | handleClickType | `GET /admin/permission/getPermissionList` | `1cdc76a109...` | if (val.name === 'second') | `src/views/authority/roleList.vue#L229` |
-| `user__roleList__c002__updatePermissionList` | 保 存 | `POST /admin/permission/updatePermissionList` | `7a5ad38710...` | - | `src/views/authority/roleList.vue#L249` |
-| `user__roleList__c003__getRoleList` | getRoleList | `GET /admin/role/list` | `d0b11412a1...` | - | `src/views/authority/roleList.vue#L277` |
-| `user__roleList__c004__getResourceList` | getResourceList | `GET /admin/role/resourceList` | `c01a2fb42d...` | - | `src/views/authority/roleList.vue#L292` |
-| `user__roleList__c005__getResourceSettings` | getResourceSettings | `GET /admin/role/getResourceSettings` | `8414dc762c...` | - | `src/views/authority/roleList.vue#L303-L306` |
-| `user__roleList__c006__updateResourceSetting` | updateResourceSetting | `POST /admin/role/updateResourceSetting` | `5a0bb98240...` | - | `src/views/authority/roleList.vue#L352` |
+| `user__roleList__c001__getPermissionList` | handleClickType | `GET /admin/permission/getPermissionList` | `1cdc76a1092df27ed9c8ee72b6ac27f5fcf9fac22fc7f6fa75ab52ffb6ae40dc` | if (val.name === 'second') | `src/views/authority/roleList.vue#L229` |
+| `user__roleList__c002__updatePermissionList` | 保 存 | `POST /admin/permission/updatePermissionList` | `7a5ad38710dee8cee6be0607c818b07b4bf62f95ddd3e52f9d6058ede0a84b82` | - | `src/views/authority/roleList.vue#L249` |
+| `user__roleList__c003__getRoleList` | getRoleList | `GET /admin/role/list` | `d0b11412a10fcaef187b58b5550194a47a6e5eed96e6a7aa4df7ade6a0f55b25` | - | `src/views/authority/roleList.vue#L277` |
+| `user__roleList__c004__getResourceList` | getResourceList | `GET /admin/role/resourceList` | `c01a2fb42d39b0ae75d4278472f8fdbf30e85042d1832956c51ce57e227f55a5` | - | `src/views/authority/roleList.vue#L292` |
+| `user__roleList__c005__getResourceSettings` | getResourceSettings | `GET /admin/role/getResourceSettings` | `8414dc762cd417d6b02e20cc562c7e72a2d95c42742713a2606137bbb0808ef9` | - | `src/views/authority/roleList.vue#L303-L306` |
+| `user__roleList__c006__updateResourceSetting` | updateResourceSetting | `POST /admin/role/updateResourceSetting` | `5a0bb98240cfc39a6c153b17a3ae2d2f12ea1d286fd1c8cb2a32801d2b2845ba` | - | `src/views/authority/roleList.vue#L352` |
 
 ## 六、共享组件与跨页跳转
 

@@ -64,9 +64,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__memberSupplementAudit__c001__memberSupplementList` | requestList | `GET /admin/memberSupplement/list` | `2ed856a7a4...` | - | `src/views/member/audit/memberSupplementAudit.vue#L218` |
-| `user__memberSupplementAudit__c002__memberSupplementDetail` | 详情 | `GET /admin/memberSupplement/detail` | `cd00e2b356...` | - | `src/views/member/audit/memberSupplementAudit.vue#L243-L246` |
-| `user__memberSupplementAudit__c003__memberSupplementAudit` | handleAudit | `POST /admin/memberSupplement/audit` | `1c10e6bab2...` | - | `src/views/member/audit/memberSupplementAudit.vue#L268-L272` |
+| `user__memberSupplementAudit__c001__memberSupplementList` | requestList | `GET /admin/memberSupplement/list` | `2ed856a7a460e73a2df47a3d290843a33b26a933b1d51b29baf418fccb47e263` | - | `src/views/member/audit/memberSupplementAudit.vue#L218` |
+| `user__memberSupplementAudit__c002__memberSupplementDetail` | 详情 | `GET /admin/memberSupplement/detail` | `cd00e2b356736c2091ca1b392cea5a5cae7ea60dd83fc3fec158ed830a052e9e` | - | `src/views/member/audit/memberSupplementAudit.vue#L243-L246` |
+| `user__memberSupplementAudit__c003__memberSupplementAudit` | handleAudit | `POST /admin/memberSupplement/audit` | `1c10e6bab24e7a7db5bcd5259fac541763c0940af7f91f6958982fafe21bce40` | - | `src/views/member/audit/memberSupplementAudit.vue#L268-L272` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__memberSupplementAudit__c001__memberSupplementList` | `data.list` | `list` | 是 | - | `src/views/member/audit/memberSupplementAudit.vue#L221` |
+| `user__memberSupplementAudit__c001__memberSupplementList` | `data.total` | `total` | 是 | - | `src/views/member/audit/memberSupplementAudit.vue#L222` |
+| `user__memberSupplementAudit__c001__memberSupplementList` | `data.count` | `count` | 是 | - | `src/views/member/audit/memberSupplementAudit.vue#L222` |
 
 ## 六、共享组件与跨页跳转
 

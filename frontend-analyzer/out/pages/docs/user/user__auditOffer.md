@@ -67,8 +67,14 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__auditOffer__c001__getOfferApplyAnswers` | 初始化/加载 | `GET /admin/memberOffer/getApplyAnswers` | `3f660a7242...` | - | `src/views/member/memberOffer/auditOffer.vue#L132` |
-| `user__auditOffer__c002__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/memberOffer/auditOffer.vue#L191` |
+| `user__auditOffer__c001__getOfferApplyAnswers` | 初始化/加载 | `GET /admin/memberOffer/getApplyAnswers` | `3f660a7242fd3416befad0ee8b10684f46196d68dae6e4720fb01e5fd1c21c83` | - | `src/views/member/memberOffer/auditOffer.vue#L132` |
+| `user__auditOffer__c002__memberJobList` | getMemberJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/memberOffer/auditOffer.vue#L191` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__auditOffer__c002__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberOffer/auditOffer.vue#L192` |
 
 ## 六、共享组件与跨页跳转
 

@@ -70,11 +70,18 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__setUsers__c001__questionnaireUserList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireUserList` | `1ab722e401...` | - | `src/views/activity/dataReport/setUsers.vue#L115-L120` |
-| `activitySet__setUsers__c002__addQuestionnaireUser` | 确 定 | `POST /admin/questionnaire/addQuestionnaireUser` | `67581729bf...` | if (!this.selectedUserId) { return this.$message.warning('请选择用户') } | `src/views/activity/dataReport/setUsers.vue#L135-L139` |
-| `activitySet__setUsers__c003__removeQuestionnaireUser` | 删除 | `POST /admin/questionnaire/removeQuestionnaireUser` | `df91a59037...` | - | `src/views/activity/dataReport/setUsers.vue#L155-L157` |
-| `activitySet__setUsers__c004__updateQuestionnaireUser` | handleEnableChange | `GET /admin/questionnaire/updateQuestionnaireUser` | `5af19a1f00...` | - | `src/views/activity/dataReport/setUsers.vue#L181-L187` |
-| `activitySet__setUsers__c005__updateQuestionnaireUser` | 确定 | `GET /admin/questionnaire/updateQuestionnaireUser` | `5af19a1f00...` | if (!this.currentRow.userId) return; | `src/views/activity/dataReport/setUsers.vue#L210-L216` |
+| `activitySet__setUsers__c001__questionnaireUserList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireUserList` | `1ab722e4016fadfd27f6d74b654030b4d7c710359462d5551945c91c910c0630` | - | `src/views/activity/dataReport/setUsers.vue#L115-L120` |
+| `activitySet__setUsers__c002__addQuestionnaireUser` | 确 定 | `POST /admin/questionnaire/addQuestionnaireUser` | `67581729bf31671339c98363a914603f346bd50be9b2bcaf467f6f47dd29f179` | if (!this.selectedUserId) { return this.$message.warning('请选择用户') } | `src/views/activity/dataReport/setUsers.vue#L135-L139` |
+| `activitySet__setUsers__c003__removeQuestionnaireUser` | 删除 | `POST /admin/questionnaire/removeQuestionnaireUser` | `df91a59037f7025e2c837176688b2ee85170b62460c23ad0e4686532a92d79f2` | - | `src/views/activity/dataReport/setUsers.vue#L155-L157` |
+| `activitySet__setUsers__c004__updateQuestionnaireUser` | handleEnableChange | `GET /admin/questionnaire/updateQuestionnaireUser` | `5af19a1f003a5848a6b1129bb2fd1db1c931e3407e1ddb19d4f14c1071efcd61` | - | `src/views/activity/dataReport/setUsers.vue#L181-L187` |
+| `activitySet__setUsers__c005__updateQuestionnaireUser` | 确定 | `GET /admin/questionnaire/updateQuestionnaireUser` | `5af19a1f003a5848a6b1129bb2fd1db1c931e3407e1ddb19d4f14c1071efcd61` | if (!this.currentRow.userId) return; | `src/views/activity/dataReport/setUsers.vue#L210-L216` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__setUsers__c001__questionnaireUserList` | `data.list` | `list` | 是 | - | `src/views/activity/dataReport/setUsers.vue#L122` |
+| `activitySet__setUsers__c001__questionnaireUserList` | `data.count` | `count` | 是 | - | `src/views/activity/dataReport/setUsers.vue#L123` |
 
 ## 六、共享组件与跨页跳转
 

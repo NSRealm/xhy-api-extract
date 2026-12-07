@@ -62,8 +62,8 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activityAudit__c001__getAuditList` | getActivityList | `GET /admin/activity/auditList` | `0bf6500fcf...` | - | `src/views/activity/activityList/activityAudit.vue#L200` |
-| `activitySet__activityAudit__c002__auditActivity` | 通 过 | `POST /admin/activity/audit` | `32bd9b9c3a...` | - | `src/views/activity/activityList/activityAudit.vue#L262` |
+| `activitySet__activityAudit__c001__getAuditList` | getActivityList | `GET /admin/activity/auditList` | `0bf6500fcfcd8c731cd4693f354bcb2f5624ddc19c2e72150e689222e7ade49a` | - | `src/views/activity/activityList/activityAudit.vue#L200` |
+| `activitySet__activityAudit__c002__auditActivity` | 通 过 | `POST /admin/activity/audit` | `32bd9b9c3ae827bb0da37be3343d754642ac64afe645d3edb2b87ecc6b9fbf12` | - | `src/views/activity/activityList/activityAudit.vue#L262` |
 
 ## 六、共享组件与跨页跳转
 

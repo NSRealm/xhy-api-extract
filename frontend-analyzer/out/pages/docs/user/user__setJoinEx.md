@@ -31,23 +31,22 @@
 - 「选择等级」子弹窗的候选项 `choseJobList` 过滤掉已添加的等级，且仅保留「共用（`memberType=3`）」或与当前申请类型（入驻按 `2`，其余按 `Number(showType) || 1`）一致的等级。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：9 · 观测鉴权级别：`allowlist`, `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页关联的 9 个后端接口均位于 `xhy-api` 服务，其中主体业务接口经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份，部分基础字典查询接口（如区域/国际区号）在后端配置为 `allowlist` 放行；前端请求均由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：6 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页直接关联 6 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：仅在 `Number($route.query.applyType) === 12`（企业入驻模式 `hasSettle = true`）且 Vuex `requestDataObj.formConfig` 未命中缓存时 → 解析路由 query（`applyType`、`memberType`、`formId`）；在入驻模式下调用 `getFormConfigMixin()`（经 `RequestCacheDecorator` 1 秒防并发缓存）请求 `getFormConfig` 获取表单配置并取 `settleApplyForm` 赋值给 `formId`，从而挂载 `xhy-form`。（覆盖 `callId`: user__setJoinEx__c001__getFormConfig）；结果：确定 `formId` 与 `showType`（普通入会为 `memberType || 1`，企业入驻为 `'3'`），回填 Vuex `REQUEST_DATA_Obj.formConfig` 并渲染 `xhy-form` 表单设计器。 （证据：`src/views/member/audit/setJoinEx.vue#L3-L6`, `src/views/member/audit/setJoinEx.vue#L202-L221`, `src/common/mixins/requestDataMixins.js#L27-L37`）
-2. **[created]** 条件：仅在 `!isDepartMode`（入会或企业入驻模式）成立时 → 调用 `getJobList()`，携带 `shId`、`jobLevel=0`、`branchId` 与 `memberType`（入驻为 `2`，否则为 `Number(showType) || 1`）请求 `memberJobList` 预加载全部候选会员等级。（覆盖 `callId`: user__setJoinEx__c007__memberJobList）；结果：将 `res.data.list` 写入 `allJobList` 供后续「等级设置」弹窗筛选使用。 （证据：`src/views/member/audit/setJoinEx.vue#L222`, `src/views/member/audit/setJoinEx.vue#L262-L273`）
-3. **[mixin_hook]** 条件：当通过混入的 `requestDataMixins` 按需加载国际手机号区号、省市区或会员标签字典且对应 Vuex 缓存未命中时 → 页面混入 `requestDataMixins.js`，暴露带 `RequestCacheDecorator` 的 `getAreaPhoneMixin`（`getPhoneArea`）、`getRegionListMixin`（`regionList`）与 `getMemberLabelListMixin`（`getTagGroupList`），未命中 Vuex 时请求后端字典并回填 Vuex。（覆盖 `callId`: user__setJoinEx__c002__getPhoneArea, user__setJoinEx__c003__regionList, user__setJoinEx__c004__getTagGroupList）；结果：缓存静态字典至 Vuex（`REQUEST_DATA_Obj` 与 `regionList`）；注：`setJoinEx.vue` 源码仅直接调用了 `getFormConfigMixin`，其余三项为混入继承能力（详见边界说明）。 （证据：`src/views/member/audit/setJoinEx.vue#L102`, `src/common/mixins/requestDataMixins.js#L40-L86`）
+2. **[created]** 条件：仅在 `!isDepartMode`（入会或企业入驻模式）成立时 → 调用 `getJobList()`，携带 `shId`、`jobLevel=0`、`branchId` 与 `memberType`（入驻为 `2`，否则为 `Number(showType) || 1`）请求 `memberJobList` 预加载全部候选会员等级。（覆盖 `callId`: user__setJoinEx__c004__memberJobList）；结果：将 `res.data.list` 写入 `allJobList` 供后续「等级设置」弹窗筛选使用。 （证据：`src/views/member/audit/setJoinEx.vue#L222`, `src/views/member/audit/setJoinEx.vue#L262-L273`）
 
 ## 四、用户核心交互流
 
 ### 打开「等级设置」弹窗按分支机构查看、新增与删除可申请会员等级（`configure_apply_jobs`）
 - **触发入口**：`等级设置 / 分支机构下拉框 / 选择等级 / 确定 / 等级标签关闭图标` / `@click.stop="setUpdateNoteVis" / @change="handleChangeBranch" / @click="choseDialog" / @click="confirmChoseJob()" / @close="handleClose(item)"`（`src/views/member/audit/setJoinEx.vue#L14-L62`）
 - **前置条件**：仅在 `formId` 非空且 `!isDepartMode` 时可通过 `xhy-form` 的 `applyJobSlot` 插槽点击「等级设置」。；添加等级需至少勾选一个候选等级；删除等级需经 `$confirm` 二次确认。
-  1. 条件：点击「等级设置」打开弹窗，或在独立分会模式下切换分支机构下拉框时 → 执行 `handleChangeBranch()` 并行调用 `getJobList()`（`memberJobList`）与 `getApplyJobs()`（`applyJobs`，携带 `shId`、`showType`、`branchId || 0`）。（`callId`: user__setJoinEx__c007__memberJobList, user__setJoinEx__c008__applyJobs） → 结果：刷新当前机构下的所有会员等级 `allJobList` 与已配置的申请等级标签 `applyJobList`。 （`src/views/member/audit/setJoinEx.vue#L252-L285`）
-  2. 条件：点击「选择等级」打开二级弹窗、多选等级后点击「确定」（校验 `choseJobs.length > 0`） → 执行 `confirmChoseJob()`，携带逗号拼接的 `jobIds`、`showType`、`branchId || 0` 调用 `updateApplyJobs` 保存新增申请等级，成功后关闭子弹窗并调用 `getApplyJobs()` 刷新。（`callId`: user__setJoinEx__c006__updateApplyJobs, user__setJoinEx__c008__applyJobs） → 结果：展示成功或警告提示，成功时最新等级立即显示在标签列表中。 （`src/views/member/audit/setJoinEx.vue#L232-L250`）
-  3. 条件：点击已配置等级标签的关闭图标并在 `$confirm` 中确认删除后 → 执行 `handleClose(row)` 携带 `jobId: row.id`、`showType`、`branchId || 0` 调用 `deleteApplyJob`，若 `res.errno === 0` 则调用 `getApplyJobs()` 刷新。（`callId`: user__setJoinEx__c005__deleteApplyJob, user__setJoinEx__c008__applyJobs） → 结果：展示结果提示，成功时该等级从当前可申请列表中移除。 （`src/views/member/audit/setJoinEx.vue#L34-L37`, `src/views/member/audit/setJoinEx.vue#L226-L231`）
+  1. 条件：点击「等级设置」打开弹窗，或在独立分会模式下切换分支机构下拉框时 → 执行 `handleChangeBranch()` 并行调用 `getJobList()`（`memberJobList`）与 `getApplyJobs()`（`applyJobs`，携带 `shId`、`showType`、`branchId || 0`）。（`callId`: user__setJoinEx__c004__memberJobList, user__setJoinEx__c005__applyJobs） → 结果：刷新当前机构下的所有会员等级 `allJobList` 与已配置的申请等级标签 `applyJobList`。 （`src/views/member/audit/setJoinEx.vue#L252-L285`）
+  2. 条件：点击「选择等级」打开二级弹窗、多选等级后点击「确定」（校验 `choseJobs.length > 0`） → 执行 `confirmChoseJob()`，携带逗号拼接的 `jobIds`、`showType`、`branchId || 0` 调用 `updateApplyJobs` 保存新增申请等级，成功后关闭子弹窗并调用 `getApplyJobs()` 刷新。（`callId`: user__setJoinEx__c003__updateApplyJobs, user__setJoinEx__c005__applyJobs） → 结果：展示成功或警告提示，成功时最新等级立即显示在标签列表中。 （`src/views/member/audit/setJoinEx.vue#L232-L250`）
+  3. 条件：点击已配置等级标签的关闭图标并在 `$confirm` 中确认删除后 → 执行 `handleClose(row)` 携带 `jobId: row.id`、`showType`、`branchId || 0` 调用 `deleteApplyJob`，若 `res.errno === 0` 则调用 `getApplyJobs()` 刷新。（`callId`: user__setJoinEx__c002__deleteApplyJob, user__setJoinEx__c005__applyJobs） → 结果：展示结果提示，成功时该等级从当前可申请列表中移除。 （`src/views/member/audit/setJoinEx.vue#L34-L37`, `src/views/member/audit/setJoinEx.vue#L226-L231`）
 
 ### 点击「会员字段」跳转会员字段管理页（`navigate_to_member_field_page`）
 - **触发入口**：`会员字段` / `@click="goMemberForm()"`（`src/views/member/audit/setJoinEx.vue#L8-L12`）
@@ -57,22 +56,25 @@
 ### 旧版「添加入会字段」弹窗批量提交字段（`legacy_add_apply_fields_dialog`）
 - **触发入口**：`确 定 / 取 消` / `@click="addFields" / @click="closeAddFields"`（`src/views/member/audit/setJoinEx.vue#L64-L82`）
 - **前置条件**：「添加入会字段」弹窗 `addFieldsVis` 处于打开状态且至少勾选了一项 `allFieldsVal`。
-  1. 条件：点击「确 定」且 `allFieldsVal.length > 0` 时 → 执行 `addFields()`，携带 `shId`、逗号拼接的 `fieldIds`、`memberType: this.showType` 与 `fieldType: Number(this.fieldType)` 调用 `addApplyField`。（`callId`: user__setJoinEx__c009__addApplyField） → 结果：若 `res.errno === 0`，关闭弹窗并调用 `this.$refs.xhyFormRef.getConfigList()` 刷新表单字段配置；点击「取 消」则清空勾选并刷新配置列表。 （`src/views/member/audit/setJoinEx.vue#L287-L306`）
+  1. 条件：点击「确 定」且 `allFieldsVal.length > 0` 时 → 执行 `addFields()`，携带 `shId`、逗号拼接的 `fieldIds`、`memberType: this.showType` 与 `fieldType: Number(this.fieldType)` 调用 `addApplyField`。（`callId`: user__setJoinEx__c006__addApplyField） → 结果：若 `res.errno === 0`，关闭弹窗并调用 `this.$refs.xhyFormRef.getConfigList()` 刷新表单字段配置；点击「取 消」则清空勾选并刷新配置列表。 （`src/views/member/audit/setJoinEx.vue#L287-L306`）
 
 
 ## 五、后端接口调用与消费字段契约
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__setJoinEx__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
-| `user__setJoinEx__c002__getPhoneArea` | getAreaPhoneMixin | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L46` |
-| `user__setJoinEx__c003__regionList` | getRegionListMixin | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/common/mixins/requestDataMixins.js#L59` |
-| `user__setJoinEx__c004__getTagGroupList` | getMemberLabelListMixin | `GET /admin/tag/groupList` | `27d8d26078...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L77-L81` |
-| `user__setJoinEx__c005__deleteApplyJob` | handleClose | `POST /admin/job/deleteApplyJob` | `f5a47fcde5...` | - | `src/views/member/audit/setJoinEx.vue#L228` |
-| `user__setJoinEx__c006__updateApplyJobs` | 确定 | `POST /admin/job/updateApplyJobs` | `9f2eb01469...` | if (!this.choseJobs.length) return this.$message.warning('请选择等级！') | `src/views/member/audit/setJoinEx.vue#L239-L243` |
-| `user__setJoinEx__c007__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/audit/setJoinEx.vue#L263-L269` |
-| `user__setJoinEx__c008__applyJobs` | getApplyJobs | `GET /admin/job/applyJobs` | `9798cdb33f...` | - | `src/views/member/audit/setJoinEx.vue#L276-L280` |
-| `user__setJoinEx__c009__addApplyField` | 确 定 | `POST /admin/form/addApplyField` | `34c4ee9862...` | if(!this.allFieldsVal.length) return this.$message.warning('请至少选择一项进行添加！') | `src/views/member/audit/setJoinEx.vue#L295` |
+| `user__setJoinEx__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
+| `user__setJoinEx__c002__deleteApplyJob` | handleClose | `POST /admin/job/deleteApplyJob` | `f5a47fcde5f32dc4da0364c3ffa56fba6507eb86283c77200ae47cafea230861` | - | `src/views/member/audit/setJoinEx.vue#L228` |
+| `user__setJoinEx__c003__updateApplyJobs` | 确定 | `POST /admin/job/updateApplyJobs` | `9f2eb014696ac5db95caa018e5c2461d2932ca4089d8a7db3fa3739ad9d6ec28` | if (!this.choseJobs.length) return this.$message.warning('请选择等级！') | `src/views/member/audit/setJoinEx.vue#L239-L243` |
+| `user__setJoinEx__c004__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/audit/setJoinEx.vue#L263-L269` |
+| `user__setJoinEx__c005__applyJobs` | getApplyJobs | `GET /admin/job/applyJobs` | `9798cdb33fb56d231a666011b442aedfc4c3af2016c1292089c4b124ec530899` | - | `src/views/member/audit/setJoinEx.vue#L276-L280` |
+| `user__setJoinEx__c006__addApplyField` | 确 定 | `POST /admin/form/addApplyField` | `34c4ee98625eda0cf2cd28e7cbb862962426b00638a3830515fb8f70265c7ece` | if(!this.allFieldsVal.length) return this.$message.warning('请至少选择一项进行添加！') | `src/views/member/audit/setJoinEx.vue#L295` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__setJoinEx__c004__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/audit/setJoinEx.vue#L271` |
 
 ## 六、共享组件与跨页跳转
 

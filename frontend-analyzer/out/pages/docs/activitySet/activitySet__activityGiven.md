@@ -97,14 +97,22 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activityGiven__c001__updateBuyNum` | saveBuyNum | `POST /admin/signUp/updateBuyNum` | `7158121bfc...` | if (this.editNum === row.buyNum) { this.editNum = ''; return; } ; if (this.editNum < row.registerCount) { return this.$message.warning('修改名额不能小于已报名人数'); } | `src/views/activity/activityList/sign/activityGiven.vue#L327-L331` |
-| `activitySet__activityGiven__c002__givenList` | requestList | `GET /admin/signUp/givenList` | `bc8fd056f7...` | - | `src/views/activity/activityList/sign/activityGiven.vue#L361` |
-| `activitySet__activityGiven__c003__lastSignInfos` | getLastSignInfos | `GET /admin/signUp/lastSignInfos` | `eced35fe19...` | - | `src/views/activity/activityList/sign/activityGiven.vue#L403-L407` |
-| `activitySet__activityGiven__c004__cancelRequest` | cancel | `POST /admin/signUp/cancelRequest` | `a0e5ccac21...` | - | `src/views/activity/activityList/sign/activityGiven.vue#L438-L440` |
-| `activitySet__activityGiven__c005__deleteSignRequest` | del | `POST /admin/signUp/deleteSignRequest` | `d6fc882bd7...` | - | `src/views/activity/activityList/sign/activityGiven.vue#L457-L460` |
-| `activitySet__activityGiven__c006__deleteCode` | 删除 | `POST /admin/signUp/deleteCode` | `091cd2f08e...` | - | `src/views/activity/activityList/sign/activityGiven.vue#L504` |
-| `activitySet__activityGiven__c007__signUpAudit` | submitSignReview | `POST /admin/signUp/auditRequest` | `12ca2ecdab...` | - | `src/views/activity/activityList/sign/activityGiven.vue#L544-L548` |
-| `activitySet__activityGiven__c008__generateDisCode` | 确 定 | `POST /admin/signUp/generateDisCode` | `4cf665dfd5...` | if (!this.distribution.suId) return this.$message.warning("请先选择事项！") ; if (!this.disCompanyName) return this.$message.warning("请输入分销单位！") | `src/views/activity/activityList/sign/activityGiven.vue#L582-L586` |
+| `activitySet__activityGiven__c001__updateBuyNum` | saveBuyNum | `POST /admin/signUp/updateBuyNum` | `7158121bfc54b7e87cbead2fc5da74132d5fcbcc44ecfcb5cd6a70ab82739ed8` | if (this.editNum === row.buyNum) { this.editNum = ''; return; } ; if (this.editNum < row.registerCount) { return this.$message.warning('修改名额不能小于已报名人数'); } | `src/views/activity/activityList/sign/activityGiven.vue#L327-L331` |
+| `activitySet__activityGiven__c002__givenList` | requestList | `GET /admin/signUp/givenList` | `bc8fd056f7f829e296ece02820f29c1ba79752a24f0034697081d4c01f6e5e47` | - | `src/views/activity/activityList/sign/activityGiven.vue#L361` |
+| `activitySet__activityGiven__c003__lastSignInfos` | getLastSignInfos | `GET /admin/signUp/lastSignInfos` | `eced35fe19882f2049d979f7af392ddcdf4d97f99bd976a8db63337e2bc0c150` | - | `src/views/activity/activityList/sign/activityGiven.vue#L403-L407` |
+| `activitySet__activityGiven__c004__cancelRequest` | cancel | `POST /admin/signUp/cancelRequest` | `a0e5ccac210cf6c53131a3813ab6ce93d6c934b36a23d332c1cf6630d74f16cd` | - | `src/views/activity/activityList/sign/activityGiven.vue#L438-L440` |
+| `activitySet__activityGiven__c005__deleteSignRequest` | del | `POST /admin/signUp/deleteSignRequest` | `d6fc882bd7c00b16793ab2e2308aedbaf75d1d6f07c10f4448578e019f2bbd19` | - | `src/views/activity/activityList/sign/activityGiven.vue#L457-L460` |
+| `activitySet__activityGiven__c006__deleteCode` | 删除 | `POST /admin/signUp/deleteCode` | `091cd2f08eb62f422f6829dab0a2d307654e4795ee2f6eeebbee5e4eff09b2c7` | - | `src/views/activity/activityList/sign/activityGiven.vue#L504` |
+| `activitySet__activityGiven__c007__signUpAudit` | submitSignReview | `POST /admin/signUp/auditRequest` | `12ca2ecdabd0a032d84563ce42368963549ef06b8bdc41e00aae1baa6a095edd` | - | `src/views/activity/activityList/sign/activityGiven.vue#L544-L548` |
+| `activitySet__activityGiven__c008__generateDisCode` | 确 定 | `POST /admin/signUp/generateDisCode` | `4cf665dfd5d95f4197d38ea2f47a20d01fe2de88d2954fc10c485b1fd55e2715` | if (!this.distribution.suId) return this.$message.warning("请先选择事项！") ; if (!this.disCompanyName) return this.$message.warning("请输入分销单位！") | `src/views/activity/activityList/sign/activityGiven.vue#L582-L586` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__activityGiven__c002__givenList` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L365` |
+| `activitySet__activityGiven__c002__givenList` | `data.total` | `total` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L379` |
+| `activitySet__activityGiven__c002__givenList` | `data.givenBuyNum` | `givenBuyNum` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L380` |
 
 ## 六、共享组件与跨页跳转
 

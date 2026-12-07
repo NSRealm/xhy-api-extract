@@ -46,7 +46,7 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activityTemplateIconList__c001__activitySettingTemplateDetail` | 初始化 | `GET /admin/activitySettingTemplate/{*}` | `cf3af1ddce...` | if (this.branchIdMixin) { this.$message.warning('仅总会可配置活动模板') this.returnBack() return } ; if (XhyUtils.isIdEmpty(id)) { this.$message.warning('模板不存在') this.returnBack() return } | `src/views/activity/activitySettingTemplate/activityTemplateIconList.vue#L53` |
+| `activitySet__activityTemplateIconList__c001__activitySettingTemplateDetail` | 初始化 | `GET /admin/activitySettingTemplate/{*}` | `cf3af1ddce7dabb32253ea9d9b8ef2c7ef34748b0a1179c3b340c47e9633a85d` | if (this.branchIdMixin) { this.$message.warning('仅总会可配置活动模板') this.returnBack() return } ; if (XhyUtils.isIdEmpty(id)) { this.$message.warning('模板不存在') this.returnBack() return } | `src/views/activity/activitySettingTemplate/activityTemplateIconList.vue#L53` |
 
 ## 六、共享组件与跨页跳转
 

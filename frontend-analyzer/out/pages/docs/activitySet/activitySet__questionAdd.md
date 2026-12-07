@@ -70,10 +70,19 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__questionAdd__c001__regionList` | getRegionArr | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/views/activity/dailyQuestion/questionAdd.vue#L165` |
-| `activitySet__questionAdd__c002__questionList` | getBank | `GET /admin/questionnaire/questionnaireList` | `382f333a5b...` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L200-L205` |
-| `activitySet__questionAdd__c003__dailyAnswerDetail` | 初始化/加载 | `GET /admin/dailyAnswer/detail` | `76fc17229e...` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L215` |
-| `activitySet__questionAdd__c004__certList` | getCertList | `GET /admin/cert/certList` | `f8f4da8f6e...` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L294` |
+| `activitySet__questionAdd__c001__regionList` | getRegionArr | `GET /admin/region/regionList` | `c5a9e598ea4806caf3c3079800e3f3aa12b79326d4ef7f052db3dd00c3519d39` | else of if (this.$store.state.regionList.length) | `src/views/activity/dailyQuestion/questionAdd.vue#L165` |
+| `activitySet__questionAdd__c002__questionList` | getBank | `GET /admin/questionnaire/questionnaireList` | `382f333a5b3255a52f0bb4ab91334dcdb5c85ad2cbfdf8769318d72dd76b22af` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L200-L205` |
+| `activitySet__questionAdd__c003__dailyAnswerDetail` | 初始化/加载 | `GET /admin/dailyAnswer/detail` | `76fc17229e0bf0d57d8be8ad34ff029bf84b8c13af481d8d57d16ee7865e6ea4` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L215` |
+| `activitySet__questionAdd__c004__certList` | getCertList | `GET /admin/cert/certList` | `f8f4da8f6e2fde8c3b733f17e74c857015b5ead2af55d0b737dc456b5b2b4cb5` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L294` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__questionAdd__c002__questionList` | `data.list` | `list` | 是 | - | `src/views/activity/dailyQuestion/questionAdd.vue#L208` |
+| `activitySet__questionAdd__c003__dailyAnswerDetail` | `data.description` | `description` | 是 | - | `src/views/activity/dailyQuestion/questionAdd.vue#L219` |
+| `activitySet__questionAdd__c003__dailyAnswerDetail` | `data.certId` | `certId` | 是 | - | `src/views/activity/dailyQuestion/questionAdd.vue#L221` |
+| `activitySet__questionAdd__c003__dailyAnswerDetail` | `data.rankRegion` | `rankRegion` | 是 | - | `src/views/activity/dailyQuestion/questionAdd.vue#L224` |
 
 ## 六、共享组件与跨页跳转
 

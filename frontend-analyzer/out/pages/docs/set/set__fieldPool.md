@@ -53,7 +53,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `set__fieldPool__c001__getFormConfig` | 重试 | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | - | `src/views/set/fieldPool.vue#L95` |
+| `set__fieldPool__c001__getFormConfig` | 重试 | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | - | `src/views/set/fieldPool.vue#L95` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `set__fieldPool__c001__getFormConfig` | `data.memberPool` | `memberPool` | 是 | - | `src/views/set/fieldPool.vue#L105` |
+| `set__fieldPool__c001__getFormConfig` | `data.companyPool` | `companyPool` | 是 | - | `src/views/set/fieldPool.vue#L106` |
+| `set__fieldPool__c001__getFormConfig` | `data.userPool` | `userPool` | 是 | - | `src/views/set/fieldPool.vue#L107` |
 
 ## 六、共享组件与跨页跳转
 

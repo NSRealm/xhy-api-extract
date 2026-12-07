@@ -68,13 +68,20 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__auditMemberChange__c001__getChangeApplyConfig` | 变更申请附件（示例） | `POST /admin/changeApply/getConfig` | `7e6b0ab0f5...` | - | `src/views/member/audit/auditMemberChange.vue#L195` |
-| `user__auditMemberChange__c002__getChangeApplyConfig` | 变更申请附件（示例） | `POST /admin/changeApply/getConfig` | `7e6b0ab0f5...` | - | `src/views/member/audit/auditMemberChange.vue#L196` |
-| `user__auditMemberChange__c003__changeApplyConfig` | uploadSuccess | `POST /admin/changeApply/config` | `c425777370...` | - | `src/views/member/audit/auditMemberChange.vue#L226` |
-| `user__auditMemberChange__c004__changeApplyConfig` | attachmentConfirm | `POST /admin/changeApply/config` | `c425777370...` | - | `src/views/member/audit/auditMemberChange.vue#L245` |
-| `user__auditMemberChange__c005__changeApplyConfig` | attachmentConfirm | `POST /admin/changeApply/config` | `c425777370...` | - | `src/views/member/audit/auditMemberChange.vue#L246` |
-| `user__auditMemberChange__c006__memberChangeList` | requestList | `GET /admin/changeApply/list` | `b91b9ec737...` | - | `src/views/member/audit/auditMemberChange.vue#L278` |
+| `user__auditMemberChange__c001__getChangeApplyConfig` | 变更申请附件（示例） | `POST /admin/changeApply/getConfig` | `7e6b0ab0f57d016a7559b4fa727302b6a8e3de594e339241753fc26ed2d8a4da` | - | `src/views/member/audit/auditMemberChange.vue#L195` |
+| `user__auditMemberChange__c002__getChangeApplyConfig` | 变更申请附件（示例） | `POST /admin/changeApply/getConfig` | `7e6b0ab0f57d016a7559b4fa727302b6a8e3de594e339241753fc26ed2d8a4da` | - | `src/views/member/audit/auditMemberChange.vue#L196` |
+| `user__auditMemberChange__c003__changeApplyConfig` | uploadSuccess | `POST /admin/changeApply/config` | `c4257773703af2884106c890e7078492377861415ec70b6c2618b6ebb5bed157` | - | `src/views/member/audit/auditMemberChange.vue#L226` |
+| `user__auditMemberChange__c004__changeApplyConfig` | attachmentConfirm | `POST /admin/changeApply/config` | `c4257773703af2884106c890e7078492377861415ec70b6c2618b6ebb5bed157` | - | `src/views/member/audit/auditMemberChange.vue#L245` |
+| `user__auditMemberChange__c005__changeApplyConfig` | attachmentConfirm | `POST /admin/changeApply/config` | `c4257773703af2884106c890e7078492377861415ec70b6c2618b6ebb5bed157` | - | `src/views/member/audit/auditMemberChange.vue#L246` |
+| `user__auditMemberChange__c006__memberChangeList` | requestList | `GET /admin/changeApply/list` | `b91b9ec7379d664b9a704e8709bc9e91dd8c734aa564e5a2cc2d06a6c101002c` | - | `src/views/member/audit/auditMemberChange.vue#L278` |
 | `user__auditMemberChange__c007__changeApplyAudit` | auditClick | `POST /admin/changeApply/audit` | `UNMATCHED_FRONTEND_ONLY` | - | `src/views/member/audit/auditMemberChange.vue#L288-L292` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__auditMemberChange__c006__memberChangeList` | `data.list` | `list` | 是 | - | `src/views/member/audit/auditMemberChange.vue#L281` |
+| `user__auditMemberChange__c006__memberChangeList` | `data.total` | `total` | 是 | - | `src/views/member/audit/auditMemberChange.vue#L282` |
 
 ## 六、共享组件与跨页跳转
 

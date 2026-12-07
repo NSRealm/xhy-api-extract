@@ -89,17 +89,31 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `constant__login__c001__chamberMiniDetail` | 初始化/加载 | `GET /admin/chamber/detail_mini` | `86ecd8e21a...` | - | `src/views/Login.vue#L366` |
-| `constant__login__c002__getQrV2Ticket` | getWxQrCode | `POST /qr/v2/ticket` | `f45992b924...` | - | `src/views/Login.vue#L423` |
-| `constant__login__c003__getMinaCode` | getWxQrCode | `GET /qr/minaCode` | `5bda986619...` | if (res.errno !== 0) | `src/views/Login.vue#L426` |
-| `constant__login__c004__getQrV2Ticket` | 二维码已失效 点击刷新 | `POST /qr/v2/ticket` | `f45992b924...` | - | `src/views/Login.vue#L468` |
-| `constant__login__c005__getQrCode` | 二维码已失效 点击刷新 | `GET /qr/qrCode` | `8889435b89...` | if (res.errno !== 0) | `src/views/Login.vue#L471` |
-| `constant__login__c006__checkMobileCode` | 获取验证码 | `POST /admin/chamber_admin/checkMobile` | `842eeb871f...` | if (!this.$mobile(this.mobile)) return this.$message.warning("请输入正确的手机号！"); ; if (this.clickGetVerifyCodeIng) return; | `src/views/Login.vue#L501-L505` |
-| `constant__login__c007__getVerifyCode` | 获取验证码 | `POST /qr/verifyCode` | `0213a46848...` | if (res.errno !== 0) { this.clickGetVerifyCodeIng = false; return this.$message.warning("请输入正确的协会名或手机号！"); ; if (!this.tcTicket){ this.clickGetVerifyCodeIng = false; return this... | `src/views/Login.vue#L525` |
-| `constant__login__c008__qrV2Status` | loginByCode | `POST /qr/v2/status/{*}` | `fc251572d0...` | - | `src/views/Login.vue#L629-L634` |
-| `constant__login__c009__qrStatus` | loginByCode | `POST /qr/qrStatus/{*}` | `fddb2eb7c5...` | - | `src/views/Login.vue#L635-L639` |
-| `constant__login__c010__getVerifyCode` | 获取验证码 | `POST /qr/verifyCode` | `0213a46848...` | if (this.clickGetVerifyCodeIng) return ; if (!this.tcTicket) { return this.showTcCaptcha() } | `src/views/Login.vue#L715` |
-| `constant__login__c011__switchAdminIdentity` | {{ identityDisplayName(item) }} {{ getIdentityLevelName(item | `POST /admin/chamber_admin/switchIdentity` | `8e00af947d...` | if (!selectedIdentity) { this.$message.warning('请选择管理身份'); return; } ; if (selectedIdentity.branchId !== currentBranchId) | `src/views/Login.vue#L909-L912` |
+| `constant__login__c001__chamberMiniDetail` | 初始化/加载 | `GET /admin/chamber/detail_mini` | `86ecd8e21ac5e32d94c18b0629888b9bf27e089c1fdb70cfc168ff4136c50b3e` | - | `src/views/Login.vue#L366` |
+| `constant__login__c002__getQrV2Ticket` | getWxQrCode | `POST /qr/v2/ticket` | `f45992b924bc513c068ff7508cd7d952bba4b9bcb9d00813ae4c5fad522401a6` | - | `src/views/Login.vue#L423` |
+| `constant__login__c003__getMinaCode` | getWxQrCode | `GET /qr/minaCode` | `5bda9866198aacae9cd29484ec18351724f8f49dfd7422f9808c7b156bc96e93` | if (res.errno !== 0) | `src/views/Login.vue#L426` |
+| `constant__login__c004__getQrV2Ticket` | 二维码已失效 点击刷新 | `POST /qr/v2/ticket` | `f45992b924bc513c068ff7508cd7d952bba4b9bcb9d00813ae4c5fad522401a6` | - | `src/views/Login.vue#L468` |
+| `constant__login__c005__getQrCode` | 二维码已失效 点击刷新 | `GET /qr/qrCode` | `8889435b894d49e7bd4c6a2188edf1bf9e8f77fd469503449995072f4db6640a` | if (res.errno !== 0) | `src/views/Login.vue#L471` |
+| `constant__login__c006__checkMobileCode` | 获取验证码 | `POST /admin/chamber_admin/checkMobile` | `842eeb871f09ace8b096bc5b16dcd88f326d0b98c803e6f9be3b2ecf80498488` | if (!this.$mobile(this.mobile)) return this.$message.warning("请输入正确的手机号！"); ; if (this.clickGetVerifyCodeIng) return; | `src/views/Login.vue#L501-L505` |
+| `constant__login__c007__getVerifyCode` | 获取验证码 | `POST /qr/verifyCode` | `0213a4684807fd49cde63c79ea36e5a2c0f1d3470203dbf089adda815ceb99db` | if (res.errno !== 0) { this.clickGetVerifyCodeIng = false; return this.$message.warning("请输入正确的协会名或手机号！"); ; if (!this.tcTicket){ this.clickGetVerifyCodeIng = false; return this... | `src/views/Login.vue#L525` |
+| `constant__login__c008__qrV2Status` | loginByCode | `POST /qr/v2/status/{*}` | `fc251572d0ac7e7fe73bc0ac1accf8d0ae4afc78cce7822634acfff2069774eb` | - | `src/views/Login.vue#L629-L634` |
+| `constant__login__c009__qrStatus` | loginByCode | `POST /qr/qrStatus/{*}` | `fddb2eb7c5c898a3abc84b57e1726db5a15faa144bfcdc3796b2e1a1d4830e6b` | - | `src/views/Login.vue#L635-L639` |
+| `constant__login__c010__getVerifyCode` | 获取验证码 | `POST /qr/verifyCode` | `0213a4684807fd49cde63c79ea36e5a2c0f1d3470203dbf089adda815ceb99db` | if (this.clickGetVerifyCodeIng) return ; if (!this.tcTicket) { return this.showTcCaptcha() } | `src/views/Login.vue#L715` |
+| `constant__login__c011__switchAdminIdentity` | {{ identityDisplayName(item) }} {{ getIdentityLevelName(item | `POST /admin/chamber_admin/switchIdentity` | `8e00af947d6d0ba96b2840d9a994f31492b9c51861da461cd741864b094ca182` | if (!selectedIdentity) { this.$message.warning('请选择管理身份'); return; } ; if (selectedIdentity.branchId !== currentBranchId) | `src/views/Login.vue#L909-L912` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `constant__login__c002__getQrV2Ticket` | `data.qrUrl` | `qrUrl` | 是 | - | `src/views/Login.vue#L438` |
+| `constant__login__c002__getQrV2Ticket` | `data.ticket` | `ticket` | 是 | - | `src/views/Login.vue#L439` |
+| `constant__login__c003__getMinaCode` | `data.qrUrl` | `qrUrl` | 是 | - | `src/views/Login.vue#L438` |
+| `constant__login__c003__getMinaCode` | `data.ticket` | `ticket` | 是 | - | `src/views/Login.vue#L439` |
+| `constant__login__c004__getQrV2Ticket` | `data.qrUrl` | `qrUrl` | 是 | - | `src/views/Login.vue#L478` |
+| `constant__login__c004__getQrV2Ticket` | `data.ticket` | `ticket` | 是 | - | `src/views/Login.vue#L479` |
+| `constant__login__c005__getQrCode` | `data.qrUrl` | `qrUrl` | 是 | - | `src/views/Login.vue#L478` |
+| `constant__login__c005__getQrCode` | `data.ticket` | `ticket` | 是 | - | `src/views/Login.vue#L479` |
+| `constant__login__c011__switchAdminIdentity` | `data.token` | `token` | 是 | - | `src/views/Login.vue#L918` |
 
 ## 六、共享组件与跨页跳转
 

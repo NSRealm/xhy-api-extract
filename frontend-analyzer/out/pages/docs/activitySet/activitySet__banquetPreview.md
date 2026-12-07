@@ -55,8 +55,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__banquetPreview__c001__getBanquetList` | getBanquetList | `GET /admin/banquet/tableList` | `f712fa8e77...` | - | `src/views/activity/activityList/banquet/banquetPreview.vue#L144` |
-| `activitySet__banquetPreview__c002__banquetExcel` | 导出 | `GET /admin/banquet/exportToExcel` | `b62eec5675...` | - | `src/views/activity/activityList/banquet/banquetPreview.vue#L203-L206` |
+| `activitySet__banquetPreview__c001__getBanquetList` | getBanquetList | `GET /admin/banquet/tableList` | `f712fa8e77ad97b891c7157e97486306d9ef3d07b59854cfb1e5ce82afaf5c6e` | - | `src/views/activity/activityList/banquet/banquetPreview.vue#L144` |
+| `activitySet__banquetPreview__c002__banquetExcel` | 导出 | `GET /admin/banquet/exportToExcel` | `b62eec5675445b03f2bdec676527b669217f1a0718287dbd727775130865c059` | - | `src/views/activity/activityList/banquet/banquetPreview.vue#L203-L206` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__banquetPreview__c001__getBanquetList` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/banquet/banquetPreview.vue#L147` |
+| `activitySet__banquetPreview__c001__getBanquetList` | `data.total` | `total` | 是 | - | `src/views/activity/activityList/banquet/banquetPreview.vue#L149` |
+| `activitySet__banquetPreview__c001__getBanquetList` | `data.customerNum` | `customerNum` | 是 | - | `src/views/activity/activityList/banquet/banquetPreview.vue#L150` |
+| `activitySet__banquetPreview__c001__getBanquetList` | `data.seatNum` | `seatNum` | 是 | - | `src/views/activity/activityList/banquet/banquetPreview.vue#L151` |
 
 ## 六、共享组件与跨页跳转
 

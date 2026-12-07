@@ -81,11 +81,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activitySettingTemplateList__c001__activitySettingTemplateList` | 所属 | `GET /admin/activitySettingTemplate/list` | `2f8ef2729d...` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L216-L219` |
-| `activitySet__activitySettingTemplateList__c002__activityList` | searchSourceActivity | `GET /admin/activity/list` | `3a50866f0a...` | if (XhyUtils.isIdEmpty(activityType)) return | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L257-L262` |
-| `activitySet__activitySettingTemplateList__c003__activitySettingTemplateAdd` | submitAdd | `POST /admin/activitySettingTemplate/add` | `e4ae405977...` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L279-L284` |
-| `activitySet__activitySettingTemplateList__c004__activitySettingTemplateUpdate` | submitUpdate | `POST /admin/activitySettingTemplate/{*}/update` | `ffb177ccc5...` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L307` |
-| `activitySet__activitySettingTemplateList__c005__activitySettingTemplateDelete` | 删除 | `POST /admin/activitySettingTemplate/{*}/delete` | `a15b0ee8cb...` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L327` |
+| `activitySet__activitySettingTemplateList__c001__activitySettingTemplateList` | 所属 | `GET /admin/activitySettingTemplate/list` | `2f8ef2729d0e0a4d43b7cf98669916f7c72e571489fba71c7668c2cb294a9800` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L216-L219` |
+| `activitySet__activitySettingTemplateList__c002__activityList` | searchSourceActivity | `GET /admin/activity/list` | `3a50866f0ab4e6086e04e825f2c7213cbf7865b9b33c20e740742dafb5d38005` | if (XhyUtils.isIdEmpty(activityType)) return | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L257-L262` |
+| `activitySet__activitySettingTemplateList__c003__activitySettingTemplateAdd` | submitAdd | `POST /admin/activitySettingTemplate/add` | `e4ae4059779e335208eb46951886a2ea7ef0044df8da12eb8afa952baeadad7a` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L279-L284` |
+| `activitySet__activitySettingTemplateList__c004__activitySettingTemplateUpdate` | submitUpdate | `POST /admin/activitySettingTemplate/{*}/update` | `ffb177ccc521cd266cc1f47fe1c73652ac0ce2f7cbf7a3c8adadcc34aff6252f` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L307` |
+| `activitySet__activitySettingTemplateList__c005__activitySettingTemplateDelete` | 删除 | `POST /admin/activitySettingTemplate/{*}/delete` | `a15b0ee8cba89c0ce8b7376acf5cf840c981d83649bff13afb38783221afbe40` | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L327` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__activitySettingTemplateList__c002__activityList` | `data.list` | `list` | 是 | - | `src/views/activity/activitySettingTemplate/activitySettingTemplateList.vue#L264` |
 
 ## 六、共享组件与跨页跳转
 

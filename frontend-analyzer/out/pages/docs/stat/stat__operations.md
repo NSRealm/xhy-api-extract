@@ -69,11 +69,19 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `stat__operations__c001__branchDetail` | 初始化 | `GET /admin/chamber_branch/detail` | `fc364ae319...` | if (!this.branchType && branchId > 0) | `src/views/stat/operations.vue#L251` |
-| `stat__operations__c002__globalConfig` | 初始化 | `GET /admin/chamberConfig/globalConfig` | `c74ce41a79...` | - | `src/views/stat/operations.vue#L258` |
-| `stat__operations__c003__getRemind` | 初始化 | `GET /admin/home/remind` | `d0b0a39602...` | - | `src/views/stat/operations.vue#L265-L267` |
-| `stat__operations__c004__exportReportListByTime` | 导出 | `GET /admin/home/exportReportListByTime` | `749e7b8696...` | - | `src/views/stat/operations.vue#L389` |
-| `stat__operations__c005__getReportListByTime` | 请选择月份 | `GET /admin/home/getReportListByTime` | `bfb1485c5f...` | - | `src/views/stat/operations.vue#L410` |
+| `stat__operations__c001__branchDetail` | 初始化 | `GET /admin/chamber_branch/detail` | `fc364ae31919fa44de85bb43d1d3155290c2f551fe9b6d80f72e26a72d7b59da` | if (!this.branchType && branchId > 0) | `src/views/stat/operations.vue#L251` |
+| `stat__operations__c002__globalConfig` | 初始化 | `GET /admin/chamberConfig/globalConfig` | `c74ce41a7914b00ea3ed122f9cda336b7918befc211c639d58d2204ac9f20fd0` | - | `src/views/stat/operations.vue#L258` |
+| `stat__operations__c003__getRemind` | 初始化 | `GET /admin/home/remind` | `d0b0a3960246f851f5deed45c88485cf892f1d89d155a32ac06beef216d0176c` | - | `src/views/stat/operations.vue#L265-L267` |
+| `stat__operations__c004__exportReportListByTime` | 导出 | `GET /admin/home/exportReportListByTime` | `749e7b86963afc5d60b7dad8fa17e8130fe500e41e3a6cdd3265f137111a7b31` | - | `src/views/stat/operations.vue#L389` |
+| `stat__operations__c005__getReportListByTime` | 请选择月份 | `GET /admin/home/getReportListByTime` | `bfb1485c5fae05db4bbe2154e0c70d709179f67d2b9917b49eb94c04513c8875` | - | `src/views/stat/operations.vue#L410` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `stat__operations__c001__branchDetail` | `data.branchType` | `branchType` | 是 | - | `src/views/stat/operations.vue#L253` |
+| `stat__operations__c002__globalConfig` | `data.wxChannelId` | `wxChannelId` | 是 | - | `src/views/stat/operations.vue#L261` |
+| `stat__operations__c002__globalConfig` | `data.showType` | `showType` | 是 | - | `src/views/stat/operations.vue#L262` |
 
 ## 六、共享组件与跨页跳转
 

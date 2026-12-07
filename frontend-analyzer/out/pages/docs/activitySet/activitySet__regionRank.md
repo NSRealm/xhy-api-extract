@@ -56,8 +56,8 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__regionRank__c001__regionRank` | 不选则统计全部 | `GET /admin/dailyAnswer/regionRank` | `bf796cd695...` | - | `src/views/activity/dailyQuestion/regionRank.vue#L80` |
-| `activitySet__regionRank__c002__exportRegionRank` | 导出 | `GET /admin/dailyAnswer/exportRegionRank` | `98ec25eba8...` | - | `src/views/activity/dailyQuestion/regionRank.vue#L114` |
+| `activitySet__regionRank__c001__regionRank` | 不选则统计全部 | `GET /admin/dailyAnswer/regionRank` | `bf796cd695f09f8dbef0072051011ca048723121b9f29781fa2fa5bc2aba07e2` | - | `src/views/activity/dailyQuestion/regionRank.vue#L80` |
+| `activitySet__regionRank__c002__exportRegionRank` | 导出 | `GET /admin/dailyAnswer/exportRegionRank` | `98ec25eba811a03aef602a7fdd1d8097a4e6a46250b405e2798438553f8420c2` | - | `src/views/activity/dailyQuestion/regionRank.vue#L114` |
 
 ## 六、共享组件与跨页跳转
 

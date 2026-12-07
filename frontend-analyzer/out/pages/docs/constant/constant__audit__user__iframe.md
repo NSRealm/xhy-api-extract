@@ -70,10 +70,28 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `constant__audit__user__iframe__c001__userApplyDetail` | 初始化/加载 | `GET /admin/user_apply_config/getAnswerDetail` | `37be004324...` | - | `src/views/iframe/AuditUserIframe.vue#L174` |
-| `constant__audit__user__iframe__c002__applyJobs` | getMemberJobList | `GET /admin/job/applyJobs` | `9798cdb33f...` | - | `src/views/iframe/AuditUserIframe.vue#L214-L218` |
-| `constant__audit__user__iframe__c003__getMemberUserByIds` | getApplyUsers | `GET /admin/user/getMemberUserByIds` | `b7dabb9c1f...` | - | `src/views/iframe/AuditUserIframe.vue#L228` |
-| `constant__audit__user__iframe__c004__applyUserPass` | requestPass | `POST /admin/apply_user/audit` | `f4b2af0273...` | if (auditStatus === 1 && !(params?.memberApply?.applyJob)) { return this.$message.warning('请选择职务！') } | `src/views/iframe/AuditUserIframe.vue#L262` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | 初始化/加载 | `GET /admin/user_apply_config/getAnswerDetail` | `37be0043244b2124ca013d61794e29f026ed3942540dd4306aecbd4d66ae60c1` | - | `src/views/iframe/AuditUserIframe.vue#L174` |
+| `constant__audit__user__iframe__c002__applyJobs` | getMemberJobList | `GET /admin/job/applyJobs` | `9798cdb33fb56d231a666011b442aedfc4c3af2016c1292089c4b124ec530899` | - | `src/views/iframe/AuditUserIframe.vue#L214-L218` |
+| `constant__audit__user__iframe__c003__getMemberUserByIds` | getApplyUsers | `GET /admin/user/getMemberUserByIds` | `b7dabb9c1f90fab7e8c953a503c4a170eb478d87faca555d3e08cac5121d9dc6` | - | `src/views/iframe/AuditUserIframe.vue#L228` |
+| `constant__audit__user__iframe__c004__applyUserPass` | requestPass | `POST /admin/apply_user/audit` | `f4b2af02739c0fabad06a8922bfc93ceb969530ba1bfe253edab03a1e85f8065` | if (auditStatus === 1 && !(params?.memberApply?.applyJob)) { return this.$message.warning('请选择职务！') } | `src/views/iframe/AuditUserIframe.vue#L262` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply.branchId` | `userApply.branchId` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L179` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply.memberType` | `userApply.memberType` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L180` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply.applyJob` | `userApply.applyJob` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L184` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply` | `userApply` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L184` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply.applyJobName` | `userApply.applyJobName` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L186` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply` | `userApply` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L186` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply.applyUsers` | `userApply.applyUsers` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L189` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply.applyUsers` | `userApply.applyUsers` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L190` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.ansMap` | `ansMap` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L192` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply.auditStatus` | `userApply.auditStatus` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L196` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply.applyStatus` | `userApply.applyStatus` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L197` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.processUserBo` | `processUserBo` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L198` |
+| `constant__audit__user__iframe__c001__userApplyDetail` | `data.userApply` | `userApply` | 是 | - | `src/views/iframe/AuditUserIframe.vue#L199` |
 
 ## 六、共享组件与跨页跳转
 

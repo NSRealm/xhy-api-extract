@@ -84,13 +84,32 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__resolveGroupEdit__c001__organizationList` | getExecutorOptions | `GET /admin/organization/list` | `7338d68085...` | - | `src/views/activity/resolve/resolveGroupEdit.vue#L280-L283` |
-| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | 初始化/加载 | `GET /admin/vote/groupDetail` | `0d36c97272...` | if (!this.form.id) return | `src/views/activity/resolve/resolveGroupEdit.vue#L299-L302` |
-| `activitySet__resolveGroupEdit__c003__activityVoteExecutorList` | fetchList | `GET /admin/activityVote/executors` | `d309e9a631...` | - | `src/views/notice/task/components/TaskMemberTable.vue#L217-L223` |
-| `activitySet__resolveGroupEdit__c004__taskExecutorList` | fetchList | `GET /admin/task/executorList` | `a5c08b7748...` | - | `src/views/notice/task/components/TaskMemberTable.vue#L224-L231` |
-| `activitySet__resolveGroupEdit__c005__noticeSingle` | 消息通知 | `POST /admin/task/noticeSingle` | `67b6d9be6e...` | - | `src/views/notice/task/components/TaskMemberTable.vue#L259-L263` |
-| `activitySet__resolveGroupEdit__c006__taskNoticeBatch` | 批量通知 | `POST /admin/task/noticeBatch` | `ad27e4eb71...` | if (!this.selectedRows.length) { return this.$message.warning('请选择要通知的执行主体') } | `src/views/notice/task/components/TaskMemberTable.vue#L289-L293` |
-| `activitySet__resolveGroupEdit__c007__taskMessageRecord` | 通知记录 | `GET /admin/task/messageRecord` | `74b9fe5bef...` | if (!row?.id) return | `src/views/notice/task/components/TaskMemberTable.vue#L318-L321` |
+| `activitySet__resolveGroupEdit__c001__organizationList` | getExecutorOptions | `GET /admin/organization/list` | `7338d68085f661ee4d5057701d3ee8ece39a8bd916517f125b362bf3a1e09bd1` | - | `src/views/activity/resolve/resolveGroupEdit.vue#L280-L283` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | 初始化/加载 | `GET /admin/vote/groupDetail` | `0d36c9727215b110db9ec5cdda9195767c32a613d05a10c6addbdfc96b697308` | if (!this.form.id) return | `src/views/activity/resolve/resolveGroupEdit.vue#L299-L302` |
+| `activitySet__resolveGroupEdit__c003__activityVoteExecutorList` | fetchList | `GET /admin/activityVote/executors` | `d309e9a6311785d9f22f317173eb3e42e189b21bf8de02b4fc1658767970b9f2` | - | `src/views/notice/task/components/TaskMemberTable.vue#L217-L223` |
+| `activitySet__resolveGroupEdit__c004__taskExecutorList` | fetchList | `GET /admin/task/executorList` | `a5c08b7748f6a8c797a01786c0ab0ab884b0fb130db6eea795ab12ba33bd9494` | - | `src/views/notice/task/components/TaskMemberTable.vue#L224-L231` |
+| `activitySet__resolveGroupEdit__c005__noticeSingle` | 消息通知 | `POST /admin/task/noticeSingle` | `67b6d9be6e464822cf5f4a99750f892c9173616d4c9484fb0541754bf7703db1` | - | `src/views/notice/task/components/TaskMemberTable.vue#L259-L263` |
+| `activitySet__resolveGroupEdit__c006__taskNoticeBatch` | 批量通知 | `POST /admin/task/noticeBatch` | `ad27e4eb716c6cb95a63d8bd1968fb0d36068856f0cbb570b14f26eb219b38c4` | if (!this.selectedRows.length) { return this.$message.warning('请选择要通知的执行主体') } | `src/views/notice/task/components/TaskMemberTable.vue#L289-L293` |
+| `activitySet__resolveGroupEdit__c007__taskMessageRecord` | 通知记录 | `GET /admin/task/messageRecord` | `74b9fe5befb715b95fa7259b794437b1c64963d125feba6eaece2fdca4a24096` | if (!row?.id) return | `src/views/notice/task/components/TaskMemberTable.vue#L318-L321` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.taskId` | `taskId` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L305` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.groupName` | `groupName` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L306` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.tagName` | `tagName` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L306` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.voteStyle` | `voteStyle` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L307` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.watermarkText` | `watermarkText` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L308` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.voteLimit` | `voteLimit` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L309` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.passLimitMin` | `passLimitMin` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L310` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.passLimitMax` | `passLimitMax` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L311` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.handSigned` | `handSigned` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L312` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.noAbstain` | `noAbstain` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L313` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.needVoteNote` | `needVoteNote` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L314` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.orgId` | `orgId` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L315` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.startTime` | `startTime` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L317` |
+| `activitySet__resolveGroupEdit__c002__voteGroupDetail` | `data.endTime` | `endTime` | 是 | - | `src/views/activity/resolve/resolveGroupEdit.vue#L318` |
 
 ## 六、共享组件与跨页跳转
 

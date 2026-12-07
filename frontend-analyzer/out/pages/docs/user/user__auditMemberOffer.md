@@ -81,11 +81,11 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__auditMemberOffer__c001__getMemberApplyNodes` | getMemberApplyNodesList | `GET /admin/process/getMemberApplyNodes` | `94ef2902de...` | - | `src/views/member/memberOffer/auditMemberOffer.vue#L378` |
-| `user__auditMemberOffer__c002__offerApplyList` | 请选择流程节点 | `GET /admin/memberOffer/applyList` | `e2dccda85e...` | - | `src/views/member/memberOffer/auditMemberOffer.vue#L451` |
-| `user__auditMemberOffer__c003__getUserOffers` | 查看任职 | `GET /admin/memberOffer/getUserOffers` | `bcd041804c...` | if (!memberId && !userId) return this.$message.warning('无法获取申请人信息'); | `src/views/member/memberOffer/auditMemberOffer.vue#L500-L505` |
-| `user__auditMemberOffer__c004__processFinish` | processFinish | `POST /admin/process/finish` | `a214973286...` | if (!currentProcessId) return this.$message.warning('当前流程不存在'); | `src/views/member/memberOffer/auditMemberOffer.vue#L543` |
-| `user__auditMemberOffer__c005__exportApplyList` | exportList | `GET /admin/memberOffer/exportApplyList` | `469951d089...` | - | `src/views/member/memberOffer/auditMemberOffer.vue#L591` |
+| `user__auditMemberOffer__c001__getMemberApplyNodes` | getMemberApplyNodesList | `GET /admin/process/getMemberApplyNodes` | `94ef2902de4ff729066888eabb94c3ae315450ec5ea280dda909aee943d449af` | - | `src/views/member/memberOffer/auditMemberOffer.vue#L378` |
+| `user__auditMemberOffer__c002__offerApplyList` | 请选择流程节点 | `GET /admin/memberOffer/applyList` | `e2dccda85e5da26ebc727af2f81a64e12864aa2a56bc4ef1328528ea2d82e368` | - | `src/views/member/memberOffer/auditMemberOffer.vue#L451` |
+| `user__auditMemberOffer__c003__getUserOffers` | 查看任职 | `GET /admin/memberOffer/getUserOffers` | `bcd041804cd30ea68d17ef99805702ec7f61dd71f0a1d876474aa22399975d00` | if (!memberId && !userId) return this.$message.warning('无法获取申请人信息'); | `src/views/member/memberOffer/auditMemberOffer.vue#L500-L505` |
+| `user__auditMemberOffer__c004__processFinish` | processFinish | `POST /admin/process/finish` | `a214973286bc31be4b2e1437750431f5d4a70aa2612c01f20fb95ba36e7b382e` | if (!currentProcessId) return this.$message.warning('当前流程不存在'); | `src/views/member/memberOffer/auditMemberOffer.vue#L543` |
+| `user__auditMemberOffer__c005__exportApplyList` | exportList | `GET /admin/memberOffer/exportApplyList` | `469951d089de83737bdbdbf9cced9eee209aead974dc50342307301e5b26a3d3` | - | `src/views/member/memberOffer/auditMemberOffer.vue#L591` |
 
 ## 六、共享组件与跨页跳转
 

@@ -56,9 +56,29 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__activityReport__c001__answerReport` | getSignList | `GET /admin/form/answerReport` | `8779ffe627...` | - | `src/views/activity/activityList/activityreport/activityReport.vue#L236-L240` |
-| `activitySet__activityReport__c002__report` | 初始化/加载 | `GET /admin/activity_user/report` | `254a7a4dcf...` | if (!this.activityId) return | `src/views/activity/activityList/activityreport/activityReport.vue#L274-L277` |
-| `activitySet__activityReport__c003__statActivityFeeCount` | getActivityFeeCount | `GET /admin/activity_user/statActivityFeeCount` | `fea2c54e6f...` | if (!this.activityId) return; | `src/views/activity/activityList/activityreport/activityReport.vue#L313-L316` |
+| `activitySet__activityReport__c001__answerReport` | getSignList | `GET /admin/form/answerReport` | `8779ffe62711297145e286aaf9975979dbb82347764868f846ae5519755b8506` | - | `src/views/activity/activityList/activityreport/activityReport.vue#L236-L240` |
+| `activitySet__activityReport__c002__report` | 初始化/加载 | `GET /admin/activity_user/report` | `254a7a4dcfd012e0f3aee78192042aa1ce452c27ebc5b605505b679583d4dc4c` | if (!this.activityId) return | `src/views/activity/activityList/activityreport/activityReport.vue#L274-L277` |
+| `activitySet__activityReport__c003__statActivityFeeCount` | getActivityFeeCount | `GET /admin/activity_user/statActivityFeeCount` | `fea2c54e6ff300535401fef86ede06cbe62a718cc4dd3e5c78bab8166566a5b8` | if (!this.activityId) return; | `src/views/activity/activityList/activityreport/activityReport.vue#L313-L316` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__activityReport__c002__report` | `data.activityName` | `activityName` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L280` |
+| `activitySet__activityReport__c002__report` | `data.activityAddress` | `activityAddress` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L281` |
+| `activitySet__activityReport__c002__report` | `data.activityStartTime` | `activityStartTime` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L282` |
+| `activitySet__activityReport__c002__report` | `data.registrationBeginsTime` | `registrationBeginsTime` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L283` |
+| `activitySet__activityReport__c002__report` | `data.activityEndTime` | `activityEndTime` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L284` |
+| `activitySet__activityReport__c002__report` | `data.registrationUserCount` | `registrationUserCount` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L286` |
+| `activitySet__activityReport__c002__report` | `data.registrationUserCountWithOther` | `registrationUserCountWithOther` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L287` |
+| `activitySet__activityReport__c002__report` | `data.checkUserCount` | `checkUserCount` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L288` |
+| `activitySet__activityReport__c002__report` | `data.unCheckUserCount` | `unCheckUserCount` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L289` |
+| `activitySet__activityReport__c002__report` | `data.activityDonateMoney` | `activityDonateMoney` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L290` |
+| `activitySet__activityReport__c002__report` | `data.activityDonateUserCount` | `activityDonateUserCount` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L291` |
+| `activitySet__activityReport__c002__report` | `data.replyCount` | `replyCount` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L292` |
+| `activitySet__activityReport__c002__report` | `data.unCheckUserList` | `unCheckUserList` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L294` |
+| `activitySet__activityReport__c002__report` | `data.checkUserList` | `checkUserList` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L298` |
+| `activitySet__activityReport__c002__report` | `data.activityDonateUserList` | `activityDonateUserList` | 是 | - | `src/views/activity/activityList/activityreport/activityReport.vue#L302` |
 
 ## 六、共享组件与跨页跳转
 

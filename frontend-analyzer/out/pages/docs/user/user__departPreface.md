@@ -66,7 +66,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__departPreface__c001__departApplyDescDetail` | 初始化/加载 | `GET /admin/memberDepartApplyType/getDescribe` | `33927fdd89...` | - | `src/views/member/audit/departPreface.vue#L112-L114` |
+| `user__departPreface__c001__departApplyDescDetail` | 初始化/加载 | `GET /admin/memberDepartApplyType/getDescribe` | `33927fdd891c9378bbc60996b8c9b220c93e76db5b3a078db4034ab13c4e1b57` | - | `src/views/member/audit/departPreface.vue#L112-L114` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__departPreface__c001__departApplyDescDetail` | `data.id` | `id` | 是 | - | `src/views/member/audit/departPreface.vue#L118` |
+| `user__departPreface__c001__departApplyDescDetail` | `data.introduction` | `introduction` | 是 | - | `src/views/member/audit/departPreface.vue#L119` |
+| `user__departPreface__c001__departApplyDescDetail` | `data.conclusion` | `conclusion` | 是 | - | `src/views/member/audit/departPreface.vue#L120` |
+| `user__departPreface__c001__departApplyDescDetail` | `data.membershipNotice` | `membershipNotice` | 是 | - | `src/views/member/audit/departPreface.vue#L121` |
+| `user__departPreface__c001__departApplyDescDetail` | `data.applyImg` | `applyImg` | 是 | - | `src/views/member/audit/departPreface.vue#L122` |
 
 ## 六、共享组件与跨页跳转
 

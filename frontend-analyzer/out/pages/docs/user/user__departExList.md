@@ -72,16 +72,22 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__departExList__c001__applyTypes` | 初始化/加载 | `GET /admin/user_apply_config/applyTypes` | `9802f3a2a0...` | if (this.isDepartMode) { await this.getDepartList(); return; } | `src/views/member/audit/joinExList.vue#L144` |
-| `user__departExList__c002__departApplyTypes` | getDepartList | `GET /admin/memberDepartApplyType/applyTypes` | `16ff44f3c0...` | - | `src/views/member/audit/joinExList.vue#L159` |
-| `user__departExList__c003__actorTypeList` | getPractitionerList | `GET /admin/actorType/typeList` | `24dfe64a44...` | - | `src/views/member/audit/joinExList.vue#L195` |
-| `user__departExList__c004__addApplyType` | 确 定 | `POST /admin/user_apply_config/addApplyType` | `df57ed2b5d...` | if(!typeName) return this.$message.warning('请输入申请类型'); ; if(!practitionerType) return this.$message.warning(`请选择${ memberType === 1 ? '人员类型' : '单位类型' }`); | `src/views/member/audit/joinExList.vue#L210-L216` |
-| `user__departExList__c005__updateApplyType` | 删除 | `POST /admin/user_apply_config/updateApplyType` | `0454669559...` | - | `src/views/member/audit/joinExList.vue#L226-L234` |
-| `user__departExList__c006__updateApplyEnable` | el-switch | `POST /admin/user_apply_config/updateApplyEnable` | `acdbc44280...` | - | `src/views/member/audit/joinExList.vue#L243` |
-| `user__departExList__c007__updateDepartApplyDocTemplate` | uploadSuccess | `POST /admin/memberDepartApplyType/updateDocTemplate` | `60a36626b9...` | if (this.isDepartMode) | `src/views/member/audit/joinExList.vue#L277-L281` |
-| `user__departExList__c008__updateApplyType` | uploadSuccess | `POST /admin/user_apply_config/updateApplyType` | `0454669559...` | if (this.isDepartMode) { updateDepartApplyDocTemplate({ id, docTemplate: res, | `src/views/member/audit/joinExList.vue#L289-L293` |
-| `user__departExList__c009__updateDepartApplyDocTemplate` | 删除模版 | `POST /admin/memberDepartApplyType/updateDocTemplate` | `60a36626b9...` | if (this.isDepartMode) | `src/views/member/audit/joinExList.vue#L303-L307` |
-| `user__departExList__c010__updateApplyType` | 删除模版 | `POST /admin/user_apply_config/updateApplyType` | `0454669559...` | - | `src/views/member/audit/joinExList.vue#L314-L318` |
+| `user__departExList__c001__applyTypes` | 初始化/加载 | `GET /admin/user_apply_config/applyTypes` | `9802f3a2a039b866a60e1f8b070eecf674b1d523ff1c947b6e01dcb4e6f11005` | if (this.isDepartMode) { await this.getDepartList(); return; } | `src/views/member/audit/joinExList.vue#L144` |
+| `user__departExList__c002__departApplyTypes` | getDepartList | `GET /admin/memberDepartApplyType/applyTypes` | `16ff44f3c0ff3639f824a1cfa193559b8361f58e3a704167e2b2db6dd4c4195a` | - | `src/views/member/audit/joinExList.vue#L159` |
+| `user__departExList__c003__actorTypeList` | getPractitionerList | `GET /admin/actorType/typeList` | `24dfe64a447fe9e447dafe5dac033167907fa64d260a3cbc9c2d93f97295ea05` | - | `src/views/member/audit/joinExList.vue#L195` |
+| `user__departExList__c004__addApplyType` | 确 定 | `POST /admin/user_apply_config/addApplyType` | `df57ed2b5d97322e9daac3de159b8491d3014b3d79e8257ce68c17acf1e371bd` | if(!typeName) return this.$message.warning('请输入申请类型'); ; if(!practitionerType) return this.$message.warning(`请选择${ memberType === 1 ? '人员类型' : '单位类型' }`); | `src/views/member/audit/joinExList.vue#L210-L216` |
+| `user__departExList__c005__updateApplyType` | 删除 | `POST /admin/user_apply_config/updateApplyType` | `04546695592066f02e069734d6e19cb3212942400c5ba48c98b3887629236705` | - | `src/views/member/audit/joinExList.vue#L226-L234` |
+| `user__departExList__c006__updateApplyEnable` | el-switch | `POST /admin/user_apply_config/updateApplyEnable` | `acdbc442809df8dcda53c3309d2cc3a8ca23bdc1f83be3a45ab56371c4285a41` | - | `src/views/member/audit/joinExList.vue#L243` |
+| `user__departExList__c007__updateDepartApplyDocTemplate` | uploadSuccess | `POST /admin/memberDepartApplyType/updateDocTemplate` | `60a36626b92eb029b43fda4e67c2577c794cde3e8417a6fe9e157788bcdde178` | if (this.isDepartMode) | `src/views/member/audit/joinExList.vue#L277-L281` |
+| `user__departExList__c008__updateApplyType` | uploadSuccess | `POST /admin/user_apply_config/updateApplyType` | `04546695592066f02e069734d6e19cb3212942400c5ba48c98b3887629236705` | if (this.isDepartMode) { updateDepartApplyDocTemplate({ id, docTemplate: res, | `src/views/member/audit/joinExList.vue#L289-L293` |
+| `user__departExList__c009__updateDepartApplyDocTemplate` | 删除模版 | `POST /admin/memberDepartApplyType/updateDocTemplate` | `60a36626b92eb029b43fda4e67c2577c794cde3e8417a6fe9e157788bcdde178` | if (this.isDepartMode) | `src/views/member/audit/joinExList.vue#L303-L307` |
+| `user__departExList__c010__updateApplyType` | 删除模版 | `POST /admin/user_apply_config/updateApplyType` | `04546695592066f02e069734d6e19cb3212942400c5ba48c98b3887629236705` | - | `src/views/member/audit/joinExList.vue#L314-L318` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__departExList__c001__applyTypes` | `data.sort` | `sort` | 是 | - | `src/views/member/audit/joinExList.vue#L149` |
 
 ## 六、共享组件与跨页跳转
 

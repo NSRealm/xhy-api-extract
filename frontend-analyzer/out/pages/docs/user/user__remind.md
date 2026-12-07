@@ -70,11 +70,20 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__remind__c001__memberJobList` | loadJobOptions | `GET /admin/job/listV2` | `ec6caabed9...` | if (view === 1) | `src/views/member/memberList/remind/remind.vue#L240` |
-| `user__remind__c002__memberJobList` | loadJobOptions | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/memberList/remind/remind.vue#L246` |
-| `user__remind__c003__memberJobList` | loadJobOptions | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/memberList/remind/remind.vue#L247` |
-| `user__remind__c004__birthdayList` | getRemindList | `GET /admin/home/birthday_user_list` | `1f2646fe9c...` | - | `src/views/member/memberList/remind/remind.vue#L309` |
-| `user__remind__c005__birthdayState` | {{ isProcessed ? '修改备注' : '确 定' }} | `POST /admin/home/process_user_birthday` | `7423248e58...` | - | `src/views/member/memberList/remind/remind.vue#L347` |
+| `user__remind__c001__memberJobList` | loadJobOptions | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | if (view === 1) | `src/views/member/memberList/remind/remind.vue#L240` |
+| `user__remind__c002__memberJobList` | loadJobOptions | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/memberList/remind/remind.vue#L246` |
+| `user__remind__c003__memberJobList` | loadJobOptions | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/memberList/remind/remind.vue#L247` |
+| `user__remind__c004__birthdayList` | getRemindList | `GET /admin/home/birthday_user_list` | `1f2646fe9c59ad946ea233464ca281ce263854a66914c9621a22f575f3e2d026` | - | `src/views/member/memberList/remind/remind.vue#L309` |
+| `user__remind__c005__birthdayState` | {{ isProcessed ? '修改备注' : '确 定' }} | `POST /admin/home/process_user_birthday` | `7423248e58060962986ab0a9315cc38afe905c5114745ec405a52fb2db9105c0` | - | `src/views/member/memberList/remind/remind.vue#L347` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__remind__c001__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/remind/remind.vue#L242` |
+| `user__remind__c004__birthdayList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/remind/remind.vue#L312` |
+| `user__remind__c004__birthdayList` | `data.total` | `total` | 是 | - | `src/views/member/memberList/remind/remind.vue#L317` |
+| `user__remind__c004__birthdayList` | `data.processedCount` | `processedCount` | 是 | - | `src/views/member/memberList/remind/remind.vue#L318` |
 
 ## 六、共享组件与跨页跳转
 

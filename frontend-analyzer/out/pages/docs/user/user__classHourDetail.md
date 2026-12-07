@@ -81,11 +81,19 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__classHourDetail__c001__getMemberClassHourDetail` | getDetailList | `GET /admin/classHour/detail` | `30df7da7d2...` | - | `src/views/member/memberList/classHour/classHourDetail.vue#L277` |
-| `user__classHourDetail__c002__addClassHour` | 确 定 | `POST /admin/classHour/add` | `3f3f791c26...` | if (!params.classHours \|\| params.classHours <= 0) return this.$message.warning('请填写有效学时！') ; if (!params.content) return this.$message.warning('请填写学时事项！') | `src/views/member/memberList/classHour/classHourDetail.vue#L325` |
-| `user__classHourDetail__c003__updateClassHour` | 确 定 | `POST /admin/classHour/update` | `f5af9392dd...` | if (!form.content \|\| form.content.trim() === '') { return this.$message.warning('学时事项不能为空！') } | `src/views/member/memberList/classHour/classHourDetail.vue#L361` |
-| `user__classHourDetail__c004__deleteClassHour` | 删除 | `POST /admin/classHour/delete` | `9bc6a0e447...` | if (this.isOccupied(row)) { return this.$message.warning('该学时已被证书申请占用，无法删除') } | `src/views/member/memberList/classHour/classHourDetail.vue#L378` |
-| `user__classHourDetail__c005__deleteClassHour` | 删除 | `POST /admin/classHour/delete` | `9bc6a0e447...` | - | `src/views/member/memberList/classHour/classHourDetail.vue#L405` |
+| `user__classHourDetail__c001__getMemberClassHourDetail` | getDetailList | `GET /admin/classHour/detail` | `30df7da7d2228a342e2dce45c484c4b348372e85fd10d53af5cd537ce16f3fcd` | - | `src/views/member/memberList/classHour/classHourDetail.vue#L277` |
+| `user__classHourDetail__c002__addClassHour` | 确 定 | `POST /admin/classHour/add` | `3f3f791c26963f9c7df99b447f8721f2073a0f10f6b83c2f62920deb5852fe20` | if (!params.classHours \|\| params.classHours <= 0) return this.$message.warning('请填写有效学时！') ; if (!params.content) return this.$message.warning('请填写学时事项！') | `src/views/member/memberList/classHour/classHourDetail.vue#L325` |
+| `user__classHourDetail__c003__updateClassHour` | 确 定 | `POST /admin/classHour/update` | `f5af9392dd20f4968f8c9d1de8ae2e34cdbddf7510571c63b4fc4fae807ae38c` | if (!form.content \|\| form.content.trim() === '') { return this.$message.warning('学时事项不能为空！') } | `src/views/member/memberList/classHour/classHourDetail.vue#L361` |
+| `user__classHourDetail__c004__deleteClassHour` | 删除 | `POST /admin/classHour/delete` | `9bc6a0e447ca6fc95f0d84dd521bde212688de0c391ae30cb2915d6797985d40` | if (this.isOccupied(row)) { return this.$message.warning('该学时已被证书申请占用，无法删除') } | `src/views/member/memberList/classHour/classHourDetail.vue#L378` |
+| `user__classHourDetail__c005__deleteClassHour` | 删除 | `POST /admin/classHour/delete` | `9bc6a0e447ca6fc95f0d84dd521bde212688de0c391ae30cb2915d6797985d40` | - | `src/views/member/memberList/classHour/classHourDetail.vue#L405` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__classHourDetail__c001__getMemberClassHourDetail` | `data.list` | `list` | 是 | - | `src/views/member/memberList/classHour/classHourDetail.vue#L280` |
+| `user__classHourDetail__c001__getMemberClassHourDetail` | `data.count` | `count` | 是 | - | `src/views/member/memberList/classHour/classHourDetail.vue#L281` |
+| `user__classHourDetail__c001__getMemberClassHourDetail` | `data.classHourSum` | `classHourSum` | 是 | - | `src/views/member/memberList/classHour/classHourDetail.vue#L282` |
 
 ## 六、共享组件与跨页跳转
 

@@ -79,19 +79,28 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__OrgSetting__c001__organizationSessions` | loadCouncilSessions | `GET /admin/organization/sessions` | `bc1d569a35...` | - | `src/views/member/organization/orgSetting.vue#L373-L376` |
-| `user__OrgSetting__c002__organizationList` | 按届查看 | `GET /admin/organization/list` | `7338d68085...` | - | `src/views/member/organization/orgSetting.vue#L402-L406` |
-| `user__OrgSetting__c003__organizationDelete` | 删除 | `POST /admin/organization/{*}/delete` | `36ea6a3b63...` | - | `src/views/member/organization/orgSetting.vue#L427` |
-| `user__OrgSetting__c004__organizationBranchList` | loadBranchList | `GET /admin/organization/branchList` | `a7861f0f06...` | - | `src/views/member/organization/orgSetting.vue#L474` |
-| `user__OrgSetting__c005__organizationPrepareChangeover` | 准备换届 | `POST /admin/organization/prepareChangeover` | `95e2b76ad2...` | - | `src/views/member/organization/orgSetting.vue#L526` |
-| `user__OrgSetting__c006__organizationCancelChangeover` | 取消换届 | `POST /admin/organization/cancelChangeover` | `5b6e709c62...` | - | `src/views/member/organization/orgSetting.vue#L537` |
-| `user__OrgSetting__c007__getWxCode` | showOfferApplyCode | `GET /admin/sms/getWxCode` | `cf4199b753...` | if (this.codeBranchId === row.id && this.offerApplyCode) return | `src/views/member/organization/orgSetting.vue#L549-L553` |
-| `user__OrgSetting__c008__committeeHomeCode` | showCommitteeHomeCode | `GET /admin/chamber_branch/committeeHomeCode` | `e3dc435730...` | if (this.homeCodeBranchId === row.id && this.committeeHomeCode) return | `src/views/member/organization/orgSetting.vue#L564-L567` |
-| `user__OrgSetting__c009__organizationSessions` | loadDetailSessions | `GET /admin/organization/sessions` | `bc1d569a35...` | - | `src/views/member/organization/orgSetting.vue#L618-L621` |
-| `user__OrgSetting__c010__organizationSessionMembers` | loadDetailMembers | `GET /admin/organization/sessionMembers` | `d9e99a0859...` | if (!this.detailSessionId) return | `src/views/member/organization/orgSetting.vue#L643-L649` |
-| `user__OrgSetting__c011__organizationImportSessionMembers` | 开始导入 | `POST /admin/organization/importSessionMembers` | `4fbb7c692e...` | if (!this.offerImportData.file) { this.$message.warning('请先上传导入文件') return } ; if (!this.detailSessionId) { this.$message.warning('届期信息已失效，请关闭后重新打开') return } | `src/views/member/organization/orgSetting.vue#L693-L697` |
-| `user__OrgSetting__c012__organizationList` | 请选择分支机构 | `GET /admin/organization/list` | `7338d68085...` | - | `src/views/member/organization/orgSetting.vue#L722-L726` |
-| `user__OrgSetting__c013__organizationDelete` | 删除 | `POST /admin/organization/{*}/delete` | `36ea6a3b63...` | - | `src/views/member/organization/orgSetting.vue#L751` |
+| `user__OrgSetting__c001__organizationSessions` | loadCouncilSessions | `GET /admin/organization/sessions` | `bc1d569a35188bc4f6424e797508fd9b35453f3fc8af4230f43b88608be1a81a` | - | `src/views/member/organization/orgSetting.vue#L373-L376` |
+| `user__OrgSetting__c002__organizationList` | 按届查看 | `GET /admin/organization/list` | `7338d68085f661ee4d5057701d3ee8ece39a8bd916517f125b362bf3a1e09bd1` | - | `src/views/member/organization/orgSetting.vue#L402-L406` |
+| `user__OrgSetting__c003__organizationDelete` | 删除 | `POST /admin/organization/{*}/delete` | `36ea6a3b6323c38faabea6c20dea6ea229b6ea057c3490369fca3e4c8eaa3aea` | - | `src/views/member/organization/orgSetting.vue#L427` |
+| `user__OrgSetting__c004__organizationBranchList` | loadBranchList | `GET /admin/organization/branchList` | `a7861f0f06b3f75d1393bb31ffaaa68abdcbf9f3b69de84cc2c0e0393859f4ae` | - | `src/views/member/organization/orgSetting.vue#L474` |
+| `user__OrgSetting__c005__organizationPrepareChangeover` | 准备换届 | `POST /admin/organization/prepareChangeover` | `95e2b76ad2db47472dfee9d67ac85a66be575da1945e6230923365a9fc180c51` | - | `src/views/member/organization/orgSetting.vue#L526` |
+| `user__OrgSetting__c006__organizationCancelChangeover` | 取消换届 | `POST /admin/organization/cancelChangeover` | `5b6e709c62509a17829bda17ece06a5d4dc5c01ad11d8a45eb1898ef63b1925e` | - | `src/views/member/organization/orgSetting.vue#L537` |
+| `user__OrgSetting__c007__getWxCode` | showOfferApplyCode | `GET /admin/sms/getWxCode` | `cf4199b7538c2d3e3e9db44ade012b78f75e4f9805bc81903dc8a9619da243c8` | if (this.codeBranchId === row.id && this.offerApplyCode) return | `src/views/member/organization/orgSetting.vue#L549-L553` |
+| `user__OrgSetting__c008__committeeHomeCode` | showCommitteeHomeCode | `GET /admin/chamber_branch/committeeHomeCode` | `e3dc4357309ccf3fc172459b7a2a051a146021f9bab7aa611b0eaec713c98487` | if (this.homeCodeBranchId === row.id && this.committeeHomeCode) return | `src/views/member/organization/orgSetting.vue#L564-L567` |
+| `user__OrgSetting__c009__organizationSessions` | loadDetailSessions | `GET /admin/organization/sessions` | `bc1d569a35188bc4f6424e797508fd9b35453f3fc8af4230f43b88608be1a81a` | - | `src/views/member/organization/orgSetting.vue#L618-L621` |
+| `user__OrgSetting__c010__organizationSessionMembers` | loadDetailMembers | `GET /admin/organization/sessionMembers` | `d9e99a0859ef418e7d65f1291191f42414f01531dcccb30e4529cac855a27108` | if (!this.detailSessionId) return | `src/views/member/organization/orgSetting.vue#L643-L649` |
+| `user__OrgSetting__c011__organizationImportSessionMembers` | 开始导入 | `POST /admin/organization/importSessionMembers` | `4fbb7c692e51716417f5245f9f37c52e9799ce6af0955dd15ab5cfb0cf86f690` | if (!this.offerImportData.file) { this.$message.warning('请先上传导入文件') return } ; if (!this.detailSessionId) { this.$message.warning('届期信息已失效，请关闭后重新打开') return } | `src/views/member/organization/orgSetting.vue#L693-L697` |
+| `user__OrgSetting__c012__organizationList` | 请选择分支机构 | `GET /admin/organization/list` | `7338d68085f661ee4d5057701d3ee8ece39a8bd916517f125b362bf3a1e09bd1` | - | `src/views/member/organization/orgSetting.vue#L722-L726` |
+| `user__OrgSetting__c013__organizationDelete` | 删除 | `POST /admin/organization/{*}/delete` | `36ea6a3b6323c38faabea6c20dea6ea229b6ea057c3490369fca3e4c8eaa3aea` | - | `src/views/member/organization/orgSetting.vue#L751` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__OrgSetting__c004__organizationBranchList` | `data.list` | `list` | 是 | - | `src/views/member/organization/orgSetting.vue#L476` |
+| `user__OrgSetting__c004__organizationBranchList` | `data.total` | `total` | 是 | - | `src/views/member/organization/orgSetting.vue#L477` |
+| `user__OrgSetting__c010__organizationSessionMembers` | `data.list` | `list` | 是 | - | `src/views/member/organization/orgSetting.vue#L651` |
+| `user__OrgSetting__c010__organizationSessionMembers` | `data.total` | `total` | 是 | - | `src/views/member/organization/orgSetting.vue#L652` |
 
 ## 六、共享组件与跨页跳转
 

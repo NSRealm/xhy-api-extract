@@ -70,11 +70,23 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__resolveResList__c001__getResolveUserList` | getResolveUserListRequest | `GET /admin/vote/voteUserList` | `afabefc84c...` | - | `src/views/activity/resolve/resolveResList.vue#L146` |
-| `activitySet__resolveResList__c002__getResolveDetail` | 初始化/加载 | `GET /admin/vote/{*}/detail` | `03f92cd4d8...` | - | `src/views/activity/resolve/resolveResList.vue#L157` |
-| `activitySet__resolveResList__c003__voteGroupDetail` | 初始化/加载 | `GET /admin/vote/groupDetail` | `0d36c97272...` | - | `src/views/activity/resolve/resolveResList.vue#L164-L167` |
-| `activitySet__resolveResList__c004__voteExport` | 导出 | `GET /admin/vote/export` | `39107634ae...` | if (!this.id) return; | `src/views/activity/resolve/resolveResList.vue#L183` |
-| `activitySet__resolveResList__c005__deleteVoteUser` | 删除 | `GET /admin/vote/{*}/deleteVoteUser` | `be5fe445b6...` | - | `src/views/activity/resolve/resolveResList.vue#L204` |
+| `activitySet__resolveResList__c001__getResolveUserList` | getResolveUserListRequest | `GET /admin/vote/voteUserList` | `afabefc84c477863c1dba1ff544c473a094c36b52cebdecddabc1af3a508d4fe` | - | `src/views/activity/resolve/resolveResList.vue#L146` |
+| `activitySet__resolveResList__c002__getResolveDetail` | 初始化/加载 | `GET /admin/vote/{*}/detail` | `03f92cd4d80d93a0d6c1a0cdc15c6d75dbdff5091a7977b46763f886165ff540` | - | `src/views/activity/resolve/resolveResList.vue#L157` |
+| `activitySet__resolveResList__c003__voteGroupDetail` | 初始化/加载 | `GET /admin/vote/groupDetail` | `0d36c9727215b110db9ec5cdda9195767c32a613d05a10c6addbdfc96b697308` | - | `src/views/activity/resolve/resolveResList.vue#L164-L167` |
+| `activitySet__resolveResList__c004__voteExport` | 导出 | `GET /admin/vote/export` | `39107634aedb9c31b261efb9928b4db087e93041264099c307a8664340dcdde4` | if (!this.id) return; | `src/views/activity/resolve/resolveResList.vue#L183` |
+| `activitySet__resolveResList__c005__deleteVoteUser` | 删除 | `GET /admin/vote/{*}/deleteVoteUser` | `be5fe445b6e16afa1788bb0b3c63c6355807a26f1f55a0ca115f5a11168c59f9` | - | `src/views/activity/resolve/resolveResList.vue#L204` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__resolveResList__c001__getResolveUserList` | `data.list` | `list` | 是 | - | `src/views/activity/resolve/resolveResList.vue#L150` |
+| `activitySet__resolveResList__c001__getResolveUserList` | `data.total` | `total` | 是 | - | `src/views/activity/resolve/resolveResList.vue#L151` |
+| `activitySet__resolveResList__c002__getResolveDetail` | `data.title` | `title` | 是 | - | `src/views/activity/resolve/resolveResList.vue#L160` |
+| `activitySet__resolveResList__c002__getResolveDetail` | `data.handSigned` | `handSigned` | 是 | - | `src/views/activity/resolve/resolveResList.vue#L161` |
+| `activitySet__resolveResList__c002__getResolveDetail` | `data.groupId` | `groupId` | 是 | - | `src/views/activity/resolve/resolveResList.vue#L162` |
+| `activitySet__resolveResList__c002__getResolveDetail` | `data.groupId` | `groupId` | 是 | - | `src/views/activity/resolve/resolveResList.vue#L166` |
+| `activitySet__resolveResList__c003__voteGroupDetail` | `data.handSigned` | `handSigned` | 是 | - | `src/views/activity/resolve/resolveResList.vue#L169` |
 
 ## 六、共享组件与跨页跳转
 

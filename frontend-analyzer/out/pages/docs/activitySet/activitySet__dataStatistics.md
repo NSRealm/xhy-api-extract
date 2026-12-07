@@ -71,11 +71,11 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__dataStatistics__c001__formStatList` | getFormStatList | `GET /admin/form/formStatList` | `d510e13f7d...` | - | `src/views/activity/dataReport/dataStatistics.vue#L634-L637` |
-| `activitySet__dataStatistics__c002__removeFormStat` | i | `POST /admin/form/removeFormStat` | `7cda743949...` | - | `src/views/activity/dataReport/dataStatistics.vue#L739-L741` |
-| `activitySet__dataStatistics__c003__getFormStat` | getStatData | `POST /admin/form/getFormStat` | `36cb3414e3...` | if (!currentStat) return ; if (hasInvalidFields) { this.$message.warning('当前统计表包含不支持的字段类型或引用字段，请重新配置') this.tableData = [] | `src/views/activity/dataReport/dataStatistics.vue#L913-L916` |
-| `activitySet__dataStatistics__c004__saveFormStat` | 确 定 | `POST /admin/form/saveFormStat` | `15b9834f2f...` | if (invalidSort) { return this.$message.warning('请完善排序配置') } | `src/views/activity/dataReport/dataStatistics.vue#L1126` |
-| `activitySet__dataStatistics__c005__saveFormStat` | 确 定 | `POST /admin/form/saveFormStat` | `15b9834f2f...` | if (!this.chartForm.fieldYList.length) { return this.$message.warning('请至少添加一个Y轴数据') } ; if (invalidY) { return this.$message.warning('请完善Y轴数据配置') } | `src/views/activity/dataReport/dataStatistics.vue#L1230` |
+| `activitySet__dataStatistics__c001__formStatList` | getFormStatList | `GET /admin/form/formStatList` | `d510e13f7d5faca9b2c07d0c37a9eb3a82782c4f8acf78c223a6d0bbaf37df2d` | - | `src/views/activity/dataReport/dataStatistics.vue#L634-L637` |
+| `activitySet__dataStatistics__c002__removeFormStat` | i | `POST /admin/form/removeFormStat` | `7cda7439493e9711b4916b4ad76b1f0fa6358d45d56bfeb9e315e68f645d843f` | - | `src/views/activity/dataReport/dataStatistics.vue#L739-L741` |
+| `activitySet__dataStatistics__c003__getFormStat` | getStatData | `POST /admin/form/getFormStat` | `36cb3414e313c1398cff5715dc106e3f3f4f787d015a7fa3bd830970242fb98a` | if (!currentStat) return ; if (hasInvalidFields) { this.$message.warning('当前统计表包含不支持的字段类型或引用字段，请重新配置') this.tableData = [] | `src/views/activity/dataReport/dataStatistics.vue#L913-L916` |
+| `activitySet__dataStatistics__c004__saveFormStat` | 确 定 | `POST /admin/form/saveFormStat` | `15b9834f2f1b666db93215479d1b690b4c36ff4b5d5d7928fb687c99ea7b988c` | if (invalidSort) { return this.$message.warning('请完善排序配置') } | `src/views/activity/dataReport/dataStatistics.vue#L1126` |
+| `activitySet__dataStatistics__c005__saveFormStat` | 确 定 | `POST /admin/form/saveFormStat` | `15b9834f2f1b666db93215479d1b690b4c36ff4b5d5d7928fb687c99ea7b988c` | if (!this.chartForm.fieldYList.length) { return this.$message.warning('请至少添加一个Y轴数据') } ; if (invalidY) { return this.$message.warning('请完善Y轴数据配置') } | `src/views/activity/dataReport/dataStatistics.vue#L1230` |
 
 ## 六、共享组件与跨页跳转
 

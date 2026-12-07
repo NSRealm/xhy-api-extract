@@ -105,12 +105,31 @@ def render_page_markdown(contract: dict, narrative: dict) -> str:
             "| `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |",
             "| --- | --- | --- | --- | --- | --- |",
         ])
+        consumed_rows = []
         for c in contract["apiCalls"]:
             eff = c["effectiveRequest"]
-            rids = ", ".join(f"`{rid[:10]}...`" for rid in c["backendMatch"]["routeIds"]) or f"`{c['backendMatch']['status']}`"
+            rids = ", ".join(f"`{rid}`" for rid in c["backendMatch"]["routeIds"]) or f"`{c['backendMatch']['status']}`"
             guard = (c["invocationGuard"] or "-").replace("|", "\\|")
             trig = c["invokedFrom"]["triggerLabel"] or c["invokedFrom"]["methodOrHook"]
             lines.append(f"| `{c['callId']}` | {trig} | `{eff['httpMethod']} {c['normalizedPath'] or c['rawUrlExpr']}` | {rids} | {guard} | `{c['evidence'][0]}` |")
+            for rf in c.get("responseFieldsConsumed") or []:
+                raw_p = f"`{rf['rawResponsePath']}`" if rf.get("rawResponsePath") else "`<untraceable>`"
+                view_p = f"`{rf['viewFieldPath']}`" if rf.get("viewFieldPath") else "-"
+                traceable = "是" if rf.get("traceableToRaw") else "否"
+                tf_ref = f"`{rf['transformRef']}`" if rf.get("transformRef") else "-"
+                ev_str = ", ".join(f"`{e}`" for e in (rf.get("evidence") or [])) or "-"
+                consumed_rows.append(
+                    f"| `{c['callId']}` | {raw_p} | {view_p} | {traceable} | {tf_ref} | {ev_str} |"
+                )
+        if consumed_rows:
+            lines.extend([
+                "",
+                "### 消费响应字段明细（`responseFieldsConsumed`）",
+                "",
+                "| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |",
+                "| --- | --- | --- | :---: | --- | --- |",
+                *consumed_rows,
+            ])
     else:
         lines.append("本路由无直接页面级 API 调用。")
 

@@ -31,13 +31,12 @@
 - 列头「用户可编辑」后的提示图标（文案：申请会员变更时不受此字段控制）仅在 memberType === 2 && [26, 27].includes(Number(pageFlag)) 时展示
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：4 · 观测鉴权级别：`allowlist`, `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页直接关联 4 条 xhy-api 后端接口契约（均来自 requestDataMixins），观察到 allowlist 与 Spring Security Token 鉴权（org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager）；共享组件 xhy-form 与 sync-apply-info-fields 内部另行发起各自的表单字段及同步接口请求。
+- 命中后端路由数：1 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页直接关联 1 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：无条件（若 Vuex requestDataObj.formConfig 已有缓存则直接命中，否则发包请求） → 调用 requestDataMixins 的 getFormConfigMixin 拉取 /admin/chamberConfig/formConfig，提取 companyMemberForm 与 personalMemberForm 两个表单 ID，依据 this.$fixedMemberType() || 1 初始化默认 memberType，并设置当前 formId 以挂载共享组件 xhy-form（及符合条件时的 sync-apply-info-fields）。（覆盖 `callId`: user__MemberField__c001__getFormConfig）；结果：确定当前展示的个人/单位会员 formId，渲染 xhy-form 字段配置界面（开启 onShow/editable/required 三列与分页模式）。 （证据：`src/views/member/memberList/memberField.vue#L3-L18`, `src/views/member/memberList/memberField.vue#L89-L97`, `src/common/mixins/requestDataMixins.js#L27-L37`）
-2. **[mixin_hook]** 条件：仅在运行期调用本地混入 requestDataMixins 的其余字典拉取方法且对应 Vuex 缓存未命中时（memberField.vue 入口代码仅直接调用 getFormConfigMixin，以下三项由混入提供按需能力） → 通过 requestDataMixins 提供 getAreaPhoneMixin（/admin/region/allAreaMobileCode）、getRegionListMixin（/admin/region/regionList）与 getMemberLabelListMixin（/admin/tag/groupList），未命中缓存时经 RequestCacheDecorator(cacheTimeSec: 1) 请求后端并写入 Vuex。（覆盖 `callId`: user__MemberField__c002__getPhoneArea, user__MemberField__c003__regionList, user__MemberField__c004__getTagGroupList）；结果：缓存命中直接返回 Vuex 数据，未命中时拉取后端字典并回填 Vuex 供后续复用。 （证据：`src/views/member/memberList/memberField.vue#L63`, `src/common/mixins/requestDataMixins.js#L40-L86`）
 
 ## 四、用户核心交互流
 
@@ -56,10 +55,7 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__MemberField__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
-| `user__MemberField__c002__getPhoneArea` | getAreaPhoneMixin | `GET /admin/region/allAreaMobileCode` | `1f61a3cfba...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L46` |
-| `user__MemberField__c003__regionList` | getRegionListMixin | `GET /admin/region/regionList` | `c5a9e598ea...` | else of if (this.$store.state.regionList.length) | `src/common/mixins/requestDataMixins.js#L59` |
-| `user__MemberField__c004__getTagGroupList` | getMemberLabelListMixin | `GET /admin/tag/groupList` | `27d8d26078...` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L77-L81` |
+| `user__MemberField__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
 
 ## 六、共享组件与跨页跳转
 

@@ -82,14 +82,22 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__voteMatters__c001__batchDeleteVote` | 批量删除 | `POST /admin/vote/batchDelete` | `d067eb372d...` | if (!this.selectedRowList.length) { return this.$message.warning('请选择要删除的记录'); } | `src/views/activity/resolve/voteMatters.vue#L208` |
-| `activitySet__voteMatters__c002__voteUpdateSortSameGroup` | updateSortOrderRequest | `POST /admin/vote/move` | `68e6aacd9a...` | - | `src/views/activity/resolve/voteMatters.vue#L220-L225` |
-| `activitySet__voteMatters__c003__globalConfig` | getOpenShowNote | `GET /admin/chamberConfig/globalConfig` | `c74ce41a79...` | - | `src/views/activity/resolve/voteMatters.vue#L239` |
-| `activitySet__voteMatters__c004__getResolveList` | 初始化/加载 | `GET /admin/vote/list` | `1857d9fea3...` | - | `src/views/activity/resolve/voteMatters.vue#L260` |
-| `activitySet__voteMatters__c005__resolveDelete` | del | `POST /admin/vote/{*}/delete` | `0d839576dd...` | - | `src/views/activity/resolve/voteMatters.vue#L308` |
-| `activitySet__voteMatters__c006__resolveOnline` | changeOnline | `POST /admin/vote/{*}/online` | `746b6b25de...` | - | `src/views/activity/resolve/voteMatters.vue#L323` |
-| `activitySet__voteMatters__c007__getQrCode` | getListCode | `GET /admin/vote/genQrCode` | `e96a3901a4...` | - | `src/views/activity/resolve/voteMatters.vue#L351-L353` |
-| `activitySet__voteMatters__c008__exportVoteResults` | handleExport | `GET /admin/vote/exportList` | `3d7812a146...` | - | `src/views/activity/resolve/voteMatters.vue#L392-L396` |
+| `activitySet__voteMatters__c001__batchDeleteVote` | 批量删除 | `POST /admin/vote/batchDelete` | `d067eb372da771a70b474ae3d8076e7f92bb299b76f3408ca391563fca47dce5` | if (!this.selectedRowList.length) { return this.$message.warning('请选择要删除的记录'); } | `src/views/activity/resolve/voteMatters.vue#L208` |
+| `activitySet__voteMatters__c002__voteUpdateSortSameGroup` | updateSortOrderRequest | `POST /admin/vote/move` | `68e6aacd9ac347dbcff16906b74d28e4829c9005cccb2307508539d88661acc2` | - | `src/views/activity/resolve/voteMatters.vue#L220-L225` |
+| `activitySet__voteMatters__c003__globalConfig` | getOpenShowNote | `GET /admin/chamberConfig/globalConfig` | `c74ce41a7914b00ea3ed122f9cda336b7918befc211c639d58d2204ac9f20fd0` | - | `src/views/activity/resolve/voteMatters.vue#L239` |
+| `activitySet__voteMatters__c004__getResolveList` | 初始化/加载 | `GET /admin/vote/list` | `1857d9fea35489fce6f7e016858bbbb6b93f4e6a6da7a0939255adb53ba1b70a` | - | `src/views/activity/resolve/voteMatters.vue#L260` |
+| `activitySet__voteMatters__c005__resolveDelete` | del | `POST /admin/vote/{*}/delete` | `0d839576dd7c4d11afccc9a2f9bf6e377c727429bf7f8d9ce58105050830439d` | - | `src/views/activity/resolve/voteMatters.vue#L308` |
+| `activitySet__voteMatters__c006__resolveOnline` | changeOnline | `POST /admin/vote/{*}/online` | `746b6b25de97eb34eaaf02b5692800517fd263e035c92f6897b83ce0e64d6e2e` | - | `src/views/activity/resolve/voteMatters.vue#L323` |
+| `activitySet__voteMatters__c007__getQrCode` | getListCode | `GET /admin/vote/genQrCode` | `e96a3901a4130856f2b9472bba2008096279ddf95deaa523a19b22c8b4d74041` | - | `src/views/activity/resolve/voteMatters.vue#L351-L353` |
+| `activitySet__voteMatters__c008__exportVoteResults` | handleExport | `GET /admin/vote/exportList` | `3d7812a146ba236a3f23101585637e801150b0408e7a992cbfd54c1f9ee4b674` | - | `src/views/activity/resolve/voteMatters.vue#L392-L396` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__voteMatters__c003__globalConfig` | `data.showVoteAnswer` | `showVoteAnswer` | 是 | - | `src/views/activity/resolve/voteMatters.vue#L240` |
+| `activitySet__voteMatters__c004__getResolveList` | `data.list` | `list` | 是 | - | `src/views/activity/resolve/voteMatters.vue#L263` |
+| `activitySet__voteMatters__c004__getResolveList` | `data.total` | `total` | 是 | - | `src/views/activity/resolve/voteMatters.vue#L264` |
 
 ## 六、共享组件与跨页跳转
 

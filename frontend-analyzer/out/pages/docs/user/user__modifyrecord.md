@@ -58,9 +58,22 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__modifyrecord__c001__getPractitionerModifyRecords` | requestList | `GET /admin/practitioner/modifyRecords` | `ec43691ec2...` | if (this.practitionerId) | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L149` |
-| `user__modifyrecord__c002__modifyList` | requestList | `GET /admin/modifyLog/memberModifyLogs` | `4d96e18c61...` | else of if (this.practitionerId) | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L178` |
-| `user__modifyrecord__c003__logDetailList` | 详情 | `GET /admin/modifyLog/logDetailList` | `787296ca29...` | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L208-L213` |
+| `user__modifyrecord__c001__getPractitionerModifyRecords` | requestList | `GET /admin/practitioner/modifyRecords` | `ec43691ec2a63d8c8e251831e65c88ee0b40802e38647628bf25416fc0396eec` | if (this.practitionerId) | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L149` |
+| `user__modifyrecord__c002__modifyList` | requestList | `GET /admin/modifyLog/memberModifyLogs` | `4d96e18c61a5f261f533aaca61d364e964884576434176f21045f7707c82277a` | else of if (this.practitionerId) | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L178` |
+| `user__modifyrecord__c003__logDetailList` | 详情 | `GET /admin/modifyLog/logDetailList` | `787296ca29dce61dab51a9086e92d25a06ae8ccaf8b72b78361893240e73f137` | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L208-L213` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__modifyrecord__c001__getPractitionerModifyRecords` | `data.list` | `list` | 是 | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L158` |
+| `user__modifyrecord__c001__getPractitionerModifyRecords` | `data.total` | `total` | 是 | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L167` |
+| `user__modifyrecord__c001__getPractitionerModifyRecords` | `data.username` | `username` | 是 | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L168` |
+| `user__modifyrecord__c001__getPractitionerModifyRecords` | `data.jobName` | `jobName` | 是 | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L169` |
+| `user__modifyrecord__c002__modifyList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L187` |
+| `user__modifyrecord__c002__modifyList` | `data.total` | `total` | 是 | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L196` |
+| `user__modifyrecord__c002__modifyList` | `data.username` | `username` | 是 | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L197` |
+| `user__modifyrecord__c002__modifyList` | `data.jobName` | `jobName` | 是 | - | `src/views/member/memberList/modifyrecord/modifyRecord.vue#L198` |
 
 ## 六、共享组件与跨页跳转
 

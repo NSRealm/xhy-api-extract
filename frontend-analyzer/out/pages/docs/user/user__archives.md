@@ -66,8 +66,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__archives__c001__getUserArchivesList` | requestList | `GET /admin/user/getUserArchivesList` | `ed8097aee4...` | - | `src/views/member/memberList/archives/archives.vue#L195` |
-| `user__archives__c002__deleteUserArchives` | 确 定 | `POST /admin/user/deleteUserArchives` | `8fa21aa316...` | - | `src/views/member/memberList/archives/archives.vue#L283-L286` |
+| `user__archives__c001__getUserArchivesList` | requestList | `GET /admin/user/getUserArchivesList` | `ed8097aee4f1d3b6ebbb237eb611cf6b489e02c5faf4944aea0ba68bd75dc0f8` | - | `src/views/member/memberList/archives/archives.vue#L195` |
+| `user__archives__c002__deleteUserArchives` | 确 定 | `POST /admin/user/deleteUserArchives` | `8fa21aa316eadb6555e29f6610246137d49e92497bfda901fa06ab32defac18a` | - | `src/views/member/memberList/archives/archives.vue#L283-L286` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__archives__c001__getUserArchivesList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/archives/archives.vue#L202` |
+| `user__archives__c001__getUserArchivesList` | `data.count` | `count` | 是 | - | `src/views/member/memberList/archives/archives.vue#L208` |
 
 ## 六、共享组件与跨页跳转
 

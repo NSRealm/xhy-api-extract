@@ -56,9 +56,22 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__ActivityVoteEdit__c001__activityVoteGroupOptions` | loadGroupOptions | `GET /admin/activityVote/groupOptions` | `22fe158a9c...` | - | `src/views/activity/activityVote/activityVoteEdit.vue#L142` |
-| `activitySet__ActivityVoteEdit__c002__voteGroupDetail` | 请选择表决分组 | `GET /admin/vote/groupDetail` | `0d36c97272...` | if (!groupId) return | `src/views/activity/activityVote/activityVoteEdit.vue#L166` |
-| `activitySet__ActivityVoteEdit__c003__launchActivityVote` | 保 存 | `POST /admin/activityVote/launch` | `3487a6d7b1...` | if (start && end && start >= end) { this.$message.warning('结束时间需晚于开始时间') return } ; if (end && end <= Date.now()) { this.$message.warning('结束时间必须晚于当前时间') return } | `src/views/activity/activityVote/activityVoteEdit.vue#L201` |
+| `activitySet__ActivityVoteEdit__c001__activityVoteGroupOptions` | loadGroupOptions | `GET /admin/activityVote/groupOptions` | `22fe158a9c7eadd95083b9d4fb40ab43552e8dd24745934952c5d600e99793e0` | - | `src/views/activity/activityVote/activityVoteEdit.vue#L142` |
+| `activitySet__ActivityVoteEdit__c002__voteGroupDetail` | 请选择表决分组 | `GET /admin/vote/groupDetail` | `0d36c9727215b110db9ec5cdda9195767c32a613d05a10c6addbdfc96b697308` | if (!groupId) return | `src/views/activity/activityVote/activityVoteEdit.vue#L166` |
+| `activitySet__ActivityVoteEdit__c003__launchActivityVote` | 保 存 | `POST /admin/activityVote/launch` | `3487a6d7b1d390e2b6395bbc4fa7105638d9ce7776d5aeaa0155a6269a6bc3a0` | if (start && end && start >= end) { this.$message.warning('结束时间需晚于开始时间') return } ; if (end && end <= Date.now()) { this.$message.warning('结束时间必须晚于当前时间') return } | `src/views/activity/activityVote/activityVoteEdit.vue#L201` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__ActivityVoteEdit__c002__voteGroupDetail` | `data.startTime` | `startTime` | 是 | - | `src/views/activity/activityVote/activityVoteEdit.vue#L172` |
+| `activitySet__ActivityVoteEdit__c002__voteGroupDetail` | `data.endTime` | `endTime` | 是 | - | `src/views/activity/activityVote/activityVoteEdit.vue#L173` |
+| `activitySet__ActivityVoteEdit__c002__voteGroupDetail` | `data.handSigned` | `handSigned` | 是 | - | `src/views/activity/activityVote/activityVoteEdit.vue#L175` |
+| `activitySet__ActivityVoteEdit__c002__voteGroupDetail` | `data.noAbstain` | `noAbstain` | 是 | - | `src/views/activity/activityVote/activityVoteEdit.vue#L176` |
+| `activitySet__ActivityVoteEdit__c002__voteGroupDetail` | `data.needVoteNote` | `needVoteNote` | 是 | - | `src/views/activity/activityVote/activityVoteEdit.vue#L177` |
+| `activitySet__ActivityVoteEdit__c003__launchActivityVote` | `data.attendeeCount` | `attendeeCount` | 是 | - | `src/views/activity/activityVote/activityVoteEdit.vue#L207` |
+| `activitySet__ActivityVoteEdit__c003__launchActivityVote` | `data.noticeSkipped` | `noticeSkipped` | 是 | - | `src/views/activity/activityVote/activityVoteEdit.vue#L208` |
+| `activitySet__ActivityVoteEdit__c003__launchActivityVote` | `data.noticeSent` | `noticeSent` | 是 | - | `src/views/activity/activityVote/activityVoteEdit.vue#L211` |
 
 ## 六、共享组件与跨页跳转
 

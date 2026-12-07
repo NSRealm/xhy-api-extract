@@ -66,9 +66,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__optionUpdata__c001__optionDetail` | 初始化/加载 | `GET /admin/questionnaire/optionDetail` | `006deef6d6...` | - | `src/views/activity/vote/optionUpdata.vue#L124` |
-| `activitySet__optionUpdata__c002__saveOptionSingle` | 保 存 | `POST /admin/questionnaire/saveOptionSingle` | `209b9d2bcb...` | if (!this.detailData.thumbImg) return this.$message.warning('请上传选项配图！') | `src/views/activity/vote/optionUpdata.vue#L155` |
-| `activitySet__optionUpdata__c003__serveTypeDetail` | reduction | `GET /admin/member/service/type/detail` | `7822caa94b...` | - | `src/views/activity/vote/optionUpdata.vue#L169-L171` |
+| `activitySet__optionUpdata__c001__optionDetail` | 初始化/加载 | `GET /admin/questionnaire/optionDetail` | `006deef6d6dd4ff96630e49d0d539d8c5ffabbf4f39028e268465f69ef994ed5` | - | `src/views/activity/vote/optionUpdata.vue#L124` |
+| `activitySet__optionUpdata__c002__saveOptionSingle` | 保 存 | `POST /admin/questionnaire/saveOptionSingle` | `209b9d2bcb94f3ab99d00550eb1dbeed3a2797df378094ba81fff390566da05a` | if (!this.detailData.thumbImg) return this.$message.warning('请上传选项配图！') | `src/views/activity/vote/optionUpdata.vue#L155` |
+| `activitySet__optionUpdata__c003__serveTypeDetail` | reduction | `GET /admin/member/service/type/detail` | `7822caa94bd322b043b2c7d33a8f4ca0012d36c026a58e68df8d2bed9ba04fd5` | - | `src/views/activity/vote/optionUpdata.vue#L169-L171` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__optionUpdata__c001__optionDetail` | `data.contentUrl` | `contentUrl` | 是 | - | `src/views/activity/vote/optionUpdata.vue#L128` |
+| `activitySet__optionUpdata__c001__optionDetail` | `data.content` | `content` | 是 | - | `src/views/activity/vote/optionUpdata.vue#L128` |
+| `activitySet__optionUpdata__c003__serveTypeDetail` | `data.logo` | `logo` | 是 | - | `src/views/activity/vote/optionUpdata.vue#L174` |
 
 ## 六、共享组件与跨页跳转
 

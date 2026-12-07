@@ -64,10 +64,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__knowledgeRaceRankList__c001__exportRankList` | 导出 | `GET /admin/knowledgeRace/exportRankList` | `1706fc4e8a...` | - | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L85-L90` |
-| `activitySet__knowledgeRaceRankList__c002__getRaceExamList` | getRaceExamListData | `GET /admin/knowledgeRace/getRaceExamList` | `960c9869ce...` | - | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L98-L103` |
-| `activitySet__knowledgeRaceRankList__c003__deleteRaceResult` | 删除 | `POST /admin/knowledgeRace/deleteRaceResult` | `757e56bd21...` | - | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L114` |
-| `activitySet__knowledgeRaceRankList__c004__getKnowledgeRaceRankList` | 初始化/加载 | `GET /admin/knowledgeRace/getKnowledgeRaceRankList` | `4ad7f7a860...` | if (!this.id) return; | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L130` |
+| `activitySet__knowledgeRaceRankList__c001__exportRankList` | 导出 | `GET /admin/knowledgeRace/exportRankList` | `1706fc4e8ad45afb7b0468732e009e1085e1f264ddbef08994b89520c3e1194a` | - | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L85-L90` |
+| `activitySet__knowledgeRaceRankList__c002__getRaceExamList` | getRaceExamListData | `GET /admin/knowledgeRace/getRaceExamList` | `960c9869cef171a05cd6f99d6e112a96ca2b467472b98fb09087292b1ed385fc` | - | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L98-L103` |
+| `activitySet__knowledgeRaceRankList__c003__deleteRaceResult` | 删除 | `POST /admin/knowledgeRace/deleteRaceResult` | `757e56bd217405dbbe6db93482ae3082d0ab0fb4ab679b24cc65b886944356e5` | - | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L114` |
+| `activitySet__knowledgeRaceRankList__c004__getKnowledgeRaceRankList` | 初始化/加载 | `GET /admin/knowledgeRace/getKnowledgeRaceRankList` | `4ad7f7a860079f130f16e72ba480d283fcfaeab20e58e5f646538c7ec9d4fd51` | if (!this.id) return; | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L130` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__knowledgeRaceRankList__c004__getKnowledgeRaceRankList` | `data.list` | `list` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L134` |
+| `activitySet__knowledgeRaceRankList__c004__getKnowledgeRaceRankList` | `data.total` | `total` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceRankList.vue#L135` |
 
 ## 六、共享组件与跨页跳转
 

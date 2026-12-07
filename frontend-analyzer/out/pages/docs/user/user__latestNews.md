@@ -59,8 +59,8 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__latestNews__c001__getUserAttendList` | getLatestNewsList | `GET /admin/user/userAttendList` | `f2af2bdcc0...` | - | `src/views/member/memberList/new/latestNews.vue#L143` |
-| `user__latestNews__c002__deleteUserAttend` | 删除 | `POST /admin/user/deleteUserAttend` | `f87c060387...` | if (!row \|\| !row.id) return | `src/views/member/memberList/new/latestNews.vue#L164-L168` |
+| `user__latestNews__c001__getUserAttendList` | getLatestNewsList | `GET /admin/user/userAttendList` | `f2af2bdcc090cda8deae4215e6ea068b1e109a51fe876f3a17587c70c03d96c1` | - | `src/views/member/memberList/new/latestNews.vue#L143` |
+| `user__latestNews__c002__deleteUserAttend` | 删除 | `POST /admin/user/deleteUserAttend` | `f87c06038774bc5d5a3fe17353fc00e8d5680890077ef0f96708b234fbd8632b` | if (!row \|\| !row.id) return | `src/views/member/memberList/new/latestNews.vue#L164-L168` |
 
 ## 六、共享组件与跨页跳转
 

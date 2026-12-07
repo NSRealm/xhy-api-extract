@@ -49,7 +49,7 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__scanCodeSignIn__c001__scanCode` | form | `POST /admin/activity_user/scanCode` | `57bce7b40e...` | if (this.iptVal.length !== 16) { this.iptVal = '' return } | `src/views/activity/activityList/sign/scanCodeSignIn.vue#L72` |
+| `activitySet__scanCodeSignIn__c001__scanCode` | form | `POST /admin/activity_user/scanCode` | `57bce7b40e57c0f7dabf1017b113afb5b4669e6ffc4d1d0037624b7f126da681` | if (this.iptVal.length !== 16) { this.iptVal = '' return } | `src/views/activity/activityList/sign/scanCodeSignIn.vue#L72` |
 
 ## 六、共享组件与跨页跳转
 

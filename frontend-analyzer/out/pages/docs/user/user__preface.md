@@ -65,8 +65,19 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__preface__c001__describe` | 示例 | `GET /admin/user_apply_config/describe/template` | `88dac381a1...` | - | `src/views/member/audit/preface.vue#L139` |
-| `user__preface__c002__userApplyDescDetail` | 初始化/加载 | `GET /admin/user_apply_config/getApplyDescribeDetail` | `68f913f23b...` | - | `src/views/member/audit/preface.vue#L153-L155` |
+| `user__preface__c001__describe` | 示例 | `GET /admin/user_apply_config/describe/template` | `88dac381a10d53b7a6661cc3fc0b4dcdf54334ee8a55bc47c9371a843673d053` | - | `src/views/member/audit/preface.vue#L139` |
+| `user__preface__c002__userApplyDescDetail` | 初始化/加载 | `GET /admin/user_apply_config/getApplyDescribeDetail` | `68f913f23b95e4b6f1183c000a440df8254159572cb2a929862a3f80130e54f6` | - | `src/views/member/audit/preface.vue#L153-L155` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__preface__c001__describe` | `data.content` | `content` | 是 | - | `src/views/member/audit/preface.vue#L142` |
+| `user__preface__c002__userApplyDescDetail` | `data.id` | `id` | 是 | - | `src/views/member/audit/preface.vue#L159` |
+| `user__preface__c002__userApplyDescDetail` | `data.introduction` | `introduction` | 是 | - | `src/views/member/audit/preface.vue#L160` |
+| `user__preface__c002__userApplyDescDetail` | `data.conclusion` | `conclusion` | 是 | - | `src/views/member/audit/preface.vue#L161` |
+| `user__preface__c002__userApplyDescDetail` | `data.membershipNotice` | `membershipNotice` | 是 | - | `src/views/member/audit/preface.vue#L162` |
+| `user__preface__c002__userApplyDescDetail` | `data.applyImg` | `applyImg` | 是 | - | `src/views/member/audit/preface.vue#L164` |
 
 ## 六、共享组件与跨页跳转
 

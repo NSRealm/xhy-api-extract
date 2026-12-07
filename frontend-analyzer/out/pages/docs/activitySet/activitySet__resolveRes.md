@@ -83,14 +83,39 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__resolveRes__c001__globalConfig` | getOpenShowNote | `GET /admin/chamberConfig/globalConfig` | `c74ce41a79...` | - | `src/views/activity/resolve/resolveRes.vue#L235` |
-| `activitySet__resolveRes__c002__getResolveRes` | getResolveResRequest | `GET /admin/vote/statVote` | `e582785bc7...` | - | `src/views/activity/resolve/resolveRes.vue#L243-L246` |
+| `activitySet__resolveRes__c001__globalConfig` | getOpenShowNote | `GET /admin/chamberConfig/globalConfig` | `c74ce41a7914b00ea3ed122f9cda336b7918befc211c639d58d2204ac9f20fd0` | - | `src/views/activity/resolve/resolveRes.vue#L235` |
+| `activitySet__resolveRes__c002__getResolveRes` | getResolveResRequest | `GET /admin/vote/statVote` | `e582785bc7c7b347141d2e6451375ef013defc6de0f38de1ab57f170cd7f7c45` | - | `src/views/activity/resolve/resolveRes.vue#L243-L246` |
 | `activitySet__resolveRes__c003__direct` | loadResolveContent | `GET content` | `UNRESOLVED_DYNAMIC_URL` | - | `src/views/activity/resolve/resolveRes.vue#L283` |
-| `activitySet__resolveRes__c004__saveSupervisorSign` | handleSupervisorSign | `POST /admin/vote/{*}/supervisorSign` | `8696f7eee4...` | if (this.signSaving \|\| this.supervisorSignSaved) return; | `src/views/activity/resolve/resolveRes.vue#L342` |
-| `activitySet__resolveRes__c005__submitResult` | 提 交 | `POST /admin/vote/{*}/submitResult` | `86f21905fd...` | - | `src/views/activity/resolve/resolveRes.vue#L363` |
-| `activitySet__resolveRes__c006__submitResult` | {{ disabled ? '公布' : '提交并公布' }} | `POST /admin/vote/{*}/submitResult` | `86f21905fd...` | - | `src/views/activity/resolve/resolveRes.vue#L386` |
-| `activitySet__resolveRes__c007__resolveDeploy` | {{ disabled ? '公布' : '提交并公布' }} | `POST /admin/vote/{*}/deploy` | `5a5cb26713...` | if (res.errno !== 0) return this.$message.warning(res.errmsg); | `src/views/activity/resolve/resolveRes.vue#L389` |
-| `activitySet__resolveRes__c008__incrTicket` | updateIncr | `POST /admin/vote/incrTicket` | `d27f07f1c5...` | - | `src/views/activity/resolve/resolveRes.vue#L492` |
+| `activitySet__resolveRes__c004__saveSupervisorSign` | handleSupervisorSign | `POST /admin/vote/{*}/supervisorSign` | `8696f7eee4cb55e7052b1849318905931e6481fc764a4a740d32b48af4e04be5` | if (this.signSaving \|\| this.supervisorSignSaved) return; | `src/views/activity/resolve/resolveRes.vue#L342` |
+| `activitySet__resolveRes__c005__submitResult` | 提 交 | `POST /admin/vote/{*}/submitResult` | `86f21905fd00e91abae16c1ff7346607f266a8d50db8f064021faa51d5705f49` | - | `src/views/activity/resolve/resolveRes.vue#L363` |
+| `activitySet__resolveRes__c006__submitResult` | {{ disabled ? '公布' : '提交并公布' }} | `POST /admin/vote/{*}/submitResult` | `86f21905fd00e91abae16c1ff7346607f266a8d50db8f064021faa51d5705f49` | - | `src/views/activity/resolve/resolveRes.vue#L386` |
+| `activitySet__resolveRes__c007__resolveDeploy` | {{ disabled ? '公布' : '提交并公布' }} | `POST /admin/vote/{*}/deploy` | `5a5cb26713c707556d0cbb153376461c5874aa44658d4ee3382bc1426c8f9277` | if (res.errno !== 0) return this.$message.warning(res.errmsg); | `src/views/activity/resolve/resolveRes.vue#L389` |
+| `activitySet__resolveRes__c008__incrTicket` | updateIncr | `POST /admin/vote/incrTicket` | `d27f07f1c5907e6997bf57536957718580b5d9aa02b3a1245c032af1048b70b2` | - | `src/views/activity/resolve/resolveRes.vue#L492` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__resolveRes__c001__globalConfig` | `data.showVoteAnswer` | `showVoteAnswer` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L236` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.createTime` | `createTime` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L249` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.supervisorSignPic` | `supervisorSignPic` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L250` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.dropCount` | `dropCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L253` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.passCount` | `passCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L254` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.rejectCount` | `rejectCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L255` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.realCount` | `realCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L256` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.totalCount` | `totalCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L257` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.dropTicketIncr` | `dropTicketIncr` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L259` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.passTicketIncr` | `passTicketIncr` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L260` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.rejectTicketIncr` | `rejectTicketIncr` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L261` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.dropTicketIncr` | `dropTicketIncr` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L264` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.passTicketIncr` | `passTicketIncr` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L265` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.rejectTicketIncr` | `rejectTicketIncr` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L266` |
+| `activitySet__resolveRes__c002__getResolveRes` | `data.content` | `content` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L267` |
+| `activitySet__resolveRes__c008__incrTicket` | `data.dropCount` | `dropCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L498` |
+| `activitySet__resolveRes__c008__incrTicket` | `data.passCount` | `passCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L499` |
+| `activitySet__resolveRes__c008__incrTicket` | `data.rejectCount` | `rejectCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L500` |
+| `activitySet__resolveRes__c008__incrTicket` | `data.realCount` | `realCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L501` |
+| `activitySet__resolveRes__c008__incrTicket` | `data.totalCount` | `totalCount` | 是 | - | `src/views/activity/resolve/resolveRes.vue#L502` |
 
 ## 六、共享组件与跨页跳转
 

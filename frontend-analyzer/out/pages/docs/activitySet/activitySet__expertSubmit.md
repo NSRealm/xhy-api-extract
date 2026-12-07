@@ -65,9 +65,18 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__expertSubmit__c001__signUpInfoBySuId` | bootstrap | `GET /admin/signUp/signUpInfoBySuId` | `7b97b92366...` | - | `src/views/activity/activityList/sign/expertSubmit.vue#L148` |
-| `activitySet__expertSubmit__c002__signUpExpertList` | loadList | `GET /admin/signUp/signUpExpertList` | `ccfed2c033...` | if (!this.suId) return | `src/views/activity/activityList/sign/expertSubmit.vue#L170-L176` |
-| `activitySet__expertSubmit__c003__exportSignUpExperts` | {{ exportLabel }} | `GET /admin/signUp/exportSignUpExperts` | `3e15772fe0...` | if (!this.expertFormId) { this.$message.warning('未配置专家提交表单，无法导出') return } | `src/views/activity/activityList/sign/expertSubmit.vue#L207-L211` |
+| `activitySet__expertSubmit__c001__signUpInfoBySuId` | bootstrap | `GET /admin/signUp/signUpInfoBySuId` | `7b97b923663ab91bb33f566090ed0683b5ec589208c125ff3de537375f1f3ee6` | - | `src/views/activity/activityList/sign/expertSubmit.vue#L148` |
+| `activitySet__expertSubmit__c002__signUpExpertList` | loadList | `GET /admin/signUp/signUpExpertList` | `ccfed2c033077e33e8c59fb1775ceee1dd8b55484cbd10a567def25037f02de5` | if (!this.suId) return | `src/views/activity/activityList/sign/expertSubmit.vue#L170-L176` |
+| `activitySet__expertSubmit__c003__exportSignUpExperts` | {{ exportLabel }} | `GET /admin/signUp/exportSignUpExperts` | `3e15772fe00c7cc016b8094bd756ac950faa5607d0d9344c6e51e18066beb4eb` | if (!this.expertFormId) { this.$message.warning('未配置专家提交表单，无法导出') return } | `src/views/activity/activityList/sign/expertSubmit.vue#L207-L211` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__expertSubmit__c001__signUpInfoBySuId` | `data.title` | `title` | 是 | - | `src/views/activity/activityList/sign/expertSubmit.vue#L154` |
+| `activitySet__expertSubmit__c001__signUpInfoBySuId` | `data.expertForm` | `expertForm` | 是 | - | `src/views/activity/activityList/sign/expertSubmit.vue#L155` |
+| `activitySet__expertSubmit__c002__signUpExpertList` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/sign/expertSubmit.vue#L182` |
+| `activitySet__expertSubmit__c002__signUpExpertList` | `data.total` | `total` | 是 | - | `src/views/activity/activityList/sign/expertSubmit.vue#L183` |
 
 ## 六、共享组件与跨页跳转
 

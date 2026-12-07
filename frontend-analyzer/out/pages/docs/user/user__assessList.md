@@ -63,8 +63,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__assessList__c001__initIndicators` | 初始化 | `GET /admin/honesty/initIndicators` | `cd5e82d815...` | - | `src/views/member/assess/assessList.vue#L73` |
-| `user__assessList__c002__getAssessList` | getAssessList | `GET /admin/honesty/assessRecords` | `efbf861f5b...` | - | `src/views/member/assess/assessList.vue#L89` |
+| `user__assessList__c001__initIndicators` | 初始化 | `GET /admin/honesty/initIndicators` | `cd5e82d815fb7d2ec8acfdd3f8e6355dbd7b854eeca1fea5653cd886e5e504e0` | - | `src/views/member/assess/assessList.vue#L73` |
+| `user__assessList__c002__getAssessList` | getAssessList | `GET /admin/honesty/assessRecords` | `efbf861f5b0fc7194826d9de0358facaf8cde7beb70fe2da5e482e372abc6bef` | - | `src/views/member/assess/assessList.vue#L89` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__assessList__c002__getAssessList` | `data.list` | `list` | 是 | - | `src/views/member/assess/assessList.vue#L92` |
+| `user__assessList__c002__getAssessList` | `data.total` | `total` | 是 | - | `src/views/member/assess/assessList.vue#L98` |
 
 ## 六、共享组件与跨页跳转
 

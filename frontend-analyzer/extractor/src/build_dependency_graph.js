@@ -2,6 +2,18 @@ const fs = require('fs');
 const path = require('path');
 
 const OUT_IR = path.resolve(__dirname, '../../out/ir');
+const CONSOLE_ROOT = path.resolve(__dirname, '../../../console-main/console');
+
+// Pure-method lazy-cache mixins (no lifecycle hooks; methods only run when explicitly invoked by host or sibling mixin)
+const PURE_METHOD_MIXINS = new Set([
+  'src/common/mixins/requestDataMixins.js',
+]);
+const VUE_LIFECYCLE_HOOKS = new Set([
+  'beforeCreate', 'created', 'beforeMount', 'mounted',
+  'beforeUpdate', 'updated', 'activated', 'deactivated',
+  'beforeDestroy', 'destroyed', 'beforeRouteEnter', 'beforeRouteUpdate', 'beforeRouteLeave',
+  '<top_level>',
+]);
 
 const GLOBAL_DRAWER_MAP = {
   toMember: 'src/components/xhyDrawer/memberDrawer.vue',
@@ -152,6 +164,34 @@ function buildDependencyGraph(irDir = OUT_IR) {
     return result;
   }
 
+  const sourceTextCache = new Map();
+  function readConsoleSource(relPath) {
+    if (!relPath) return '';
+    if (!sourceTextCache.has(relPath)) {
+      const full = path.join(CONSOLE_ROOT, relPath);
+      sourceTextCache.set(relPath, fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : '');
+    }
+    return sourceTextCache.get(relPath);
+  }
+
+  function getReachableMixinCalls(relFile, hostSfc, mx, jf) {
+    const sites = jf?.apiCallSites || [];
+    if (!PURE_METHOD_MIXINS.has(mx.mixinPath)) return sites;
+    const parts = [readConsoleSource(relFile)];
+    for (const otherMx of hostSfc?.optionsMeta?.mixins || []) {
+      if (otherMx.mixinPath && otherMx.mixinPath !== mx.mixinPath) {
+        parts.push(readConsoleSource(otherMx.mixinPath));
+      }
+    }
+    const combined = parts.join('\n');
+    return sites.filter((cs) => {
+      const m = cs.methodOrHook;
+      if (!m || VUE_LIFECYCLE_HOOKS.has(m)) return true;
+      const re = new RegExp(`\\b${m.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+      return re.test(combined);
+    });
+  }
+
   // Helper: check if a vue file has direct or transitive HTTP API calls
   const hasApiMemo = new Map();
   function fileHasHttpApi(relFile, visiting = new Set()) {
@@ -170,7 +210,8 @@ function buildDependencyGraph(irDir = OUT_IR) {
     }
     for (const mx of f.optionsMeta?.mixins || []) {
       const jf = jsFiles[mx.mixinPath];
-      if (jf && (jf.apiCallSites || []).some((c) => c.callStyle === 'direct_http' || Boolean(httpApiByRef[c.apiExportRef]))) {
+      const reachable = getReachableMixinCalls(relFile, f, mx, jf);
+      if (reachable.some((c) => c.callStyle === 'direct_http' || Boolean(httpApiByRef[c.apiExportRef]))) {
         hasApiMemo.set(relFile, true);
         return true;
       }
@@ -396,11 +437,11 @@ function buildDependencyGraph(irDir = OUT_IR) {
 
     pushSites(f.apiCallSites, relFile, f);
 
-    // Local mixins
+    // Local mixins (skip uninvoked methods of pure-method lazy-cache mixins)
     for (const mx of f.optionsMeta?.mixins || []) {
       const jf = jsFiles[mx.mixinPath];
       if (jf) {
-        pushSites(jf.apiCallSites, mx.mixinPath, f);
+        pushSites(getReachableMixinCalls(relFile, f, mx, jf), mx.mixinPath, f);
       }
     }
     return rawCalls;

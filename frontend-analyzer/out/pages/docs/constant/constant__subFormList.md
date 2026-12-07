@@ -20,8 +20,9 @@
 
 ### 2.2 路由准入守卫（`routeAccessGuard`）
 - 需登录：`False` · 白名单：`True` · 按后端菜单拦 URL 直达：`False` · 管理员级别门槛：`None`
-- 命中全局路由守卫 `whiteList` 白名单，免登录直接放行，允许未登录或 iframe 场景通过 URL 直接访问。
-- 无 `meta.adminPerm` 管理员级别拦截，也无 `proRouter` 物理路由裁剪限制。
+- 仅静态路径 `/subFormList`（`constant__subFormList`，`router/index.js#L266-L273`）命中全局路由守卫 `whiteList` 白名单，免登录直接放行，允许未登录或 iframe 场景通过 URL 直接访问。
+- 注意同名路由权限差异：复用同一组件 `subFormList.vue` 且同名 `name: 'subFormList'` 的动态路由 `/form/subFormList`（`form__subFormList`，`router/index.js#L313-L321`）挂在 `asyncRouterMap` 下，不在 `whiteList` 白名单内，进入前须通过登录态校验（缺少登录凭据时重定向至 `/login`），不可将 `/subFormList` 的免登录结论套用于 `/form/subFormList`。
+- 本路由无 `meta.adminPerm` 管理员级别拦截，也无 `proRouter` 物理路由裁剪限制。
 
 ### 2.3 页内控件门控（`uiElementGuards`）
 - 页面模板仅包含单个共享组件 `xhy-form`，固定传入 `hasSubForm` 与 `showFieldId` 属性；当 `showType === 2` 时将 `form-types` 约束为 `['input', 'inputNum', 'selectMoreTile']`。

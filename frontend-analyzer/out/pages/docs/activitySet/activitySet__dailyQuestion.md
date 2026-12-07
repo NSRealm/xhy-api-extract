@@ -78,11 +78,18 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__dailyQuestion__c001__dailyAnswerList` | 初始化/加载 | `GET /admin/dailyAnswer/list` | `db9743f45b...` | - | `src/views/activity/dailyQuestion/questionList.vue#L133` |
-| `activitySet__dailyQuestion__c002__updatePublishStatus` | 已上线 | `POST /admin/dailyAnswer/updatePublishStatus` | `0324e80774...` | - | `src/views/activity/dailyQuestion/questionList.vue#L149-L153` |
-| `activitySet__dailyQuestion__c003__deleteExamination` | 删除 | `POST /admin/dailyAnswer/deleteExamination` | `b7a5c6a509...` | - | `src/views/activity/dailyQuestion/questionList.vue#L168` |
-| `activitySet__dailyQuestion__c004__getDailyAnswerSignUpCode` | div | `GET /admin/dailyAnswer/getSignUpCode` | `6e67b13fbf...` | if (!row.id) return; | `src/views/activity/dailyQuestion/questionList.vue#L230` |
-| `activitySet__dailyQuestion__c005__getShortLink` | 短链接 | `GET /admin/sms/getShortLink` | `a7353e1a60...` | if (!id) return | `src/views/activity/dailyQuestion/questionList.vue#L257-L261` |
+| `activitySet__dailyQuestion__c001__dailyAnswerList` | 初始化/加载 | `GET /admin/dailyAnswer/list` | `db9743f45b926347a800a49b5bda6851b9e2e4758b126f570efb9f50232d9db3` | - | `src/views/activity/dailyQuestion/questionList.vue#L133` |
+| `activitySet__dailyQuestion__c002__updatePublishStatus` | 已上线 | `POST /admin/dailyAnswer/updatePublishStatus` | `0324e80774c83bf2a151cbc7a8cdde361ff59b3b863600cba0b03f637736d4b5` | - | `src/views/activity/dailyQuestion/questionList.vue#L149-L153` |
+| `activitySet__dailyQuestion__c003__deleteExamination` | 删除 | `POST /admin/dailyAnswer/deleteExamination` | `b7a5c6a50937a86343421dd5c25c6c1cf1eb7acde78cbcdf607244ba539ed513` | - | `src/views/activity/dailyQuestion/questionList.vue#L168` |
+| `activitySet__dailyQuestion__c004__getDailyAnswerSignUpCode` | div | `GET /admin/dailyAnswer/getSignUpCode` | `6e67b13fbf8021ae0734df2b1c06ad065d5593a85af9bcb56c794d585824dacc` | if (!row.id) return; | `src/views/activity/dailyQuestion/questionList.vue#L230` |
+| `activitySet__dailyQuestion__c005__getShortLink` | 短链接 | `GET /admin/sms/getShortLink` | `a7353e1a607247881daeaf7d327f12df71930fbe8cffd9b878733b88d3628032` | if (!id) return | `src/views/activity/dailyQuestion/questionList.vue#L257-L261` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__dailyQuestion__c001__dailyAnswerList` | `data.list` | `list` | 是 | - | `src/views/activity/dailyQuestion/questionList.vue#L137` |
+| `activitySet__dailyQuestion__c001__dailyAnswerList` | `data.total` | `total` | 是 | - | `src/views/activity/dailyQuestion/questionList.vue#L138` |
 
 ## 六、共享组件与跨页跳转
 

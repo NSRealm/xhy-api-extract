@@ -25,6 +25,7 @@ OUT_DIR = FRONTEND_ROOT / "out"
 CONTRACTS_DIR = OUT_DIR / "pages" / "contracts"
 NARRATIVES_DIR = OUT_DIR / "pages" / "narratives"
 BUNDLES_DIR = OUT_DIR / "llm-bundles" / "pages"
+ROUTER_IR_PATH = OUT_DIR / "ir" / "router.json"
 GT_PATH = FRONTEND_ROOT / "benchmark" / "golden-30" / "deterministic-gt.json"
 
 sys.path.insert(0, str(FRONTEND_ROOT / "scripts"))
@@ -200,11 +201,43 @@ def verify_single_narrative(
         if cid not in targets_text and gd["drawerType"] not in targets_text:
             errors.append(f"MISSING_GLOBAL_DRAWER_REF: {cid} ({gd['drawerType']})")
 
+    action_and_se_text = " ".join(
+        [s.get("action", "") + " " + " ".join(s.get("targets", [])) + " " + s.get("outcome", "") for s in narrative["lifecycleInit"]]
+        + [
+            f.get("name", "") + " " + f.get("trigger", {}).get("uiLabel", "") + " " + f.get("trigger", {}).get("eventOrHandler", "")
+            + " " + " ".join(s.get("action", "") + " " + " ".join(s.get("targets", [])) + " " + s.get("outcome", "") for s in f["steps"])
+            for f in narrative["userFlows"]
+        ]
+        + [se.get("target", "") + " " + se.get("detail", "") for se in narrative["sideEffects"]]
+    )
+
     for nav in contract["outboundNavigations"]:
         tgt_pid = nav.get("targetPageId")
         tgt_raw = nav.get("targetRaw")
+        method = nav.get("method")
         if tgt_pid and tgt_pid not in targets_text and (not tgt_raw or tgt_raw not in targets_text):
             errors.append(f"MISSING_OUTBOUND_NAVIGATION: {tgt_pid} ({tgt_raw})")
+        elif not tgt_pid and method == "go":
+            tgt_s = str(tgt_raw or "")
+            trig_m = nav.get("triggerMethod") or ""
+            edge_text = " ".join(
+                ec.get("condition", "") + " " + ec.get("result", "")
+                for ec in narrative.get("edgeCasesAndErrors", [])
+            )
+            documented_dead = bool(
+                trig_m
+                and trig_m in edge_text
+                and any(k in edge_text for k in ("不可达", "未绑定", "死代码", "无入口", "无按钮"))
+            )
+            covered_go = (
+                documented_dead
+                or (tgt_s and f"go({tgt_s})" in action_and_se_text)
+                or (tgt_s and tgt_s in all_targets)
+                or ("router.go" in action_and_se_text)
+                or (tgt_s == "-1" and any(k in action_and_se_text for k in ("返回", "回退", "上一页")))
+            )
+            if not covered_go:
+                errors.append(f"MISSING_OUTBOUND_NAVIGATION: go({tgt_raw}) (trigger={trig_m})")
 
     # Gate 5: Mandatory structured uncertainties[].refId linkage for key diagnostics
     uncert_pairs = {(u.get("refId"), u.get("kind")) for u in narrative["uncertainties"]}
@@ -257,26 +290,32 @@ def verify_single_narrative(
     }
 
 
-def resolve_target_page_ids(scope: str | None, shard_path: Path | None) -> list[str]:
+def resolve_target_page_ids(
+    scope: str | None,
+    shard_path: Path | None,
+    router_ir_path: Path = ROUTER_IR_PATH,
+) -> list[str]:
     if shard_path is not None:
         shard = read_json(shard_path)
         return list(shard["pageIds"])
-    all_pids = [p.stem for p in sorted(CONTRACTS_DIR.glob("*.json"))]
+    # Derive expected route universe independently from router IR + locked Golden-30 GT,
+    # NEVER from existing files in contracts/ (so missing contract+narrative pairs cannot shrink scope!)
+    router_ir = read_json(router_ir_path)
+    routes = router_ir["routes"]
     if scope == "all":
-        return all_pids
+        return sorted(r["pageId"] for r in routes)
     gt = read_json(GT_PATH)
     golden_ids = {p["pageId"] for p in gt["pages"]}
     if scope == "golden30":
-        return [pid for pid in all_pids if pid in golden_ids]
+        return sorted(golden_ids)
     if scope == "phase2":
         canary_ids = {p["pageId"] for p in gt["pages"] if p["group"] == "canary-10"}
-        out = []
-        for pid in all_pids:
-            c = read_json(CONTRACTS_DIR / f"{pid}.json")
-            if c["menuDomain"] in ("activitySet", "user") or pid in canary_ids:
-                out.append(pid)
-        return out
-    return all_pids
+        return sorted(
+            r["pageId"]
+            for r in routes
+            if r["menuDomain"] in ("activitySet", "user") or r["pageId"] in canary_ids
+        )
+    return sorted(r["pageId"] for r in routes)
 
 
 def main():
@@ -285,18 +324,22 @@ def main():
     ap.add_argument("--shard", type=Path, default=None, help="Verify exact pageIds from a shard manifest JSON")
     ap.add_argument("--exact-shard", action="store_true", help="Fail if extra narrative files exist outside shard")
     ap.add_argument("--staging", type=Path, default=None, help="Read narratives from a staging directory instead of out/pages/narratives")
+    ap.add_argument("--contracts-dir", type=Path, default=CONTRACTS_DIR, help="Directory containing page contract JSONs")
+    ap.add_argument("--router-ir", type=Path, default=ROUTER_IR_PATH, help="Path to router.json IR defining the expected route universe")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--report", type=Path, default=None)
     args = ap.parse_args()
 
     narr_dir = args.staging or NARRATIVES_DIR
-    target_pids = resolve_target_page_ids(args.scope, args.shard)
+    contracts_dir = args.contracts_dir
+    target_pids = resolve_target_page_ids(args.scope, args.shard, args.router_ir)
     target_set = set(target_pids)
 
     line_cache = LineCountCache(CONSOLE_ROOT)
     results = []
     missing_files = []
+    missing_contracts = []
     extra_files = []
 
     if args.exact_shard and narr_dir.is_dir():
@@ -308,6 +351,11 @@ def main():
         v_narr = compile_schema(read_json(DOCS_DIR / "03-frontend-behavior-narrative.schema.json"))
 
         for pid in target_pids:
+            cp = contracts_dir / f"{pid}.json"
+            contract_exists = cp.is_file()
+            if not contract_exists:
+                missing_contracts.append(pid)
+
             np = narr_dir / f"{pid}.json"
             # When verifying a staging dir (without --exact-shard), ONLY deterministic_auto narratives may fall back to live dir!
             # LLM narratives in a shard MUST exist in staging — never silently borrow live LLM files!
@@ -322,7 +370,9 @@ def main():
             if not np.is_file():
                 missing_files.append(pid)
                 continue
-            contract = read_json(CONTRACTS_DIR / f"{pid}.json")
+            if not contract_exists:
+                continue
+            contract = read_json(cp)
             bp = BUNDLES_DIR / f"{pid}.json"
             bundle = read_json(bp) if bp.is_file() else None
             narrative = read_json(np)
@@ -336,15 +386,18 @@ def main():
     total_exempted = sum(r["exemptedCount"] for r in results)
 
     summary = {
+        "expected": len(target_pids),
         "checked": len(results),
         "passed": passed_cnt,
         "failed": len(failed_list),
         "missing": len(missing_files),
+        "missingContracts": len(missing_contracts),
         "extra": len(extra_files),
         "conditionConflicts": conflict_cnt,
         "totalStepCoveredCalls": total_step_covered,
         "totalExemptedCalls": total_exempted,
         "missingPageIds": missing_files[:30],
+        "missingContractPageIds": missing_contracts[:30],
         "extraPageIds": extra_files[:30],
         "failures": failed_list[:30],
     }
@@ -357,12 +410,18 @@ def main():
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
         print(
-            f"checked={summary['checked']} passed={summary['passed']} failed={summary['failed']} "
-            f"missing={summary['missing']} extra={summary['extra']} condition_conflicts={summary['conditionConflicts']} "
-            f"step_covered={total_step_covered} exempted={total_exempted}"
+            f"expected={summary['expected']} checked={summary['checked']} passed={summary['passed']} failed={summary['failed']} "
+            f"missing={summary['missing']} missing_contracts={summary['missingContracts']} extra={summary['extra']} "
+            f"condition_conflicts={summary['conditionConflicts']} step_covered={total_step_covered} exempted={total_exempted}"
         )
 
-    if args.strict and (summary["failed"] > 0 or summary["missing"] > 0 or summary["extra"] > 0 or summary["conditionConflicts"] > 0):
+    if args.strict and (
+        summary["failed"] > 0
+        or summary["missing"] > 0
+        or summary["missingContracts"] > 0
+        or summary["extra"] > 0
+        or summary["conditionConflicts"] > 0
+    ):
         sys.exit(1)
 
 

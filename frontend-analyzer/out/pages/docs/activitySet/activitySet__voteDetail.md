@@ -63,8 +63,16 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__voteDetail__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c057...` | - | `src/views/activity/vote/voteDetail.vue#L205` |
-| `activitySet__voteDetail__c002__serveTypeDetail` | reduction | `GET /admin/member/service/type/detail` | `7822caa94b...` | - | `src/views/activity/vote/voteDetail.vue#L268-L270` |
+| `activitySet__voteDetail__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c0575ef23f1ca3bc79e087dcc52dcdbfb34be8ebe36b87a430c7e3199f` | - | `src/views/activity/vote/voteDetail.vue#L205` |
+| `activitySet__voteDetail__c002__serveTypeDetail` | reduction | `GET /admin/member/service/type/detail` | `7822caa94bd322b043b2c7d33a8f4ca0012d36c026a58e68df8d2bed9ba04fd5` | - | `src/views/activity/vote/voteDetail.vue#L268-L270` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__voteDetail__c001__detailList` | `data.introduction` | `introduction` | 是 | - | `src/views/activity/vote/voteDetail.vue#L209` |
+| `activitySet__voteDetail__c001__detailList` | `data.pointRuleId` | `pointRuleId` | 是 | - | `src/views/activity/vote/voteDetail.vue#L211` |
+| `activitySet__voteDetail__c002__serveTypeDetail` | `data.logo` | `logo` | 是 | - | `src/views/activity/vote/voteDetail.vue#L273` |
 
 ## 六、共享组件与跨页跳转
 

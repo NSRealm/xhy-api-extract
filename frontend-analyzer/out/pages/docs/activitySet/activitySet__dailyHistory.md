@@ -51,7 +51,14 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__dailyHistory__c001__userAnswerRecord` | 初始化/加载 | `GET /admin/dailyAnswer/userAnswerRecord` | `00cf5c682e...` | - | `src/views/activity/dailyQuestion/dailyHistory.vue#L64` |
+| `activitySet__dailyHistory__c001__userAnswerRecord` | 初始化/加载 | `GET /admin/dailyAnswer/userAnswerRecord` | `00cf5c682e7c8e4ad7f2ace224a69e121f37c867b436c8f61cc6a0ef79c82c9b` | - | `src/views/activity/dailyQuestion/dailyHistory.vue#L64` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__dailyHistory__c001__userAnswerRecord` | `data.list` | `list` | 是 | - | `src/views/activity/dailyQuestion/dailyHistory.vue#L68` |
+| `activitySet__dailyHistory__c001__userAnswerRecord` | `data.total` | `total` | 是 | - | `src/views/activity/dailyQuestion/dailyHistory.vue#L72` |
 
 ## 六、共享组件与跨页跳转
 

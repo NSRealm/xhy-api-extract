@@ -65,9 +65,17 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__userChangelogs__c001__userModifyLogs` | requestList | `GET /admin/modifyLog/userModifyLogs` | `6590888dea...` | - | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L92` |
-| `user__userChangelogs__c002__logDetailList` | editDetail | `GET /admin/modifyLog/logDetailList` | `787296ca29...` | - | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L109-L114` |
-| `user__userChangelogs__c003__userLogBatchRead` | batchRead | `POST /admin/modifyLog/batchRead` | `375f44af6f...` | if (this.selectedRow && this.selectedRow.length === 0) return this.$message.warning('请选择未读的修改记录') ; if (ids.length === 0) return this.$message.warning('没有未读的修改记录') | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L147-L150` |
+| `user__userChangelogs__c001__userModifyLogs` | requestList | `GET /admin/modifyLog/userModifyLogs` | `6590888deaf4a76b6364f7362e04aa65175fe539d10bf244d87efa14e109af34` | - | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L92` |
+| `user__userChangelogs__c002__logDetailList` | editDetail | `GET /admin/modifyLog/logDetailList` | `787296ca29dce61dab51a9086e92d25a06ae8ccaf8b72b78361893240e73f137` | - | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L109-L114` |
+| `user__userChangelogs__c003__userLogBatchRead` | batchRead | `POST /admin/modifyLog/batchRead` | `375f44af6f21820b316888d0467aef195b8c449d7b54f2ad16cb3a08b678c5f3` | if (this.selectedRow && this.selectedRow.length === 0) return this.$message.warning('请选择未读的修改记录') ; if (ids.length === 0) return this.$message.warning('没有未读的修改记录') | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L147-L150` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__userChangelogs__c001__userModifyLogs` | `data.list` | `list` | 是 | - | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L95` |
+| `user__userChangelogs__c001__userModifyLogs` | `data.total` | `total` | 是 | - | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L104` |
+| `user__userChangelogs__c002__logDetailList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/modifyrecord/userChangelogs.vue#L118` |
 
 ## 六、共享组件与跨页跳转
 

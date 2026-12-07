@@ -76,9 +76,16 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__voteQuestList__c001__questionDetailList` | 初始化/加载 | `GET /admin/questionnaire/questionsList` | `a9f75f18e4...` | - | `src/views/activity/vote/voteQuestList.vue#L182-L187` |
-| `activitySet__voteQuestList__c002__questionDetailDel` | 删除 | `POST /admin/questionnaire/deleteQuestion` | `2cf616f26f...` | - | `src/views/activity/vote/voteQuestList.vue#L213-L216` |
-| `activitySet__voteQuestList__c003__questionDetail` | 编辑 | `GET /admin/questionnaire/questionDetail` | `60ce23dd82...` | - | `src/views/activity/vote/voteQuestList.vue#L226-L229` |
+| `activitySet__voteQuestList__c001__questionDetailList` | 初始化/加载 | `GET /admin/questionnaire/questionsList` | `a9f75f18e49432ce5b148ce6b74fe78678601d9ec24a071d8e516e6b42e4ebf0` | - | `src/views/activity/vote/voteQuestList.vue#L182-L187` |
+| `activitySet__voteQuestList__c002__questionDetailDel` | 删除 | `POST /admin/questionnaire/deleteQuestion` | `2cf616f26ffebd09e0d463a9336cf2a222f1bb05c37fefd9c9156ea3c80f1ca3` | - | `src/views/activity/vote/voteQuestList.vue#L213-L216` |
+| `activitySet__voteQuestList__c003__questionDetail` | 编辑 | `GET /admin/questionnaire/questionDetail` | `60ce23dd82d75dd0cfd8ed02c343dc8f4cea2ffee9f34974fc2103e634c1eb62` | - | `src/views/activity/vote/voteQuestList.vue#L226-L229` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__voteQuestList__c001__questionDetailList` | `data.list` | `list` | 是 | - | `src/views/activity/vote/voteQuestList.vue#L191` |
+| `activitySet__voteQuestList__c001__questionDetailList` | `data.count` | `count` | 是 | - | `src/views/activity/vote/voteQuestList.vue#L193` |
 
 ## 六、共享组件与跨页跳转
 

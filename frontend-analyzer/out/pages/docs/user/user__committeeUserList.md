@@ -68,9 +68,18 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__committeeUserList__c001__getListColumns` | loadTableColumns | `GET /admin/listColumnConfig/getListColumns` | `28b6184f12...` | if (this.columnCache[memberType]) { if (this.memberType === memberType) this.tableColumn = this.columnCache[memberTy | `src/views/member/committee/committeeUserList.vue#L308-L313` |
-| `user__committeeUserList__c002__committeeMembers` | requestList | `GET /admin/user/committeeMembers` | `7008709040...` | if (!params.branchId) return; | `src/views/member/committee/committeeUserList.vue#L353` |
-| `user__committeeUserList__c003__committeeFollowLogs` | requestLogs | `GET /admin/user/committeeFollowLogs` | `c2caa794f4...` | - | `src/views/member/committee/committeeUserList.vue#L388` |
+| `user__committeeUserList__c001__getListColumns` | loadTableColumns | `GET /admin/listColumnConfig/getListColumns` | `28b6184f1251f94f894183338bd7037b376c5822241e4c4e5261ebd3b1454b87` | if (this.columnCache[memberType]) { if (this.memberType === memberType) this.tableColumn = this.columnCache[memberTy | `src/views/member/committee/committeeUserList.vue#L308-L313` |
+| `user__committeeUserList__c002__committeeMembers` | requestList | `GET /admin/user/committeeMembers` | `700870904005dbe2f993cc1aa80ec9d3f3674c083f7c8caf792e08b2126c491c` | if (!params.branchId) return; | `src/views/member/committee/committeeUserList.vue#L353` |
+| `user__committeeUserList__c003__committeeFollowLogs` | requestLogs | `GET /admin/user/committeeFollowLogs` | `c2caa794f4a96c7b7150bb5c89430ce5a7a0d7813c75b9ced1477a9dffc83088` | - | `src/views/member/committee/committeeUserList.vue#L388` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__committeeUserList__c002__committeeMembers` | `data.list` | `list` | 是 | - | `src/views/member/committee/committeeUserList.vue#L357` |
+| `user__committeeUserList__c002__committeeMembers` | `data.total` | `total` | 是 | - | `src/views/member/committee/committeeUserList.vue#L358` |
+| `user__committeeUserList__c003__committeeFollowLogs` | `data.list` | `list` | 是 | - | `src/views/member/committee/committeeUserList.vue#L392` |
+| `user__committeeUserList__c003__committeeFollowLogs` | `data.total` | `total` | 是 | - | `src/views/member/committee/committeeUserList.vue#L393` |
 
 ## 六、共享组件与跨页跳转
 

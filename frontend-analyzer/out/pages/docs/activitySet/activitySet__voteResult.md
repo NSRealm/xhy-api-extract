@@ -62,10 +62,16 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__voteResult__c001__detailList` | 初始化 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c057...` | if (!this.id) return ; if (!this.questionName) | `src/views/activity/vote/voteResult.vue#L116-L119` |
-| `activitySet__voteResult__c002__questionsWithOptions` | getVoteRes | `GET /admin/questionnaire/questionsWithOptions` | `ba0534f66f...` | - | `src/views/activity/vote/voteResult.vue#L152-L156` |
-| `activitySet__voteResult__c003__statisticalData` | getStatisticalData | `GET /admin/questionnaire/statisticalData` | `5c0892457c...` | - | `src/views/activity/vote/voteResult.vue#L174-L177` |
-| `activitySet__voteResult__c004__updateVoteCount` | 确定 | `POST /admin/questionnaire/updateVoteCount` | `d9a52b6824...` | if (!this.voteData.votePeoples \|\| this.voteData.votePeoples < 0) { return this.$message.warning('请输入正确的投票人次数量！') ; if (!this.votePeopleIsChanged && params.questions.length === 0... | `src/views/activity/vote/voteResult.vue#L256` |
+| `activitySet__voteResult__c001__detailList` | 初始化 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c0575ef23f1ca3bc79e087dcc52dcdbfb34be8ebe36b87a430c7e3199f` | if (!this.id) return ; if (!this.questionName) | `src/views/activity/vote/voteResult.vue#L116-L119` |
+| `activitySet__voteResult__c002__questionsWithOptions` | getVoteRes | `GET /admin/questionnaire/questionsWithOptions` | `ba0534f66fedbbe7c3eda3e3f2931325495d160f2562620fad76210af99c9ca4` | - | `src/views/activity/vote/voteResult.vue#L152-L156` |
+| `activitySet__voteResult__c003__statisticalData` | getStatisticalData | `GET /admin/questionnaire/statisticalData` | `5c0892457cfb5f3b2f533de2be62e1c1c215ce2423496e722e57ceb40e63089f` | - | `src/views/activity/vote/voteResult.vue#L174-L177` |
+| `activitySet__voteResult__c004__updateVoteCount` | 确定 | `POST /admin/questionnaire/updateVoteCount` | `d9a52b682430264d1227914bada5adc1094e24ba66729195dffd0c0043c7c1c9` | if (!this.voteData.votePeoples \|\| this.voteData.votePeoples < 0) { return this.$message.warning('请输入正确的投票人次数量！') ; if (!this.votePeopleIsChanged && params.questions.length === 0... | `src/views/activity/vote/voteResult.vue#L256` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__voteResult__c001__detailList` | `data.title` | `title` | 是 | - | `src/views/activity/vote/voteResult.vue#L122` |
 
 ## 六、共享组件与跨页跳转
 

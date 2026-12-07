@@ -72,9 +72,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__memberFollowUserList__c001__memberFollowTypeList` | getTypeList | `GET /admin/memberFollow/type/list` | `ad40cb3d5f...` | - | `src/views/member/memberFollow/memberFollowUserList.vue#L171` |
-| `user__memberFollowUserList__c002__getUserAdminList` | getAdminList | `GET /admin/chamber_admin/adminList` | `d09b491399...` | - | `src/views/member/memberFollow/memberFollowUserList.vue#L180` |
-| `user__memberFollowUserList__c003__memberFollowDelete` | 删除 | `POST /admin/memberFollow/delete` | `a0077c2492...` | if (!row.id) return; | `src/views/member/memberFollow/memberFollowUserList.vue#L272` |
+| `user__memberFollowUserList__c001__memberFollowTypeList` | getTypeList | `GET /admin/memberFollow/type/list` | `ad40cb3d5fb8c0188219bc8755cebf27b2c4711dcd74d0be1f4a3b9580f7fe33` | - | `src/views/member/memberFollow/memberFollowUserList.vue#L171` |
+| `user__memberFollowUserList__c002__getUserAdminList` | getAdminList | `GET /admin/chamber_admin/adminList` | `d09b491399c73a760aa2880867b48e8d03d41c85fff3c914d6cab92c46d61963` | - | `src/views/member/memberFollow/memberFollowUserList.vue#L180` |
+| `user__memberFollowUserList__c003__memberFollowDelete` | 删除 | `POST /admin/memberFollow/delete` | `a0077c2492f1a02ee399a44513e21a772a85c2a98d255303e7876955ab297e29` | if (!row.id) return; | `src/views/member/memberFollow/memberFollowUserList.vue#L272` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__memberFollowUserList__c001__memberFollowTypeList` | `data.list` | `list` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L175` |
 
 ## 六、共享组件与跨页跳转
 

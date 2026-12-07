@@ -90,13 +90,20 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__questionList__c001__getWxCode` | 小程序码 | `GET /admin/sms/getWxCode` | `cf4199b753...` | if(!row?.id) return | `src/views/activity/question/questionList.vue#L269-L273` |
-| `activitySet__questionList__c002__getShortLink` | 短链接 | `GET /admin/sms/getShortLink` | `a7353e1a60...` | if(!row?.id) return | `src/views/activity/question/questionList.vue#L294-L298` |
-| `activitySet__questionList__c003__questionList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireList` | `382f333a5b...` | - | `src/views/activity/question/questionList.vue#L353` |
-| `activitySet__questionList__c004__questionPubulish` | 已下线 | `POST /admin/questionnaire/publish` | `19603f019c...` | if (this.pageType.type !== 6 && row.endTime && new Date(row.endTime) <= new Date() && publishStatus === 1) { return | `src/views/activity/question/questionList.vue#L412-L417` |
-| `activitySet__questionList__c005__delQuestionList` | 删除 | `POST /admin/questionnaire/{*}/questionnaireDelete` | `9591a7db11...` | if (!this.canDeleteCurrentItem) return this.$message.warning('暂无删除权限') | `src/views/activity/question/questionList.vue#L437-L439` |
-| `activitySet__questionList__c006__addHomeSlide` | submit_slide | `POST /admin/infoApp/homeSlide/add` | `9031d33138...` | if (!params.articleId) return; ; if (!params.slideImg) return this.$message.warning('请上传配图！'); | `src/views/activity/question/questionList.vue#L589` |
-| `activitySet__questionList__c007__copyQuestionnaire` | 确 定 | `POST /admin/questionnaire/copyQuestionnaire` | `30da00908d...` | if (!copyParams.questionnaireId) { return this.$message.info("请重新点击复制！"); } ; if (!copyParams.newQuestionnaireName) { return this.$message.warning("标题不能为空！"); } | `src/views/activity/question/questionList.vue#L624` |
+| `activitySet__questionList__c001__getWxCode` | 小程序码 | `GET /admin/sms/getWxCode` | `cf4199b7538c2d3e3e9db44ade012b78f75e4f9805bc81903dc8a9619da243c8` | if(!row?.id) return | `src/views/activity/question/questionList.vue#L269-L273` |
+| `activitySet__questionList__c002__getShortLink` | 短链接 | `GET /admin/sms/getShortLink` | `a7353e1a607247881daeaf7d327f12df71930fbe8cffd9b878733b88d3628032` | if(!row?.id) return | `src/views/activity/question/questionList.vue#L294-L298` |
+| `activitySet__questionList__c003__questionList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireList` | `382f333a5b3255a52f0bb4ab91334dcdb5c85ad2cbfdf8769318d72dd76b22af` | - | `src/views/activity/question/questionList.vue#L353` |
+| `activitySet__questionList__c004__questionPubulish` | 已下线 | `POST /admin/questionnaire/publish` | `19603f019cd5f43b2425b37ae6fc49e9e33f45d3c92c193dd08b43e1f5f3599f` | if (this.pageType.type !== 6 && row.endTime && new Date(row.endTime) <= new Date() && publishStatus === 1) { return | `src/views/activity/question/questionList.vue#L412-L417` |
+| `activitySet__questionList__c005__delQuestionList` | 删除 | `POST /admin/questionnaire/{*}/questionnaireDelete` | `9591a7db11efc52936a000db99571ff31d322898b4e7e32993bf28e21656c422` | if (!this.canDeleteCurrentItem) return this.$message.warning('暂无删除权限') | `src/views/activity/question/questionList.vue#L437-L439` |
+| `activitySet__questionList__c006__addHomeSlide` | submit_slide | `POST /admin/infoApp/homeSlide/add` | `9031d33138f122426fc4504a7078925fa70f6b153e84cb6ae50b2d88b99f7b4e` | if (!params.articleId) return; ; if (!params.slideImg) return this.$message.warning('请上传配图！'); | `src/views/activity/question/questionList.vue#L589` |
+| `activitySet__questionList__c007__copyQuestionnaire` | 确 定 | `POST /admin/questionnaire/copyQuestionnaire` | `30da00908d0a881592f5f787867f4236654246de61da22a13a5c65405ae4c966` | if (!copyParams.questionnaireId) { return this.$message.info("请重新点击复制！"); } ; if (!copyParams.newQuestionnaireName) { return this.$message.warning("标题不能为空！"); } | `src/views/activity/question/questionList.vue#L624` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__questionList__c003__questionList` | `data.list` | `list` | 是 | - | `src/views/activity/question/questionList.vue#L357` |
+| `activitySet__questionList__c003__questionList` | `data.count` | `count` | 是 | - | `src/views/activity/question/questionList.vue#L363` |
 
 ## 六、共享组件与跨页跳转
 

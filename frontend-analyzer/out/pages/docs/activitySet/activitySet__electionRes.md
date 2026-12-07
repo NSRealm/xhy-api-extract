@@ -50,8 +50,8 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__electionRes__c001__electionResult` | 初始化/加载 | `GET /admin/election/result` | `650407b63b...` | - | `src/views/activity/election/electionRes.vue#L66` |
-| `activitySet__electionRes__c002__electionExport` | 导出结果 | `GET /admin/election/export` | `208fe91f55...` | - | `src/views/activity/election/electionRes.vue#L88` |
+| `activitySet__electionRes__c001__electionResult` | 初始化/加载 | `GET /admin/election/result` | `650407b63b1e6d0083b364fff1943c46913027999426e0fc96f2405bac69188a` | - | `src/views/activity/election/electionRes.vue#L66` |
+| `activitySet__electionRes__c002__electionExport` | 导出结果 | `GET /admin/election/export` | `208fe91f558a3baa36dd5a40303b6c9f517c3bafa599b280b5ff8840ab622184` | - | `src/views/activity/election/electionRes.vue#L88` |
 
 ## 六、共享组件与跨页跳转
 

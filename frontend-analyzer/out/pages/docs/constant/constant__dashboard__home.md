@@ -74,11 +74,26 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `constant__dashboard__home__c001__branchDetail` | 初始化 | `GET /admin/chamber_branch/detail` | `fc364ae319...` | if (!this.branchType && branchId > 0) | `src/views/dashboard/dashboard.vue#L529` |
-| `constant__dashboard__home__c002__globalConfig` | 初始化 | `GET /admin/chamberConfig/globalConfig` | `c74ce41a79...` | - | `src/views/dashboard/dashboard.vue#L537` |
-| `constant__dashboard__home__c003__getRemind` | getPendingQuantity | `GET /admin/home/remind` | `d0b0a39602...` | - | `src/views/dashboard/dashboard.vue#L568-L570` |
-| `constant__dashboard__home__c004__getApplyEnableTemplates` | loadMyApplyList | `GET /admin/apply/template/applyEnableTemplates` | `aeadf6167c...` | - | `src/views/dashboard/dashboard.vue#L592` |
-| `constant__dashboard__home__c005__statTodayData` | getStatTodayData | `GET /admin/home/statTodayData` | `fbdfe36c0c...` | - | `src/views/dashboard/dashboard.vue#L643` |
+| `constant__dashboard__home__c001__branchDetail` | 初始化 | `GET /admin/chamber_branch/detail` | `fc364ae31919fa44de85bb43d1d3155290c2f551fe9b6d80f72e26a72d7b59da` | if (!this.branchType && branchId > 0) | `src/views/dashboard/dashboard.vue#L529` |
+| `constant__dashboard__home__c002__globalConfig` | 初始化 | `GET /admin/chamberConfig/globalConfig` | `c74ce41a7914b00ea3ed122f9cda336b7918befc211c639d58d2204ac9f20fd0` | - | `src/views/dashboard/dashboard.vue#L537` |
+| `constant__dashboard__home__c003__getRemind` | getPendingQuantity | `GET /admin/home/remind` | `d0b0a3960246f851f5deed45c88485cf892f1d89d155a32ac06beef216d0176c` | - | `src/views/dashboard/dashboard.vue#L568-L570` |
+| `constant__dashboard__home__c004__getApplyEnableTemplates` | loadMyApplyList | `GET /admin/apply/template/applyEnableTemplates` | `aeadf6167c04902eca6f6efadd1f7fd2f518267d87f6866ebd4ad84413d96271` | - | `src/views/dashboard/dashboard.vue#L592` |
+| `constant__dashboard__home__c005__statTodayData` | getStatTodayData | `GET /admin/home/statTodayData` | `fbdfe36c0cc7f560a3529c2b0f3856cf2d7a0ca1caab6888a2bb19136c6c9e2a` | - | `src/views/dashboard/dashboard.vue#L643` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `constant__dashboard__home__c001__branchDetail` | `data.branchType` | `branchType` | 是 | - | `src/views/dashboard/dashboard.vue#L531` |
+| `constant__dashboard__home__c002__globalConfig` | `data.wxChannelId` | `wxChannelId` | 是 | - | `src/views/dashboard/dashboard.vue#L540` |
+| `constant__dashboard__home__c002__globalConfig` | `data.showType` | `showType` | 是 | - | `src/views/dashboard/dashboard.vue#L541` |
+| `constant__dashboard__home__c005__statTodayData` | `data.memberNum` | `memberNum` | 是 | - | `src/views/dashboard/dashboard.vue#L646` |
+| `constant__dashboard__home__c005__statTodayData` | `data.totalFee` | `totalFee` | 是 | - | `src/views/dashboard/dashboard.vue#L647` |
+| `constant__dashboard__home__c005__statTodayData` | `data.minaPayFee` | `minaPayFee` | 是 | - | `src/views/dashboard/dashboard.vue#L648` |
+| `constant__dashboard__home__c005__statTodayData` | `data.userNum` | `userNum` | 是 | - | `src/views/dashboard/dashboard.vue#L649` |
+| `constant__dashboard__home__c005__statTodayData` | `data.companyNum` | `companyNum` | 是 | - | `src/views/dashboard/dashboard.vue#L650` |
+| `constant__dashboard__home__c005__statTodayData` | `data.signUpNum` | `signUpNum` | 是 | - | `src/views/dashboard/dashboard.vue#L651` |
+| `constant__dashboard__home__c005__statTodayData` | `data.articleInteractiveNum` | `articleInteractiveNum` | 是 | - | `src/views/dashboard/dashboard.vue#L652` |
 
 ## 六、共享组件与跨页跳转
 

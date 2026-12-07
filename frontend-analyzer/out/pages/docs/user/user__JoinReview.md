@@ -86,16 +86,25 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__JoinReview__c001__getMemberApplyNodes` | getMemberApplyNodesList | `GET /admin/process/getMemberApplyNodes` | `94ef2902de...` | - | `src/views/member/audit/joinReview.vue#L533` |
-| `user__JoinReview__c002__memberChangeList` | getAuditMemberNum | `GET /admin/changeApply/list` | `b91b9ec737...` | - | `src/views/member/audit/joinReview.vue#L582` |
-| `user__JoinReview__c003__applyUserList` | 请选择 | `GET /admin/apply_user/list` | `ce08ed30f6...` | - | `src/views/member/audit/joinReview.vue#L658` |
-| `user__JoinReview__c004__exportApplyInfoToWord` | downloadFile | `GET /admin/user_apply_config/exportApplyInfoToWord` | `fc61364f09...` | - | `src/views/member/audit/joinReview.vue#L746-L749` |
-| `user__JoinReview__c005__closeApply` | closeApply | `GET /admin/apply_user/{*}/closeApply` | `dfa560c547...` | if (!row \|\| !row.id) return; | `src/views/member/audit/joinReview.vue#L771` |
-| `user__JoinReview__c006__batchResendPayNotice` | 再次通知缴费 | `POST /admin/apply_user/batchResendPayNotice` | `2a0dfbafb6...` | if (hasInvalidRecord) { return this.$message.warning('仅支持会费缴纳节点待缴费状态的申请记录') } | `src/views/member/audit/joinReview.vue#L889-L892` |
-| `user__JoinReview__c007__processFinish` | processFinish | `POST /admin/process/finish` | `a214973286...` | if (this.endProcessObj.batchType) return this.processFinishBatch(auditStatus) ; if (!currentProcessId) return this.$message.warning('当前流程不存在'); | `src/views/member/audit/joinReview.vue#L916` |
-| `user__JoinReview__c008__exportApplyUser` | exportList | `GET /admin/apply_user/export` | `5e6988bbed...` | - | `src/views/member/audit/joinReview.vue#L1002` |
-| `user__JoinReview__c009__applyTypes` | getApplyTypes | `GET /admin/user_apply_config/applyTypes` | `9802f3a2a0...` | - | `src/views/member/audit/joinReview.vue#L1022` |
-| `user__JoinReview__c010__payByAdmin` | 确定 | `POST /admin/apply_user/payByAdmin` | `4600987e3e...` | if (!payTicket) { return this.$message.warning('请上传支付凭证') } | `src/views/member/audit/joinReview.vue#L1058` |
+| `user__JoinReview__c001__getMemberApplyNodes` | getMemberApplyNodesList | `GET /admin/process/getMemberApplyNodes` | `94ef2902de4ff729066888eabb94c3ae315450ec5ea280dda909aee943d449af` | - | `src/views/member/audit/joinReview.vue#L533` |
+| `user__JoinReview__c002__memberChangeList` | getAuditMemberNum | `GET /admin/changeApply/list` | `b91b9ec7379d664b9a704e8709bc9e91dd8c734aa564e5a2cc2d06a6c101002c` | - | `src/views/member/audit/joinReview.vue#L582` |
+| `user__JoinReview__c003__applyUserList` | 请选择 | `GET /admin/apply_user/list` | `ce08ed30f64c7d8be314f08d0f53e5c7c55d5c4c7ab8ef086d7b7013f4bc6b5c` | - | `src/views/member/audit/joinReview.vue#L658` |
+| `user__JoinReview__c004__exportApplyInfoToWord` | downloadFile | `GET /admin/user_apply_config/exportApplyInfoToWord` | `fc61364f09d9b624fada71cac5e74ea8f228120a09508bf959e4d5f7e9c5a48e` | - | `src/views/member/audit/joinReview.vue#L746-L749` |
+| `user__JoinReview__c005__closeApply` | closeApply | `GET /admin/apply_user/{*}/closeApply` | `dfa560c547bdfde36fc8ad8e88073b86a4c7d5210febcc33df76d8ca0ca6de4d` | if (!row \|\| !row.id) return; | `src/views/member/audit/joinReview.vue#L771` |
+| `user__JoinReview__c006__batchResendPayNotice` | 再次通知缴费 | `POST /admin/apply_user/batchResendPayNotice` | `2a0dfbafb65ee90795a7690ea5d42274eb7894adaa35de754f2551ee8b5a67d4` | if (hasInvalidRecord) { return this.$message.warning('仅支持会费缴纳节点待缴费状态的申请记录') } | `src/views/member/audit/joinReview.vue#L889-L892` |
+| `user__JoinReview__c007__processFinish` | processFinish | `POST /admin/process/finish` | `a214973286bc31be4b2e1437750431f5d4a70aa2612c01f20fb95ba36e7b382e` | if (this.endProcessObj.batchType) return this.processFinishBatch(auditStatus) ; if (!currentProcessId) return this.$message.warning('当前流程不存在'); | `src/views/member/audit/joinReview.vue#L916` |
+| `user__JoinReview__c008__exportApplyUser` | exportList | `GET /admin/apply_user/export` | `5e6988bbed2ae4fa33414047d866449f22a06d627bca77d1bdd1a1a310114f80` | - | `src/views/member/audit/joinReview.vue#L1002` |
+| `user__JoinReview__c009__applyTypes` | getApplyTypes | `GET /admin/user_apply_config/applyTypes` | `9802f3a2a039b866a60e1f8b070eecf674b1d523ff1c947b6e01dcb4e6f11005` | - | `src/views/member/audit/joinReview.vue#L1022` |
+| `user__JoinReview__c010__payByAdmin` | 确定 | `POST /admin/apply_user/payByAdmin` | `4600987e3e2a3268eaa06a5586ccb23e7e862bc8df28dde034df1ce29aba920b` | if (!payTicket) { return this.$message.warning('请上传支付凭证') } | `src/views/member/audit/joinReview.vue#L1058` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__JoinReview__c002__memberChangeList` | `data.total` | `total` | 是 | - | `src/views/member/audit/joinReview.vue#L586` |
+| `user__JoinReview__c003__applyUserList` | `data.list` | `list` | 是 | - | `src/views/member/audit/joinReview.vue#L661` |
+| `user__JoinReview__c003__applyUserList` | `data.count` | `count` | 是 | - | `src/views/member/audit/joinReview.vue#L662` |
+| `user__JoinReview__c003__applyUserList` | `data.notAuditCount` | `notAuditCount` | 是 | - | `src/views/member/audit/joinReview.vue#L663` |
 
 ## 六、共享组件与跨页跳转
 

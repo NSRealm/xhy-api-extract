@@ -69,11 +69,11 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__MemberMap__c001__getGeoInfo` | chamberMap | `GET /admin/user/getGeoInfo` | `92e39f296c...` | if (this.chamberValue.address) | `src/views/member/memberMap/gdMemberMap.vue#L260-L263` |
-| `user__MemberMap__c002__listForMap` | memeberList | `POST /admin/user/list_for_map` | `dcb19e3d4f...` | - | `src/views/member/memberMap/gdMemberMap.vue#L336-L340` |
-| `user__MemberMap__c003__findPartyUsers` | showMemberMap | `GET /admin/companyParty/findPartyUsers` | `55cd5f4b58...` | if (mapType === 2) | `src/views/member/memberMap/gdMemberMap.vue#L440-L443` |
-| `user__MemberMap__c004__listForMap` | el-button | `POST /admin/user/list_for_map` | `dcb19e3d4f...` | - | `src/views/member/memberMap/gdMemberMap.vue#L478-L483` |
-| `user__MemberMap__c005__update_address` | 确 定 | `POST /admin/chamber/update_address` | `4586f7e7d0...` | - | `src/views/member/memberMap/gdMemberMap.vue#L497-L500` |
+| `user__MemberMap__c001__getGeoInfo` | chamberMap | `GET /admin/user/getGeoInfo` | `92e39f296c615f23f20ad220f3008cad67486f8d0a6bf216809469c7a8e0f4a3` | if (this.chamberValue.address) | `src/views/member/memberMap/gdMemberMap.vue#L260-L263` |
+| `user__MemberMap__c002__listForMap` | memeberList | `POST /admin/user/list_for_map` | `dcb19e3d4f923cf04d056bfd64f045ede64b1c2c5b37881b05afabe080b0bfe6` | - | `src/views/member/memberMap/gdMemberMap.vue#L336-L340` |
+| `user__MemberMap__c003__findPartyUsers` | showMemberMap | `GET /admin/companyParty/findPartyUsers` | `55cd5f4b58c8a6de75e8497cf986fb6134f325feaf4d14f74fc20c94214b16a7` | if (mapType === 2) | `src/views/member/memberMap/gdMemberMap.vue#L440-L443` |
+| `user__MemberMap__c004__listForMap` | el-button | `POST /admin/user/list_for_map` | `dcb19e3d4f923cf04d056bfd64f045ede64b1c2c5b37881b05afabe080b0bfe6` | - | `src/views/member/memberMap/gdMemberMap.vue#L478-L483` |
+| `user__MemberMap__c005__update_address` | 确 定 | `POST /admin/chamber/update_address` | `4586f7e7d08d1568d2c80842bf0b9a5b1b04436c0ee4b385584018f5e90d5959` | - | `src/views/member/memberMap/gdMemberMap.vue#L497-L500` |
 
 ## 六、共享组件与跨页跳转
 

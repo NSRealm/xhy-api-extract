@@ -59,8 +59,15 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__auditDepartApply__c001__getMemberDepartApplyDetail` | 初始化/加载 | `GET /admin/memberDepartApply/detail` | `aa410a6465...` | - | `src/views/member/audit/auditDepartApply.vue#L175-L178` |
-| `user__auditDepartApply__c002__exportMemberDepartApplyWord` | 下载申请表 | `GET /admin/memberDepartApply/exportWord` | `571774cb9a...` | if (!this.applyId) return; | `src/views/member/audit/auditDepartApply.vue#L195-L198` |
+| `user__auditDepartApply__c001__getMemberDepartApplyDetail` | 初始化/加载 | `GET /admin/memberDepartApply/detail` | `aa410a6465fa4ba5dbba26affeb44e8f33bb8962f3dbcb6e49b28c81aa9e3720` | - | `src/views/member/audit/auditDepartApply.vue#L175-L178` |
+| `user__auditDepartApply__c002__exportMemberDepartApplyWord` | 下载申请表 | `GET /admin/memberDepartApply/exportWord` | `571774cb9aaa27894443ce29076843a6b1e5dbdb1a02d8af21eeac7f52d57639` | if (!this.applyId) return; | `src/views/member/audit/auditDepartApply.vue#L195-L198` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__auditDepartApply__c001__getMemberDepartApplyDetail` | `data.processUserBo` | `processUserBo` | 是 | - | `src/views/member/audit/auditDepartApply.vue#L182` |
+| `user__auditDepartApply__c001__getMemberDepartApplyDetail` | `data.formPages` | `formPages` | 是 | - | `src/views/member/audit/auditDepartApply.vue#L183` |
 
 ## 六、共享组件与跨页跳转
 

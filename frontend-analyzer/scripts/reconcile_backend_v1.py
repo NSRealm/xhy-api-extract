@@ -37,6 +37,18 @@ def sha256_file(path: Path) -> str:
     return sha256_bytes(path.read_bytes())
 
 
+def sha256_matches(path: Path, expected: str) -> tuple[bool, str]:
+    raw = path.read_bytes()
+    actual = sha256_bytes(raw)
+    if actual == expected:
+        return True, actual
+    if b"\r\n" in raw:
+        lf_actual = sha256_bytes(raw.replace(b"\r\n", b"\n"))
+        if lf_actual == expected:
+            return True, lf_actual
+    return False, actual
+
+
 def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -90,8 +102,8 @@ def load_locked_backend_snapshot(verify_deep: bool = False):
 
     snap_dir = BACKEND_ROOT / "out" / "http-contracts" / "snapshots" / snapshot_hash
     manifest_path = snap_dir / "manifest.json"
-    actual_manifest_hash = sha256_file(manifest_path)
-    if actual_manifest_hash != snapshot_hash:
+    ok_manifest, actual_manifest_hash = sha256_matches(manifest_path, snapshot_hash)
+    if not ok_manifest:
         raise ValueError(f"Backend manifest SHA-256 mismatch: expected {snapshot_hash}, got {actual_manifest_hash}")
 
     manifest = read_json(manifest_path)
@@ -102,8 +114,8 @@ def load_locked_backend_snapshot(verify_deep: bool = False):
 
     for svc_name, svc_info in manifest["services"].items():
         idx_path = snap_dir / svc_info["index"]
-        actual_idx_hash = sha256_file(idx_path)
-        if actual_idx_hash != svc_info["sha256"]:
+        ok_idx, actual_idx_hash = sha256_matches(idx_path, svc_info["sha256"])
+        if not ok_idx:
             raise ValueError(f"Service index SHA-256 mismatch for {svc_name}: expected {svc_info['sha256']}, got {actual_idx_hash}")
         idx_data = read_json(idx_path)
         svc_dir = idx_path.parent
@@ -111,8 +123,8 @@ def load_locked_backend_snapshot(verify_deep: bool = False):
             rid = r["routeId"]
             rfile = svc_dir / r["file"]
             if verify_deep:
-                actual_rf_hash = sha256_file(rfile)
-                if actual_rf_hash != r["sha256"]:
+                ok_rf, _ = sha256_matches(rfile, r["sha256"])
+                if not ok_rf:
                     raise ValueError(f"Route file SHA-256 mismatch for {svc_name}/{rid}")
             pt = clean_path(r["pathTemplate"])
             wt = to_wildcard_template(pt)

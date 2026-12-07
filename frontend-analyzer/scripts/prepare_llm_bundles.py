@@ -9,6 +9,7 @@ import argparse
 from collections import defaultdict
 import json
 from pathlib import Path
+import re
 
 FRONTEND_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = FRONTEND_ROOT.parent
@@ -31,12 +32,39 @@ def write_json(path: Path, data) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def number_lines(lines: list[str], start_line: int, end_line: int) -> str:
-    """Format 1-based inclusive [start_line, end_line] with exact source line numbers."""
+SECRET_LINE_PATTERNS = [
+    # Query-string / URL embedded secrets: e.g. client_secret=xxxx
+    (
+        re.compile(r"(\b(?:client_secret|app_?secret|secret_?key|access_?key_?secret|api_?secret)\s*=\s*)([A-Za-z0-9_\-]{8,})", re.I),
+        r"\1<REDACTED_SECRET>",
+    ),
+    # JS object/variable string literal assignments: e.g. client_secret: 'xxxx' or appSecret = "xxxx"
+    (
+        re.compile(r"(\b(?:client_secret|app_?secret|secret_?key|secret_?id|private_?key|access_?key_?secret|api_?secret)\s*[:=]\s*['\"])([^'\"\n]{8,})(['\"])", re.I),
+        r"\1<REDACTED_SECRET>\3",
+    ),
+]
+
+
+def redact_source_line(line: str) -> tuple[str, int]:
+    """Redact hardcoded secret values in a single line while preserving exact line count & numbering."""
+    redacted = line
+    count = 0
+    for pat, repl in SECRET_LINE_PATTERNS:
+        redacted, n = pat.subn(repl, redacted)
+        count += n
+    return redacted, count
+
+
+def number_lines(lines: list[str], start_line: int, end_line: int) -> tuple[str, int]:
+    """Format 1-based inclusive [start_line, end_line] with exact source line numbers and secret redaction."""
     out = []
+    redactions = 0
     for ln in range(max(1, start_line), min(len(lines), end_line) + 1):
-        out.append(f"{ln}: {lines[ln - 1]}")
-    return "\n".join(out)
+        clean_line, n = redact_source_line(lines[ln - 1])
+        redactions += n
+        out.append(f"{ln}: {clean_line}")
+    return "\n".join(out), redactions
 
 
 def find_vue_section_ranges(lines: list[str]) -> dict:
@@ -119,11 +147,17 @@ def slice_source_file(rel_file: str, contract: dict, budget_lines: int) -> tuple
 
     useful_len = sum(hi - lo + 1 for lo, hi in useful_ranges)
     if useful_len <= budget_lines:
-        chunks = [number_lines(lines, lo, hi) for lo, hi in useful_ranges]
+        chunks = []
+        redacted_count = 0
+        for lo, hi in useful_ranges:
+            ch, rc = number_lines(lines, lo, hi)
+            chunks.append(ch)
+            redacted_count += rc
         return {
             "file": rel_file,
             "totalLines": total,
             "truncated": False,
+            "redactedSecretsCount": redacted_count,
             "includedRanges": [f"L{lo}-L{hi}" for lo, hi in useful_ranges],
             "content": "\n// ---\n".join(chunks),
         }, False
@@ -155,11 +189,17 @@ def slice_source_file(rel_file: str, contract: dict, budget_lines: int) -> tuple
     if not selected:
         selected = [(1, min(total, budget_lines))]
 
-    chunks = [number_lines(lines, lo, hi) for lo, hi in selected]
+    chunks = []
+    redacted_count = 0
+    for lo, hi in selected:
+        ch, rc = number_lines(lines, lo, hi)
+        chunks.append(ch)
+        redacted_count += rc
     return {
         "file": rel_file,
         "totalLines": total,
         "truncated": True,
+        "redactedSecretsCount": redacted_count,
         "includedRanges": [f"L{lo}-L{hi}" for lo, hi in selected],
         "content": "\n// ... [SLICE_TRUNCATED] ...\n".join(chunks),
     }, True
@@ -331,7 +371,7 @@ def main():
     write_json(shards_dir / "P2-golden30.json", {"shardId": "P2-golden30", "pageIds": p2_golden})
     write_json(shards_dir / "P2-activitySet-rest.json", {"shardId": "P2-activitySet-rest", "pageIds": p2_act_rest})
     write_json(shards_dir / "P2-user-rest.json", {"shardId": "P2-user-rest", "pageIds": p2_user_rest})
-    write_json(shards_dir / "P2-all.json", {"shardId": "P2-all", "pageIds": [x["pageId"] for x in manifest_items]})
+    write_json(shards_dir / "P2-all.json", {"shardId": "P2-all", "pageIds": sorted(set(p2_golden) | set(p2_act_rest) | set(p2_user_rest))})
 
     print(json.dumps({
         "scope": args.scope,

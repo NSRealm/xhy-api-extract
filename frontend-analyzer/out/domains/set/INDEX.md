@@ -10,7 +10,7 @@
 | `set` | `layout` | `/set` | 设置管理 | `BRANCHED` | 0 | 1 | 0/0 |
 | `set__AdminChange` | `page` | `/set/AdminChange` | 设置管理 > 账号编辑 | `BRANCHED` | 4 | 0 | 0/1 |
 | `set__Auth` | `page` | `/set/Auth` | 设置管理 > 一键授权 | `COMPLEX` | 7 | 0 | 2/3 |
-| `set__CocSet` | `page` | `/set/CocSet` | 设置管理 > 基础设置 | `COMPLEX` | 85 | 9 | 1/4 |
+| `set__CocSet` | `page` | `/set/CocSet` | 设置管理 > 基础设置 | `COMPLEX` | 74 | 9 | 1/4 |
 | `set__adminList` | `page` | `/set/adminList` | 设置管理 > 管理账号 | `COMPLEX` | 9 | 1 | 0/1 |
 | `set__adminRole` | `page` | `/set/adminRole` | 设置管理 > 管理角色 | `BRANCHED` | 4 | 0 | 0/0 |
 | `set__branchLabel` | `page` | `/set/branchLabel` | 设置管理 > 分支机构分类 | `BRANCHED` | 0 | 1 | 1/0 |

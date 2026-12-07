@@ -65,8 +65,16 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__joinList__c001__getPartakeMembers` | getPartakeMembers | `GET /admin/honesty/partakeMembers` | `7d1c5485a3...` | - | `src/views/member/assess/joinList.vue#L103` |
-| `user__joinList__c002__userPartake` | _partake | `POST /admin/honesty/userPartake` | `38c748f78a...` | - | `src/views/member/assess/joinList.vue#L153` |
+| `user__joinList__c001__getPartakeMembers` | getPartakeMembers | `GET /admin/honesty/partakeMembers` | `7d1c5485a3f239d2830c81e273819f158fcd9d6dc224ee6fc5f84f5f1a916e86` | - | `src/views/member/assess/joinList.vue#L103` |
+| `user__joinList__c002__userPartake` | _partake | `POST /admin/honesty/userPartake` | `38c748f78a082b92d304af9ad230e8732845381fc7e9904cfed1db0b55e17198` | - | `src/views/member/assess/joinList.vue#L153` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__joinList__c001__getPartakeMembers` | `data.list` | `list` | 是 | - | `src/views/member/assess/joinList.vue#L106` |
+| `user__joinList__c001__getPartakeMembers` | `data.total` | `total` | 是 | - | `src/views/member/assess/joinList.vue#L112` |
+| `user__joinList__c001__getPartakeMembers` | `data.num` | `num` | 是 | - | `src/views/member/assess/joinList.vue#L113` |
 
 ## 六、共享组件与跨页跳转
 

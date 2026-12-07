@@ -56,7 +56,18 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | 初始化/加载 | `GET /admin/knowledgeRace/getKnowledgeRaceDetail` | `dfb8555719...` | if (!this.id) return; | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L105-L108` |
+| `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | 初始化/加载 | `GET /admin/knowledgeRace/getKnowledgeRaceDetail` | `dfb85557190610615f024cbc74e4c8722897c9dcbabe2a2a5efe17aa1d35d8c0` | if (!this.id) return; | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L105-L108` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | `data.title` | `title` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L111` |
+| `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | `data.partakeNum` | `partakeNum` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L112` |
+| `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | `data.startTime` | `startTime` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L113` |
+| `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | `data.endTime` | `endTime` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L114` |
+| `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | `data.introduction` | `introduction` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L115` |
+| `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | `data.rankRule` | `rankRule` | 是 | - | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L116` |
 
 ## 六、共享组件与跨页跳转
 

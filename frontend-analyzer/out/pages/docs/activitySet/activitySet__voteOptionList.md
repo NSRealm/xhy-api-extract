@@ -68,9 +68,9 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__voteOptionList__c001__updateOptionSort` | confirmSortOrder | `POST /admin/questionnaire/updateOptionSort` | `879f541ae7...` | if (!this.updateSortOrderObj.sortOrder) { return this.$message.warning('请输入正确的排序号！'); } ; if (item.sortOrder === this.updateSortOrderObj.sortOrder) { this.updateSortOrderObj.opt... | `src/views/activity/vote/voteOptionList.vue#L170` |
-| `activitySet__voteOptionList__c002__questionDetail` | getOptionList | `GET /admin/questionnaire/questionDetail` | `60ce23dd82...` | - | `src/views/activity/vote/voteOptionList.vue#L180-L185` |
-| `activitySet__voteOptionList__c003__deleteOption` | 删除 | `POST /admin/questionnaire/deleteOption` | `f39a966eb6...` | - | `src/views/activity/vote/voteOptionList.vue#L226-L229` |
+| `activitySet__voteOptionList__c001__updateOptionSort` | confirmSortOrder | `POST /admin/questionnaire/updateOptionSort` | `879f541ae7d1ff1355ff23ec220f5faa7f7cee14fd5e94df431765d5d8ae2e25` | if (!this.updateSortOrderObj.sortOrder) { return this.$message.warning('请输入正确的排序号！'); } ; if (item.sortOrder === this.updateSortOrderObj.sortOrder) { this.updateSortOrderObj.opt... | `src/views/activity/vote/voteOptionList.vue#L170` |
+| `activitySet__voteOptionList__c002__questionDetail` | getOptionList | `GET /admin/questionnaire/questionDetail` | `60ce23dd82d75dd0cfd8ed02c343dc8f4cea2ffee9f34974fc2103e634c1eb62` | - | `src/views/activity/vote/voteOptionList.vue#L180-L185` |
+| `activitySet__voteOptionList__c003__deleteOption` | 删除 | `POST /admin/questionnaire/deleteOption` | `f39a966eb65cba9f47a9b0d3f674bd7347cd4e2722d0533c3dab8b8bc29a0558` | - | `src/views/activity/vote/voteOptionList.vue#L226-L229` |
 
 ## 六、共享组件与跨页跳转
 

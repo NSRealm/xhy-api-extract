@@ -16,7 +16,7 @@
 
 ### 2.1 左侧菜单显隐（`menuVisibility`）
 - 受后端 `res.path` 控制：`True`（路径：`/activitySet/signUpSet`） · 静态隐藏：`True`
-- 挂在 `asyncRouterMap` 下且路由 `meta.hidden = true`，左侧菜单固定隐藏；同时关联后端菜单路径 `/activitySet/signUpSet`。
+- 挂在 `asyncRouterMap` 下，虽在静态路由表中声明 `meta.hidden = true`，但未配置 `meta.adminPerm` 且不在 `permission.js` 硬编码隐藏名单内；运行时由 `permission.js` 第 42–44 行按后端 `res.path` 是否包含 `/activitySet/signUpSet` 重算 `child.meta.hidden`。
 
 ### 2.2 路由准入守卫（`routeAccessGuard`）
 - 需登录：`True` · 白名单：`False` · 按后端菜单拦 URL 直达：`False` · 管理员级别门槛：`None`
@@ -63,11 +63,19 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `activitySet__signUpSet__c001__getSignUpInfo` | getSignInfo | `GET /admin/signUp/signInfo` | `c59c27c473...` | if (XhyUtils.isIdEmpty(this.activityId)) return; | `src/views/activity/activityList/sign/signUpSet.vue#L89-L93` |
-| `activitySet__signUpSet__c002__passCardShowIds` | getShowPassList | `GET /admin/signUp/passCardShowIds` | `08983207fa...` | if (!this.suId) return; | `src/views/activity/activityList/sign/signUpSet.vue#L103` |
-| `activitySet__signUpSet__c003__passCardShowIdsStar` | getShowPassList | `GET /admin/signUp/passCardShowIdsStar` | `f1f0f75528...` | if (!this.suId) return; | `src/views/activity/activityList/sign/signUpSet.vue#L104` |
-| `activitySet__signUpSet__c004__toPassCardShow` | span | `POST /admin/signUp/toPassCardShow` | `82f00388da...` | - | `src/views/activity/activityList/sign/signUpSet.vue#L124` |
-| `activitySet__signUpSet__c005__updatePassCardStar` | span | `POST /admin/signUp/updatePassCardStar` | `b596e31893...` | - | `src/views/activity/activityList/sign/signUpSet.vue#L133-L136` |
+| `activitySet__signUpSet__c001__getSignUpInfo` | getSignInfo | `GET /admin/signUp/signInfo` | `c59c27c473fc752041f41ca333ad80fabbec137bed7f105ecbda9ba3afe53bd8` | if (XhyUtils.isIdEmpty(this.activityId)) return; | `src/views/activity/activityList/sign/signUpSet.vue#L89-L93` |
+| `activitySet__signUpSet__c002__passCardShowIds` | getShowPassList | `GET /admin/signUp/passCardShowIds` | `08983207face35580e8fcd5f5974b915e27d4fba84a4187f376b98248765705d` | if (!this.suId) return; | `src/views/activity/activityList/sign/signUpSet.vue#L103` |
+| `activitySet__signUpSet__c003__passCardShowIdsStar` | getShowPassList | `GET /admin/signUp/passCardShowIdsStar` | `f1f0f7552814f329521a967b5ec483de0c652928179b935a81acc20be979cb37` | if (!this.suId) return; | `src/views/activity/activityList/sign/signUpSet.vue#L104` |
+| `activitySet__signUpSet__c004__toPassCardShow` | span | `POST /admin/signUp/toPassCardShow` | `82f00388dac8f0d441f426a89fed1bdaad8943f15494658f9e7c2fbcee18b8e9` | - | `src/views/activity/activityList/sign/signUpSet.vue#L124` |
+| `activitySet__signUpSet__c005__updatePassCardStar` | span | `POST /admin/signUp/updatePassCardStar` | `b596e31893738ddd7f4fc5b539c9b759ac7268e551f34356b1ba3002a26665e6` | - | `src/views/activity/activityList/sign/signUpSet.vue#L133-L136` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `activitySet__signUpSet__c001__getSignUpInfo` | `data.formId` | `formId` | 是 | - | `src/views/activity/activityList/sign/signUpSet.vue#L96` |
+| `activitySet__signUpSet__c001__getSignUpInfo` | `data.id` | `id` | 是 | - | `src/views/activity/activityList/sign/signUpSet.vue#L97` |
+| `activitySet__signUpSet__c001__getSignUpInfo` | `data.activityType` | `activityType` | 是 | - | `src/views/activity/activityList/sign/signUpSet.vue#L98` |
 
 ## 六、共享组件与跨页跳转
 

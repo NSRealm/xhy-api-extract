@@ -40,8 +40,8 @@
 | [activitySet__dataReport](activitySet__dataReport.md) | `/activitySet/dataReport` | 活动管理 > 数据上报 | `BRANCHED` | `llm` | 0 | 该页面为「活动管理 / 数据上报」列表包装页（`/activitySet/dataReport`），左侧菜单显隐受后端 `res.path` |
 | [activitySet__dataStatistics](activitySet__dataStatistics.md) | `/activitySet/dataStatistics` | 活动管理 > 数据统计 | `BRANCHED` | `llm` | 5 | 该页面为「活动管理 / 数据统计」（`/activitySet/dataStatistics`）动态表单多维统计分析页，路由静态配置 `me |
 | [activitySet__defaultSignForm](activitySet__defaultSignForm.md) | `/activitySet/defaultSignForm` | 活动管理 > 活动模板配置 | `TRIVIAL` | `deterministic_auto` | 0 | 纯重定向路由 `/activitySet/defaultSignForm`（所属域 `activitySet`），访问后由 Vue Rout |
-| [activitySet__documentSet](activitySet__documentSet.md) | `/activitySet/documentSet` | 活动管理 > 活动文档配置 | `BRANCHED` | `llm` | 4 | 该页面为「活动管理 / 活动文档配置」表单设计器包装页（`/activitySet/documentSet`，`meta.hidden: t |
-| [activitySet__documentSetEdit](activitySet__documentSetEdit.md) | `/activitySet/documentSetEdit` | 活动管理 > 活动文档详情 | `BRANCHED` | `llm` | 4 | 该页面为「活动管理 / 活动文档详情」编辑页（`/activitySet/documentSetEdit`，源码位于 `src/views/ |
+| [activitySet__documentSet](activitySet__documentSet.md) | `/activitySet/documentSet` | 活动管理 > 活动文档配置 | `BRANCHED` | `llm` | 1 | 该页面为「活动管理 / 活动文档配置」表单设计器包装页（`/activitySet/documentSet`，`meta.hidden: t |
+| [activitySet__documentSetEdit](activitySet__documentSetEdit.md) | `/activitySet/documentSetEdit` | 活动管理 > 活动文档详情 | `BRANCHED` | `llm` | 1 | 该页面为「活动管理 / 活动文档详情」编辑页（`/activitySet/documentSetEdit`，源码位于 `src/views/ |
 | [activitySet__electionEdit](activitySet__electionEdit.md) | `/activitySet/electionEdit` | 活动管理 > 选举详情 | `COMPLEX` | `llm` | 10 | 该页面为「活动管理 / 选举详情」新建与编辑页（`/activitySet/electionEdit`），左侧菜单显隐受后端 `res.pa |
 | [activitySet__electionList](activitySet__electionList.md) | `/activitySet/electionList` | 活动管理 > 差额选举 | `BRANCHED` | `llm` | 4 | 该页面为「活动管理 / 差额选举」列表管理页（`/activitySet/electionList`），左侧菜单显隐由后端 `res.pat |
 | [activitySet__electionRes](activitySet__electionRes.md) | `/activitySet/electionRes` | 活动管理 > 选举结果 | `BRANCHED` | `llm` | 2 | 该页面为「活动管理 / 选举结果」矩阵展示与导出页（`/activitySet/electionRes`），左侧菜单显隐受后端 `res.p |

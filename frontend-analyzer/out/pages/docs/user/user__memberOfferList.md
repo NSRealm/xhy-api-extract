@@ -101,18 +101,27 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__memberOfferList__c001__offerDepart` | 保 存 | `POST /admin/memberOffer/offerDepart` | `7b866bb0df...` | if (!this.offerDepartDetail.departTime) { return this.$message.warning('请选择离任时间！'); } ; if (!this.offerDepartDetail.offerId) return; | `src/views/member/memberOffer/memberOfferList.vue#L934-L940` |
-| `user__memberOfferList__c002__batchOfferDepart` | 确 定 | `POST /admin/memberOffer/batchOfferDepart` | `c88d0c938b...` | if (!this.offerDepartForm.departTime) { return this.$message.warning('请选择离任时间！'); } | `src/views/member/memberOffer/memberOfferList.vue#L973-L979` |
-| `user__memberOfferList__c003__offerDepart` | 确 定 | `POST /admin/memberOffer/offerDepart` | `7b866bb0df...` | if (!this.offerDepartForm.departTime) { return this.$message.warning('请选择离任时间！'); } | `src/views/member/memberOffer/memberOfferList.vue#L979-L985` |
-| `user__memberOfferList__c004__getTemplateCertSet` | batchGenerateMemberCert | `GET /admin/cert/getDefaultCert` | `9452ecf526...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1018` |
-| `user__memberOfferList__c005__batchCreateMemberCert` | request | `POST /admin/cert/batchCreateMemberCert` | `5521618c4f...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1034` |
-| `user__memberOfferList__c006__batchGenOfferNo` | batchGenOfferNo | `POST /admin/memberOffer/batchGenOfferNo` | `546512faae...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1064` |
-| `user__memberOfferList__c007__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed9...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1130` |
-| `user__memberOfferList__c008__offerList` | requestList | `POST /admin/memberOffer/offerList` | `3d0ae08e3b...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1215` |
-| `user__memberOfferList__c009__deleteOffer` | 删除 | `POST /admin/memberOffer/deleteOffer` | `c0811881ae...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1273-L1276` |
-| `user__memberOfferList__c010__getMemberImportExcel` | 下载模板 | `GET /admin/import_exl/getMemberImportExcel` | `1c5abedd4d...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1310` |
-| `user__memberOfferList__c011__offerPreview` | 开始导入 | `POST /admin/import_exl/offerPreview` | `f94e346f99...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1348` |
-| `user__memberOfferList__c012__offerImport` | importRequest | `POST /admin/import_exl/offerImport` | `83f9d94d7d...` | - | `src/views/member/memberOffer/memberOfferList.vue#L1389` |
+| `user__memberOfferList__c001__offerDepart` | 保 存 | `POST /admin/memberOffer/offerDepart` | `7b866bb0df33eba913e516071971eb9430bda5625d053d82b7c8bd4acaed3721` | if (!this.offerDepartDetail.departTime) { return this.$message.warning('请选择离任时间！'); } ; if (!this.offerDepartDetail.offerId) return; | `src/views/member/memberOffer/memberOfferList.vue#L934-L940` |
+| `user__memberOfferList__c002__batchOfferDepart` | 确 定 | `POST /admin/memberOffer/batchOfferDepart` | `c88d0c938b98ea7736c89898a4fd2a163afa50a576829f4993def591761d05da` | if (!this.offerDepartForm.departTime) { return this.$message.warning('请选择离任时间！'); } | `src/views/member/memberOffer/memberOfferList.vue#L973-L979` |
+| `user__memberOfferList__c003__offerDepart` | 确 定 | `POST /admin/memberOffer/offerDepart` | `7b866bb0df33eba913e516071971eb9430bda5625d053d82b7c8bd4acaed3721` | if (!this.offerDepartForm.departTime) { return this.$message.warning('请选择离任时间！'); } | `src/views/member/memberOffer/memberOfferList.vue#L979-L985` |
+| `user__memberOfferList__c004__getTemplateCertSet` | batchGenerateMemberCert | `GET /admin/cert/getDefaultCert` | `9452ecf5263f9a959cbddc083e27ab001360d1d7f4864317461b54a808942a3a` | - | `src/views/member/memberOffer/memberOfferList.vue#L1018` |
+| `user__memberOfferList__c005__batchCreateMemberCert` | request | `POST /admin/cert/batchCreateMemberCert` | `5521618c4f4f4d9959bba606396db80bad9d565029bac36ee106da9fffac90f9` | - | `src/views/member/memberOffer/memberOfferList.vue#L1034` |
+| `user__memberOfferList__c006__batchGenOfferNo` | batchGenOfferNo | `POST /admin/memberOffer/batchGenOfferNo` | `546512faaed82687a11fae322c099d2e3e78af32895f676761d5c9363fa14e88` | - | `src/views/member/memberOffer/memberOfferList.vue#L1064` |
+| `user__memberOfferList__c007__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/memberOffer/memberOfferList.vue#L1130` |
+| `user__memberOfferList__c008__offerList` | requestList | `POST /admin/memberOffer/offerList` | `3d0ae08e3b4f8455abf5d26abff4cad2976f070d62e3c361966f28d25017580f` | - | `src/views/member/memberOffer/memberOfferList.vue#L1215` |
+| `user__memberOfferList__c009__deleteOffer` | 删除 | `POST /admin/memberOffer/deleteOffer` | `c0811881ae871c96742a7f9ab3c2c354486b69856fe776583df4ea42afec5d52` | - | `src/views/member/memberOffer/memberOfferList.vue#L1273-L1276` |
+| `user__memberOfferList__c010__getMemberImportExcel` | 下载模板 | `GET /admin/import_exl/getMemberImportExcel` | `1c5abedd4d2c20f6f203d050c3ff2b77f3594166793774ae62dd476a3a31ce4c` | - | `src/views/member/memberOffer/memberOfferList.vue#L1310` |
+| `user__memberOfferList__c011__offerPreview` | 开始导入 | `POST /admin/import_exl/offerPreview` | `f94e346f9945c4a14d7aa8b7fa0c9bf8ff7d3aa4aa77bde188eb2523b7abea0a` | - | `src/views/member/memberOffer/memberOfferList.vue#L1348` |
+| `user__memberOfferList__c012__offerImport` | importRequest | `POST /admin/import_exl/offerImport` | `83f9d94d7daa1d9c6eb2b9dff82cb33201f38825a9e57994754eab713b3c21fe` | - | `src/views/member/memberOffer/memberOfferList.vue#L1389` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__memberOfferList__c004__getTemplateCertSet` | `data.defaultOfferCert` | `defaultOfferCert` | 是 | - | `src/views/member/memberOffer/memberOfferList.vue#L1020` |
+| `user__memberOfferList__c007__memberJobList` | `data.list` | `list` | 是 | - | `src/views/member/memberOffer/memberOfferList.vue#L1131` |
+| `user__memberOfferList__c011__offerPreview` | `data.allRowCount` | `allRowCount` | 是 | - | `src/views/member/memberOffer/memberOfferList.vue#L1360` |
+| `user__memberOfferList__c011__offerPreview` | `data.saveFilePath` | `saveFilePath` | 是 | - | `src/views/member/memberOffer/memberOfferList.vue#L1366` |
 
 ## 六、共享组件与跨页跳转
 

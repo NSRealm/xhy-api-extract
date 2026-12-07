@@ -80,12 +80,19 @@
 
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
-| `user__depart__c001__recoverMember` | 恢复会员 | `POST /admin/user/recoverMember` | `30c976a41e...` | - | `src/views/member/memberList/depart/depart.vue#L316` |
-| `user__depart__c002__departRefundOrderList` | 退费 | `GET /admin/user/departRefund/orderList` | `9a35138b54...` | - | `src/views/member/memberList/depart/depart.vue#L334-L337` |
-| `user__depart__c003__departRefund` | 确 定 | `POST /admin/user/departRefund` | `1f0e7f5ce7...` | if (!this.departRefundUser.payId) return this.$message.warning('请选择可退费订单！'); ; if (!order \|\| !order.canRefund) return this.$message.warning(order && order.disabledReason ? order... | `src/views/member/memberList/depart/depart.vue#L362-L366` |
-| `user__depart__c004__departList` | getDepartList | `GET /admin/departUser/list` | `6fd188adb8...` | - | `src/views/member/memberList/depart/depart.vue#L394` |
-| `user__depart__c005__getMemberDepartApplyDetail` | 初始化/加载 | `GET /admin/memberDepartApply/detail` | `aa410a6465...` | if (!row \|\| XhyUtils.isIdEmpty(row.applyId)) return | `src/views/member/memberList/depart/depart.vue#L444` |
-| `user__depart__c006__departUpdate` | 确 定 | `POST /admin/departUser/update` | `99ed8c8bd6...` | if (!params.departTime) return this.$message.warning('请输入退会时间！') | `src/views/member/memberList/depart/depart.vue#L467` |
+| `user__depart__c001__recoverMember` | 恢复会员 | `POST /admin/user/recoverMember` | `30c976a41ea287a70727790cc36a4040b7c28e8056363aac576efe30184a51ce` | - | `src/views/member/memberList/depart/depart.vue#L316` |
+| `user__depart__c002__departRefundOrderList` | 退费 | `GET /admin/user/departRefund/orderList` | `9a35138b543c5272062bf8278d6bc2f33ad8a76901ebdf2fe312012c9c9d3ab5` | - | `src/views/member/memberList/depart/depart.vue#L334-L337` |
+| `user__depart__c003__departRefund` | 确 定 | `POST /admin/user/departRefund` | `1f0e7f5ce7843e2d346b122e367e72af834ff48a2fad6b9b41d472657a19073f` | if (!this.departRefundUser.payId) return this.$message.warning('请选择可退费订单！'); ; if (!order \|\| !order.canRefund) return this.$message.warning(order && order.disabledReason ? order... | `src/views/member/memberList/depart/depart.vue#L362-L366` |
+| `user__depart__c004__departList` | getDepartList | `GET /admin/departUser/list` | `6fd188adb8da50d2e881466e30b01d826c508611e2e1532268360ffa8881baae` | - | `src/views/member/memberList/depart/depart.vue#L394` |
+| `user__depart__c005__getMemberDepartApplyDetail` | 初始化/加载 | `GET /admin/memberDepartApply/detail` | `aa410a6465fa4ba5dbba26affeb44e8f33bb8962f3dbcb6e49b28c81aa9e3720` | if (!row \|\| XhyUtils.isIdEmpty(row.applyId)) return | `src/views/member/memberList/depart/depart.vue#L444` |
+| `user__depart__c006__departUpdate` | 确 定 | `POST /admin/departUser/update` | `99ed8c8bd6f0e1c3a4544708e8b8eb621224c07ba42db0a5ff9cdaa3c2fcaae5` | if (!params.departTime) return this.$message.warning('请输入退会时间！') | `src/views/member/memberList/depart/depart.vue#L467` |
+
+### 消费响应字段明细（`responseFieldsConsumed`）
+
+| `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
+| --- | --- | --- | :---: | --- | --- |
+| `user__depart__c004__departList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/depart/depart.vue#L397` |
+| `user__depart__c004__departList` | `data.count` | `count` | 是 | - | `src/views/member/memberList/depart/depart.vue#L402` |
 
 ## 六、共享组件与跨页跳转
 
