@@ -186,11 +186,11 @@ class Phase2VerifierTests(unittest.TestCase):
         self.assertTrue(any("MISSING_DIAGNOSTIC_UNCERTAINTY" in e for e in res["errors"]))
 
     def test_06_p1_page_level_slice_truncated_must_not_exempt_resolved_calls(self):
-        """P1 regression: dumping all 42 resolved ActivitySignList calls into slice_truncated uncertainties with 0 steps MUST FAIL."""
+        """P1 regression: dumping all 45 resolved ActivitySignList calls into slice_truncated uncertainties with 0 steps MUST FAIL."""
         pid = "activitySet__ActivitySignList"
         contract = read_json(OUT_DIR / "pages" / "contracts" / f"{pid}.json")
         bundle = read_json(OUT_DIR / "llm-bundles" / "pages" / f"{pid}.json")
-        self.assertEqual(len(contract["apiCalls"]), 42)
+        self.assertEqual(len(contract["apiCalls"]), 45)
         self.assertTrue(any(d["code"] == "SLICE_TRUNCATED" and d.get("relatedCallId") is None for d in bundle["diagnostics"]))
 
         narr = make_base_narrative(pid)
@@ -202,7 +202,7 @@ class Phase2VerifierTests(unittest.TestCase):
         self.assertFalse(res["passed"])
         self.assertEqual(res["stepCoveredCount"], 0)
         self.assertEqual(res["exemptedCount"], 0)
-        self.assertEqual(len(res["missingCallIds"]), 42)
+        self.assertEqual(len(res["missingCallIds"]), 45)
 
     def test_07_p2_empty_staging_shard_must_not_borrow_live_llm_narratives(self):
         """P2 regression: --shard P2-golden30.json --staging <empty_dir> --exact-shard --strict MUST FAIL with missing=29."""

@@ -33,8 +33,8 @@
 - 操作列中：「编辑」始终显示；「任职」仅在 `v-if="orgMode"` 时显示；「设为当前届」仅在 `v-if="orgMode && scope.row.current !== true"` 时显示；「删除」仅在 `v-if="!orgMode && scope.$index == pastTimeList.length-1"`（非机构模式且为列表最后一行）时显示。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：4 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约解析到的 4 个后端接口均归属 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；全局 Axios 封装自动注入 `shId` / `branchId` 公共参数并计算 MD5 请求签名。
+- 命中后端路由数：10 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 10 处前端调用点全部命中后端契约（共 10 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -46,24 +46,24 @@
 - **触发入口**：`新增届数 / 换届弹窗内「新增」 / 行内「编辑」 -> 弹窗「确 定」` / `@click="popupDialog_add()" / @click="popupDialog_add(scope.row)" -> @click="pastTime_add"`（`src/views/member/memberList/pastMember/sessionSet.vue#L14`, `src/views/member/memberList/pastMember/sessionSet.vue#L20-L46`, `src/views/member/memberList/pastMember/sessionSet.vue#L66-L67`, `src/views/member/memberList/pastMember/sessionSet.vue#L108`）
 - **前置条件**：开始日期与结束日期均不可为空，且必须满足 `startTime < endTime`。；机构模式下新增/编辑时 `sessionNum` 必须为大于 0 的整数（编辑态届号锁定不可改，仅提交起止时间）。
   1. 条件：点击「新增届数」「新增」或「编辑」按钮时 → 执行 `popupDialog_add(row)`：编辑态回填当前行 `id`/`startTime`/`endTime`/`sessionNum`；新增态自动推算默认届号（机构模式取现有最大 `sessionNum + 1` 允许跳号，协会模式取 `pastTimeList.length + 1`），打开 `dialogVisible_add` 弹窗。 → 结果：展示届次添加/编辑表单弹窗（点击「取 消」关闭弹窗）。 （`src/views/member/memberList/pastMember/sessionSet.vue#L350-L379`）
-  2. 条件：点击「确 定」且前端日期与届号校验通过时 → 执行 `pastTime_add()`：在 `orgMode` 下按 `params.id` 是否存在动态调用 `organizationUpdateSession` 或 `organizationAddSession`；非 `orgMode` 下动态调用 `chamberSessionUpdate` 或 `chamberSessionAdd`。 → 结果：关闭弹窗并按 `res.errno === 0` 展示成功或警告提示；成功时调用 `getPastMemberTime()` 刷新届次列表。 （`src/views/member/memberList/pastMember/sessionSet.vue#L382-L413`）
+  2. 条件：点击「确 定」且前端日期与届号校验通过时 → 执行 `pastTime_add()`：在 `orgMode` 下按 `params.id` 是否存在动态调用 `organizationUpdateSession` 或 `organizationAddSession`；非 `orgMode` 下动态调用 `chamberSessionUpdate` 或 `chamberSessionAdd`。（`callId`: user__sessionSet__c006__organizationAddSession, user__sessionSet__c007__organizationUpdateSession, user__sessionSet__c008__chamberSessionAdd, user__sessionSet__c009__chamberSessionUpdate） → 结果：关闭弹窗并按 `res.errno === 0` 展示成功或警告提示；成功时调用 `getPastMemberTime()` 刷新届次列表。 （`src/views/member/memberList/pastMember/sessionSet.vue#L382-L413`）
   3. 条件：仅在保存接口返回 `res.errno === 0` 时 → 重新执行 `getPastMemberTime()` 拉取最新届次列表。（`callId`: user__sessionSet__c001__organizationSessions, user__sessionSet__c002__chamberSession） → 结果：表格同步展示新增或修改后的届次与时间范围。 （`src/views/member/memberList/pastMember/sessionSet.vue#L403`, `src/views/member/memberList/pastMember/sessionSet.vue#L410`）
 
 ### 执行换届操作（`change_session`）
 - **触发入口**：`换届 -> 选择目标届次 -> 确 定` / `@click="sessionChange_show" -> @change="selectChange" -> @click="changeChamberSession"`（`src/views/member/memberList/pastMember/sessionSet.vue#L13`, `src/views/member/memberList/pastMember/sessionSet.vue#L48-L87`）
 - **前置条件**：非分支机构模式（`!(orgMode && orgBranchId > 0)`）。；已存在届次、存在当前届 `currentSession`，且存在比当前届更大的可选届次（`changeoverOptions` 非空，不支持往前换届）。；需在 `$confirm` 二次确认弹窗中点击确定。
   1. 条件：点击「换届」且校验存在当前届与下一可选届次时 → 执行 `sessionChange_show()`，默认选中当前届之后的最小届次并计算 `timeStartWithEnd`，打开换届弹窗 `dialogVisible_session`；切换下拉框时由 `selectChange` 同步新一届时间展示。 → 结果：展示换届目标选择与风险提示弹窗（弹窗内支持点击「新增」快速补建下一届）。 （`src/views/member/memberList/pastMember/sessionSet.vue#L157-L185`, `src/views/member/memberList/pastMember/sessionSet.vue#L243-L255`, `src/views/member/memberList/pastMember/sessionSet.vue#L308-L312`）
-  2. 条件：点击「确 定」、目标届次合法且二次确认通过后 → 执行 `changeChamberSession()`，按 `this.orgMode` 动态调用 `organizationChangeSession` 或 `changeSession`，传入 `{ shId, sessionId: item.id }`。 → 结果：关闭换届弹窗并按 `res.errno === 0` 展示成功或警告提示；成功时重新调用 `getPastMemberTime()` 刷新列表。 （`src/views/member/memberList/pastMember/sessionSet.vue#L314-L331`）
+  2. 条件：点击「确 定」、目标届次合法且二次确认通过后 → 执行 `changeChamberSession()`，按 `this.orgMode` 动态调用 `organizationChangeSession` 或 `changeSession`，传入 `{ shId, sessionId: item.id }`。（`callId`: user__sessionSet__c003__organizationChangeSession, user__sessionSet__c004__changeSession） → 结果：关闭换届弹窗并按 `res.errno === 0` 展示成功或警告提示；成功时重新调用 `getPastMemberTime()` 刷新列表。 （`src/views/member/memberList/pastMember/sessionSet.vue#L314-L331`）
 
 ### 机构模式下设置当前届（`set_current_org_session`）
 - **触发入口**：`设为当前届` / `@click="setCurrentSession(scope.row)"`（`src/views/member/memberList/pastMember/sessionSet.vue#L110-L111`）
 - **前置条件**：处于机构模式且目标行非当前届（`orgMode && scope.row.current !== true`）。；需在 `$confirm` 提示框中确认（说明仅切换当前届归属，不搬动在任与历届名单）。
-  1. 条件：用户确认弹窗后 → 调用 `organizationSetCurrentSession({ shId: this.$store.state.shId, sessionId: row.id })`。（`callId`: user__sessionSet__c003__organizationSetCurrentSession） → 结果：若 `res.errno !== 0` 按后端文案弹出警告（如换届中被拦截）；成功时提示「已设为当前届」并调用 `getPastMemberTime()` 刷新当前届标记。 （`src/views/member/memberList/pastMember/sessionSet.vue#L334-L348`）
+  1. 条件：用户确认弹窗后 → 调用 `organizationSetCurrentSession({ shId: this.$store.state.shId, sessionId: row.id })`。（`callId`: user__sessionSet__c005__organizationSetCurrentSession） → 结果：若 `res.errno !== 0` 按后端文案弹出警告（如换届中被拦截）；成功时提示「已设为当前届」并调用 `getPastMemberTime()` 刷新当前届标记。 （`src/views/member/memberList/pastMember/sessionSet.vue#L334-L348`）
 
 ### 协会模式下删除最后一届（`delete_last_chamber_session`）
 - **触发入口**：`删除` / `@click="pastTime_delete(scope.row)"`（`src/views/member/memberList/pastMember/sessionSet.vue#L112-L114`）
 - **前置条件**：非机构模式且为列表最后一行（`!orgMode && scope.$index == pastTimeList.length-1`），且 `row.id` 存在。；需在 `$confirm` 警告框中确认删除。
-  1. 条件：仅在 `row.id` 存在且用户确认弹窗后 → 调用 `chamberSessionDelete({ sessionId: row.id })` 删除该届记录。（`callId`: user__sessionSet__c004__chamberSessionDelete） → 结果：按 `res.errno === 0` 弹出成功或警告提示；成功时调用 `getPastMemberTime()` 刷新届次列表。 （`src/views/member/memberList/pastMember/sessionSet.vue#L416-L430`）
+  1. 条件：仅在 `row.id` 存在且用户确认弹窗后 → 调用 `chamberSessionDelete({ sessionId: row.id })` 删除该届记录。（`callId`: user__sessionSet__c010__chamberSessionDelete） → 结果：按 `res.errno === 0` 弹出成功或警告提示；成功时调用 `getPastMemberTime()` 刷新届次列表。 （`src/views/member/memberList/pastMember/sessionSet.vue#L416-L430`）
 
 ### 查看届次任职名单或返回来源页（`view_session_members_and_return`）
 - **触发入口**：`行内「任职」 / 顶部「返回」` / `@click="viewSessionMembers(scope.row)" / @click="returnBack()"`（`src/views/member/memberList/pastMember/sessionSet.vue#L15`, `src/views/member/memberList/pastMember/sessionSet.vue#L109`）
@@ -78,8 +78,14 @@
 | --- | --- | --- | --- | --- | --- |
 | `user__sessionSet__c001__organizationSessions` | getPastMemberTime | `GET /admin/organization/sessions` | `bc1d569a35188bc4f6424e797508fd9b35453f3fc8af4230f43b88608be1a81a` | if (this.orgMode) | `src/views/member/memberList/pastMember/sessionSet.vue#L260-L263` |
 | `user__sessionSet__c002__chamberSession` | getPastMemberTime | `GET /admin/chamberSession/list` | `e281e5fb2fb07f988413097caf77a42a8f7b912faaeec70e6271ed27d83e0374` | else of if (this.orgMode) | `src/views/member/memberList/pastMember/sessionSet.vue#L287-L291` |
-| `user__sessionSet__c003__organizationSetCurrentSession` | 设为当前届 | `POST /admin/organization/setCurrentSession` | `1e1230fe1d7920baee30453ab57e71b0dfe54b68ab2a3ff1f0bb8a61ab312d7d` | - | `src/views/member/memberList/pastMember/sessionSet.vue#L339-L342` |
-| `user__sessionSet__c004__chamberSessionDelete` | 删除 | `POST /admin/chamberSession/delete` | `d04f508cfaa500afbf62441daf1ae99012bd9db5ca8899982a35612593656501` | if (!row.id) return this.$message.warning('数据丢失删除失败') | `src/views/member/memberList/pastMember/sessionSet.vue#L423-L425` |
+| `user__sessionSet__c003__organizationChangeSession` | 确 定 | `POST /admin/organization/changeSession` | `6428affe806af6f0f74b36e0c23967c079516b6814d3ffd66fe32bd65f5f3e09` | if (this.orgMode) ; if (!item) return this.$message.warning('数据丢失') ; if (!allowed) return this.$message.warning('只能换到当前届及以后的届次') | `src/views/member/memberList/pastMember/sessionSet.vue#L325` |
+| `user__sessionSet__c004__changeSession` | 确 定 | `POST /admin/chamberSession/changeSession` | `78940cb0da725cc36a95c1092dbf9e1a72baa74c3774477dd1ec12dad95463bf` | else of if (this.orgMode) ; if (!item) return this.$message.warning('数据丢失') ; if (!allowed) return this.$message.warning('只能换到当前届及以后的届次') | `src/views/member/memberList/pastMember/sessionSet.vue#L325` |
+| `user__sessionSet__c005__organizationSetCurrentSession` | 设为当前届 | `POST /admin/organization/setCurrentSession` | `1e1230fe1d7920baee30453ab57e71b0dfe54b68ab2a3ff1f0bb8a61ab312d7d` | - | `src/views/member/memberList/pastMember/sessionSet.vue#L339-L342` |
+| `user__sessionSet__c006__organizationAddSession` | 确 定 | `POST /admin/organization/addSession` | `f3cf132bd31be5718722ebbdbea9345cebb3c9478cbcd990ddfdbf239b989fef` | else of if (params.id) ; if (this.orgMode) ; if (params.startTime >= params.endTime) return this.$message.warning('届数起始时间设置有误') | `src/views/member/memberList/pastMember/sessionSet.vue#L400` |
+| `user__sessionSet__c007__organizationUpdateSession` | 确 定 | `POST /admin/organization/updateSession` | `f872faac49a62f3506012ffa8570500f55a599d43180f4e133f97a8e8bd72598` | if (params.id) ; if (this.orgMode) ; if (params.startTime >= params.endTime) return this.$message.warning('届数起始时间设置有误') | `src/views/member/memberList/pastMember/sessionSet.vue#L400` |
+| `user__sessionSet__c008__chamberSessionAdd` | 确 定 | `POST /admin/chamberSession/create` | `7b407b06dc530dcb5cde84cf2babfc445064e4822aa93b134190adaef364b2a2` | else of if (params.id) ; else of if (this.orgMode) ; if (params.startTime >= params.endTime) return this.$message.warning('届数起始时间设置有误') | `src/views/member/memberList/pastMember/sessionSet.vue#L407` |
+| `user__sessionSet__c009__chamberSessionUpdate` | 确 定 | `POST /admin/chamberSession/update` | `09f3611a9c2334f876d96d6068c91b99be6b73409bfb288ae7f2768ba7b06691` | if (params.id) ; else of if (this.orgMode) ; if (params.startTime >= params.endTime) return this.$message.warning('届数起始时间设置有误') | `src/views/member/memberList/pastMember/sessionSet.vue#L407` |
+| `user__sessionSet__c010__chamberSessionDelete` | 删除 | `POST /admin/chamberSession/delete` | `d04f508cfaa500afbf62441daf1ae99012bd9db5ca8899982a35612593656501` | if (!row.id) return this.$message.warning('数据丢失删除失败') | `src/views/member/memberList/pastMember/sessionSet.vue#L423-L425` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

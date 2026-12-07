@@ -32,13 +32,13 @@
 - 「修改积分有效期」弹窗底部「确 定」按钮绑定防重点击指令 `v-prevent-re-click`；批量操作槽中「修改有效期」按钮在模板中被注释屏蔽，仅保留「删除」。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：6 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页关联的 6 个已匹配后端接口均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：7 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 9 处前端调用点全部命中后端契约（对应 7 条去重后端路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：无条件 → 从 `$route.query` 读取 `memberId`、`userId`、`subjectName`、`year` 与 `type`（转为数字），调用 `getActiveDetailList()` 请求 `getSelfMemberPointList` 分页拉取积分明细。（覆盖 `callId`: user__activeDetail__c001__getSelfMemberPointList）；结果：返回 `res.errno === 0` 时，将 `data.list` 映射补充 `isEditing: false` 与 `editContent` 后渲染至 `xhy-table`，同步更新总条数 `count` 与总积分 `pointSum`；非 0 时弹窗警告 `res.errmsg`。 （证据：`src/views/member/memberList/active/activeDetail.vue#L219-L227`, `src/views/member/memberList/active/activeDetail.vue#L247-L272`）
-2. **[created]** 条件：无条件 → 紧接明细查询后调用 `getRuleList()`，携带 `shId`、`page: 1`、`size: 0`、`pointType: this.type` 调用 `pointRuleList` 拉取可选加分规则全量列表。（覆盖 `callId`: user__activeDetail__c005__pointRuleList）；结果：成功时将 `data.list` 写入 `ruleList` 供添加积分弹窗下拉选择；失败时提示 `res.errmsg`。 （证据：`src/views/member/memberList/active/activeDetail.vue#L226`, `src/views/member/memberList/active/activeDetail.vue#L443-L455`）
+2. **[created]** 条件：无条件 → 紧接明细查询后调用 `getRuleList()`，携带 `shId`、`page: 1`、`size: 0`、`pointType: this.type` 调用 `pointRuleList` 拉取可选加分规则全量列表。（覆盖 `callId`: user__activeDetail__c007__pointRuleList）；结果：成功时将 `data.list` 写入 `ruleList` 供添加积分弹窗下拉选择；失败时提示 `res.errmsg`。 （证据：`src/views/member/memberList/active/activeDetail.vue#L226`, `src/views/member/memberList/active/activeDetail.vue#L443-L455`）
 
 ## 四、用户核心交互流
 
@@ -51,34 +51,34 @@
 - **触发入口**：`添加 / 选择加分规则 / 积分值输入 / 积分事项输入 / 确 定` / `@click="addActive" / @change="handleChangeRule" / @input="editInput($event,'point')" / @input="getCalPoint" / @click="submit()"`（`src/views/member/memberList/active/activeDetail.vue#L23`, `src/views/member/memberList/active/activeDetail.vue#L102-L126`）
 - **前置条件**：「确 定」按钮在 `expectedPoint === 0` 时被禁用，须先完成规则选择及必要字段录入使后端试算返回非 0 预计分值。；提交时要求 `eventTime`、`ruleId`、`content` 均非空，且当 `ruleObj.scoreRuleType === 2` 时 `point` 非 0。
   1. 条件：点击顶部「添加」按钮时 → 执行 `addActive()` 打开「积分添加」弹窗（`activeVis = true`），初始化 `eventTime` 为当前时间、`content` 为空、`point = 0`、`ruleId = undefined`。 → 结果：弹窗展示，等待填写时间、选择规则与积分事项。 （`src/views/member/memberList/active/activeDetail.vue#L92-L128`, `src/views/member/memberList/active/activeDetail.vue#L283-L289`）
-  2. 条件：选择加分规则（`handleChangeRule`）、录入自定义分值（`editInput` 限制两位小数）或输入积分事项（`getCalPoint`）且满足 `this.ruleId` 非空、`!(scoreRuleType === 2 && !point)`、`!(scoreRuleType === 99 && !content)` 时 → 经防抖函数 `getCalPoint` 调用 `calPoint`，传入 `ruleId`、`memberId`、`userId`、`eventTime` 及可选的 `inputScore`、`ruleDesc` 试算预计加分。（`callId`: user__activeDetail__c006__calPoint） → 结果：更新 `expectedPoint = res?.data || 0`（解锁或禁用「确 定」按钮）；若 `res.errno !== 0` 提示警告信息。 （`src/views/member/memberList/active/activeDetail.vue#L457-L500`）
-  3. 条件：点击「确 定」且通过时间、规则、分值（`scoreRuleType === 2`）与积分事项非空校验时 → 执行 `submit()`，依据 `this.id` 是否存在动态选择 `updatePointContent` 或 `addPoint`（新增流程 `this.id` 为空，走 `addPoint`）提交积分记录。 → 结果：成功后提示「添加成功」、清空表单关闭弹窗并调用 `getActiveDetailList()` 刷新明细；失败提示 `res.errmsg`。 （`src/views/member/memberList/active/activeDetail.vue#L291-L321`）
+  2. 条件：选择加分规则（`handleChangeRule`）、录入自定义分值（`editInput` 限制两位小数）或输入积分事项（`getCalPoint`）且满足 `this.ruleId` 非空、`!(scoreRuleType === 2 && !point)`、`!(scoreRuleType === 99 && !content)` 时 → 经防抖函数 `getCalPoint` 调用 `calPoint`，传入 `ruleId`、`memberId`、`userId`、`eventTime` 及可选的 `inputScore`、`ruleDesc` 试算预计加分。（`callId`: user__activeDetail__c008__calPoint） → 结果：更新 `expectedPoint = res?.data || 0`（解锁或禁用「确 定」按钮）；若 `res.errno !== 0` 提示警告信息。 （`src/views/member/memberList/active/activeDetail.vue#L457-L500`）
+  3. 条件：点击「确 定」且通过时间、规则、分值（`scoreRuleType === 2`）与积分事项非空校验时 → 执行 `submit()`，依据 `this.id` 是否存在动态选择 `updatePointContent` 或 `addPoint`（新增流程 `this.id` 为空，走 `addPoint`）提交积分记录。（`callId`: user__activeDetail__c002__addPoint） → 结果：成功后提示「添加成功」、清空表单关闭弹窗并调用 `getActiveDetailList()` 刷新明细；失败提示 `res.errmsg`。 （`src/views/member/memberList/active/activeDetail.vue#L291-L321`）
   4. 条件：仅在提交返回 `res.errno === 0` 时 → 调用 `getActiveDetailList()` 刷新积分明细列表与总积分。（`callId`: user__activeDetail__c001__getSelfMemberPointList） → 结果：新增记录立即可见且总积分更新。 （`src/views/member/memberList/active/activeDetail.vue#L312-L316`）
 
 ### 行内编辑积分事项并保存（`inline_edit_point_content`）
 - **触发入口**：`{{ scope.row.content }}（点击文本进入编辑）/ 失焦或回车保存` / `@click="startEdit(scope.row)" / @blur="saveEdit(scope.row)" / @keyup.enter.native="saveEdit(scope.row)" / @keyup.esc.native="cancelEdit(scope.row)"`（`src/views/member/memberList/active/activeDetail.vue#L59-L75`）
 - **前置条件**：编辑内容去首尾空格后不可为空，且须与原 `row.content` 不同才会发起更新请求。
   1. 条件：点击行内积分事项文本区域时 → 执行 `startEdit(row)` 关闭其余行的编辑态，置当前行 `isEditing = true` 并聚焦输入框。 → 结果：当前行切换为可编辑多行文本框（按 Esc 调用 `cancelEdit` 恢复原值并退出编辑）。 （`src/views/member/memberList/active/activeDetail.vue#L514-L535`, `src/views/member/memberList/active/activeDetail.vue#L573-L576`）
-  2. 条件：输入框失焦或按下 Enter，且 `row.editContent` 非空白且与原 `row.content` 不同时 → 执行 `saveEdit(row)` 调用 `updatePointContent({ id: row.id, content: row.editContent.trim() })` 更新积分事项。（`callId`: user__activeDetail__c007__updatePointContent） → 结果：成功时更新行文本、退出编辑态、提示「编辑成功」并刷新明细列表；接口失败或异常时恢复 `row.editContent` 原值并提示错误。 （`src/views/member/memberList/active/activeDetail.vue#L538-L570`）
+  2. 条件：输入框失焦或按下 Enter，且 `row.editContent` 非空白且与原 `row.content` 不同时 → 执行 `saveEdit(row)` 调用 `updatePointContent({ id: row.id, content: row.editContent.trim() })` 更新积分事项。（`callId`: user__activeDetail__c009__updatePointContent, user__activeDetail__c003__updatePointContent） → 结果：成功时更新行文本、退出编辑态、提示「编辑成功」并刷新明细列表；接口失败或异常时恢复 `row.editContent` 原值并提示错误。 （`src/views/member/memberList/active/activeDetail.vue#L538-L570`）
   3. 条件：仅在 `updatePointContent` 返回 `res.errno === 0` 时 → 调用 `getActiveDetailList()` 重新拉取积分明细与积分总和。（`callId`: user__activeDetail__c001__getSelfMemberPointList） → 结果：页面列表数据与后端保持同步。 （`src/views/member/memberList/active/activeDetail.vue#L556-L561`）
 
 ### 修改单条积分记录有效期（`update_point_expire_time`）
 - **触发入口**：`修改有效期 / 弹窗「确 定」` / `@click="openPointExpireDialog([scope.row.id], scope.row.expireTime)" / @click="submitPointExpire"`（`src/views/member/memberList/active/activeDetail.vue#L81`, `src/views/member/memberList/active/activeDetail.vue#L130-L148`）
 - **前置条件**：目标记录具备有效非空 `id`（经 `XhyUtils.isIdEmpty` 过滤），且提交时 `pointExpireIds.length > 0`。
   1. 条件：点击行操作列「修改有效期」且过滤后 `validIds.length > 0` 时 → 执行 `openPointExpireDialog` 回填 `pointExpireIds` 与单条记录原有 `expireTime`，打开「修改积分有效期」弹窗。 → 结果：用户可选择新截止日期时间或清空日期（清空表示永久有效）。 （`src/views/member/memberList/active/activeDetail.vue#L376-L383`）
-  2. 条件：点击弹窗「确 定」且 `pointExpireIds.length > 0` 时 → 执行 `submitPointExpire()` 调用 `updatePointExpire({ shId, ids: pointExpireIds, expireTime: pointExpireTime || null })`。（`callId`: user__activeDetail__c004__updatePointExpire） → 结果：成功后提示 `res.errmsg`、关闭弹窗、清空表格勾选态并刷新列表；非 0 警告，捕获异常时提示「修改有效期失败，请重试」。 （`src/views/member/memberList/active/activeDetail.vue#L395-L425`）
+  2. 条件：点击弹窗「确 定」且 `pointExpireIds.length > 0` 时 → 执行 `submitPointExpire()` 调用 `updatePointExpire({ shId, ids: pointExpireIds, expireTime: pointExpireTime || null })`。（`callId`: user__activeDetail__c006__updatePointExpire） → 结果：成功后提示 `res.errmsg`、关闭弹窗、清空表格勾选态并刷新列表；非 0 警告，捕获异常时提示「修改有效期失败，请重试」。 （`src/views/member/memberList/active/activeDetail.vue#L395-L425`）
   3. 条件：仅在 `updatePointExpire` 返回 `res.errno === 0` 时 → 清空 `multipleSelection` 与 `Table` 勾选状态，调用 `getActiveDetailList()` 刷新明细。（`callId`: user__activeDetail__c001__getSelfMemberPointList） → 结果：表格中「有效期至」与「状态」列刷新为最新有效期状态。 （`src/views/member/memberList/active/activeDetail.vue#L409-L412`）
 
 ### 单条删除积分记录（`delete_single_point`）
 - **触发入口**：`行操作列「删除」` / `@click="deleteItem(scope.row)"`（`src/views/member/memberList/active/activeDetail.vue#L82`）
 - **前置条件**：需通过 `$confirm('您确认要删除吗？请谨慎操作！')` 二次确认。
-  1. 条件：用户在确认弹窗中点击确定时 → 将当前行包装为数组并设置 `item.type = this.type ? 1 : 2` 与 `item.userId = this.user.userId`，序列化为 JSON 字符串调用 `deletePoint`。（`callId`: user__activeDetail__c002__deletePoint） → 结果：根据 `res.errno === 0` 展示成功或警告消息；成功时调用 `delUpdatePage` 修正末页页码并刷新列表。 （`src/views/member/memberList/active/activeDetail.vue#L324-L337`）
+  1. 条件：用户在确认弹窗中点击确定时 → 将当前行包装为数组并设置 `item.type = this.type ? 1 : 2` 与 `item.userId = this.user.userId`，序列化为 JSON 字符串调用 `deletePoint`。（`callId`: user__activeDetail__c004__deletePoint） → 结果：根据 `res.errno === 0` 展示成功或警告消息；成功时调用 `delUpdatePage` 修正末页页码并刷新列表。 （`src/views/member/memberList/active/activeDetail.vue#L324-L337`）
   2. 条件：仅在 `deletePoint` 返回 `res.errno === 0` 时 → 调整 `page` 后调用 `getActiveDetailList()` 重新查询明细。（`callId`: user__activeDetail__c001__getSelfMemberPointList） → 结果：已删记录从表格移除，总条数与总积分同步更新。 （`src/views/member/memberList/active/activeDetail.vue#L333-L336`）
 
 ### 勾选批量删除积分记录（`batch_delete_points`）
 - **触发入口**：`表格批量操作栏「删除」` / `@selection-change="handleSelectionChange" / @click="deleteActive"`（`src/views/member/memberList/active/activeDetail.vue#L28-L35`）
 - **前置条件**：在 `xhy-table` 中勾选待删积分行（通过 `multipleSelection` 收集），并确认 `$confirm('您确认要删除选中的所有记录吗？请谨慎操作！')` 弹窗。
-  1. 条件：用户在确认弹窗中点击「确定」时 → 遍历 `multipleSelection` 补齐 `type` 与 `userId` 并 JSON 序列化，调用 `deletePoint` 执行批量删除。（`callId`: user__activeDetail__c003__deletePoint） → 结果：成功时提示「删除成功」、修正页码、清空 `multipleSelection` 并重新拉取列表；失败提示 `res.errmsg`。 （`src/views/member/memberList/active/activeDetail.vue#L340-L370`）
+  1. 条件：用户在确认弹窗中点击「确定」时 → 遍历 `multipleSelection` 补齐 `type` 与 `userId` 并 JSON 序列化，调用 `deletePoint` 执行批量删除。（`callId`: user__activeDetail__c005__deletePoint） → 结果：成功时提示「删除成功」、修正页码、清空 `multipleSelection` 并重新拉取列表；失败提示 `res.errmsg`。 （`src/views/member/memberList/active/activeDetail.vue#L340-L370`）
   2. 条件：仅在批量 `deletePoint` 返回 `res.errno === 0` 时 → 经 `delUpdatePage` 重算页码并调用 `getActiveDetailList()` 刷新明细。（`callId`: user__activeDetail__c001__getSelfMemberPointList） → 结果：表格刷新，已删除的多条记录不再显示。 （`src/views/member/memberList/active/activeDetail.vue#L354-L359`）
 
 ### 关闭当前标签并返回上一页（`return_previous_page`）
@@ -91,12 +91,14 @@
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | `user__activeDetail__c001__getSelfMemberPointList` | getActiveDetailList | `GET /admin/point/searchPoint` | `fb79f3244db51c3827b27016f0cb78fbeef6c2580d5b7d3af04b0d2eac34ef82` | - | `src/views/member/memberList/active/activeDetail.vue#L258` |
-| `user__activeDetail__c002__deletePoint` | 删除 | `POST /admin/point/deletePoint` | `8e84306bb107d990319111aa5ada928eb82fdfb2f6ee01dce0e7664a219b5d4d` | - | `src/views/member/memberList/active/activeDetail.vue#L331` |
-| `user__activeDetail__c003__deletePoint` | 删除 | `POST /admin/point/deletePoint` | `8e84306bb107d990319111aa5ada928eb82fdfb2f6ee01dce0e7664a219b5d4d` | - | `src/views/member/memberList/active/activeDetail.vue#L353` |
-| `user__activeDetail__c004__updatePointExpire` | 确 定 | `POST /admin/point/updatePointExpire` | `e22436c1dc866125be7e31978c89eb3a533103cf5a404c71c7ca6d857a271ac7` | if (!this.pointExpireIds.length) return this.$message.warning('请选择至少1条记录！'); | `src/views/member/memberList/active/activeDetail.vue#L405` |
-| `user__activeDetail__c005__pointRuleList` | getRuleList | `GET /admin/point/ruleList` | `36c190292db3f772f3588ce4a05f74374815b86e6ba37b191282a40b6cdf7263` | - | `src/views/member/memberList/active/activeDetail.vue#L450` |
-| `user__activeDetail__c006__calPoint` | <top_level> | `POST /admin/point/calPoint` | `8a3f1d15328db4025b513159b3815a11c2b462ce4e1694512483c4247fab43c2` | - | `src/views/member/memberList/active/activeDetail.vue#L473` |
-| `user__activeDetail__c007__updatePointContent` | saveEdit | `POST /admin/point/updatePointContent` | `7d545c010e0542adf33833fa88b37565c63a12c37bedac749dd5a3b5c08a9f73` | if (!row.editContent \|\| row.editContent.trim() === '') { this.$message.warning('积分事项不能为空！'); return; ; if (row.editContent === row.content) { row.isEditing = false; return; } | `src/views/member/memberList/active/activeDetail.vue#L555` |
+| `user__activeDetail__c002__addPoint` | 确 定 | `POST /admin/point/addPoint` | `8ea425bb6337ff3e6e26137cbecbc17700c584eb2678f989a5f4d883c84129fe` | else of if (this.id) ; if (!params.point && this.ruleObj.scoreRuleType === 2) return this.$message.warning('请填写积分值'); ; if (!params.content) return this.$message.warning('请填写积分事项！'); | `src/views/member/memberList/active/activeDetail.vue#L311` |
+| `user__activeDetail__c003__updatePointContent` | 确 定 | `POST /admin/point/updatePointContent` | `7d545c010e0542adf33833fa88b37565c63a12c37bedac749dd5a3b5c08a9f73` | if (this.id) ; if (!params.point && this.ruleObj.scoreRuleType === 2) return this.$message.warning('请填写积分值'); ; if (!params.content) return this.$message.warning('请填写积分事项！'); | `src/views/member/memberList/active/activeDetail.vue#L311` |
+| `user__activeDetail__c004__deletePoint` | 删除 | `POST /admin/point/deletePoint` | `8e84306bb107d990319111aa5ada928eb82fdfb2f6ee01dce0e7664a219b5d4d` | - | `src/views/member/memberList/active/activeDetail.vue#L331` |
+| `user__activeDetail__c005__deletePoint` | 删除 | `POST /admin/point/deletePoint` | `8e84306bb107d990319111aa5ada928eb82fdfb2f6ee01dce0e7664a219b5d4d` | - | `src/views/member/memberList/active/activeDetail.vue#L353` |
+| `user__activeDetail__c006__updatePointExpire` | 确 定 | `POST /admin/point/updatePointExpire` | `e22436c1dc866125be7e31978c89eb3a533103cf5a404c71c7ca6d857a271ac7` | if (!this.pointExpireIds.length) return this.$message.warning('请选择至少1条记录！'); | `src/views/member/memberList/active/activeDetail.vue#L405` |
+| `user__activeDetail__c007__pointRuleList` | getRuleList | `GET /admin/point/ruleList` | `36c190292db3f772f3588ce4a05f74374815b86e6ba37b191282a40b6cdf7263` | - | `src/views/member/memberList/active/activeDetail.vue#L450` |
+| `user__activeDetail__c008__calPoint` | <top_level> | `POST /admin/point/calPoint` | `8a3f1d15328db4025b513159b3815a11c2b462ce4e1694512483c4247fab43c2` | - | `src/views/member/memberList/active/activeDetail.vue#L473` |
+| `user__activeDetail__c009__updatePointContent` | saveEdit | `POST /admin/point/updatePointContent` | `7d545c010e0542adf33833fa88b37565c63a12c37bedac749dd5a3b5c08a9f73` | if (!row.editContent \|\| row.editContent.trim() === '') { this.$message.warning('积分事项不能为空！'); return; ; if (row.editContent === row.content) { row.isEditing = false; return; } | `src/views/member/memberList/active/activeDetail.vue#L555` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 
@@ -105,7 +107,7 @@
 | `user__activeDetail__c001__getSelfMemberPointList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L261` |
 | `user__activeDetail__c001__getSelfMemberPointList` | `data.count` | `count` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L266` |
 | `user__activeDetail__c001__getSelfMemberPointList` | `data.pointSum` | `pointSum` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L267` |
-| `user__activeDetail__c005__pointRuleList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L453` |
+| `user__activeDetail__c007__pointRuleList` | `data.list` | `list` | 是 | - | `src/views/member/memberList/active/activeDetail.vue#L453` |
 
 ## 六、共享组件与跨页跳转
 

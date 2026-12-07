@@ -32,7 +32,7 @@
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
 - 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页关联的 3 个后端接口（`GET /admin/honesty/indicators`、`POST /admin/honesty/addIndicator`、`POST /admin/honesty/updateIndicator`）均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 说明：本页 12 处前端调用点全部命中后端契约（对应 3 条去重后端路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -59,7 +59,7 @@
 - **触发入口**：`一级指标（可搜索可创建下拉框）` / `@change="changeLevel1"`（`src/views/member/assess/assessNorm.vue#L83-L89`）
 - **前置条件**：弹窗已打开，输入或选择的 `val` 非空（为空时清空 `twoLevel` 与 `formNorm.level2` 后直接返回）。
   1. 条件：当 `val` 匹配已有 `oneLevel` 项（`item.id` 存在）时 → 携带 `shId`、`level: 2`、`parentId: item.id` 调用 `getIndicators` 加载该一级指标下的二级指标选项。（`callId`: user__assessNorm__c005__getIndicators） → 结果：更新 `twoLevel`，解锁并供选择二级指标。 （`src/views/member/assess/assessNorm.vue#L276-L289`）
-  2. 条件：当 `val` 为新输入的自定义一级指标（`!item.id`）时 → 调用 `addIndicator({ indicator: val, level: 1, parentId: 0, shId })` 立即创建新一级指标。（`callId`: user__assessNorm__c006__addIndicator） → 结果：若 `res.errno !== 0` 警告并中止；成功时继续刷新一级指标列表。 （`src/views/member/assess/assessNorm.vue#L290-L299`）
+  2. 条件：当 `val` 为新输入的自定义一级指标（`!item.id`）时 → 调用 `addIndicator({ indicator: val, level: 1, parentId: 0, shId })` 立即创建新一级指标。（`callId`: user__assessNorm__c006__addIndicator, user__assessNorm__c010__addIndicator） → 结果：若 `res.errno !== 0` 警告并中止；成功时继续刷新一级指标列表。 （`src/views/member/assess/assessNorm.vue#L290-L299`）
   3. 条件：仅在新建一级指标返回 `res.errno === 0` 后 → 携带 `shId`、`level: 1` 再次调用 `getIndicators` 刷新 `oneLevel` 选项列表以拿到新建项的 `id`。（`callId`: user__assessNorm__c007__getIndicators） → 结果：`oneLevel` 包含新建一级指标，后续新建二级指标可关联其 `parentId`。 （`src/views/member/assess/assessNorm.vue#L301-L307`）
 
 ### 在弹窗中选择或即输即创二级指标（`select_or_create_level2_indicator`）
@@ -77,7 +77,7 @@
 ### 启用/停用或删除单条评审指标（`toggle_enable_or_delete_norm`）
 - **触发入口**：`状态列启停图标按钮 / 操作列「删除」` / `@click="changEnabled(scope)" / @click="delNorm(scope)"`（`src/views/member/assess/assessNorm.vue#L65-L67`, `src/views/member/assess/assessNorm.vue#L73`）
 - **前置条件**：需通过 `$confirm` 警告确认弹窗（停用/启用确认或不可恢复删除警告）。
-  1. 条件：用户在二次确认弹窗点击确定时 → 复制当前行并翻转 `enabled: !row.enabled`（启停操作）或 `deleted: !row.deleted`（删除操作），调用封装方法 `this.updateIndicator(params)` 发起 `POST /admin/honesty/updateIndicator`。（`callId`: user__assessNorm__c010__updateIndicator） → 结果：根据 `res.errno === 0` 弹出成功或警告消息；成功时 resolve 并触发列表刷新。 （`src/views/member/assess/assessNorm.vue#L368-L403`）
+  1. 条件：用户在二次确认弹窗点击确定时 → 复制当前行并翻转 `enabled: !row.enabled`（启停操作）或 `deleted: !row.deleted`（删除操作），调用封装方法 `this.updateIndicator(params)` 发起 `POST /admin/honesty/updateIndicator`。（`callId`: user__assessNorm__c012__updateIndicator, user__assessNorm__c011__updateIndicator） → 结果：根据 `res.errno === 0` 弹出成功或警告消息；成功时 resolve 并触发列表刷新。 （`src/views/member/assess/assessNorm.vue#L368-L403`）
   2. 条件：仅在 `updateIndicator` 返回 `res.errno === 0` 时 → 调用 `getIndicators()` 重新拉取列表并重算累计权重。（`callId`: user__assessNorm__c001__getIndicators） → 结果：表格展示与启用指标数、累计权重实时同步。 （`src/views/member/assess/assessNorm.vue#L375-L378`, `src/views/member/assess/assessNorm.vue#L389-L392`）
 
 ### 关闭标签并返回上一页（`return_parent_page`）
@@ -98,7 +98,9 @@
 | `user__assessNorm__c007__getIndicators` | 请输入或选择一级指标 | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | if (!val) return ; else of if (item.id) | `src/views/member/assess/assessNorm.vue#L301-L304` |
 | `user__assessNorm__c008__addIndicator` | 请输入或选择二级指标 | `POST /admin/honesty/addIndicator` | `f39b3b1a11d9e195e3ac9aaf229f27c79aa950d2ba70246fa120fa554449a638` | if (!val) return ; if (!item2.id) | `src/views/member/assess/assessNorm.vue#L325` |
 | `user__assessNorm__c009__getIndicators` | 请输入或选择二级指标 | `GET /admin/honesty/indicators` | `79a9a9f74b924e5ef83da6a428e31215abc7db12940ece04e7cccdde8b137d9f` | if (!val) return ; if (!item2.id) | `src/views/member/assess/assessNorm.vue#L328-L332` |
-| `user__assessNorm__c010__updateIndicator` | updateIndicator | `POST /admin/honesty/updateIndicator` | `97fb03ced237b1e622d6417f1f3cacef4427b3ba076571dde0e2247793f6e3b8` | - | `src/views/member/assess/assessNorm.vue#L398` |
+| `user__assessNorm__c010__addIndicator` | 确 定 | `POST /admin/honesty/addIndicator` | `f39b3b1a11d9e195e3ac9aaf229f27c79aa950d2ba70246fa120fa554449a638` | else of if (params.id) ; if (!this.formNorm.indicator) return this.$message.warning('请输入三级指标'); ; if (!this.formNorm.weight) return this.$message.warning('请输入权重百分比') | `src/views/member/assess/assessNorm.vue#L358` |
+| `user__assessNorm__c011__updateIndicator` | 确 定 | `POST /admin/honesty/updateIndicator` | `97fb03ced237b1e622d6417f1f3cacef4427b3ba076571dde0e2247793f6e3b8` | if (params.id) ; if (!this.formNorm.indicator) return this.$message.warning('请输入三级指标'); ; if (!this.formNorm.weight) return this.$message.warning('请输入权重百分比') | `src/views/member/assess/assessNorm.vue#L358` |
+| `user__assessNorm__c012__updateIndicator` | updateIndicator | `POST /admin/honesty/updateIndicator` | `97fb03ced237b1e622d6417f1f3cacef4427b3ba076571dde0e2247793f6e3b8` | - | `src/views/member/assess/assessNorm.vue#L398` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

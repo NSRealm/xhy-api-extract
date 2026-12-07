@@ -1,6 +1,6 @@
 # `/user/memberFollowUserList` — 会员管理 > 跟进记录历史
 
-- **`pageId`**：`user__memberFollowUserList` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`BRANCHED`
+- **`pageId`**：`user__memberFollowUserList` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`COMPLEX`
 - **入口组件**：`src/views/member/memberFollow/memberFollowUserList.vue`
 - **生成方式**：`llm` · **横切规则**：`FE-ROUTE-01`, `FE-HTTP-01`, `FE-HTTP-02`, `FE-HTTP-03`, `FE-HTTP-04`
 - **源码证据**：`src/router/index.js#L1585-L1593`
@@ -30,12 +30,12 @@
 - 顶部跟进人筛选下拉仅包含 `getUserAdminList` 返回中 `item.isAdmin * 1 < 3`（非超管级别）的管理员账号。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约收录的 3 个直接调用后端接口均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：8 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 8 处前端调用点全部命中后端契约（共 8 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
-1. **[created]** 条件：仅在 `$route.query.subjectId` 非空时 → 读取 `subjectId` 与 `type` 后调用 `getRequestList()`，按 `type` 动态选择 `memberFollowListByMember`（`type === 2`）或 `memberFollowList`（`type === 0 / 1`）分页拉取历史跟进记录。；结果：更新 `followList`、`total` 以及顶部主体名称 `showName`（`type === 0` 取 `userName`，其余取 `companyName`）；非 0 警告 `res.errmsg`。 （证据：`src/views/member/memberFollow/memberFollowUserList.vue#L145-L151`, `src/views/member/memberFollow/memberFollowUserList.vue#L283-L308`）
+1. **[created]** 条件：仅在 `$route.query.subjectId` 非空时 → 读取 `subjectId` 与 `type` 后调用 `getRequestList()`，按 `type` 动态选择 `memberFollowListByMember`（`type === 2`）或 `memberFollowList`（`type === 0 / 1`）分页拉取历史跟进记录。（覆盖 `callId`: user__memberFollowUserList__c007__memberFollowList, user__memberFollowUserList__c008__memberFollowListByMember）；结果：更新 `followList`、`total` 以及顶部主体名称 `showName`（`type === 0` 取 `userName`，其余取 `companyName`）；非 0 警告 `res.errmsg`。 （证据：`src/views/member/memberFollow/memberFollowUserList.vue#L145-L151`, `src/views/member/memberFollow/memberFollowUserList.vue#L283-L308`）
 2. **[created]** 条件：无条件 → 调用 `getAdminList()` 携带 `shId` 请求 `getUserAdminList` 获取管理员名单并过滤 `item.isAdmin * 1 < 3`。（覆盖 `callId`: user__memberFollowUserList__c002__getUserAdminList）；结果：填充顶部「选择跟进人」筛选下拉列表 `allocateAdminList`。 （证据：`src/views/member/memberFollow/memberFollowUserList.vue#L152`, `src/views/member/memberFollow/memberFollowUserList.vue#L179-L185`）
 3. **[created]** 条件：无条件 → 调用 `getTypeList()` 携带 `page: 1`、`size: 1000`、`shId`、`isOpen: true` 请求 `memberFollowTypeList` 拉取已开启的跟进类型列表。（覆盖 `callId`: user__memberFollowUserList__c001__memberFollowTypeList）；结果：成功时将 `data.list` 写入 `formTypeList` 供弹窗「类型」下拉选择；失败警告提示 `res.errmsg`。 （证据：`src/views/member/memberFollow/memberFollowUserList.vue#L153`, `src/views/member/memberFollow/memberFollowUserList.vue#L164-L178`）
 
@@ -51,7 +51,7 @@
 - **前置条件**：若所选跟进类型关联了 `formId`，提交前需通过 `FormUtils.getFormValidationResult(this.$refs.visitVis)` 动态表单校验。
   1. 条件：点击「新增」（`add()`）或行内「修改」（`editFollow(row)`，需 `row.id` 存在）时 → 新增时默认填入当前登录管理员与当前时间并清空 `form.id`/`formId`/`answersList`；修改时回填行数据并在 `row.formId` 存在时调用 `FormUtils.getFirstFieldList({ formId, recordId: row.id })` 异步拉取原表单答案，随后打开弹窗。 → 结果：弹窗展示时间、类型、动态表单 `form-list`（若有 `formId`）及跟进人选择器 `chose-member-user`。 （`src/views/member/memberFollow/memberFollowUserList.vue#L73-L81`, `src/views/member/memberFollow/memberFollowUserList.vue#L196-L205`, `src/views/member/memberFollow/memberFollowUserList.vue#L248-L267`）
   2. 条件：新增态切换「类型」或重新搜索选择跟进人时 → `changeTypeId(id)` 根据所选类型更新 `formId` 并调用 `this.$refs.visitVis.getConfigList()` 刷新动态表单字段；`handleChoseMemberUserChange(value)` 同步更新 `form.adminId` 与 `form.adminName`。 → 结果：弹窗内动态字段与选中跟进人实时更新。 （`src/views/member/memberFollow/memberFollowUserList.vue#L157-L163`, `src/views/member/memberFollow/memberFollowUserList.vue#L207-L210`）
-  3. 条件：点击「确 定」且（存在 `formId` 时）动态表单校验通过（返回值不为 `-1`）时 → 执行 `saveInfo()` 组装参数（`type === 2` 时改传 `memberIds: [this.subjectId]`），按 `params.id ? memberFollowUpdate : (this.type === 2 ? memberFollowCreateByMember : memberFollowCreate)` 动态选择接口提交 JSON 序列化参数。 → 结果：按 `res.errno === 0` 展示成功或警告提示；成功时关闭弹窗并调用 `getRequestList()` 刷新列表。 （`src/views/member/memberFollow/memberFollowUserList.vue#L212-L246`）
+  3. 条件：点击「确 定」且（存在 `formId` 时）动态表单校验通过（返回值不为 `-1`）时 → 执行 `saveInfo()` 组装参数（`type === 2` 时改传 `memberIds: [this.subjectId]`），按 `params.id ? memberFollowUpdate : (this.type === 2 ? memberFollowCreateByMember : memberFollowCreate)` 动态选择接口提交 JSON 序列化参数。（`callId`: user__memberFollowUserList__c003__memberFollowCreate, user__memberFollowUserList__c004__memberFollowCreateByMember, user__memberFollowUserList__c005__memberFollowUpdate） → 结果：按 `res.errno === 0` 展示成功或警告提示；成功时关闭弹窗并调用 `getRequestList()` 刷新列表。 （`src/views/member/memberFollow/memberFollowUserList.vue#L212-L246`）
 
 ### 点击弹窗「设置」跳转跟进类型配置页（`navigate_follow_type_settings`）
 - **触发入口**：`弹窗内类型右侧「设置」` / `@click="addQuest()"`（`src/views/member/memberFollow/memberFollowUserList.vue#L70`）
@@ -61,7 +61,7 @@
 ### 删除单条跟进记录（`delete_follow_record`）
 - **触发入口**：`行操作列「删除」` / `@click="delFollow(scope.row)"`（`src/views/member/memberFollow/memberFollowUserList.vue#L38`）
 - **前置条件**：`row.id` 存在且通过 `$confirm('您确定要删除该跟进记录吗？删除后关联数据会丢失且不可恢复，请谨慎操作！')` 二次确认。
-  1. 条件：用户在确认弹窗中点击确定时 → 调用 `memberFollowDelete({ id: row.id })` 执行删除。（`callId`: user__memberFollowUserList__c003__memberFollowDelete） → 结果：展示结果消息；成功时关闭弹窗、校正页码并调用 `getRequestList()` 刷新跟进列表。 （`src/views/member/memberFollow/memberFollowUserList.vue#L268-L281`）
+  1. 条件：用户在确认弹窗中点击确定时 → 调用 `memberFollowDelete({ id: row.id })` 执行删除。（`callId`: user__memberFollowUserList__c006__memberFollowDelete） → 结果：展示结果消息；成功时关闭弹窗、校正页码并调用 `getRequestList()` 刷新跟进列表。 （`src/views/member/memberFollow/memberFollowUserList.vue#L268-L281`）
 
 ### 关闭标签并返回上一页（`return_previous_page`）
 - **触发入口**：`返回` / `@click="returnBack"`（`src/views/member/memberFollow/memberFollowUserList.vue#L17`）
@@ -74,13 +74,26 @@
 | --- | --- | --- | --- | --- | --- |
 | `user__memberFollowUserList__c001__memberFollowTypeList` | getTypeList | `GET /admin/memberFollow/type/list` | `ad40cb3d5fb8c0188219bc8755cebf27b2c4711dcd74d0be1f4a3b9580f7fe33` | - | `src/views/member/memberFollow/memberFollowUserList.vue#L171` |
 | `user__memberFollowUserList__c002__getUserAdminList` | getAdminList | `GET /admin/chamber_admin/adminList` | `d09b491399c73a760aa2880867b48e8d03d41c85fff3c914d6cab92c46d61963` | - | `src/views/member/memberFollow/memberFollowUserList.vue#L180` |
-| `user__memberFollowUserList__c003__memberFollowDelete` | 删除 | `POST /admin/memberFollow/delete` | `a0077c2492f1a02ee399a44513e21a772a85c2a98d255303e7876955ab297e29` | if (!row.id) return; | `src/views/member/memberFollow/memberFollowUserList.vue#L272` |
+| `user__memberFollowUserList__c003__memberFollowCreate` | 确 定 | `POST /admin/memberFollow/create` | `ec10d8cf7386af6e0c29e36e17419b34d5bdc75d9f229779c20e920ece1dcaf2` | else of if (params.id) ; else of if (this.type === 2) | `src/views/member/memberFollow/memberFollowUserList.vue#L239` |
+| `user__memberFollowUserList__c004__memberFollowCreateByMember` | 确 定 | `POST /admin/memberFollow/createByMember` | `c895f5fd0faceb00385bf029f5a3868053b3d8d8f81e252176b7ac5092749fc6` | else of if (params.id) ; if (this.type === 2) | `src/views/member/memberFollow/memberFollowUserList.vue#L239` |
+| `user__memberFollowUserList__c005__memberFollowUpdate` | 确 定 | `POST /admin/memberFollow/update` | `7d0dece76915fd192d00bf2265411b4b2ecb4623cec663a61d7cadb26700099b` | if (params.id) | `src/views/member/memberFollow/memberFollowUserList.vue#L239` |
+| `user__memberFollowUserList__c006__memberFollowDelete` | 删除 | `POST /admin/memberFollow/delete` | `a0077c2492f1a02ee399a44513e21a772a85c2a98d255303e7876955ab297e29` | if (!row.id) return; | `src/views/member/memberFollow/memberFollowUserList.vue#L272` |
+| `user__memberFollowUserList__c007__memberFollowList` | getRequestList | `GET /admin/memberFollow/list` | `3a6f67f463c8ad3dc876ac65ed940b5325f07efe7b93137052c1f11457a42697` | - | `src/views/member/memberFollow/memberFollowUserList.vue#L299` |
+| `user__memberFollowUserList__c008__memberFollowListByMember` | getRequestList | `GET /admin/memberFollow/listByMember` | `7fd1a0c9b550c1316ea44d23f8b3c731f92ec368958d5fbc3933bddb7cedd9cc` | else of if (this.type === 0) ; else of if (this.type === 1) ; if (this.type === 2) | `src/views/member/memberFollow/memberFollowUserList.vue#L299` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 
 | `callId` | 原始响应路径 (`rawResponsePath`) | 视图字段 (`viewFieldPath`) | 可溯源 | 转换映射 | 证据 |
 | --- | --- | --- | :---: | --- | --- |
 | `user__memberFollowUserList__c001__memberFollowTypeList` | `data.list` | `list` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L175` |
+| `user__memberFollowUserList__c007__memberFollowList` | `data.list` | `list` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L302` |
+| `user__memberFollowUserList__c007__memberFollowList` | `data.total` | `total` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L303` |
+| `user__memberFollowUserList__c007__memberFollowList` | `data.userName` | `userName` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L306` |
+| `user__memberFollowUserList__c007__memberFollowList` | `data.companyName` | `companyName` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L306` |
+| `user__memberFollowUserList__c008__memberFollowListByMember` | `data.list` | `list` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L302` |
+| `user__memberFollowUserList__c008__memberFollowListByMember` | `data.total` | `total` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L303` |
+| `user__memberFollowUserList__c008__memberFollowListByMember` | `data.userName` | `userName` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L306` |
+| `user__memberFollowUserList__c008__memberFollowListByMember` | `data.companyName` | `companyName` | 是 | - | `src/views/member/memberFollow/memberFollowUserList.vue#L306` |
 
 ## 六、共享组件与跨页跳转
 

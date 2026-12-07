@@ -32,8 +32,8 @@
 - 富文本标签页中，「抬头」Tab 仅在 `v-if="![7].includes(pageType)"` 时显示，「通告」Tab 仅在 `v-if="[1, 4].includes(pageType)"` 时显示，四个 `<Editor>` 均按 `v-if="activeName === '...'"` 随激活页签按需渲染。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：1 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页直接解析的 1 个后端接口（`GET /admin/questionnaire/questionnaireDetail`）归属 `xhy-api` 服务，经 Spring Security `AuthenticationFilter` + `TokenAuthenticationManager` 校验 Bearer Token 身份；请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 3 处前端调用点全部命中后端契约（共 3 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -51,7 +51,7 @@
 - **触发入口**：`保存` / `@click="save"`（`src/views/activity/question/questionDetail.vue#L185`）
 - **前置条件**：`note.length <= 2000` 且 `title` 非空。
   1. 条件：校验通过后准备提交参数时 → 整理基础字段：将界面 `commitLimit === 0` 转为 `-1`；若 `partakeRole === 0` 强制 `cover = false`；`pageType === 1` 时传 `type=0`、`backgroundImg`、`pageShowStyle` 与 `allowModify`，否则传 `type=pageType`；当 `[1, 4, 7].includes(pageType)` 且未填 `publishTime` 时默认取当前时间；随后依次调用 `fullTask.setCosUrl` 将 `note`、`introduction`、`conclusion`、`announcement` 四段富文本转存 COS。 → 结果：组装完成待提交参数对象 `params`。 （`src/views/activity/question/questionDetail.vue#L320-L366`）
-  2. 条件：依据 `this.id` 是否存在选择更新或新增接口 → 存在 `this.id` 时调用 `updateQuestionList(params)`，否则调用 `addQuestionList(params)` 提交保存。 → 结果：若 `res.errno === 0`，弹出确认框询问是否返回上一级：点「返回上级」执行 `returnBack()`；点「取消」则调用 `this.$router.replace({ path: '/redirect' + newPath })`（新增时会拼接 `&id=${res.data}`）原地重载编辑页；失败时弹出警告。 （`src/views/activity/question/questionDetail.vue#L354-L355`, `src/views/activity/question/questionDetail.vue#L367-L385`）
+  2. 条件：依据 `this.id` 是否存在选择更新或新增接口 → 存在 `this.id` 时调用 `updateQuestionList(params)`，否则调用 `addQuestionList(params)` 提交保存。（`callId`: activitySet__questionDetail__c002__addQuestionList, activitySet__questionDetail__c003__updateQuestionList） → 结果：若 `res.errno === 0`，弹出确认框询问是否返回上一级：点「返回上级」执行 `returnBack()`；点「取消」则调用 `this.$router.replace({ path: '/redirect' + newPath })`（新增时会拼接 `&id=${res.data}`）原地重载编辑页；失败时弹出警告。 （`src/views/activity/question/questionDetail.vue#L354-L355`, `src/views/activity/question/questionDetail.vue#L367-L385`）
 
 ### 返回上一页并关闭当前标签页（`return_previous_page`）
 - **触发入口**：`返回` / `@click="returnBack"`（`src/views/activity/question/questionDetail.vue#L186`）
@@ -64,6 +64,8 @@
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | `activitySet__questionDetail__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c0575ef23f1ca3bc79e087dcc52dcdbfb34be8ebe36b87a430c7e3199f` | - | `src/views/activity/question/questionDetail.vue#L287-L290` |
+| `activitySet__questionDetail__c002__addQuestionList` | 保存 | `POST /admin/questionnaire/addQuestionnaire` | `4965a461bec9c9baeaa1e4892833dc9a98de565240f67f6289ed2880c5893cf1` | else of if (this.id) | `src/views/activity/question/questionDetail.vue#L367` |
+| `activitySet__questionDetail__c003__updateQuestionList` | 保存 | `POST /admin/questionnaire/updateQuestionnaire` | `38db0c5905cf85bd268f99a1be7c66eb6dbbf44ecc323febe9ef04d24ea91c7d` | if (this.id) | `src/views/activity/question/questionDetail.vue#L367` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

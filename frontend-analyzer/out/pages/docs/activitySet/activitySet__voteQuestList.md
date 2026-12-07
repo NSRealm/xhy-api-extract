@@ -29,8 +29,8 @@
 - 页面内未配置按钮级 `v-perm`、产品级别或分支机构门禁；模板末尾常驻挂载共享组件 `question-preview`（`previewObj.vis` 初始为 `false`，且模板无直接触发 `preview()` 的按钮）与 `member-import`。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页关联的 3 个页面契约后端接口均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：5 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 5 处前端调用点全部命中后端契约（共 5 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -54,7 +54,7 @@
 - **触发入口**：`添加题目 / 编辑 / 确定 / 取消` / `@click="add()" / @click.stop="update(scope.row)" / @click="confirm()" / @click="cancel"`（`src/views/activity/vote/voteQuestList.vue#L9`, `src/views/activity/vote/voteQuestList.vue#L37`, `src/views/activity/vote/voteQuestList.vue#L48-L76`）
 - **前置条件**：提交时必须满足：`questionTitle` 非空、`questionType`（最多可选）为正整数、`minSelectNum`（最少可选）为非负整数且 `Number(minSelectNum) <= Number(questionType)`。
   1. 条件：点击行「编辑」（`update(row)`）时；点击「添加题目」（`add()`）则直接初始化空白表单并打开弹窗 → 编辑模式携带 `shId` 与 `row.id` 调用 `questionDetail` 获取题目详情与已有 `optionsList`，回填 `form` 并置 `qustionVis = true` 打开弹窗。（`callId`: activitySet__voteQuestList__c003__questionDetail） → 结果：打开题目编辑弹窗并回填题目名称、最多可选与最少可选数量。 （`src/views/activity/vote/voteQuestList.vue#L225-L262`）
-  2. 条件：在弹窗点击「确定」并通过所有输入校验后 → 根据 `params.id` 是否存在动态选择 `questionDetailUpdate` 或 `questionDetailAdd`，将参数 `JSON.stringify` 后发起保存请求（`loading = true`）。 → 结果：弹出成功或警告提示；当 `res.errno === 0` 时调用 `cancel()` 关闭弹窗并复位 `loading`。 （`src/views/activity/vote/voteQuestList.vue#L317-L345`）
+  2. 条件：在弹窗点击「确定」并通过所有输入校验后 → 根据 `params.id` 是否存在动态选择 `questionDetailUpdate` 或 `questionDetailAdd`，将参数 `JSON.stringify` 后发起保存请求（`loading = true`）。（`callId`: activitySet__voteQuestList__c004__questionDetailAdd, activitySet__voteQuestList__c005__questionDetailUpdate） → 结果：弹出成功或警告提示；当 `res.errno === 0` 时调用 `cancel()` 关闭弹窗并复位 `loading`。 （`src/views/activity/vote/voteQuestList.vue#L317-L345`）
   3. 条件：仅在题目新增/修改接口返回 `res.errno === 0` 时 → 重新执行 `getList()` 刷新投票题目列表。（`callId`: activitySet__voteQuestList__c001__questionDetailList） → 结果：表格同步反映新增或修改后的题目信息。 （`src/views/activity/vote/voteQuestList.vue#L337-L340`）
 
 ### 点击设置选项跳转投票选项列表页（`navigate_to_vote_option_list`）
@@ -79,6 +79,8 @@
 | `activitySet__voteQuestList__c001__questionDetailList` | 初始化/加载 | `GET /admin/questionnaire/questionsList` | `a9f75f18e49432ce5b148ce6b74fe78678601d9ec24a071d8e516e6b42e4ebf0` | - | `src/views/activity/vote/voteQuestList.vue#L182-L187` |
 | `activitySet__voteQuestList__c002__questionDetailDel` | 删除 | `POST /admin/questionnaire/deleteQuestion` | `2cf616f26ffebd09e0d463a9336cf2a222f1bb05c37fefd9c9156ea3c80f1ca3` | - | `src/views/activity/vote/voteQuestList.vue#L213-L216` |
 | `activitySet__voteQuestList__c003__questionDetail` | 编辑 | `GET /admin/questionnaire/questionDetail` | `60ce23dd82d75dd0cfd8ed02c343dc8f4cea2ffee9f34974fc2103e634c1eb62` | - | `src/views/activity/vote/voteQuestList.vue#L226-L229` |
+| `activitySet__voteQuestList__c004__questionDetailAdd` | 确定 | `POST /admin/questionnaire/addQuestionOption` | `474a8ac1da1ce81707aa95ec1278c4c7108aa36eda163e497075818fd58fbaa6` | else of if (params.id) ; if (!positiveInteger0(this.form.minSelectNum)) return this.$message.warning('请输入正确的最少可选数量！'); | `src/views/activity/vote/voteQuestList.vue#L335` |
+| `activitySet__voteQuestList__c005__questionDetailUpdate` | 确定 | `POST /admin/questionnaire/updateQuestionOption` | `0ab35d2c3a680eb2e4360c925b0a71d21ca1c36501ec37d452b14dfd49e8be9a` | if (params.id) ; if (!positiveInteger0(this.form.minSelectNum)) return this.$message.warning('请输入正确的最少可选数量！'); | `src/views/activity/vote/voteQuestList.vue#L335` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

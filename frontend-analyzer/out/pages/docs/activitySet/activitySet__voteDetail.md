@@ -31,8 +31,8 @@
 - 开始时间与结束时间选择器通过 `startTimeOptions` / `endTimeOptions` 互相约束可选日期范围。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：2 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约关联的 2 个后端接口均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：4 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 4 处前端调用点全部命中后端契约（共 4 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -50,13 +50,13 @@
 - **触发入口**：`折叠箭头 / 保 存 / 返 回` / `@click="isHidden = !isHidden" / @click="submit(1)" / @click="returnBack"`（`src/views/activity/vote/voteDetail.vue#L107-L110`, `src/views/activity/vote/voteDetail.vue#L118-L119`）
 - **前置条件**：保存时须填写 `title`、已上传 `thumbImg`、已选 `endTime`（若填写了 `startTime` 则 `endTime` 必须严格大于 `startTime`）、`partakeNum` 非空且为正整数，且富文本 `introduction` 非空。
   1. 条件：点击左侧面板折叠箭头时 → 切换 `isHidden` 布尔状态以收起或展开左侧表单栏，扩大右侧 `Editor` 富文本编辑视野。 → 结果：切换左侧配置面板可见宽度，保留表单与 `set-point-rule` / `Editor` 当前值。 （`src/views/activity/vote/voteDetail.vue#L5-L6`, `src/views/activity/vote/voteDetail.vue#L99`, `src/views/activity/vote/voteDetail.vue#L107-L115`）
-  2. 条件：点击「保 存」且全部字段与时间范围校验通过后 → 补全 `shId` 与默认 `publishTime`（当 `type === 2 && !publishTime`），调用 `fullTask.setCosUrl` 转存富文本内容，随后按 `this.id` 是否存在动态调用 `updateQuestionList` 或 `addQuestionList` 提交保存。 → 结果：弹出成功或警告提示；返回 `errno === 0` 时调用 `returnBack()` 关闭页签并执行 `$router.go(-1)` 返回上一页。 （`src/views/activity/vote/voteDetail.vue#L224-L260`）
+  2. 条件：点击「保 存」且全部字段与时间范围校验通过后 → 补全 `shId` 与默认 `publishTime`（当 `type === 2 && !publishTime`），调用 `fullTask.setCosUrl` 转存富文本内容，随后按 `this.id` 是否存在动态调用 `updateQuestionList` 或 `addQuestionList` 提交保存。（`callId`: activitySet__voteDetail__c002__addQuestionList, activitySet__voteDetail__c003__updateQuestionList） → 结果：弹出成功或警告提示；返回 `errno === 0` 时调用 `returnBack()` 关闭页签并执行 `$router.go(-1)` 返回上一页。 （`src/views/activity/vote/voteDetail.vue#L224-L260`）
   3. 条件：点击「返 回」按钮时 → 直接执行 `returnBack()` 关闭当前页签并调用 `this.$router.go(-1)`。 → 结果：返回上级页面。 （`src/views/activity/vote/voteDetail.vue#L119`, `src/views/activity/vote/voteDetail.vue#L282-L285`）
 
 ### 遗留方法 reduction 拉取服务类型默认图标（无模板入口）（`legacy_reduction_service_logo`）
 - **触发入口**：`无模板入口（脚本遗留方法 reduction）` / `reduction()`（`src/views/activity/vote/voteDetail.vue#L267-L275`）
 - **前置条件**：该方法未绑定至任何模板事件或生命周期，且依赖未在 `data()` 中声明的 `this.form.serviceType`。
-  1. 条件：仅在外部显式调用 `reduction()` 时 → 携带 `id: this.form.serviceType * 1` 调用 `serveTypeDetail` 拉取会员服务类型详情，并尝试将 `res.data.logo` 写回 `this.form.serviceLogo`。（`callId`: activitySet__voteDetail__c002__serveTypeDetail） → 结果：若 `this.form` 存在则回填 `serviceLogo`，当前模板中不可达。 （`src/views/activity/vote/voteDetail.vue#L267-L275`）
+  1. 条件：仅在外部显式调用 `reduction()` 时 → 携带 `id: this.form.serviceType * 1` 调用 `serveTypeDetail` 拉取会员服务类型详情，并尝试将 `res.data.logo` 写回 `this.form.serviceLogo`。（`callId`: activitySet__voteDetail__c004__serveTypeDetail） → 结果：若 `this.form` 存在则回填 `serviceLogo`，当前模板中不可达。 （`src/views/activity/vote/voteDetail.vue#L267-L275`）
 
 
 ## 五、后端接口调用与消费字段契约
@@ -64,7 +64,9 @@
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | `activitySet__voteDetail__c001__detailList` | 初始化/加载 | `GET /admin/questionnaire/questionnaireDetail` | `c883c0c0575ef23f1ca3bc79e087dcc52dcdbfb34be8ebe36b87a430c7e3199f` | - | `src/views/activity/vote/voteDetail.vue#L205` |
-| `activitySet__voteDetail__c002__serveTypeDetail` | reduction | `GET /admin/member/service/type/detail` | `7822caa94bd322b043b2c7d33a8f4ca0012d36c026a58e68df8d2bed9ba04fd5` | - | `src/views/activity/vote/voteDetail.vue#L268-L270` |
+| `activitySet__voteDetail__c002__addQuestionList` | 保 存 | `POST /admin/questionnaire/addQuestionnaire` | `4965a461bec9c9baeaa1e4892833dc9a98de565240f67f6289ed2880c5893cf1` | else of if (this.id) | `src/views/activity/vote/voteDetail.vue#L254` |
+| `activitySet__voteDetail__c003__updateQuestionList` | 保 存 | `POST /admin/questionnaire/updateQuestionnaire` | `38db0c5905cf85bd268f99a1be7c66eb6dbbf44ecc323febe9ef04d24ea91c7d` | if (this.id) | `src/views/activity/vote/voteDetail.vue#L254` |
+| `activitySet__voteDetail__c004__serveTypeDetail` | reduction | `GET /admin/member/service/type/detail` | `7822caa94bd322b043b2c7d33a8f4ca0012d36c026a58e68df8d2bed9ba04fd5` | - | `src/views/activity/vote/voteDetail.vue#L268-L270` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 
@@ -72,7 +74,7 @@
 | --- | --- | --- | :---: | --- | --- |
 | `activitySet__voteDetail__c001__detailList` | `data.introduction` | `introduction` | 是 | - | `src/views/activity/vote/voteDetail.vue#L209` |
 | `activitySet__voteDetail__c001__detailList` | `data.pointRuleId` | `pointRuleId` | 是 | - | `src/views/activity/vote/voteDetail.vue#L211` |
-| `activitySet__voteDetail__c002__serveTypeDetail` | `data.logo` | `logo` | 是 | - | `src/views/activity/vote/voteDetail.vue#L273` |
+| `activitySet__voteDetail__c004__serveTypeDetail` | `data.logo` | `logo` | 是 | - | `src/views/activity/vote/voteDetail.vue#L273` |
 
 ## 六、共享组件与跨页跳转
 

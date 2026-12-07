@@ -7,7 +7,7 @@
 
 ## 一、页面概览
 
-「入会审核」页面位于「会员管理 → 入会审核」（路由 `/user/JoinReview`），是协会及分支机构处理入会申请审批、多维筛选、代支付上传凭证、批量审核/批量结束流程、再次通知缴费、导出申请表与记录以及进入各类入会/退会配置的核心工作台。该路由受后端 `res.path` 控制左侧菜单显隐，但 `beforeEach` 守卫不按 `res.path` 拦截 URL 直达。页面首屏并发拉取变更审核角标、流程节点、申请类型模板与入会申请列表，集成 6 个共享子组件及 `userDrawer`/`memberDrawer` 全局抽屉，覆盖 10 处后端接口调用与 7 个下游跳转路由。
+「入会审核」页面位于「会员管理 → 入会审核」（路由 `/user/JoinReview`），是协会及分支机构处理入会申请审批、多维筛选、代支付上传凭证、批量审核/批量结束流程、再次通知缴费、导出申请表与记录以及进入各类入会/退会配置的核心工作台。该路由受后端 `res.path` 控制左侧菜单显隐，但 `beforeEach` 守卫不按 `res.path` 拦截 URL 直达。页面首屏并发拉取变更审核角标、流程节点、申请类型模板与入会申请列表，集成 6 个共享子组件及 `userDrawer`/`memberDrawer` 全局抽屉，覆盖 12 处后端接口调用与 7 个下游跳转路由。
 
 ## 二、四层权限与入口约束
 
@@ -31,14 +31,14 @@
 - 行操作列「审核记录」仅在 `scope.row.processUserBo` 存在时展示；更多下拉中「申请表」由 `shouldShowApplyReport(row)` 依据 `applyTypeTemplateMap` 判断，「关闭」仅在 `!processId && applyStatus === 0 && auditStatus !== -1` 时展示，「会员证」仅在 `memberCertId && memberCertId !== '0' && branchId === 0` 时展示，「结束流程」需 `processId && applyStatus !== 99 && !branchIdMixin && !branchType` 且具备 `v-perm="'joinReview.endProcess'"`。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：10 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：已匹配 10 条后端 v1 契约路由（覆盖 `/admin/process/*`、`/admin/changeApply/list`、`/admin/apply_user/*`、`/admin/user_apply_config/*`，服务 `xhy-api`），全部受 `AuthenticationFilter + TokenAuthenticationManager` 鉴权保护。
+- 命中后端路由数：12 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 12 处前端调用点全部命中后端契约（共 12 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：无条件 → 注册 `needSetDataKeyMixin` 持久化筛选键并组装本地分支机构选项 `getBranchList()`；同时调用 `getAuditMemberNum()` 请求 `memberChangeList({ shId, page, size, auditStatus: 0 })` 获取待审核变更申请角标数。（覆盖 `callId`: user__JoinReview__c002__memberChangeList）；结果：成功时将 `data.total` 写入 `auditMemberNum`；同时初始化筛选栏中的 `branchList`。 （证据：`src/views/member/audit/joinReview.vue#L501-L509`, `src/views/member/audit/joinReview.vue#L556-L587`）
 2. **[created]** 条件：无条件 → 调用 `getMemberApplyNodesList()` 请求 `getMemberApplyNodes({ shId, memberType, applyType: 11 })` 拉取入会流程节点筛选选项。（覆盖 `callId`: user__JoinReview__c001__getMemberApplyNodes）；结果：将返回的流程节点列表写入 `applyNodesList` 供高级筛选使用。 （证据：`src/views/member/audit/joinReview.vue#L506`, `src/views/member/audit/joinReview.vue#L532-L538`）
-3. **[created]** 条件：无条件 → 调用 `await getApplyTypes()` 请求 `applyTypes({ shId })` 获取申请类型及 Word 申请表模板映射。（覆盖 `callId`: user__JoinReview__c009__applyTypes）；结果：填充 `applyTypeList` 与 `applyTypeTemplateMap`；若已持久化的 `applyTypeId` 不在当前允许的会员类型范围内则清空。 （证据：`src/views/member/audit/joinReview.vue#L507`, `src/views/member/audit/joinReview.vue#L1020-L1040`）
+3. **[created]** 条件：无条件 → 调用 `await getApplyTypes()` 请求 `applyTypes({ shId })` 获取申请类型及 Word 申请表模板映射。（覆盖 `callId`: user__JoinReview__c011__applyTypes）；结果：填充 `applyTypeList` 与 `applyTypeTemplateMap`；若已持久化的 `applyTypeId` 不在当前允许的会员类型范围内则清空。 （证据：`src/views/member/audit/joinReview.vue#L507`, `src/views/member/audit/joinReview.vue#L1020-L1040`）
 4. **[created]** 条件：在 `getApplyTypes()` 完成后执行 → 调用 `requestList()` 请求 `applyUserList`（`GET /admin/apply_user/list`），按审核状态、关键字、流程节点、时间段、分支机构、申请类型及分会管理员锁定 `branchIdMixin` 拉取入会申请分页数据。（覆盖 `callId`: user__JoinReview__c003__applyUserList）；结果：将 `list`、`count`、`notAuditCount` 写入表格与计数栏，并按 `payActualFee` 与 `payType`（1 小程序/2 支付宝/3 对公转账/5 微信支付）格式化 `payInfo` 字段。 （证据：`src/views/member/audit/joinReview.vue#L508`, `src/views/member/audit/joinReview.vue#L637-L691`）
 
 ## 四、用户核心交互流
@@ -60,24 +60,24 @@
   1. 条件：选择「申请表」并经 `$confirm` 确认 → 调用 `downloadFile(row)` 请求 `exportApplyInfoToWord({ shId, applyId: row.id })`。（`callId`: user__JoinReview__c004__exportApplyInfoToWord） → 结果：返回文件地址时通过 `window.location.href = res.data` 触发 Word 申请表下载；为空或失败时提示错误。 （`src/views/member/audit/joinReview.vue#L722-L766`）
   2. 条件：选择「关闭」且 `row.id` 存在并经 `$confirm` 确认 → 直接调用 `this.$http.get('/apply_user/' + row.id + '/closeApply', { shId: this.$store.state.shId })` 关闭待支付申请。（`callId`: user__JoinReview__c005__closeApply） → 结果：成功时提示并调用 `requestList()` 刷新列表；取消时提示「已取消！」。 （`src/views/member/audit/joinReview.vue#L768-L778`）
   3. 条件：选择「会员证」且 `row.memberCertId` 存在 → 调用共享组件 `this.$refs.certRef.editCertOpen({ mcId: row.memberCertId })` 打开证书编辑弹窗。 → 结果：进入该会员申请关联会员证的查看与编辑弹窗。 （`src/views/member/audit/joinReview.vue#L272`, `src/views/member/audit/joinReview.vue#L593-L598`）
-  4. 条件：选择「结束流程」打开快捷结束弹窗、选择操作类型（拒绝入会 `-1` / 完成入会 `1`）并点击「确定」 → 调用 `processFinish({ processId, shId, auditRemark, auditStatus })` 结束单条入会流程。（`callId`: user__JoinReview__c007__processFinish） → 结果：提示执行结果，成功时刷新列表，并重置关闭弹窗。 （`src/views/member/audit/joinReview.vue#L244-L270`, `src/views/member/audit/joinReview.vue#L784-L826`, `src/views/member/audit/joinReview.vue#L903-L932`）
+  4. 条件：选择「结束流程」打开快捷结束弹窗、选择操作类型（拒绝入会 `-1` / 完成入会 `1`）并点击「确定」 → 调用 `processFinish({ processId, shId, auditRemark, auditStatus })` 结束单条入会流程。（`callId`: user__JoinReview__c009__processFinish） → 结果：提示执行结果，成功时刷新列表，并重置关闭弹窗。 （`src/views/member/audit/joinReview.vue#L244-L270`, `src/views/member/audit/joinReview.vue#L784-L826`, `src/views/member/audit/joinReview.vue#L903-L932`）
 
 ### 批量审核、批量结束流程与批量再次通知缴费（`batch_audit_end_and_resend_pay`）
 - **触发入口**：`批量审核 / 批量结束 / 再次通知缴费` / `openEndProcessDialog('batchAudit' | 'batchEnd') -> confirmEndProcessDialog / batchResendPayNotice`（`src/views/member/audit/joinReview.vue#L102-L106`, `src/views/member/audit/joinReview.vue#L268`）
 - **前置条件**：需勾选至少一条表格记录；批量审核要求所选记录位于同一流程节点（`nodeIds.length <= 1`）；再次通知缴费要求所选记录均为会费缴纳节点待缴费状态（`applyStatus === 0 && processUserBo?.nodeType === 'memberPay'`）并经 `$confirm` 确认。
-  1. 条件：点击「批量审核」或「批量结束」，在弹窗中选择操作类型并点击「确定」 → `processFinish()` 检测到 `endProcessObj.batchType` 非空后转交 `processFinishBatch(auditStatus)`，按类型间接调用 `processBatchAudit`（带同节点校验及 `curNodeId`）或 `processBatchFinish`。 → 结果：批量提交审核或结束流程，成功后刷新列表并重置关闭弹窗。 （`src/views/member/audit/joinReview.vue#L784-L857`, `src/views/member/audit/joinReview.vue#L903-L904`）
-  2. 条件：点击「再次通知缴费」且全部选中记录校验通过并确认发送 → 开启全屏 loading，调用 `batchResendPayNotice({ shId, applyIds })` 重新推送缴费通知。（`callId`: user__JoinReview__c006__batchResendPayNotice） → 结果：成功时提示「缴费通知发送成功」；失败或异常时给出提示，并在 `finally` 关闭 loading。 （`src/views/member/audit/joinReview.vue#L859-L901`）
+  1. 条件：点击「批量审核」或「批量结束」，在弹窗中选择操作类型并点击「确定」 → `processFinish()` 检测到 `endProcessObj.batchType` 非空后转交 `processFinishBatch(auditStatus)`，按类型间接调用 `processBatchAudit`（带同节点校验及 `curNodeId`）或 `processBatchFinish`。（`callId`: user__JoinReview__c006__processBatchAudit, user__JoinReview__c007__processBatchFinish） → 结果：批量提交审核或结束流程，成功后刷新列表并重置关闭弹窗。 （`src/views/member/audit/joinReview.vue#L784-L857`, `src/views/member/audit/joinReview.vue#L903-L904`）
+  2. 条件：点击「再次通知缴费」且全部选中记录校验通过并确认发送 → 开启全屏 loading，调用 `batchResendPayNotice({ shId, applyIds })` 重新推送缴费通知。（`callId`: user__JoinReview__c008__batchResendPayNotice） → 结果：成功时提示「缴费通知发送成功」；失败或异常时给出提示，并在 `finally` 关闭 loading。 （`src/views/member/audit/joinReview.vue#L859-L901`）
 
 ### 管理员代支付（上传支付凭证并提交）（`pay_by_admin`）
 - **触发入口**：`待支付旁的代支付图标 / 上传凭证 / 代支付弹窗「确定」` / `@click="openPayByAdminDialog(scope.row)" / :http-request="httpRequestCos" / @click="confirmPayByAdmin"`（`src/views/member/audit/joinReview.vue#L162-L165`, `src/views/member/audit/joinReview.vue#L297-L327`）
 - **前置条件**：目标申请需处于 `applyStatus === 0 && auditStatus === 0`（待支付）。；提交前必须至少上传一张支付凭证图片（`payTicket` 非空）。
   1. 条件：打开代支付弹窗并选择 `.jpg/.jpeg/.png` 图片上传 → 调用 `cosUploadFile(file, 'pay', 'payTicket')` 上传支付凭证至 COS，将返回地址逗号拼接至 `payByAdminDialog.payTicket`（支持预览与删除单张凭证）。 → 结果：弹窗中回显已上传的支付凭证缩略图列表。 （`src/views/member/audit/joinReview.vue#L300-L320`, `src/views/member/audit/joinReview.vue#L1043-L1049`, `src/views/member/audit/joinReview.vue#L1079-L1096`）
-  2. 条件：支付凭证非空且点击「确定」 → 调用 `payByAdmin({ applyId, payTicket })` 提交代支付。（`callId`: user__JoinReview__c010__payByAdmin） → 结果：成功时提示「代支付成功」、关闭重置弹窗并调用 `requestList()` 刷新列表；失败或异常时弹出提示。 （`src/views/member/audit/joinReview.vue#L1052-L1076`）
+  2. 条件：支付凭证非空且点击「确定」 → 调用 `payByAdmin({ applyId, payTicket })` 提交代支付。（`callId`: user__JoinReview__c012__payByAdmin） → 结果：成功时提示「代支付成功」、关闭重置弹窗并调用 `requestList()` 刷新列表；失败或异常时弹出提示。 （`src/views/member/audit/joinReview.vue#L1052-L1076`）
 
 ### 顶部「更多操作」：导出申请记录、公函/机构配置与跨页跳转（`more_operations_export_and_config`）
 - **触发入口**：`更多操作下拉项 / 入驻申请配置` / `@command="handleCommand" / @click="setJoinEx"`（`src/views/member/audit/joinReview.vue#L33-L53`, `src/views/member/audit/joinReview.vue#L934-L970`）
 - **前置条件**：「更多操作」仅在 `applyType === 0 && !branchType` 时可见；「入驻申请配置」仅在 `applyType === 12` 时可见。
-  1. 条件：选择「导出申请记录」并经 `$confirm` 确认 → 开启全屏 loading，按当前全部筛选条件调用 `exportApplyUser(params)` 请求 `GET /admin/apply_user/export`。（`callId`: user__JoinReview__c008__exportApplyUser） → 结果：成功时通过 `window.location.href = res.data` 下载导出文件；失败时关闭 loading 并给出提示。 （`src/views/member/audit/joinReview.vue#L936-L938`, `src/views/member/audit/joinReview.vue#L972-L1014`）
+  1. 条件：选择「导出申请记录」并经 `$confirm` 确认 → 开启全屏 loading，按当前全部筛选条件调用 `exportApplyUser(params)` 请求 `GET /admin/apply_user/export`。（`callId`: user__JoinReview__c010__exportApplyUser） → 结果：成功时通过 `window.location.href = res.data` 下载导出文件；失败时关闭 loading 并给出提示。 （`src/views/member/audit/joinReview.vue#L936-L938`, `src/views/member/audit/joinReview.vue#L972-L1014`）
   2. 条件：选择「入会申请缴费公函设置」「缴纳会费缴费公函设置」或「可申请机构」 → 分别调用 `officialLetterSetting.open(1)`、`officialLetterSetting.open(2)` 或置 `memberApplyBranchDialogVisible = true` 打开共享配置弹窗 `apply-offer-branch-dialog`。 → 结果：在当前页打开对应缴费公函或可申请机构范围配置弹窗。 （`src/views/member/audit/joinReview.vue#L278-L285`, `src/views/member/audit/joinReview.vue#L960-L968`）
   3. 条件：选择配置/补录跳转菜单项或点击「入驻申请配置」 → 分别执行 `$router.push` 跳转：`config` → `/user/joinExList`、`departConfig` → `/user/departExList`、`duction` → `/user/preface`、`departDuction` → `/user/departPreface`、`memberSupplementAudit` → `/user/memberSupplementAudit`、「入驻申请配置」 → `/user/setJoinEx?applyType=...`。 → 结果：进入对应的入会/退会字段配置、前言配置、补录审核或入驻申请配置页面。 （`src/views/member/audit/joinReview.vue#L600-L611`, `src/views/member/audit/joinReview.vue#L939-L959`）
 
@@ -91,11 +91,13 @@
 | `user__JoinReview__c003__applyUserList` | 请选择 | `GET /admin/apply_user/list` | `ce08ed30f64c7d8be314f08d0f53e5c7c55d5c4c7ab8ef086d7b7013f4bc6b5c` | - | `src/views/member/audit/joinReview.vue#L658` |
 | `user__JoinReview__c004__exportApplyInfoToWord` | downloadFile | `GET /admin/user_apply_config/exportApplyInfoToWord` | `fc61364f09d9b624fada71cac5e74ea8f228120a09508bf959e4d5f7e9c5a48e` | - | `src/views/member/audit/joinReview.vue#L746-L749` |
 | `user__JoinReview__c005__closeApply` | closeApply | `GET /admin/apply_user/{*}/closeApply` | `dfa560c547bdfde36fc8ad8e88073b86a4c7d5210febcc33df76d8ca0ca6de4d` | if (!row \|\| !row.id) return; | `src/views/member/audit/joinReview.vue#L771` |
-| `user__JoinReview__c006__batchResendPayNotice` | 再次通知缴费 | `POST /admin/apply_user/batchResendPayNotice` | `2a0dfbafb65ee90795a7690ea5d42274eb7894adaa35de754f2551ee8b5a67d4` | if (hasInvalidRecord) { return this.$message.warning('仅支持会费缴纳节点待缴费状态的申请记录') } | `src/views/member/audit/joinReview.vue#L889-L892` |
-| `user__JoinReview__c007__processFinish` | processFinish | `POST /admin/process/finish` | `a214973286bc31be4b2e1437750431f5d4a70aa2612c01f20fb95ba36e7b382e` | if (this.endProcessObj.batchType) return this.processFinishBatch(auditStatus) ; if (!currentProcessId) return this.$message.warning('当前流程不存在'); | `src/views/member/audit/joinReview.vue#L916` |
-| `user__JoinReview__c008__exportApplyUser` | exportList | `GET /admin/apply_user/export` | `5e6988bbed2ae4fa33414047d866449f22a06d627bca77d1bdd1a1a310114f80` | - | `src/views/member/audit/joinReview.vue#L1002` |
-| `user__JoinReview__c009__applyTypes` | getApplyTypes | `GET /admin/user_apply_config/applyTypes` | `9802f3a2a039b866a60e1f8b070eecf674b1d523ff1c947b6e01dcb4e6f11005` | - | `src/views/member/audit/joinReview.vue#L1022` |
-| `user__JoinReview__c010__payByAdmin` | 确定 | `POST /admin/apply_user/payByAdmin` | `4600987e3e2a3268eaa06a5586ccb23e7e862bc8df28dde034df1ce29aba920b` | if (!payTicket) { return this.$message.warning('请上传支付凭证') } | `src/views/member/audit/joinReview.vue#L1058` |
+| `user__JoinReview__c006__processBatchAudit` | processFinishBatch | `POST /admin/process/batchAudit` | `f91bb255b58700db01a796450effeb26aca02c62c7e575f9ece4758007080ea1` | if (this.endProcessObj.batchType === 'batchAudit') | `src/views/member/audit/joinReview.vue#L851` |
+| `user__JoinReview__c007__processBatchFinish` | processFinishBatch | `POST /admin/process/batchFinish` | `0b804f4789b9193360054f813431e783352ea156602fd0295b28ae91168c33c0` | else of if (this.endProcessObj.batchType === 'batchAudit') | `src/views/member/audit/joinReview.vue#L851` |
+| `user__JoinReview__c008__batchResendPayNotice` | 再次通知缴费 | `POST /admin/apply_user/batchResendPayNotice` | `2a0dfbafb65ee90795a7690ea5d42274eb7894adaa35de754f2551ee8b5a67d4` | if (hasInvalidRecord) { return this.$message.warning('仅支持会费缴纳节点待缴费状态的申请记录') } | `src/views/member/audit/joinReview.vue#L889-L892` |
+| `user__JoinReview__c009__processFinish` | processFinish | `POST /admin/process/finish` | `a214973286bc31be4b2e1437750431f5d4a70aa2612c01f20fb95ba36e7b382e` | if (this.endProcessObj.batchType) return this.processFinishBatch(auditStatus) ; if (!currentProcessId) return this.$message.warning('当前流程不存在'); | `src/views/member/audit/joinReview.vue#L916` |
+| `user__JoinReview__c010__exportApplyUser` | exportList | `GET /admin/apply_user/export` | `5e6988bbed2ae4fa33414047d866449f22a06d627bca77d1bdd1a1a310114f80` | - | `src/views/member/audit/joinReview.vue#L1002` |
+| `user__JoinReview__c011__applyTypes` | getApplyTypes | `GET /admin/user_apply_config/applyTypes` | `9802f3a2a039b866a60e1f8b070eecf674b1d523ff1c947b6e01dcb4e6f11005` | - | `src/views/member/audit/joinReview.vue#L1022` |
+| `user__JoinReview__c012__payByAdmin` | 确定 | `POST /admin/apply_user/payByAdmin` | `4600987e3e2a3268eaa06a5586ccb23e7e862bc8df28dde034df1ce29aba920b` | if (!payTicket) { return this.$message.warning('请上传支付凭证') } | `src/views/member/audit/joinReview.vue#L1058` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 
@@ -140,4 +142,4 @@
 
 ## 八、待核实项与不确定性
 
-- **[other]**（`refId=None`）：`processFinishBatch` 中通过条件引用 `const api = batchType === 'batchAudit' ? processBatchAudit : processBatchFinish; await api(params)` 发起批量审核/批量结束请求，未在页面契约 `apiCalls` 中拆出独立 `callId`，本说明已在 `userFlows` 与 `sideEffects` 中补充记录。（`src/views/member/audit/joinReview.vue#L849-L852`）
+- 无显式不确定项。

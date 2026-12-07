@@ -1,6 +1,6 @@
 # `/activitySet/questionAdd` — 活动管理 > 编辑每日答题
 
-- **`pageId`**：`activitySet__questionAdd` · **菜单域**：`activitySet` · **路由类型**：`page` · **复杂度**：`BRANCHED`
+- **`pageId`**：`activitySet__questionAdd` · **菜单域**：`activitySet` · **路由类型**：`page` · **复杂度**：`COMPLEX`
 - **入口组件**：`src/views/activity/dailyQuestion/questionAdd.vue`
 - **生成方式**：`llm` · **横切规则**：`FE-ROUTE-01`, `FE-HTTP-01`, `FE-HTTP-02`, `FE-HTTP-03`, `FE-HTTP-04`
 - **源码证据**：`src/router/index.js#L2376-L2383`
@@ -31,14 +31,14 @@
 - 保存按钮绑定防重复点击指令 `v-prevent-re-click`。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：4 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约提取的 4 个后端接口均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；Axios 封装自动注入 `shId` / `branchId` 及 MD5 请求签名。保存时动态分派的 `POST /admin/dailyAnswer/createExamination` 与 `POST /admin/dailyAnswer/updateExamination` 同样走默认 `xhy-api` 鉴权通道。
+- 命中后端路由数：6 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 6 处前端调用点全部命中后端契约（共 6 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：无条件将 `form.bitSwitch` 设为 `2` 并读取 `query.id`；仅当 `id` 存在时调用 `getDetail()` → 在编辑模式下调用 `dailyAnswerDetail({ examinationId: this.id, shId })` 拉取每日答题详情，经 `fullTask.getHtmlStr(res.description)` 解析 COS 富文本内容后回填 `form`、`questionnaireIds`（逗号拆分为数值数组）与 `rankRegion`。（覆盖 `callId`: activitySet__questionAdd__c003__dailyAnswerDetail）；结果：表单与富文本编辑器 `<Editor>` 回填历史配置，为后续 `getRegionCode()` 匹配省市级联值提供 `rankRegion`。 （证据：`src/views/activity/dailyQuestion/questionAdd.vue#L17`, `src/views/activity/dailyQuestion/questionAdd.vue#L147-L152`, `src/views/activity/dailyQuestion/questionAdd.vue#L213-L227`）
 2. **[created]** 条件：无条件（若存在 `id`，需在 `getDetail()` 完成后触发） → 调用 `getBank()` 请求 `questionList`（`page=1, limit=1000000, shId, type=1`）拉取可用题库列表。（覆盖 `callId`: activitySet__questionAdd__c002__questionList）；结果：将 `res.data.list` 赋值给 `bankList` 供题库多选下拉框渲染。 （证据：`src/views/activity/dailyQuestion/questionAdd.vue#L153`, `src/views/activity/dailyQuestion/questionAdd.vue#L199-L210`）
-3. **[created]** 条件：无条件 → 调用 `getCertList()` 请求 `certList({ shId })`，过滤掉 `templateId === -1` 的会员证书后按 `type === 2`（个人证书）与 `type === 1`（单位证书）组装级联选项。（覆盖 `callId`: activitySet__questionAdd__c004__certList）；结果：填充 `certList` 数据（尽管对应「获得证书」表单项在模板中被 `v-if="false"` 隐藏）。 （证据：`src/views/activity/dailyQuestion/questionAdd.vue#L154`, `src/views/activity/dailyQuestion/questionAdd.vue#L293-L318`）
+3. **[created]** 条件：无条件 → 调用 `getCertList()` 请求 `certList({ shId })`，过滤掉 `templateId === -1` 的会员证书后按 `type === 2`（个人证书）与 `type === 1`（单位证书）组装级联选项。（覆盖 `callId`: activitySet__questionAdd__c006__certList）；结果：填充 `certList` 数据（尽管对应「获得证书」表单项在模板中被 `v-if="false"` 隐藏）。 （证据：`src/views/activity/dailyQuestion/questionAdd.vue#L154`, `src/views/activity/dailyQuestion/questionAdd.vue#L293-L318`）
 4. **[created]** 条件：优先读取 Vuex `state.regionList`；仅当 `this.$store.state.regionList.length` 为 0 时请求后端 `regionList` → 执行 `await this.getRegionArr()`：缓存未命中时调用 `regionList({})` 并将返回数据 `commit('regionList', ...)` 写入 Vuex；随后深拷贝裁剪出省-市二级结构 `regionList`（删除第三级 `childrens`），再调用 `getRegionCode()` 按 `rankRegion` 反查并填充 `regionCodeArr`。（覆盖 `callId`: activitySet__questionAdd__c001__regionList）；结果：完成统计区域省市级联下拉选项加载与编辑态区域回显。 （证据：`src/views/activity/dailyQuestion/questionAdd.vue#L155-L198`）
 
 ## 四、用户核心交互流
@@ -53,7 +53,7 @@
 - **触发入口**：`保 存` / `@click="submit(1)"`（`src/views/activity/dailyQuestion/questionAdd.vue#L87`）
 - **前置条件**：必须填写答题任务标题 `form.title`、正整数满分 `form.fullCredit`、正整数或 `-1` 的每日答题次数 `form.formalLimit`。；当 `form.bitSwitch === 2` 时必须至少选择一个正式题库 `questionnaireIds`。；必须选择市级统计区域 `regionCodeArr` 及非空答题规则 `form.description`。
   1. 条件：点击「保 存」后按顺序执行前端校验 → 校验标题、满分正则 `/^[1-9]\d*$/`、每日答题次数（正整数或 `-1`）、正式题库非空、统计区域非空与答题规则非空；随后使用 `completeSettings(formalSettings, [0, 1, 3, 6])` 补齐缺失题型默认项（`num=0, score=0`），并调用 `fullTask.setCosUrl(params.description)` 将富文本上传至 COS。 → 结果：构造出包含 `rankRegion`、`shId`、`publishStatus: 1`、补全后 `formalSettings` 及 COS 链接 `description` 的提交载荷。 （`src/views/activity/dailyQuestion/questionAdd.vue#L229-L265`, `src/views/activity/dailyQuestion/questionAdd.vue#L273-L290`）
-  2. 条件：根据 `params.id` 是否存在动态选择 `updateExamination` 或 `createExamination` → 发起 JSON POST 请求至 `/admin/dailyAnswer/updateExamination`（编辑）或 `/admin/dailyAnswer/createExamination`（新增）。 → 结果：按 `res.errno === 0` 弹出成功或警告提示；成功时调用 `returnBack()` 关闭当前页签并返回上一页。 （`src/views/activity/dailyQuestion/questionAdd.vue#L260-L271`, `src/api/dailyAnswer.js#L3-L5`, `src/api/dailyAnswer.js#L28-L30`）
+  2. 条件：根据 `params.id` 是否存在动态选择 `updateExamination` 或 `createExamination` → 发起 JSON POST 请求至 `/admin/dailyAnswer/updateExamination`（编辑）或 `/admin/dailyAnswer/createExamination`（新增）。（`callId`: activitySet__questionAdd__c004__createExamination, activitySet__questionAdd__c005__updateExamination） → 结果：按 `res.errno === 0` 弹出成功或警告提示；成功时调用 `returnBack()` 关闭当前页签并返回上一页。 （`src/views/activity/dailyQuestion/questionAdd.vue#L260-L271`, `src/api/dailyAnswer.js#L3-L5`, `src/api/dailyAnswer.js#L28-L30`）
 
 ### 关闭页签并返回上一页（`return_to_previous_page`）
 - **触发入口**：`返 回` / `@click="returnBack"`（`src/views/activity/dailyQuestion/questionAdd.vue#L88`）
@@ -73,7 +73,9 @@
 | `activitySet__questionAdd__c001__regionList` | getRegionArr | `GET /admin/region/regionList` | `c5a9e598ea4806caf3c3079800e3f3aa12b79326d4ef7f052db3dd00c3519d39` | else of if (this.$store.state.regionList.length) | `src/views/activity/dailyQuestion/questionAdd.vue#L165` |
 | `activitySet__questionAdd__c002__questionList` | getBank | `GET /admin/questionnaire/questionnaireList` | `382f333a5b3255a52f0bb4ab91334dcdb5c85ad2cbfdf8769318d72dd76b22af` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L200-L205` |
 | `activitySet__questionAdd__c003__dailyAnswerDetail` | 初始化/加载 | `GET /admin/dailyAnswer/detail` | `76fc17229e0bf0d57d8be8ad34ff029bf84b8c13af481d8d57d16ee7865e6ea4` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L215` |
-| `activitySet__questionAdd__c004__certList` | getCertList | `GET /admin/cert/certList` | `f8f4da8f6e2fde8c3b733f17e74c857015b5ead2af55d0b737dc456b5b2b4cb5` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L294` |
+| `activitySet__questionAdd__c004__createExamination` | 保 存 | `POST /admin/dailyAnswer/createExamination` | `b865b99f8c9bbcd9abd16af73a581d4d9fbcf17613a6255b9fb9ec9cd224957f` | else of if (params.id) | `src/views/activity/dailyQuestion/questionAdd.vue#L266` |
+| `activitySet__questionAdd__c005__updateExamination` | 保 存 | `POST /admin/dailyAnswer/updateExamination` | `fd1305919a6d5877338538ecc20cdd99018584d1ef5c8535974009e3619bc48b` | if (params.id) | `src/views/activity/dailyQuestion/questionAdd.vue#L266` |
+| `activitySet__questionAdd__c006__certList` | getCertList | `GET /admin/cert/certList` | `f8f4da8f6e2fde8c3b733f17e74c857015b5ead2af55d0b737dc456b5b2b4cb5` | - | `src/views/activity/dailyQuestion/questionAdd.vue#L294` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 
@@ -107,4 +109,4 @@
 
 ## 八、待核实项与不确定性
 
-- **[other]**（`refId=None`）：`submit()` 通过中间变量动态分派 API 函数（`let api = params.id ? updateApi : addApi; api(params)`），静态页面契约未将 `createExamination` 与 `updateExamination` 收录进 `apiCalls` 数组；经核对 `src/api/dailyAnswer.js`，二者分别对应 `POST /admin/dailyAnswer/createExamination` 与 `POST /admin/dailyAnswer/updateExamination`（JSON 请求体）。（`src/views/activity/dailyQuestion/questionAdd.vue#L260-L266`, `src/api/dailyAnswer.js#L3-L5`, `src/api/dailyAnswer.js#L28-L30`）
+- 无显式不确定项。

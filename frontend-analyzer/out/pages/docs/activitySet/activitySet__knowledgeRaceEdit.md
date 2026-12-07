@@ -29,8 +29,8 @@
 - 提交次数输入框设置 `type="number"`、`:min="1"`、`:max="100"`，保存时再做正整数及 `<= 100` 校验。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：1 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约解析的 1 个后端接口（`GET /admin/knowledgeRace/getKnowledgeRaceDetail`）位于 `xhy-api` 服务，经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 3 处前端调用点全部命中后端契约（共 3 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -44,7 +44,7 @@
 - **触发入口**：`保存` / `@click="save"`（`src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L54`）
 - **前置条件**：`title` 不能为空。；`partakeNum` 须满足 `positiveInteger(params.partakeNum)` 且不超过 `100`。
   1. 条件：点击「保存」按钮后 → 校验标题非空、提交次数为正整数且 `<= 100`，通过后调用 `fullTask.setCosUrl(params.introduction)` 将富文本内容上传并转换为 COS 地址（复用共享组件 `Editor` 编辑的内容）。 → 结果：完成表单前置校验与富文本 HTML 转存，若校验不通过则弹出对应 warning 中止提交。 （`src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L120-L136`）
-  2. 条件：前置校验与富文本转存完成后 → 按 `this.id` 是否存在动态选择 `updateKnowledgeRace` 或 `createKnowledgeRace` 提交竞赛表单（编辑时附加 `params.id`）。 → 结果：返回 `errno === 0` 时弹出 `$confirm` 询问是否返回上一级，点击「返回上级」调用 `returnBack()` 关闭页签并回退；失败时弹出 warning 提示。 （`src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L135-L152`）
+  2. 条件：前置校验与富文本转存完成后 → 按 `this.id` 是否存在动态选择 `updateKnowledgeRace` 或 `createKnowledgeRace` 提交竞赛表单（编辑时附加 `params.id`）。（`callId`: activitySet__knowledgeRaceEdit__c002__createKnowledgeRace, activitySet__knowledgeRaceEdit__c003__updateKnowledgeRace） → 结果：返回 `errno === 0` 时弹出 `$confirm` 询问是否返回上一级，点击「返回上级」调用 `returnBack()` 关闭页签并回退；失败时弹出 warning 提示。 （`src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L135-L152`）
 
 ### 点击返回关闭当前页签并退回上一页（`return_previous_page`）
 - **触发入口**：`返回` / `@click="returnBack"`（`src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L55`）
@@ -57,6 +57,8 @@
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | `activitySet__knowledgeRaceEdit__c001__getKnowledgeRaceDetail` | 初始化/加载 | `GET /admin/knowledgeRace/getKnowledgeRaceDetail` | `dfb85557190610615f024cbc74e4c8722897c9dcbabe2a2a5efe17aa1d35d8c0` | if (!this.id) return; | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L105-L108` |
+| `activitySet__knowledgeRaceEdit__c002__createKnowledgeRace` | 保存 | `POST /admin/knowledgeRace/createKnowledgeRace` | `9e102c24180ff9906a2cf14b605cdd823b09c65b2f5620db55146f2749077e29` | else of if (this.id) ; if (params.partakeNum > 100) return this.$message.warning('次数最多100次！') | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L139` |
+| `activitySet__knowledgeRaceEdit__c003__updateKnowledgeRace` | 保存 | `POST /admin/knowledgeRace/updateKnowledgeRace` | `71a1dfa2e1d233693fb5783c0f25e08fca37c171bb80116fe997c2f6306f105f` | if (this.id) ; if (params.partakeNum > 100) return this.$message.warning('次数最多100次！') | `src/views/activity/knowledgeRace/knowledgeRaceEdit.vue#L139` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

@@ -180,7 +180,22 @@ function collectResponseFieldAccesses(callPath, fnPath, relPath, lineOffset, unw
       return null;
     }
 
+    const savedUnwrappedByBlock = new Map();
+
     scopePath.traverse({
+      BlockStatement: {
+        enter(bp) {
+          if (bp.parentPath?.node?.type === 'IfStatement') {
+            savedUnwrappedByBlock.set(bp.node, isUnwrapped);
+          }
+        },
+        exit(bp) {
+          if (savedUnwrappedByBlock.has(bp.node)) {
+            isUnwrapped = savedUnwrappedByBlock.get(bp.node);
+            savedUnwrappedByBlock.delete(bp.node);
+          }
+        },
+      },
       AssignmentExpression: {
         enter(ap) {
           if (ap.node.start < afterPos) return;
@@ -575,65 +590,174 @@ function analyzeScriptAst(code, absFile, relPath, consoleRoot, envProd, lineOffs
       const { name: methodOrHook, fnPath } = findEnclosingMethodOrHook(p);
       const ev = makeEvidence(relPath, node.loc, lineOffset);
 
-      // 1) Check API imported function call (direct or via RequestCacheDecorator variable)
-      let apiInfo = null;
-      let cachedByDecorator = false;
-      if (callee.type === 'Identifier') {
-        if (apiImportMap[callee.name]) {
-          apiInfo = apiImportMap[callee.name];
-        } else if (decoratorWrappers[callee.name] && apiImportMap[decoratorWrappers[callee.name]]) {
-          apiInfo = apiImportMap[decoratorWrappers[callee.name]];
-          cachedByDecorator = true;
+      // 1) Check API imported function call (direct, RequestCacheDecorator, namespace, or local conditional/alias binding)
+      function resolveDirectApiExpr(expr) {
+        if (!expr) return null;
+        if (expr.type === 'Identifier') {
+          if (apiImportMap[expr.name]) {
+            return { apiInfo: apiImportMap[expr.name], cachedByDecorator: false, branchGuard: null };
+          }
+          if (decoratorWrappers[expr.name] && apiImportMap[decoratorWrappers[expr.name]]) {
+            return { apiInfo: apiImportMap[decoratorWrappers[expr.name]], cachedByDecorator: true, branchGuard: null };
+          }
+          return null;
         }
-      } else if (
-        callee.type === 'MemberExpression' &&
-        !callee.computed &&
-        callee.object.type === 'Identifier' &&
-        apiImportMap[callee.object.name]?.exportName === '*'
-      ) {
-        const propName = getStaticKey(callee.property);
-        apiInfo = {
-          apiExportRef: `${apiImportMap[callee.object.name].file}#${propName}`,
-          file: apiImportMap[callee.object.name].file,
-          exportName: propName,
-        };
+        if (
+          expr.type === 'MemberExpression' &&
+          !expr.computed &&
+          expr.object.type === 'Identifier' &&
+          apiImportMap[expr.object.name]?.exportName === '*'
+        ) {
+          const propName = getStaticKey(expr.property);
+          return {
+            apiInfo: {
+              apiExportRef: `${apiImportMap[expr.object.name].file}#${propName}`,
+              file: apiImportMap[expr.object.name].file,
+              exportName: propName,
+            },
+            cachedByDecorator: false,
+            branchGuard: null,
+          };
+        }
+        return null;
       }
 
-      if (apiInfo) {
-        const locKey = `${apiInfo.apiExportRef}@${node.start}`;
-        if (!seenCallLocs.has(locKey)) {
-          seenCallLocs.add(locKey);
-          const unwrappedByResFn = Boolean(
-            p.parentPath?.node?.type === 'CallExpression' &&
-            p.parentPath.node.callee?.type === 'MemberExpression' &&
-            getStaticKey(p.parentPath.node.callee.property) === 'resFn'
-          );
-          const literalArgs = node.arguments.map((a) => {
-            const s = getStringLiteral(a);
-            if (s !== null) return s;
-            if (a.type === 'NumericLiteral') return a.value;
-            return null;
-          });
-          const guard = extractLocalInvocationGuard(p, fnPath, code);
-          const reqFields = extractObjKeysInScope(node.arguments[0], p.scope, node.start);
-          const respFields = collectResponseFieldAccesses(p, fnPath, relPath, lineOffset, unwrappedByResFn);
-          apiCallSites.push({
-            callStyle: relPath.includes('/mixins/') || relPath.includes('Mixin') ? 'mixin_api' : (relPath.startsWith('src/store/') ? 'store_action' : 'api_module'),
-            apiExportRef: apiInfo.apiExportRef,
-            directHttp: null,
-            methodOrHook,
-            invocationGuard: guard,
-            unwrappedByResFn,
-            cachedByDecorator,
-            literalArgs,
-            requestFieldsPassed: reqFields,
-            responseFieldsAccessed: respFields,
-            evidence: [ev],
-            line: (node.loc?.start?.line || 1) + lineOffset,
-          });
-          // Track COS upload helper calls as external capability
-          if (apiInfo.file === 'src/api/cos.js' && /upload/i.test(apiInfo.exportName || '')) {
-            externalCapabilities.push({ kind: 'cos_upload', detail: `调用 ${apiInfo.apiExportRef}`, evidence: [ev] });
+      function extractEnclosingIfGuard(nodePath, scopeFnPath) {
+        const guards = [];
+        let cur = nodePath.parentPath;
+        while (cur && cur !== scopeFnPath) {
+          const n = cur.node;
+          if (n.type === 'IfStatement') {
+            const testCode = code.slice(n.test.start, n.test.end).replace(/\s+/g, ' ').trim();
+            const inAlternate = cur.get('alternate')?.isAncestor(nodePath) || cur.get('alternate') === nodePath;
+            guards.unshift(inAlternate ? `else of if (${testCode})` : `if (${testCode})`);
+          }
+          cur = cur.parentPath;
+        }
+        return guards.length > 0 ? guards.join(' ; ') : null;
+      }
+
+      function combineGuards(primary, secondary) {
+        const seen = new Set();
+        const parts = [];
+        for (const chunk of [primary, secondary]) {
+          if (!chunk) continue;
+          for (const seg of chunk.split(' ; ')) {
+            const s = seg.trim();
+            if (s && !seen.has(s)) {
+              seen.add(s);
+              parts.push(s);
+            }
+          }
+        }
+        if (parts.length === 0) return null;
+        const joined = parts.join(' ; ');
+        if (joined.length <= 220) return joined;
+        // Always keep primary branch selector intact when truncating trailing guards
+        if (primary && primary.length < 210) {
+          return `${joined.slice(0, 217)}...`;
+        }
+        return `${joined.slice(0, 217)}...`;
+      }
+
+      function resolveApiCandidates(expr, curScope, callPos, depth = 0, seenBindings = new Set()) {
+        if (!expr || depth > 5) return [];
+        const direct = resolveDirectApiExpr(expr);
+        if (direct) return [direct];
+
+        if (expr.type === 'ConditionalExpression') {
+          const testCode = code.slice(expr.test.start, expr.test.end).replace(/\s+/g, ' ').trim();
+          const consGuard = `if (${testCode})`;
+          const altGuard = `else of if (${testCode})`;
+          const cons = resolveApiCandidates(expr.consequent, curScope, callPos, depth + 1, seenBindings).map((c) => ({
+            ...c,
+            branchGuard: combineGuards(consGuard, c.branchGuard),
+          }));
+          const alt = resolveApiCandidates(expr.alternate, curScope, callPos, depth + 1, seenBindings).map((c) => ({
+            ...c,
+            branchGuard: combineGuards(altGuard, c.branchGuard),
+          }));
+          return [...cons, ...alt];
+        }
+
+        if (expr.type === 'LogicalExpression' && (expr.operator === '||' || expr.operator === '&&' || expr.operator === '??')) {
+          return [
+            ...resolveApiCandidates(expr.left, curScope, callPos, depth + 1, seenBindings),
+            ...resolveApiCandidates(expr.right, curScope, callPos, depth + 1, seenBindings),
+          ];
+        }
+
+        if (expr.type === 'Identifier' && curScope) {
+          const binding = curScope.getBinding(expr.name);
+          if (!binding || !binding.path || seenBindings.has(binding)) return [];
+          if (binding.path.node?.type !== 'VariableDeclarator') return [];
+          // Restrict to same enclosing function/hook (avoid cross-method aliasing)
+          if (fnPath && !binding.path.findParent((anc) => anc === fnPath)) return [];
+          const nextSeen = new Set(seenBindings);
+          nextSeen.add(binding);
+          const out = [];
+          if (binding.path.node.init && binding.path.node.start < callPos) {
+            const initGuard = extractEnclosingIfGuard(binding.path, fnPath);
+            for (const cand of resolveApiCandidates(binding.path.node.init, binding.path.scope, callPos, depth + 1, nextSeen)) {
+              out.push({ ...cand, branchGuard: combineGuards(cand.branchGuard, initGuard) });
+            }
+          }
+          for (const vp of binding.constantViolations || []) {
+            if (!vp.node || vp.node.start >= callPos) continue;
+            if (fnPath && !vp.findParent((anc) => anc === fnPath)) continue;
+            if (vp.node.type === 'AssignmentExpression' && vp.node.operator === '=' && vp.node.right) {
+              const assignGuard = extractEnclosingIfGuard(vp, fnPath);
+              for (const cand of resolveApiCandidates(vp.node.right, vp.scope, callPos, depth + 1, nextSeen)) {
+                out.push({ ...cand, branchGuard: combineGuards(assignGuard, cand.branchGuard) });
+              }
+            }
+          }
+          return out;
+        }
+
+        return [];
+      }
+
+      const resolvedApiList = resolveApiCandidates(callee, p.scope, node.start);
+
+      if (resolvedApiList.length > 0) {
+        const unwrappedByResFn = Boolean(
+          p.parentPath?.node?.type === 'CallExpression' &&
+          p.parentPath.node.callee?.type === 'MemberExpression' &&
+          getStaticKey(p.parentPath.node.callee.property) === 'resFn'
+        );
+        const literalArgs = node.arguments.map((a) => {
+          const s = getStringLiteral(a);
+          if (s !== null) return s;
+          if (a.type === 'NumericLiteral') return a.value;
+          return null;
+        });
+        const baseGuard = extractLocalInvocationGuard(p, fnPath, code);
+        const reqFields = extractObjKeysInScope(node.arguments[0], p.scope, node.start);
+        const respFields = collectResponseFieldAccesses(p, fnPath, relPath, lineOffset, unwrappedByResFn);
+        for (const { apiInfo, cachedByDecorator, branchGuard } of resolvedApiList) {
+          const locKey = `${apiInfo.apiExportRef}@${node.start}`;
+          if (!seenCallLocs.has(locKey)) {
+            seenCallLocs.add(locKey);
+            const guard = combineGuards(branchGuard, baseGuard);
+            apiCallSites.push({
+              callStyle: relPath.includes('/mixins/') || relPath.includes('Mixin') ? 'mixin_api' : (relPath.startsWith('src/store/') ? 'store_action' : 'api_module'),
+              apiExportRef: apiInfo.apiExportRef,
+              directHttp: null,
+              methodOrHook,
+              invocationGuard: guard,
+              unwrappedByResFn,
+              cachedByDecorator,
+              literalArgs,
+              requestFieldsPassed: reqFields,
+              responseFieldsAccessed: respFields,
+              evidence: [ev],
+              line: (node.loc?.start?.line || 1) + lineOffset,
+            });
+            // Track COS upload helper calls as external capability
+            if (apiInfo.file === 'src/api/cos.js' && /upload/i.test(apiInfo.exportName || '')) {
+              externalCapabilities.push({ kind: 'cos_upload', detail: `调用 ${apiInfo.apiExportRef}`, evidence: [ev] });
+            }
           }
         }
         return;

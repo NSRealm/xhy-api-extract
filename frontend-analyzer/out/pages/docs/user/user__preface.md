@@ -31,8 +31,8 @@
 - 底部「下一页」按钮仅在 `activeName !== 'applyImg'` 时显示。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：2 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约解析的 2 个后端查询接口（以及保存时动态分发的入会说明新增/更新接口）均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：4 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 4 处前端调用点全部命中后端契约（共 4 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -56,7 +56,7 @@
 ### 提交保存入会申请说明或返回上一页（`save_join_preface_and_return`）
 - **触发入口**：`提交 / 返回` / `@click="save" / @click="returnBack"`（`src/views/member/audit/preface.vue#L64-L65`）
 - **前置条件**：无前端必填阻断。
-  1. 条件：点击「提交」时 → 通过 `fullTask.setCosUrl` 将 `introduction`、`conclusion`、`membershipNotice` 上传至 COS，并按 `this.id` 是否存在动态选择 `userApplyDescUpdate`（`POST /admin/user_apply_config/updateApplyDescribe`）或 `userApplyDescAdd`（`POST /admin/user_apply_config/addApplyDescribe`）提交保存。 → 结果：根据 `res.errno === 0` 展示成功或警告提示。 （`src/views/member/audit/preface.vue#L185-L205`, `src/api/member.js#L475-L486`）
+  1. 条件：点击「提交」时 → 通过 `fullTask.setCosUrl` 将 `introduction`、`conclusion`、`membershipNotice` 上传至 COS，并按 `this.id` 是否存在动态选择 `userApplyDescUpdate`（`POST /admin/user_apply_config/updateApplyDescribe`）或 `userApplyDescAdd`（`POST /admin/user_apply_config/addApplyDescribe`）提交保存。（`callId`: user__preface__c003__userApplyDescAdd, user__preface__c004__userApplyDescUpdate） → 结果：根据 `res.errno === 0` 展示成功或警告提示。 （`src/views/member/audit/preface.vue#L185-L205`, `src/api/member.js#L475-L486`）
   2. 条件：仅在首次新增（`!this.id`）保存响应返回后 → 自动执行 `getDetail()` 调用 `userApplyDescDetail` 回填后端生成的 `id` 与最新说明数据。（`callId`: user__preface__c002__userApplyDescDetail） → 结果：同步记录 `id` 以确保后续提交走更新接口。 （`src/views/member/audit/preface.vue#L203`, `src/views/member/audit/preface.vue#L152-L166`）
   3. 条件：点击「返回」按钮时 → 调用混入 `mixin.js` 的 `returnBack()` 关闭当前标签页并回退至上一路由。 → 结果：离开当前编辑页返回上游页面。 （`src/views/member/audit/preface.vue#L65`, `src/common/mixin.js#L423-L426`）
 
@@ -67,6 +67,8 @@
 | --- | --- | --- | --- | --- | --- |
 | `user__preface__c001__describe` | 示例 | `GET /admin/user_apply_config/describe/template` | `88dac381a10d53b7a6661cc3fc0b4dcdf54334ee8a55bc47c9371a843673d053` | - | `src/views/member/audit/preface.vue#L139` |
 | `user__preface__c002__userApplyDescDetail` | 初始化/加载 | `GET /admin/user_apply_config/getApplyDescribeDetail` | `68f913f23b95e4b6f1183c000a440df8254159572cb2a929862a3f80130e54f6` | - | `src/views/member/audit/preface.vue#L153-L155` |
+| `user__preface__c003__userApplyDescAdd` | 提交 | `POST /admin/user_apply_config/addApplyDescribe` | `bcc89a3736e9bae2d2334ebb87906bcc3b2536dcfe53910d7aa625e4ca04e710` | else of if (this.id) | `src/views/member/audit/preface.vue#L201` |
+| `user__preface__c004__userApplyDescUpdate` | 提交 | `POST /admin/user_apply_config/updateApplyDescribe` | `74fc1da497497d6160fd743c313dea535fa2e2bc40e277a4c4dc564ab07f7434` | if (this.id) | `src/views/member/audit/preface.vue#L201` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

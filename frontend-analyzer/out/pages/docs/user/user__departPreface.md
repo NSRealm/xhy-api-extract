@@ -30,8 +30,8 @@
 - 底部「下一页」按钮仅在 `activeName !== 'applyImg'`（非最后一页）时显示。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：1 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约解析的 1 个后端查询接口（以及保存时动态分发的退会说明新增/更新接口）均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 3 处前端调用点全部命中后端契约（共 3 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -53,7 +53,7 @@
 ### 提交保存退会申请说明与背景图（`save_depart_preface`）
 - **触发入口**：`提交` / `@click="save"`（`src/views/member/audit/departPreface.vue#L60`）
 - **前置条件**：可在任意页签直接点击提交，无必填项前端阻断。
-  1. 条件：点击「提交」后 → 通过 `fullTask.setCosUrl` 将 `introduction`、`conclusion`、`membershipNotice` 富文本转存 COS 地址，再按 `!XhyUtils.isIdEmpty(this.id)` 动态选择 `departApplyDescUpdate`（`POST /admin/memberDepartApplyType/updateDescribe`）或 `departApplyDescAdd`（`POST /admin/memberDepartApplyType/addDescribe`）提交保存。 → 结果：根据 `res.errno === 0` 展示成功或警告提示。 （`src/views/member/audit/departPreface.vue#L143-L164`, `src/api/member.js#L1302-L1312`）
+  1. 条件：点击「提交」后 → 通过 `fullTask.setCosUrl` 将 `introduction`、`conclusion`、`membershipNotice` 富文本转存 COS 地址，再按 `!XhyUtils.isIdEmpty(this.id)` 动态选择 `departApplyDescUpdate`（`POST /admin/memberDepartApplyType/updateDescribe`）或 `departApplyDescAdd`（`POST /admin/memberDepartApplyType/addDescribe`）提交保存。（`callId`: user__departPreface__c002__departApplyDescAdd, user__departPreface__c003__departApplyDescUpdate） → 结果：根据 `res.errno === 0` 展示成功或警告提示。 （`src/views/member/audit/departPreface.vue#L143-L164`, `src/api/member.js#L1302-L1312`）
   2. 条件：仅在首次新增保存（`!hasId`）请求返回后 → 自动重新执行 `getDetail()` 调用 `departApplyDescDetail` 回填后端生成的记录 `id` 与最新内容。（`callId`: user__departPreface__c001__departApplyDescDetail） → 结果：后续再次点击提交时将携带 `id` 走更新接口。 （`src/views/member/audit/departPreface.vue#L161`, `src/views/member/audit/departPreface.vue#L111-L126`）
 
 ### 关闭当前标签页并返回上一页（`return_previous_page`）
@@ -67,6 +67,8 @@
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | `user__departPreface__c001__departApplyDescDetail` | 初始化/加载 | `GET /admin/memberDepartApplyType/getDescribe` | `33927fdd891c9378bbc60996b8c9b220c93e76db5b3a078db4034ab13c4e1b57` | - | `src/views/member/audit/departPreface.vue#L112-L114` |
+| `user__departPreface__c002__departApplyDescAdd` | 提交 | `POST /admin/memberDepartApplyType/addDescribe` | `118dfed903985ce269b0ef3623ae8b469ffdc1e6b1d7ca6d097057e7be0ee6b1` | else of if (hasId) | `src/views/member/audit/departPreface.vue#L159` |
+| `user__departPreface__c003__departApplyDescUpdate` | 提交 | `POST /admin/memberDepartApplyType/updateDescribe` | `a109888dc12e70a43574e8b306f3443affccd78cce04c928773bb36e5abf3b75` | if (hasId) | `src/views/member/audit/departPreface.vue#L159` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

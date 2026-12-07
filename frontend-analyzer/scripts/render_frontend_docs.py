@@ -62,11 +62,18 @@ def render_page_markdown(contract: dict, narrative: dict) -> str:
     else:
         lines.append("- 无显著页内权限/版本门控。")
 
+    if narrative["entryAndVisibility"]["backendAuthSummary"]:
+        auth_summary_text = narrative["entryAndVisibility"]["backendAuthSummary"]
+    elif contract["apiCalls"] and ba["matchedBackendRouteCount"] == 0:
+        auth_summary_text = f"本页存在 {len(contract['apiCalls'])} 处前端接口调用，但均未匹配到后端契约路由，暂无法基于后端契约断言服务端鉴权策略。"
+    else:
+        auth_summary_text = "无直接后端接口调用"
+
     lines.extend([
         "",
         "### 2.4 后端接口鉴权关联（`backendAuthRef`）",
         f"- 命中后端路由数：{ba['matchedBackendRouteCount']} · 观测鉴权级别：{', '.join(f'`{x}`' for x in ba['authLevelsObserved']) or '无'}",
-        f"- 说明：{narrative['entryAndVisibility']['backendAuthSummary'] or '无直接后端接口调用'}",
+        f"- 说明：{auth_summary_text}",
         "",
         "## 三、首屏初始化序列",
         "",
@@ -106,12 +113,16 @@ def render_page_markdown(contract: dict, narrative: dict) -> str:
             "| --- | --- | --- | --- | --- | --- |",
         ])
         consumed_rows = []
+        def md_cell(val: str) -> str:
+            return str(val).replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+
         for c in contract["apiCalls"]:
             eff = c["effectiveRequest"]
             rids = ", ".join(f"`{rid}`" for rid in c["backendMatch"]["routeIds"]) or f"`{c['backendMatch']['status']}`"
-            guard = (c["invocationGuard"] or "-").replace("|", "\\|")
-            trig = c["invokedFrom"]["triggerLabel"] or c["invokedFrom"]["methodOrHook"]
-            lines.append(f"| `{c['callId']}` | {trig} | `{eff['httpMethod']} {c['normalizedPath'] or c['rawUrlExpr']}` | {rids} | {guard} | `{c['evidence'][0]}` |")
+            guard = md_cell(c["invocationGuard"] or "-")
+            trig = md_cell(c["invokedFrom"]["triggerLabel"] or c["invokedFrom"]["methodOrHook"])
+            path_expr = md_cell(c["normalizedPath"] or c["rawUrlExpr"] or "-")
+            lines.append(f"| `{c['callId']}` | {trig} | `{eff['httpMethod']} {path_expr}` | {rids} | {guard} | `{c['evidence'][0]}` |")
             for rf in c.get("responseFieldsConsumed") or []:
                 raw_p = f"`{rf['rawResponsePath']}`" if rf.get("rawResponsePath") else "`<untraceable>`"
                 view_p = f"`{rf['viewFieldPath']}`" if rf.get("viewFieldPath") else "-"

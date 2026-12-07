@@ -147,7 +147,7 @@
   - `comp__components__xhyForm__multForm__multForm`（`src/components/xhyForm/multForm/multForm.vue`，确定性：`conditional`）
   - `comp__components__xhyForm__editFormAnswer__editFormAnswer`（`src/components/xhyForm/editFormAnswer/editFormAnswer.vue`，确定性：`conditional`）
   - `comp__components__user__tagBox`（`src/components/user/tagBox.vue`，确定性：`conditional`）
-  - `comp__components__aboutMember__memberView__memberArchives`（`src/components/aboutMember/memberView/memberArchives.vue`，确定性：`confirmed`）
+  - `comp__components__aboutMember__memberView__memberArchives`（`src/components/aboutMember/memberView/memberArchives.vue`，确定性：`conditional`）
   - `comp__components__aboutMember__memberView__memberProcess`（`src/components/aboutMember/memberView/memberProcess.vue`，确定性：`confirmed`）
   - `comp__components__aboutMember__memberView__updateRecord`（`src/components/aboutMember/memberView/updateRecord.vue`，确定性：`conditional`）
   - `comp__components__aboutMember__memberView__memberPayRecord`（`src/components/aboutMember/memberView/memberPayRecord.vue`，确定性：`conditional`）

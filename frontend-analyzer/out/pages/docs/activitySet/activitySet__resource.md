@@ -29,8 +29,8 @@
 - 表格「组间可见」「组内可见」两列使用受控 `<el-switch :value="!!row.groupVisible">` / `<el-switch :value="!!row.groupInsideVisible">`，由外层 `<span @click.stop>` 拦截点击先弹出二次确认框，确认且接口成功后才更新状态。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：5 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页关联的 5 个后端接口分布在 `xhy-api`（3 个）与 `xhy-info-service`（2 个）两个服务，统一经 Spring Security `AuthenticationFilter` + `TokenAuthenticationManager` 校验 Bearer Token 身份；请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：6 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 8 处前端调用点全部命中后端契约（对应 6 条去重后端路由，属跨 2 个后端服务：`xhy-api`（4 条）、`xhy-info-service`（2 条）），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -42,7 +42,7 @@
 ### 切换资源的组间可见或组内可见状态（`toggle_resource_visibility`）
 - **触发入口**：`组间可见开关 / 组内可见开关` / `@click.stop="hasGroupVisible(row, $index)" / @click.stop="hasGroupInsideVisible(row, $index)"`（`src/views/activity/activityList/banquet/resource.vue#L15-L28`）
 - **前置条件**：需通过 `$confirm` 二次确认开启或关闭对应可见性。
-  1. 条件：用户确认切换操作后 → `toggleVisibility` 构造 `{ id: row.id, [propName]: !row[propName] }`（`propName` 为 `groupVisible` 或 `groupInsideVisible`）并调用 `updateResource` 提交变更。（`callId`: activitySet__resource__c003__updateResource） → 结果：展示返回消息；若 `res.errno === 0`，使用 `this.$set(this.list, index, ...)` 原地更新该行开关状态。 （`src/views/activity/activityList/banquet/resource.vue#L141-L165`）
+  1. 条件：用户确认切换操作后 → `toggleVisibility` 构造 `{ id: row.id, [propName]: !row[propName] }`（`propName` 为 `groupVisible` 或 `groupInsideVisible`）并调用 `updateResource` 提交变更。（`callId`: activitySet__resource__c003__updateResource, activitySet__resource__c008__updateResource） → 结果：展示返回消息；若 `res.errno === 0`，使用 `this.$set(this.list, index, ...)` 原地更新该行开关状态。 （`src/views/activity/activityList/banquet/resource.vue#L141-L165`）
 
 ### 通过地图选点弹窗更新资源定位经纬度（`set_resource_map_location`）
 - **触发入口**：`定位选点 / 地图选点确认` / `@click="setAdress(scope.row)" / @confirm="confirm"`（`src/views/activity/activityList/banquet/resource.vue#L33`, `src/views/activity/activityList/banquet/resource.vue#L68`）
@@ -56,7 +56,7 @@
 - **前置条件**：点击「编辑」且原记录已绑定 `row.resourceLink` 时会自动回显对应文章标题；远程搜索引导文章需输入非空白关键词。
   1. 条件：点击「编辑」且 `row.resourceLink` 存在时 → `edit(row)` 回填 `id`、`resourceName`、`agendaId`（`'0'` 转为 `-1`）与 `resourceLink`，并调用 `getArticleListByIds()` 传入 `shId` 与 `ids: row.resourceLink` 请求 `articleListByIds` 回显关联文章选项。（`callId`: activitySet__resource__c006__articleListByIds） → 结果：将返回文章的 `id` 转为 `Number` 后填充 `articleList`，使下拉框正确显示已选文章标题。 （`src/views/activity/activityList/banquet/resource.vue#L191-L207`, `src/views/activity/activityList/banquet/resource.vue#L227-L241`）
   2. 条件：在弹窗「资源引导链接」下拉框输入非空文章标题关键词时 → `querySearchAsync(queryString)` 清空旧列表，传入 `shId`、`page=1`、`limit=100`、`title: queryString` 与 `publishStatus=1` 调用 `getDistinctList` 远程搜索已发布文章。（`callId`: activitySet__resource__c005__getDistinctList） → 结果：更新 `articleList` 候选列表供管理员选择绑定引导文章。 （`src/views/activity/activityList/banquet/resource.vue#L54-L60`, `src/views/activity/activityList/banquet/resource.vue#L209-L225`）
-  3. 条件：点击弹窗「确 定」（带 `v-prevent-re-click`）提交保存时 → `submit()` 组装参数（空 `resourceLink` 转为 `0`，`agendaId === -1` 转为 `'0'`），根据 `params.id` 是否存在动态调用 `updateResource`（编辑）或 `createResource`（新增）。 → 结果：弹出操作结果提示；成功时关闭弹窗（`vis = false`）。 （`src/views/activity/activityList/banquet/resource.vue#L243-L260`）
+  3. 条件：点击弹窗「确 定」（带 `v-prevent-re-click`）提交保存时 → `submit()` 组装参数（空 `resourceLink` 转为 `0`，`agendaId === -1` 转为 `'0'`），根据 `params.id` 是否存在动态调用 `updateResource`（编辑）或 `createResource`（新增）。（`callId`: activitySet__resource__c007__createResource） → 结果：弹出操作结果提示；成功时关闭弹窗（`vis = false`）。 （`src/views/activity/activityList/banquet/resource.vue#L243-L260`）
   4. 条件：仅在新增或编辑提交返回 `res.errno === 0` 时 → 重新调用 `getList()` 刷新资源表格。（`callId`: activitySet__resource__c001__resourceList） → 结果：列表同步展示新建或更新后的资源记录。 （`src/views/activity/activityList/banquet/resource.vue#L255-L258`）
 
 ### 跳转资源排座分配页或返回上一页（`navigate_allocation_or_return`）
@@ -75,6 +75,8 @@
 | `activitySet__resource__c004__updateResource` | map-dialog | `POST /admin/banquet/updateResource` | `becaf324caa9808cbf4fbe2ce37260463125654f1f1c3466ca164ba7bd7580a3` | - | `src/views/activity/activityList/banquet/resource.vue#L182` |
 | `activitySet__resource__c005__getDistinctList` | querySearchAsync | `GET /admin/infoApp/article/getDistinctList` | `d6410cee7076e153a9237b6abc277ab8d98f29a982df2b87e642a148bab02c19` | if (!queryString.trim()) return; | `src/views/activity/activityList/banquet/resource.vue#L221` |
 | `activitySet__resource__c006__articleListByIds` | getArticleListByIds | `GET /admin/infoApp/article/getListByIds` | `65b2107502a2113cac4bec97e7b6242581a4db2dbfd860cfb47358f634fbdf5f` | if(!this.row.resourceLink) return | `src/views/activity/activityList/banquet/resource.vue#L229` |
+| `activitySet__resource__c007__createResource` | 确 定 | `POST /admin/banquet/createResource` | `7e43d9156d327022366c5e58c2ce21d5c6fd422366f2eb41007aad10de2df268` | else of if (params.id) | `src/views/activity/activityList/banquet/resource.vue#L253` |
+| `activitySet__resource__c008__updateResource` | 确 定 | `POST /admin/banquet/updateResource` | `becaf324caa9808cbf4fbe2ce37260463125654f1f1c3466ca164ba7bd7580a3` | if (params.id) | `src/views/activity/activityList/banquet/resource.vue#L253` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

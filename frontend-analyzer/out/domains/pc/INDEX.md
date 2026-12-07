@@ -9,8 +9,8 @@
 | --- | --- | --- | --- | --- | ---: | ---: | ---: |
 | `pc` | `layout` | `/pc` | 平台官网 | `BRANCHED` | 0 | 1 | 0/0 |
 | `pc__ColumnEdit` | `page` | `/pc/ColumnEdit` | 平台官网 > 编辑栏目 | `BRANCHED` | 5 | 1 | 2/2 |
-| `pc__ExpandEdit` | `page` | `/pc/ExpandEdit` | 平台官网 > 编辑栏目文章 | `BRANCHED` | 1 | 5 | 1/1 |
-| `pc__articleCategories` | `page` | `/pc/articleCategories` | 平台官网 > 文章栏目 | `BRANCHED` | 5 | 1 | 1/2 |
-| `pc__homeSet` | `page` | `/pc/homeSet` | 平台官网 > 网页配置 | `COMPLEX` | 18 | 4 | 1/2 |
-| `pc__moduleList` | `page` | `/pc/moduleList` | 平台官网 > 功能模块 | `BRANCHED` | 1 | 0 | 0/2 |
-| `pc__navBarList` | `page` | `/pc/navBarList` | 平台官网 > 导航栏管理 | `COMPLEX` | 4 | 1 | 1/4 |
+| `pc__ExpandEdit` | `page` | `/pc/ExpandEdit` | 平台官网 > 编辑栏目文章 | `BRANCHED` | 3 | 5 | 1/1 |
+| `pc__articleCategories` | `page` | `/pc/articleCategories` | 平台官网 > 文章栏目 | `COMPLEX` | 7 | 1 | 1/2 |
+| `pc__homeSet` | `page` | `/pc/homeSet` | 平台官网 > 网页配置 | `COMPLEX` | 20 | 4 | 1/2 |
+| `pc__moduleList` | `page` | `/pc/moduleList` | 平台官网 > 功能模块 | `BRANCHED` | 3 | 0 | 0/2 |
+| `pc__navBarList` | `page` | `/pc/navBarList` | 平台官网 > 导航栏管理 | `COMPLEX` | 6 | 1 | 1/4 |

@@ -29,8 +29,8 @@
 - 新增/编辑弹窗标题依据 `typeForm.id ? '修改分类' : '添加分类'` 动态切换。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约解析到的 3 个后端接口均归属 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；全局 Axios 封装自动注入 `shId` / `branchId` 公共参数并附加 MD5 请求签名。
+- 命中后端路由数：4 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 5 处前端调用点全部命中后端契约（对应 4 条去重后端路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -46,13 +46,13 @@
 - **触发入口**：`新建类型 / 编辑 -> 保 存` / `@click="add()" / @click.stop="update(scope.row)" -> @click="save"`（`src/views/member/memberFollow/memberFollowType.vue#L8`, `src/views/member/memberFollow/memberFollowType.vue#L32`, `src/views/member/memberFollow/memberFollowType.vue#L44-L60`）
 - **前置条件**：编辑模式需目标行存在 `row.id`。；保存前必须填写非空分类名称 `typeForm.typeName`。
   1. 条件：点击「新建类型」或行内「编辑」时 → 新建时初始化 `typeForm = { typeName: '', isOpen: false }`，编辑时回填 `{ id, typeName, isOpen }`，打开分类弹窗 `vis = true`。 → 结果：展示分类名称输入与启用状态开关表单（点击「取 消」关闭弹窗）。 （`src/views/member/memberFollow/memberFollowType.vue#L44-L60`, `src/views/member/memberFollow/memberFollowType.vue#L115-L130`）
-  2. 条件：点击「保 存」且 `typeForm.typeName` 非空时 → 执行 `save()`，按 `this.typeForm.id` 是否存在动态选取 `memberFollowTypeUpdate`（编辑）或 `memberFollowTypeCreate`（新增），携带 `{ shId, ...this.typeForm }` 提交保存。 → 结果：根据 `res.errno === 0` 展示成功或警告提示；成功时关闭弹窗并调用 `getList()` 刷新列表。 （`src/views/member/memberFollow/memberFollowType.vue#L144-L155`）
+  2. 条件：点击「保 存」且 `typeForm.typeName` 非空时 → 执行 `save()`，按 `this.typeForm.id` 是否存在动态选取 `memberFollowTypeUpdate`（编辑）或 `memberFollowTypeCreate`（新增），携带 `{ shId, ...this.typeForm }` 提交保存。（`callId`: user__memberFollowType__c003__memberFollowTypeCreate） → 结果：根据 `res.errno === 0` 展示成功或警告提示；成功时关闭弹窗并调用 `getList()` 刷新列表。 （`src/views/member/memberFollow/memberFollowType.vue#L144-L155`）
   3. 条件：仅在保存返回 `res.errno === 0` 时 → 重新执行 `getList()` 拉取最新分类列表。（`callId`: user__memberFollowType__c001__memberFollowTypeList） → 结果：列表同步展示新增或修改后的分类信息。 （`src/views/member/memberFollow/memberFollowType.vue#L151-L154`）
 
 ### 行内切换跟进分类启用状态（`toggle_follow_type_open`）
 - **触发入口**：`是否启用开关` / `@click.stop="open(row)"`（`src/views/member/memberFollow/memberFollowType.vue#L24-L26`）
 - **前置条件**：需在 `$confirm` 二次确认弹窗中点击确认。
-  1. 条件：点击开关外层 `span` 并确认弹窗后 → 调用 `memberFollowTypeUpdate({ ...row, shId, isOpen: !row.isOpen })` 提交启用状态取反。（`callId`: user__memberFollowType__c003__memberFollowTypeUpdate） → 结果：按 `res.errno === 0` 弹出成功或警告提示；成功时调用 `getList()` 刷新列表。 （`src/views/member/memberFollow/memberFollowType.vue#L156-L171`）
+  1. 条件：点击开关外层 `span` 并确认弹窗后 → 调用 `memberFollowTypeUpdate({ ...row, shId, isOpen: !row.isOpen })` 提交启用状态取反。（`callId`: user__memberFollowType__c005__memberFollowTypeUpdate, user__memberFollowType__c004__memberFollowTypeUpdate） → 结果：按 `res.errno === 0` 弹出成功或警告提示；成功时调用 `getList()` 刷新列表。 （`src/views/member/memberFollow/memberFollowType.vue#L156-L171`）
   2. 条件：仅在 `memberFollowTypeUpdate` 返回 `res.errno === 0` 时 → 重新调用 `getList()` 刷新分类列表。（`callId`: user__memberFollowType__c001__memberFollowTypeList） → 结果：表格中「是否启用」开关同步最新状态。 （`src/views/member/memberFollow/memberFollowType.vue#L168-L170`）
 
 ### 删除自定义跟进分类（`delete_follow_type`）
@@ -77,7 +77,9 @@
 | --- | --- | --- | --- | --- | --- |
 | `user__memberFollowType__c001__memberFollowTypeList` | 初始化/加载 | `GET /admin/memberFollow/type/list` | `ad40cb3d5fb8c0188219bc8755cebf27b2c4711dcd74d0be1f4a3b9580f7fe33` | - | `src/views/member/memberFollow/memberFollowType.vue#L102` |
 | `user__memberFollowType__c002__memberFollowTypeDelete` | 删除 | `POST /admin/memberFollow/type/delete` | `f681a926007af4254c7f4fda1f030d08087ac7aaa581f8caf746e2fe67497bc5` | if(!row.id) return; | `src/views/member/memberFollow/memberFollowType.vue#L137` |
-| `user__memberFollowType__c003__memberFollowTypeUpdate` | span | `POST /admin/memberFollow/type/update` | `4ba79602ddff3ee6d8ef17225c0c0f25198b3abad1021944b50f7423e59f0e17` | - | `src/views/member/memberFollow/memberFollowType.vue#L166` |
+| `user__memberFollowType__c003__memberFollowTypeCreate` | 保 存 | `POST /admin/memberFollow/type/create` | `9cfe2baa505dfeb5e58cd40d8ac827468ac8519639cb130e489ddf1689a35cb6` | else of if (this.typeForm.id) ; if (!this.typeForm.typeName) return this.$message.warning('请输入分类名称') | `src/views/member/memberFollow/memberFollowType.vue#L149` |
+| `user__memberFollowType__c004__memberFollowTypeUpdate` | 保 存 | `POST /admin/memberFollow/type/update` | `4ba79602ddff3ee6d8ef17225c0c0f25198b3abad1021944b50f7423e59f0e17` | if (this.typeForm.id) ; if (!this.typeForm.typeName) return this.$message.warning('请输入分类名称') | `src/views/member/memberFollow/memberFollowType.vue#L149` |
+| `user__memberFollowType__c005__memberFollowTypeUpdate` | span | `POST /admin/memberFollow/type/update` | `4ba79602ddff3ee6d8ef17225c0c0f25198b3abad1021944b50f7423e59f0e17` | - | `src/views/member/memberFollow/memberFollowType.vue#L166` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

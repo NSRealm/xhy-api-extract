@@ -32,14 +32,14 @@
 - 内嵌子组件 `TaskMemberTable` 内：仅 `v-if="type === 'unfinished'"` 渲染多选列与单条消息通知入口（单位会员 `v-if="type === 'unfinished' && isMemberCompany(scope.row)"` 即 `subjectType === 1 && memberType === 2` 显示「通知代表人 / 通知联络人」下拉，其余 `v-else-if="type === 'unfinished'"` 显示「消息通知」按钮）；仅 `v-if="type === 'finished'"` 渲染「完成人」「完成时间」列；执行主体名称仅在 `canOpenMember(row)`（`subjectType === 1 && !isIdEmpty(row.subjectId)`）时高亮可点击打开会员抽屉。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：7 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页（含内嵌本地子组件 `TaskMemberTable`）在契约中匹配的 7 个后端接口均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；请求由全局 Axios 自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：9 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 9 处前端调用点全部命中后端契约（共 9 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
 1. **[created]** 条件：无条件 → 读取 `$route.query.id`，并调用 `getExecutorOptions()` 请求 `organizationList({ branchId: 0, needCount: true })` 加载可选组织架构及各组织成员数量。（覆盖 `callId`: activitySet__resolveGroupEdit__c001__organizationList）；结果：填充 `executorOptions` 供「按组织架构限定投票人」下拉选择，并渲染底部 `fixed-bottom-btn` 操作栏。 （证据：`src/views/activity/resolve/resolveGroupEdit.vue#L200-L205`, `src/views/activity/resolve/resolveGroupEdit.vue#L269-L286`）
 2. **[created]** 条件：仅在 `$route.query.id` 存在（编辑态）时 → 将 `id` 赋值给 `form.id` 并调用 `loadDetail()` 请求 `voteGroupDetail({ shId, groupId: this.form.id })` 获取表决分组详情与关联 `taskId`。（覆盖 `callId`: activitySet__resolveGroupEdit__c002__voteGroupDetail）；结果：回填表单字段（含 `groupName`、`voteStyle`、`watermarkText`、`voteLimit`、`passLimitMin`、`passLimitMax`、`resolveHandSigned`、`noAbstain`、`needVoteNote`、`orgId`、`limitByOrg`、`startTime`、`endTime`）与 `taskId`；在 `finally` 中置 `detailLoaded = true` 关闭加载提示。 （证据：`src/views/activity/resolve/resolveGroupEdit.vue#L272-L276`, `src/views/activity/resolve/resolveGroupEdit.vue#L295-L327`）
-3. **[created]** 条件：仅在编辑态 `form.id && taskId` 成立、内嵌子组件 `TaskMemberTable`（`unfinished` 与 `finished` 双 Tab）挂载创建时 → 两个 `TaskMemberTable` 实例各自执行 `fetchList()`：当 `sourceBizType === 'activityVote'` 时调用 `activityVoteExecutorList`，否则调用 `taskExecutorList`（本页未传 `sourceBizType` prop，默认空串走 `taskExecutorList` 分支）拉取对应 `executeStatus`（0=未完成 / 1=已完成）的执行主体分页列表。（覆盖 `callId`: activitySet__resolveGroupEdit__c003__activityVoteExecutorList, activitySet__resolveGroupEdit__c004__taskExecutorList）；结果：在 `xhy-table` 中渲染未完成与已完成执行主体名单，并通过 `@update:total` 回写两个 Tab 标题括号内的统计总数。 （证据：`src/views/activity/resolve/resolveGroupEdit.vue#L172-L188`, `src/views/notice/task/components/TaskMemberTable.vue#L16-L23`, `src/views/notice/task/components/TaskMemberTable.vue#L192-L194`, `src/views/notice/task/components/TaskMemberTable.vue#L213-L240`）
+3. **[created]** 条件：仅在编辑态 `form.id && taskId` 成立、内嵌子组件 `TaskMemberTable`（`unfinished` 与 `finished` 双 Tab）挂载创建时 → 两个 `TaskMemberTable` 实例各自执行 `fetchList()`：当 `sourceBizType === 'activityVote'` 时调用 `activityVoteExecutorList`，否则调用 `taskExecutorList`（本页未传 `sourceBizType` prop，默认空串走 `taskExecutorList` 分支）拉取对应 `executeStatus`（0=未完成 / 1=已完成）的执行主体分页列表。（覆盖 `callId`: activitySet__resolveGroupEdit__c005__activityVoteExecutorList, activitySet__resolveGroupEdit__c006__taskExecutorList）；结果：在 `xhy-table` 中渲染未完成与已完成执行主体名单，并通过 `@update:total` 回写两个 Tab 标题括号内的统计总数。 （证据：`src/views/activity/resolve/resolveGroupEdit.vue#L172-L188`, `src/views/notice/task/components/TaskMemberTable.vue#L16-L23`, `src/views/notice/task/components/TaskMemberTable.vue#L192-L194`, `src/views/notice/task/components/TaskMemberTable.vue#L213-L240`）
 
 ## 四、用户核心交互流
 
@@ -47,28 +47,28 @@
 - **触发入口**：`请选择组织 / 保 存` / `@change="onOrgChange" / @click="save"`（`src/views/activity/resolve/resolveGroupEdit.vue#L21-L28`, `src/views/activity/resolve/resolveGroupEdit.vue#L202`）
 - **前置条件**：分组名 `form.groupName` 非空且不能为「其他」；`form.voteLimit` 不能小于 0。；开启 `form.limitByOrg` 时必须选择组织 `form.orgId`。；赞成数区间 `passLimitMin` / `passLimitMax` 留空表示不限制，填写时必须为正整数且最少不能大于最多。
   1. 条件：新建态开启「按组织架构限定投票人」并选择组织时 → 执行 `onOrgChange(orgId)`，从 `executorOptions` 查找所选组织并自动将其成员数 `selectedOrg.count` 写入 `form.voteLimit`。 → 结果：自动同步应表决票数并保持该输入框禁用状态。 （`src/views/activity/resolve/resolveGroupEdit.vue#L287-L294`）
-  2. 条件：点击「保 存」并通过全部前置校验后 → 组装保存参数（空 `voteLimit` 转为 `-1`；非批量表决时 `passLimitMin`/`passLimitMax` 置空；编辑态且有 `taskId` 时附加 `taskId`），根据 `this.form.id` 三元选择 `updateGroup`（编辑）或 `addVoteGroup`（新增）提交。 → 结果：弹出后端返回提示，在 `finally` 重置 `saving = false`；保存成功（`errno === 0`）后调用 `returnBack()` 关闭页签并返回上一页。 （`src/views/activity/resolve/resolveGroupEdit.vue#L328-L375`, `src/api/resolve.js#L231-L237`）
+  2. 条件：点击「保 存」并通过全部前置校验后 → 组装保存参数（空 `voteLimit` 转为 `-1`；非批量表决时 `passLimitMin`/`passLimitMax` 置空；编辑态且有 `taskId` 时附加 `taskId`），根据 `this.form.id` 三元选择 `updateGroup`（编辑）或 `addVoteGroup`（新增）提交。（`callId`: activitySet__resolveGroupEdit__c003__addVoteGroup, activitySet__resolveGroupEdit__c004__updateGroup） → 结果：弹出后端返回提示，在 `finally` 重置 `saving = false`；保存成功（`errno === 0`）后调用 `returnBack()` 关闭页签并返回上一页。 （`src/views/activity/resolve/resolveGroupEdit.vue#L328-L375`, `src/api/resolve.js#L231-L237`）
 
 ### 搜索与分页查看关联表决任务的执行主体列表（`search_and_paginate_task_members`）
 - **触发入口**：`执行主体名称搜索框 / 搜索按钮 / 分页器` / `@clear="handleSearch" / @keyup.enter.native="handleSearch" / @click="handleSearch" / @current-change="handlePageChange" / @size-change="handleSizeChange"`（`src/views/notice/task/components/TaskMemberTable.vue#L4-L14`, `src/views/notice/task/components/TaskMemberTable.vue#L81-L90`）
 - **前置条件**：处于编辑态且该分组存在关联任务（`form.id && taskId`）。
-  1. 条件：触发搜索或修改每页条数时重置 `currentPage = 1`，翻页时切换目标页码；依据 `sourceBizType === 'activityVote'` 选择专用或通用接口 → 在 `TaskMemberTable` 内调用 `fetchList()`，分别按 `sourceBizType` 请求 `activityVoteExecutorList` 或 `taskExecutorList`（本页默认 `taskExecutorList`）。（`callId`: activitySet__resolveGroupEdit__c003__activityVoteExecutorList, activitySet__resolveGroupEdit__c004__taskExecutorList） → 结果：刷新当前 Tab 的执行主体表格数据并通过 `@update:total` 更新 Tab 计数。 （`src/views/notice/task/components/TaskMemberTable.vue#L197-L240`）
+  1. 条件：触发搜索或修改每页条数时重置 `currentPage = 1`，翻页时切换目标页码；依据 `sourceBizType === 'activityVote'` 选择专用或通用接口 → 在 `TaskMemberTable` 内调用 `fetchList()`，分别按 `sourceBizType` 请求 `activityVoteExecutorList` 或 `taskExecutorList`（本页默认 `taskExecutorList`）。（`callId`: activitySet__resolveGroupEdit__c005__activityVoteExecutorList, activitySet__resolveGroupEdit__c006__taskExecutorList） → 结果：刷新当前 Tab 的执行主体表格数据并通过 `@update:total` 更新 Tab 计数。 （`src/views/notice/task/components/TaskMemberTable.vue#L197-L240`）
 
 ### 向未完成执行主体发送单条消息通知（`send_single_notice`）
 - **触发入口**：`消息通知（通知代表人 / 通知联络人 / 直接通知执行人）` / `@command="command => handleNotice(command, scope.row)" / @click="handleNotice('1', scope.row)"`（`src/views/notice/task/components/TaskMemberTable.vue#L62-L75`）
 - **前置条件**：处于「未完成」Tab（`type === 'unfinished'`）。；需通过 `$confirm` 二次确认。
-  1. 条件：确认发送通知弹窗后（单位会员按 `command` 区分 `1`=代表人、`3`=联络人，非单位会员固定传 `'1'`） → 开启全屏 loading 并调用 `noticeSingle({ executorId: row.id, userType, shId })` 发送催办通知。（`callId`: activitySet__resolveGroupEdit__c005__noticeSingle） → 结果：关闭 loading；`errno === 0` 提示「通知发送成功」，否则警告 `res.errmsg` 或网络异常提示「通知发送失败」。 （`src/views/notice/task/components/TaskMemberTable.vue#L244-L272`）
+  1. 条件：确认发送通知弹窗后（单位会员按 `command` 区分 `1`=代表人、`3`=联络人，非单位会员固定传 `'1'`） → 开启全屏 loading 并调用 `noticeSingle({ executorId: row.id, userType, shId })` 发送催办通知。（`callId`: activitySet__resolveGroupEdit__c007__noticeSingle） → 结果：关闭 loading；`errno === 0` 提示「通知发送成功」，否则警告 `res.errmsg` 或网络异常提示「通知发送失败」。 （`src/views/notice/task/components/TaskMemberTable.vue#L244-L272`）
 
 ### 批量向选中的未完成执行主体发送消息通知（`send_batch_notice`）
 - **触发入口**：`批量通知` / `@click="batchNotice"`（`src/views/notice/task/components/TaskMemberTable.vue#L24-L28`）
 - **前置条件**：在「未完成」Tab 表格中至少勾选 1 行执行主体（`selectedRows.length > 0`），否则提示「请选择要通知的执行主体」。；需通过 `$confirm` 确认选中条数。
-  1. 条件：用户确认批量通知后 → 开启全屏 loading，将勾选行 `id` 逗号拼接后调用 `taskNoticeBatch({ shId, taskId, executorIds })`。（`callId`: activitySet__resolveGroupEdit__c006__taskNoticeBatch） → 结果：关闭 loading；成功时提示发送成功条数与跳过条数（无执行人或已完成），清空勾选状态。 （`src/views/notice/task/components/TaskMemberTable.vue#L273-L306`）
-  2. 条件：仅在 `taskNoticeBatch` 返回 `res.errno === 0` 时 → 重新调用 `fetchList()` 刷新执行主体列表。（`callId`: activitySet__resolveGroupEdit__c003__activityVoteExecutorList, activitySet__resolveGroupEdit__c004__taskExecutorList） → 结果：表格与 Tab 统计总数同步刷新。 （`src/views/notice/task/components/TaskMemberTable.vue#L299-L300`）
+  1. 条件：用户确认批量通知后 → 开启全屏 loading，将勾选行 `id` 逗号拼接后调用 `taskNoticeBatch({ shId, taskId, executorIds })`。（`callId`: activitySet__resolveGroupEdit__c008__taskNoticeBatch） → 结果：关闭 loading；成功时提示发送成功条数与跳过条数（无执行人或已完成），清空勾选状态。 （`src/views/notice/task/components/TaskMemberTable.vue#L273-L306`）
+  2. 条件：仅在 `taskNoticeBatch` 返回 `res.errno === 0` 时 → 重新调用 `fetchList()` 刷新执行主体列表。（`callId`: activitySet__resolveGroupEdit__c005__activityVoteExecutorList, activitySet__resolveGroupEdit__c006__taskExecutorList） → 结果：表格与 Tab 统计总数同步刷新。 （`src/views/notice/task/components/TaskMemberTable.vue#L299-L300`）
 
 ### 查看单条执行主体的消息通知记录（`view_notice_record`）
 - **触发入口**：`通知记录` / `@click="openMessageRecord(scope.row)"`（`src/views/notice/task/components/TaskMemberTable.vue#L76`）
 - **前置条件**：目标行存在 `row.id`（缺失时仅打开空记录弹窗不发请求）。
-  1. 条件：仅在 `row?.id` 存在时 → 打开「通知记录」弹窗并展示头部任务与执行主体信息，调用 `taskMessageRecord({ executorId: row.id, shId })` 拉取历史通知明细。（`callId`: activitySet__resolveGroupEdit__c007__taskMessageRecord） → 结果：展示每条通知的接收人、身份（代表人/联络人/执行人）、手机号、发送时间、发送状态及已读/未读状态。 （`src/views/notice/task/components/TaskMemberTable.vue#L93-L125`, `src/views/notice/task/components/TaskMemberTable.vue#L312-L332`）
+  1. 条件：仅在 `row?.id` 存在时 → 打开「通知记录」弹窗并展示头部任务与执行主体信息，调用 `taskMessageRecord({ executorId: row.id, shId })` 拉取历史通知明细。（`callId`: activitySet__resolveGroupEdit__c009__taskMessageRecord） → 结果：展示每条通知的接收人、身份（代表人/联络人/执行人）、手机号、发送时间、发送状态及已读/未读状态。 （`src/views/notice/task/components/TaskMemberTable.vue#L93-L125`, `src/views/notice/task/components/TaskMemberTable.vue#L312-L332`）
 
 ### 点击执行主体名称打开会员详情侧边抽屉（`open_member_drawer_from_subject`）
 - **触发入口**：`执行主体名称（`{{ row.memberName || '—' }}`）` / `@click="openSubject(row)"`（`src/views/notice/task/components/TaskMemberTable.vue#L41-L47`）
@@ -86,11 +86,13 @@
 | --- | --- | --- | --- | --- | --- |
 | `activitySet__resolveGroupEdit__c001__organizationList` | getExecutorOptions | `GET /admin/organization/list` | `7338d68085f661ee4d5057701d3ee8ece39a8bd916517f125b362bf3a1e09bd1` | - | `src/views/activity/resolve/resolveGroupEdit.vue#L280-L283` |
 | `activitySet__resolveGroupEdit__c002__voteGroupDetail` | 初始化/加载 | `GET /admin/vote/groupDetail` | `0d36c9727215b110db9ec5cdda9195767c32a613d05a10c6addbdfc96b697308` | if (!this.form.id) return | `src/views/activity/resolve/resolveGroupEdit.vue#L299-L302` |
-| `activitySet__resolveGroupEdit__c003__activityVoteExecutorList` | fetchList | `GET /admin/activityVote/executors` | `d309e9a6311785d9f22f317173eb3e42e189b21bf8de02b4fc1658767970b9f2` | - | `src/views/notice/task/components/TaskMemberTable.vue#L217-L223` |
-| `activitySet__resolveGroupEdit__c004__taskExecutorList` | fetchList | `GET /admin/task/executorList` | `a5c08b7748f6a8c797a01786c0ab0ab884b0fb130db6eea795ab12ba33bd9494` | - | `src/views/notice/task/components/TaskMemberTable.vue#L224-L231` |
-| `activitySet__resolveGroupEdit__c005__noticeSingle` | 消息通知 | `POST /admin/task/noticeSingle` | `67b6d9be6e464822cf5f4a99750f892c9173616d4c9484fb0541754bf7703db1` | - | `src/views/notice/task/components/TaskMemberTable.vue#L259-L263` |
-| `activitySet__resolveGroupEdit__c006__taskNoticeBatch` | 批量通知 | `POST /admin/task/noticeBatch` | `ad27e4eb716c6cb95a63d8bd1968fb0d36068856f0cbb570b14f26eb219b38c4` | if (!this.selectedRows.length) { return this.$message.warning('请选择要通知的执行主体') } | `src/views/notice/task/components/TaskMemberTable.vue#L289-L293` |
-| `activitySet__resolveGroupEdit__c007__taskMessageRecord` | 通知记录 | `GET /admin/task/messageRecord` | `74b9fe5befb715b95fa7259b794437b1c64963d125feba6eaece2fdca4a24096` | if (!row?.id) return | `src/views/notice/task/components/TaskMemberTable.vue#L318-L321` |
+| `activitySet__resolveGroupEdit__c003__addVoteGroup` | 保 存 | `POST /admin/vote/addGroup` | `904dff80d51a5f7f6a63558e647ee7f74cd9c4d1a214901d217329089c212003` | else of if (this.form.id) ; if (passLimitMin !== '' && passLimitMax !== '' && passLimitMin > passLimitMax) { return this.$message.warning('最 | `src/views/activity/resolve/resolveGroupEdit.vue#L369` |
+| `activitySet__resolveGroupEdit__c004__updateGroup` | 保 存 | `POST /admin/vote/updateGroup` | `5c0bbfcc7367184aa1633223833410455a31c2c276dc380facfb880e79ed3dbf` | if (this.form.id) ; if (passLimitMin !== '' && passLimitMax !== '' && passLimitMin > passLimitMax) { return this.$message.warning('最 | `src/views/activity/resolve/resolveGroupEdit.vue#L369` |
+| `activitySet__resolveGroupEdit__c005__activityVoteExecutorList` | fetchList | `GET /admin/activityVote/executors` | `d309e9a6311785d9f22f317173eb3e42e189b21bf8de02b4fc1658767970b9f2` | - | `src/views/notice/task/components/TaskMemberTable.vue#L217-L223` |
+| `activitySet__resolveGroupEdit__c006__taskExecutorList` | fetchList | `GET /admin/task/executorList` | `a5c08b7748f6a8c797a01786c0ab0ab884b0fb130db6eea795ab12ba33bd9494` | - | `src/views/notice/task/components/TaskMemberTable.vue#L224-L231` |
+| `activitySet__resolveGroupEdit__c007__noticeSingle` | 消息通知 | `POST /admin/task/noticeSingle` | `67b6d9be6e464822cf5f4a99750f892c9173616d4c9484fb0541754bf7703db1` | - | `src/views/notice/task/components/TaskMemberTable.vue#L259-L263` |
+| `activitySet__resolveGroupEdit__c008__taskNoticeBatch` | 批量通知 | `POST /admin/task/noticeBatch` | `ad27e4eb716c6cb95a63d8bd1968fb0d36068856f0cbb570b14f26eb219b38c4` | if (!this.selectedRows.length) { return this.$message.warning('请选择要通知的执行主体') } | `src/views/notice/task/components/TaskMemberTable.vue#L289-L293` |
+| `activitySet__resolveGroupEdit__c009__taskMessageRecord` | 通知记录 | `GET /admin/task/messageRecord` | `74b9fe5befb715b95fa7259b794437b1c64963d125feba6eaece2fdca4a24096` | if (!row?.id) return | `src/views/notice/task/components/TaskMemberTable.vue#L318-L321` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 
@@ -136,4 +138,4 @@
 
 ## 八、待核实项与不确定性
 
-- **[runtime_dependent]**（`refId=None`）：`save()` 方法通过三元局部变量间接分派调用（`const api = this.form.id ? updateGroup : addVoteGroup; const res = await api(params)`），静态契约 `apiCalls` 未将其抽取为独立 `callId`；源码已确认为 `POST /admin/vote/updateGroup` 与 `POST /admin/vote/addGroup`。（`src/views/activity/resolve/resolveGroupEdit.vue#L368-L369`, `src/api/resolve.js#L231-L237`）
+- 无显式不确定项。

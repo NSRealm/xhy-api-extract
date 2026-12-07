@@ -30,8 +30,8 @@
 - 权重规则列表中，开始日期始终禁用（首段固定 `01-01`，后续段取上一段截止日）；仅最后一段的截止日期选择器可编辑且显示「删除」按钮；仅当列表为空或最后一段截止日不为 `12-31` 时显示新增按钮及「剩余日期权重不变」提示。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：3 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：已匹配 3 条后端 v1 契约路由（`GET /admin/point/ruleList`、`GET /admin/job/listV2`、`POST /admin/point/deleteRule`，服务 `xhy-api`），均受 `AuthenticationFilter + TokenAuthenticationManager` 鉴权保护；新增/编辑规则通过间接引用调用 `pointRuleAdd`/`pointRuleUpdate`。
+- 命中后端路由数：5 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 5 处前端调用点全部命中后端契约（共 5 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -48,7 +48,7 @@
 - **触发入口**：`添加规则 / 编辑 / 确 定` / `@click="addRule" / @click="updateRule(scope.row)" / @click="submit()"`（`src/views/member/memberList/active/pointRules.vue#L14`, `src/views/member/memberList/active/pointRules.vue#L70`, `src/views/member/memberList/active/pointRules.vue#L217`）
 - **前置条件**：必须填写 `pointType`、`title`、`scoreRuleType`，`scoreLimit` 不可为 `0`。；不同 `scoreRuleType` 需满足各自校验：固定积分 `score` 非空非 0；范围积分 `maxScore > minScore`；按身份设置若配置了权重段则末段 `deadline` 必填且后段截止日须大于前段；自定义设置至少一条且描述与分值均必填。
   1. 条件：点击「添加规则」或行内「编辑」按钮 → 新增时初始化 `ruleObj`（沿用当前筛选 `pointType`、`limitType = 2`）及各职务/`employee` 分值映射；编辑时回填行数据、`scoreRuleConfig`、`memberFeeWeightList` 或 `scoreRuleConfigList`，并打开弹窗 `updateVis = true`。表单内可动态增删权重时间段（`addMemberFeeRuleWeight`/`delMemberFeeRuleWeight`/`changeFeeWeight`）或自定义规则项（`addScoreRuleConfigList`/`delScoreRuleConfig`），所有数值输入通过 `editInput` 限制最多两位小数。 → 结果：打开「添加积分规则」或「编辑积分规则」弹窗并完成表单编辑与前置输入约束。 （`src/views/member/memberList/active/pointRules.vue#L277-L281`, `src/views/member/memberList/active/pointRules.vue#L298-L303`, `src/views/member/memberList/active/pointRules.vue#L329-L377`, `src/views/member/memberList/active/pointRules.vue#L435-L490`）
-  2. 条件：点击「确 定」并通过前端校验 → 执行 `submit()` 组装参数 JSON，依据 `params.id` 是否存在动态选用 `pointRuleUpdate` 或 `pointRuleAdd` 提交；成功后调用 `getPointRuleList()` 并关闭弹窗。（`callId`: user__pointRules__c001__pointRuleList） → 结果：若保存返回 `errno !== 0` 则弹出 warning 并保留弹窗；成功时关闭弹窗并刷新规则列表。 （`src/views/member/memberList/active/pointRules.vue#L379-L433`）
+  2. 条件：点击「确 定」并通过前端校验 → 执行 `submit()` 组装参数 JSON，依据 `params.id` 是否存在动态选用 `pointRuleUpdate` 或 `pointRuleAdd` 提交；成功后调用 `getPointRuleList()` 并关闭弹窗。（`callId`: user__pointRules__c001__pointRuleList, user__pointRules__c004__pointRuleAdd, user__pointRules__c005__pointRuleUpdate） → 结果：若保存返回 `errno !== 0` 则弹出 warning 并保留弹窗；成功时关闭弹窗并刷新规则列表。 （`src/views/member/memberList/active/pointRules.vue#L379-L433`）
 
 ### 删除积分规则（`delete_point_rule`）
 - **触发入口**：`删除` / `@click="delRule(scope.row)"`（`src/views/member/memberList/active/pointRules.vue#L71`）
@@ -68,6 +68,8 @@
 | `user__pointRules__c001__pointRuleList` | getPointRuleList | `GET /admin/point/ruleList` | `36c190292db3f772f3588ce4a05f74374815b86e6ba37b191282a40b6cdf7263` | - | `src/views/member/memberList/active/pointRules.vue#L290` |
 | `user__pointRules__c002__memberJobList` | getJobList | `GET /admin/job/listV2` | `ec6caabed992e66bb1d1262d2d2cfcfac9c63ac7b7e62b9587eea1c42727e8c9` | - | `src/views/member/memberList/active/pointRules.vue#L307` |
 | `user__pointRules__c003__pointRuleDel` | 删除 | `POST /admin/point/deleteRule` | `facd6781bb69acb9d4055a1662a05d176e01e2e89f12edc1dee7acfab966b280` | - | `src/views/member/memberList/active/pointRules.vue#L314` |
+| `user__pointRules__c004__pointRuleAdd` | 确 定 | `POST /admin/point/addRule` | `cc96ab13bf79c10d4ae9ca11c11ae0bec7a66819a1e13730518b941b52dbdc43` | else of if (params.id) | `src/views/member/memberList/active/pointRules.vue#L429` |
+| `user__pointRules__c005__pointRuleUpdate` | 确 定 | `POST /admin/point/updateRule` | `b46463a19443291fde0d5f0d659926313bc021380f07884d64bc661ee0270768` | if (params.id) | `src/views/member/memberList/active/pointRules.vue#L429` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 
@@ -91,4 +93,4 @@
 
 ## 八、待核实项与不确定性
 
-- **[other]**（`refId=None`）：`submit()` 中的新增/编辑保存调用采用了间接函数引用 `const api = params.id ? pointRuleUpdate : pointRuleAdd; await api(...)`，因此在页面契约 `apiCalls` 中未单独拆出 `callId`，本说明已在 `userFlows` 与 `sideEffects` 中补充记录这两个 API 导出。（`src/views/member/memberList/active/pointRules.vue#L427-L429`）
+- 无显式不确定项。

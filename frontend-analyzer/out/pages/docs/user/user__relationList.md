@@ -1,6 +1,6 @@
 # `/user/relationList` — 会员管理 > 会员关系
 
-- **`pageId`**：`user__relationList` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`BRANCHED`
+- **`pageId`**：`user__relationList` · **菜单域**：`user` · **路由类型**：`page` · **复杂度**：`COMPLEX`
 - **入口组件**：`src/views/member/relation/relationList.vue`
 - **生成方式**：`llm` · **横切规则**：`FE-ROUTE-01`, `FE-HTTP-01`, `FE-HTTP-02`, `FE-HTTP-03`, `FE-HTTP-04`
 - **源码证据**：`src/router/index.js#L1368-L1375`
@@ -30,8 +30,8 @@
 - 「设置关系」内的子编辑弹窗标题按 `relation.id ? '编辑' : '添加'` 动态切换；「添加关系」与「添加/编辑关系定义」弹窗的「确 定」按钮均附带 `v-preventReClick` 防重复提交指令。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：5 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页在契约中关联的 5 个已匹配后端接口均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；请求由全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：6 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 7 处前端调用点全部命中后端契约（对应 6 条去重后端路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -60,8 +60,8 @@
 ### 在「设置关系」弹窗中新增、编辑或删除关系类型定义（`manage_relation_type_definitions`）
 - **触发入口**：`设置关系 -> 添加 / 编辑 / 删除 -> 确 定` / `@click="relationSetVis()" / @click="add(scope)" / @click="update(scope.row)" / @click="saveRelation" / @click="delr(scope.row)"`（`src/views/member/relation/relationList.vue#L8`, `src/views/member/relation/relationList.vue#L82-L133`）
 - **前置条件**：新增/编辑关系定义时必须填写「关系定义」`relationName`，且「A方称谓」「B方称谓」至少填写一个。；删除关系定义需在 `$confirm` 警示弹窗中确认（会同步删除已绑定的会员关系）。
-  1. 条件：点击「设置关系」后点击表头「添加」或行「编辑」，校验通过后点击子弹窗「确 定」 → 执行 `saveRelation()`，依据 `this.relation.id` 是否存在动态选择 `relationUpdate` 或 `relationCreate` 提交关系定义与双方称谓；成功时关闭子弹窗并刷新 `getRelationList()`（编辑模式下同时调用 `getList()` 刷新主表）。（`callId`: user__relationList__c004__relationList, user__relationList__c001__relationUserList） → 结果：关系类型列表即时更新；若修改了既有关系名称或称谓，主表中的关系展示也同步刷新。 （`src/views/member/relation/relationList.vue#L299-L335`, `src/views/member/relation/relationList.vue#L357-L365`）
-  2. 条件：在「设置关系」弹窗中点击行「删除」并确认 `$confirm` 警示弹窗后 → 执行 `delr()`，将 `{ id, r1, r2, relationName, deleted: 1 }` 提交至 `relationUpdate` 执行逻辑删除；成功时若当前页仅剩 1 条且页码大于 1 则页码减一，并同步调用 `getRelationList()` 与 `getList()`。（`callId`: user__relationList__c005__relationUpdate, user__relationList__c004__relationList, user__relationList__c001__relationUserList） → 结果：目标关系类型被删除，关联的会员关系绑定同步清除，两个列表刷新。 （`src/views/member/relation/relationList.vue#L337-L355`）
+  1. 条件：点击「设置关系」后点击表头「添加」或行「编辑」，校验通过后点击子弹窗「确 定」 → 执行 `saveRelation()`，依据 `this.relation.id` 是否存在动态选择 `relationUpdate` 或 `relationCreate` 提交关系定义与双方称谓；成功时关闭子弹窗并刷新 `getRelationList()`（编辑模式下同时调用 `getList()` 刷新主表）。（`callId`: user__relationList__c004__relationList, user__relationList__c001__relationUserList, user__relationList__c005__relationCreate） → 结果：关系类型列表即时更新；若修改了既有关系名称或称谓，主表中的关系展示也同步刷新。 （`src/views/member/relation/relationList.vue#L299-L335`, `src/views/member/relation/relationList.vue#L357-L365`）
+  2. 条件：在「设置关系」弹窗中点击行「删除」并确认 `$confirm` 警示弹窗后 → 执行 `delr()`，将 `{ id, r1, r2, relationName, deleted: 1 }` 提交至 `relationUpdate` 执行逻辑删除；成功时若当前页仅剩 1 条且页码大于 1 则页码减一，并同步调用 `getRelationList()` 与 `getList()`。（`callId`: user__relationList__c007__relationUpdate, user__relationList__c004__relationList, user__relationList__c001__relationUserList, user__relationList__c006__relationUpdate） → 结果：目标关系类型被删除，关联的会员关系绑定同步清除，两个列表刷新。 （`src/views/member/relation/relationList.vue#L337-L355`）
 
 
 ## 五、后端接口调用与消费字段契约
@@ -72,7 +72,9 @@
 | `user__relationList__c002__relationUserDelete` | 删除 | `POST /admin/relation/user/delete` | `fe3ed66faea37fe311f7f59051b257aa21468fd2b75134a65ec4541eed65fd02` | - | `src/views/member/relation/relationList.vue#L239` |
 | `user__relationList__c003__relationUserCreate` | 确 定 | `POST /admin/relation/user/create` | `afbee9ca147dffe37c7528e458259d25cdf0a8904c9b0f798c092cc6024241db` | if (!params.r1) return this.$message.warning('请选择A方！') ; if (!params.r2) return this.$message.warning('请选择B方！') | `src/views/member/relation/relationList.vue#L270` |
 | `user__relationList__c004__relationList` | getRelationList | `GET /admin/relation/list` | `7f10fa3e783680c16bce57561ec34a0289b140070f82daecc3694dd0c88e743a` | - | `src/views/member/relation/relationList.vue#L288` |
-| `user__relationList__c005__relationUpdate` | 删除 | `POST /admin/relation/update` | `e9e38f8df0e4a382c0ed462de3461cb07cbddbde7bf2ca775fcb5cb9ce668968` | - | `src/views/member/relation/relationList.vue#L342` |
+| `user__relationList__c005__relationCreate` | 确 定 | `POST /admin/relation/create` | `517e421d8ae78f19f00c926714d5a09697fe7edf3dcf3979a7c2998ec480acbb` | else of if (this.relation.id) ; if (!this.relation.relationName) return this.$message.warning('请输入关系定义！'); ; if (!this.relation.r1 && !this.relation.r2) return this.$message.warning('A方或B方称谓至少填写一个！'); | `src/views/member/relation/relationList.vue#L312` |
+| `user__relationList__c006__relationUpdate` | 确 定 | `POST /admin/relation/update` | `e9e38f8df0e4a382c0ed462de3461cb07cbddbde7bf2ca775fcb5cb9ce668968` | if (this.relation.id) ; if (!this.relation.relationName) return this.$message.warning('请输入关系定义！'); ; if (!this.relation.r1 && !this.relation.r2) return this.$message.warning('A方或B方称谓至少填写一个！'); | `src/views/member/relation/relationList.vue#L312` |
+| `user__relationList__c007__relationUpdate` | 删除 | `POST /admin/relation/update` | `e9e38f8df0e4a382c0ed462de3461cb07cbddbde7bf2ca775fcb5cb9ce668968` | - | `src/views/member/relation/relationList.vue#L342` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 

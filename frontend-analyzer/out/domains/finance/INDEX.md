@@ -13,7 +13,7 @@
 | `finance__goldCoupons` | `page` | `/finance/goldCoupons` | 财务管理 > 代金券 | `BRANCHED` | 4 | 4 | 1/1 |
 | `finance__invoiceOperateLog` | `page` | `/finance/invoiceOperateLog` | 财务管理 > 发票流水 | `BRANCHED` | 2 | 0 | 1/0 |
 | `finance__laborInvoice` | `page` | `/finance/laborInvoice` | 财务管理 > 劳务代开 | `COMPLEX` | 20 | 2 | 0/1 |
-| `finance__orderService` | `page` | `/finance/orderService` | 财务管理 > 服务费用 | `BRANCHED` | 4 | 0 | 1/0 |
+| `finance__orderService` | `page` | `/finance/orderService` | 财务管理 > 服务费用 | `COMPLEX` | 8 | 0 | 1/0 |
 | `finance__paySet` | `page` | `/finance/paySet` | 财务管理 > 缴费设置 | `COMPLEX` | 6 | 1 | 2/0 |
 | `finance__signUpPay` | `page` | `/finance/signUpPay` | 财务管理 > 服务订单 | `COMPLEX` | 12 | 4 | 1/5 |
 | `finance__smsRecharge` | `page` | `/finance/smsRecharge` | 财务管理 > 短信充值 | `BRANCHED` | 4 | 1 | 1/1 |

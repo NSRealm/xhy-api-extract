@@ -1,6 +1,6 @@
 # `/activitySet/materialServe` — 活动管理 > 现场码
 
-- **`pageId`**：`activitySet__materialServe` · **菜单域**：`activitySet` · **路由类型**：`page` · **复杂度**：`BRANCHED`
+- **`pageId`**：`activitySet__materialServe` · **菜单域**：`activitySet` · **路由类型**：`page` · **复杂度**：`COMPLEX`
 - **入口组件**：`src/views/activity/activityList/materialServe.vue`
 - **生成方式**：`llm` · **横切规则**：`FE-ROUTE-01`, `FE-HTTP-01`, `FE-HTTP-02`, `FE-HTTP-03`, `FE-HTTP-04`
 - **源码证据**：`src/router/index.js#L2418-L2425`
@@ -30,27 +30,27 @@
 - 「现场码名称」输入框通过内联 `onkeyup` 实时过滤 `, . ， 。 \ / % $` 特殊字符，最大长度 50。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：4 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页契约关联的 4 个后端接口均位于 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` 与 `TokenAuthenticationManager` 校验 Bearer Token 身份；Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：6 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 6 处前端调用点全部命中后端契约（共 6 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
-1. **[created]** 条件：无条件 → 从 `this.$route.query` 读取 `id`（`suId`）与 `title`（`activityTitle`），随后调用 `getList()` 携带 `shId` 与 `suId` 请求 `materials` 拉取现场码列表。（覆盖 `callId`: activitySet__materialServe__c002__materials）；结果：返回 `errno === 0` 时渲染现场码表格 `list`（含类型映射、二维码缩略图及数量），否则弹出 warning 提示。 （证据：`src/views/activity/activityList/materialServe.vue#L121-L126`, `src/views/activity/activityList/materialServe.vue#L217-L225`）
+1. **[created]** 条件：无条件 → 从 `this.$route.query` 读取 `id`（`suId`）与 `title`（`activityTitle`），随后调用 `getList()` 携带 `shId` 与 `suId` 请求 `materials` 拉取现场码列表。（覆盖 `callId`: activitySet__materialServe__c004__materials）；结果：返回 `errno === 0` 时渲染现场码表格 `list`（含类型映射、二维码缩略图及数量），否则弹出 warning 提示。 （证据：`src/views/activity/activityList/materialServe.vue#L121-L126`, `src/views/activity/activityList/materialServe.vue#L217-L225`）
 
 ## 四、用户核心交互流
 
 ### 打开弹窗加载票种/环节选项并新增或编辑现场码（`create_or_update_material_code`）
 - **触发入口**：`添加现场码 / 编辑 / 弹窗「确 定」` / `@click="addForm" / @click="clickUpdateMat(scope.row)" / @click="submitMat"`（`src/views/activity/activityList/materialServe.vue#L7`, `src/views/activity/activityList/materialServe.vue#L44`, `src/views/activity/activityList/materialServe.vue#L84`）
 - **前置条件**：提交时 `addObj.materialName` 不能为空。；当 `type === 2`（验票码）时必须选择至少一个票种；当 `type === 3`（环节码）时必须选择至少一个环节。
-  1. 条件：点击「添加现场码」或行内「编辑」打开弹窗时 → 初始化空白表单或深拷贝行数据（规范化 `type` 为数字、`feeIds`/`agendaIds` 为数组），同时调用 `getBindOptions()` 通过 `Promise.all` 并行请求 `getCheckFees` 与 `getCheckAgendas` 加载可选票种和环节列表。（`callId`: activitySet__materialServe__c003__getCheckFees, activitySet__materialServe__c004__getCheckAgendas） → 结果：填充 `checkFeesList` 与 `checkAgendasList` 下拉选项并展示配置弹窗。 （`src/views/activity/activityList/materialServe.vue#L159-L179`, `src/views/activity/activityList/materialServe.vue#L206-L216`, `src/views/activity/activityList/materialServe.vue#L227-L247`）
-  2. 条件：点击弹窗「确 定」且名称及类型关联项校验通过后 → 组装请求载荷（非验票码清空 `feeIds`，非环节码清空 `agendaIds`），按 `!addObj?.id` 动态选择 `addMaterials` 或 `updateMaterials` 提交保存。 → 结果：展示后端返回提示；成功时关闭弹窗并触发列表刷新。 （`src/views/activity/activityList/materialServe.vue#L181-L204`）
-  3. 条件：仅在保存返回 `errno === 0` 时 → 调用 `getList()` 重新拉取现场码列表。（`callId`: activitySet__materialServe__c002__materials） → 结果：表格即时展示新增或修改后的现场码与二维码。 （`src/views/activity/activityList/materialServe.vue#L200-L203`）
+  1. 条件：点击「添加现场码」或行内「编辑」打开弹窗时 → 初始化空白表单或深拷贝行数据（规范化 `type` 为数字、`feeIds`/`agendaIds` 为数组），同时调用 `getBindOptions()` 通过 `Promise.all` 并行请求 `getCheckFees` 与 `getCheckAgendas` 加载可选票种和环节列表。（`callId`: activitySet__materialServe__c005__getCheckFees, activitySet__materialServe__c006__getCheckAgendas） → 结果：填充 `checkFeesList` 与 `checkAgendasList` 下拉选项并展示配置弹窗。 （`src/views/activity/activityList/materialServe.vue#L159-L179`, `src/views/activity/activityList/materialServe.vue#L206-L216`, `src/views/activity/activityList/materialServe.vue#L227-L247`）
+  2. 条件：点击弹窗「确 定」且名称及类型关联项校验通过后 → 组装请求载荷（非验票码清空 `feeIds`，非环节码清空 `agendaIds`），按 `!addObj?.id` 动态选择 `addMaterials` 或 `updateMaterials` 提交保存。（`callId`: activitySet__materialServe__c002__addMaterials, activitySet__materialServe__c003__updateMaterials） → 结果：展示后端返回提示；成功时关闭弹窗并触发列表刷新。 （`src/views/activity/activityList/materialServe.vue#L181-L204`）
+  3. 条件：仅在保存返回 `errno === 0` 时 → 调用 `getList()` 重新拉取现场码列表。（`callId`: activitySet__materialServe__c004__materials） → 结果：表格即时展示新增或修改后的现场码与二维码。 （`src/views/activity/activityList/materialServe.vue#L200-L203`）
 
 ### 删除现场码（`delete_material_code`）
 - **触发入口**：`删除` / `@click="deleteMat(scope.row)"`（`src/views/activity/activityList/materialServe.vue#L46`）
 - **前置条件**：目标行必须存在 `row.id`（未设置二次确认弹窗）。
   1. 条件：仅在 `row?.id` 非空时 → 调用 `deleteMaterials` 提交 `materialId` 删除该现场码。（`callId`: activitySet__materialServe__c001__deleteMaterials） → 结果：展示成功或警告提示；成功时继续刷新列表。 （`src/views/activity/activityList/materialServe.vue#L148-L157`）
-  2. 条件：仅在 `deleteMaterials` 返回 `errno === 0` 时 → 调用 `getList()` 重新拉取现场码列表。（`callId`: activitySet__materialServe__c002__materials） → 结果：表格移除已删除记录。 （`src/views/activity/activityList/materialServe.vue#L156`）
+  2. 条件：仅在 `deleteMaterials` 返回 `errno === 0` 时 → 调用 `getList()` 重新拉取现场码列表。（`callId`: activitySet__materialServe__c004__materials） → 结果：表格移除已删除记录。 （`src/views/activity/activityList/materialServe.vue#L156`）
 
 ### 查看现场码记录或返回上级页面（`navigate_to_records_or_back`）
 - **触发入口**：`现场码记录 / 返回` / `@click="goMatReceive(scope.row)" / @click="returnParentPage"`（`src/views/activity/activityList/materialServe.vue#L8`, `src/views/activity/activityList/materialServe.vue#L45`）
@@ -64,9 +64,11 @@
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | `activitySet__materialServe__c001__deleteMaterials` | 删除 | `POST /admin/signUp/deleteMaterials` | `75ccfea3552ef446b1dd43895f13710a958a9f8269c638d247879d3cd0b22e67` | if(!materialId) return; | `src/views/activity/activityList/materialServe.vue#L151-L153` |
-| `activitySet__materialServe__c002__materials` | 初始化/加载 | `GET /admin/signUp/materials` | `b1edd1d60944ad192e45d4396e2ef5c89f28527b3c18441814f12a300fd53e90` | - | `src/views/activity/activityList/materialServe.vue#L218-L221` |
-| `activitySet__materialServe__c003__getCheckFees` | getCheckFeesList | `GET /admin/signUp/getCheckFees` | `14ac8b17e446deb9768ca98dc3d4994acf83e44db3525603aa698b68a857e4ff` | - | `src/views/activity/activityList/materialServe.vue#L231-L234` |
-| `activitySet__materialServe__c004__getCheckAgendas` | getCheckAgendasList | `GET /admin/signUp/getCheckAgendas` | `f949a3b49716e03b553db561634b0b2b40e5a925ba3ca517683abd09210134db` | - | `src/views/activity/activityList/materialServe.vue#L240-L243` |
+| `activitySet__materialServe__c002__addMaterials` | 确 定 | `POST /admin/signUp/addMaterials` | `de51b25e4370f8da08b30fb146f67b86eebfad8bfff8aaad60e139d82e4c5211` | if (isAdd) ; if(this.addObj.type === 3 && (!this.addObj.agendaIds \|\| this.addObj.agendaIds.length === 0)) { return this.$mes | `src/views/activity/activityList/materialServe.vue#L198` |
+| `activitySet__materialServe__c003__updateMaterials` | 确 定 | `POST /admin/signUp/updateMaterials` | `e508e920d1298fb5eb98cfe63573fe1ed040539728f5606d4dff213dfda1e330` | else of if (isAdd) ; if(this.addObj.type === 3 && (!this.addObj.agendaIds \|\| this.addObj.agendaIds.length === 0)) { return this.$mes | `src/views/activity/activityList/materialServe.vue#L198` |
+| `activitySet__materialServe__c004__materials` | 初始化/加载 | `GET /admin/signUp/materials` | `b1edd1d60944ad192e45d4396e2ef5c89f28527b3c18441814f12a300fd53e90` | - | `src/views/activity/activityList/materialServe.vue#L218-L221` |
+| `activitySet__materialServe__c005__getCheckFees` | getCheckFeesList | `GET /admin/signUp/getCheckFees` | `14ac8b17e446deb9768ca98dc3d4994acf83e44db3525603aa698b68a857e4ff` | - | `src/views/activity/activityList/materialServe.vue#L231-L234` |
+| `activitySet__materialServe__c006__getCheckAgendas` | getCheckAgendasList | `GET /admin/signUp/getCheckAgendas` | `f949a3b49716e03b553db561634b0b2b40e5a925ba3ca517683abd09210134db` | - | `src/views/activity/activityList/materialServe.vue#L240-L243` |
 
 ## 六、共享组件与跨页跳转
 

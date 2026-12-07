@@ -13,5 +13,5 @@
 | `stat__operations` | `page` | `/stat/operations` | 统计报表 > 运营统计 | `BRANCHED` | 5 | 0 | 0/3 |
 | `stat__statActivity` | `page` | `/stat/statActivity` | 统计报表 > 活动标签统计 | `SIMPLE_CRUD` | 1 | 0 | 1/0 |
 | `stat__statMember` | `page` | `/stat/statMember` | 统计报表 > 会员统计 | `BRANCHED` | 2 | 0 | 0/0 |
-| `stat__statMemberFee` | `page` | `/stat/statMemberFee` | 统计报表 > 会费统计 | `COMPLEX` | 10 | 1 | 1/2 |
+| `stat__statMemberFee` | `page` | `/stat/statMemberFee` | 统计报表 > 会费统计 | `COMPLEX` | 12 | 1 | 1/2 |
 | `stat__tagActivity` | `page` | `/stat/tagActivity` | 统计报表 > 活动统计 | `BRANCHED` | 3 | 0 | 0/1 |

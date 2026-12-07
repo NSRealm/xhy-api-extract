@@ -22,8 +22,8 @@
 | `constant__commfunc__NewsEvents` | `redirect` | `/commfunc/NewsEvents` | - | `TRIVIAL` | 0 | 0 | 0/1 |
 | `constant__commfunc__memberOfferList` | `redirect` | `/commfunc/memberOfferList` | - | `TRIVIAL` | 0 | 0 | 0/1 |
 | `constant__dashboard` | `layout` | `/dashboard` | 首页 | `BRANCHED` | 0 | 1 | 0/1 |
-| `constant__dashboard__expireRemind` | `page` | `/dashboard/expireRemind` | 首页 > 会费预警 | `COMPLEX` | 11 | 3 | 1/5 |
-| `constant__dashboard__exportTaskList` | `page` | `/dashboard/exportTaskList` | 首页 > 导出列表 | `BRANCHED` | 1 | 0 | 36/1 |
+| `constant__dashboard__expireRemind` | `page` | `/dashboard/expireRemind` | 首页 > 会费预警 | `COMPLEX` | 12 | 3 | 1/5 |
+| `constant__dashboard__exportTaskList` | `page` | `/dashboard/exportTaskList` | 首页 > 导出列表 | `BRANCHED` | 3 | 0 | 36/1 |
 | `constant__dashboard__home` | `page` | `/dashboard/home` | 首页 > 首页 | `COMPLEX` | 5 | 0 | 8/6 |
 | `constant__dashboard__reply` | `page` | `/dashboard/reply` | 首页 > 评论列表 | `BRANCHED` | 4 | 0 | 4/1 |
 | `constant__dashboard__replyApply` | `page` | `/dashboard/replyApply` | 首页 > 评论审核 | `BRANCHED` | 4 | 1 | 0/1 |

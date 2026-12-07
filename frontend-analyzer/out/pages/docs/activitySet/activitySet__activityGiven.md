@@ -33,8 +33,8 @@
 - 报名详情弹窗底部「审核」按钮仅在 `v-if="regReviewObj.auditStatus ===  0"` 时渲染；报名审核弹窗中的会员职务括号仅在 `v-if="regReviewObj.jobName"` 时渲染。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：8 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页直接调用的 8 个已匹配后端接口均归属 `xhy-api` 服务，统一经 Spring Security `AuthenticationFilter` + `TokenAuthenticationManager` 校验 Bearer Token 身份；请求经全局 Axios 封装自动注入 `shId` / `branchId` 与 MD5 请求签名。
+- 命中后端路由数：10 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 10 处前端调用点全部命中后端契约（共 10 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -63,21 +63,21 @@
 - **触发入口**：`添加渠道码 / 确 定 / 取 消` / `@click="addDistributionCode()" / :fetch-suggestions="searchSubjectNameDistribution" / @select="selectSubjectDistribution" / @click="confirmAddDisCode"`（`src/views/activity/activityList/sign/activityGiven.vue#L36`, `src/views/activity/activityList/sign/activityGiven.vue#L197-L222`）
 - **前置条件**：必须在弹窗中通过事项联想选择目标事项（`distribution.suId` 非空）并填写分销单位名称（`disCompanyName` 非空）。
   1. 条件：点击「添加渠道码」打开弹窗后，在弹窗内搜索事项时 → `addDistributionCode()` 打开弹窗并清空 `disCompanyName`；输入事项名称触发 `searchSubjectNameDistribution` -> `getLastSignInfos(title, 1)`，按 `distribution.type` 调用 `lastSignInfos` 获取可选事项（不追加「全部事项」），选中后写入 `distribution.suId`。（`callId`: activitySet__activityGiven__c003__lastSignInfos） → 结果：完成渠道码关联事项选择。 （`src/views/activity/activityList/sign/activityGiven.vue#L394-L420`, `src/views/activity/activityList/sign/activityGiven.vue#L559-L570`）
-  2. 条件：点击「确 定」（带 `v-prevent-re-click`）且 `distribution.suId` 与 `disCompanyName` 均非空时 → 调用 `generateDisCode` 传入 `shId`、`suId: this.distribution.suId` 与 `disCompanyName` 创建渠道码。（`callId`: activitySet__activityGiven__c008__generateDisCode） → 结果：根据 `res.errno === 0` 弹出成功或警告提示；成功时关闭弹窗（`distributionVis = false`）。 （`src/views/activity/activityList/sign/activityGiven.vue#L578-L592`）
+  2. 条件：点击「确 定」（带 `v-prevent-re-click`）且 `distribution.suId` 与 `disCompanyName` 均非空时 → 调用 `generateDisCode` 传入 `shId`、`suId: this.distribution.suId` 与 `disCompanyName` 创建渠道码。（`callId`: activitySet__activityGiven__c010__generateDisCode） → 结果：根据 `res.errno === 0` 弹出成功或警告提示；成功时关闭弹窗（`distributionVis = false`）。 （`src/views/activity/activityList/sign/activityGiven.vue#L578-L592`）
   3. 条件：仅在 `generateDisCode` 返回 `res.errno === 0` 时 → 调用 `requestList()` 刷新企业码列表。（`callId`: activitySet__activityGiven__c002__givenList） → 结果：主表格更新显示新建的渠道码记录。 （`src/views/activity/activityList/sign/activityGiven.vue#L588-L591`）
 
 ### 删除赠送或渠道码记录（`delete_distribute_code`）
 - **触发入口**：`删除` / `@click="deleteDistributeCode(scope.row)"`（`src/views/activity/activityList/sign/activityGiven.vue#L105-L107`）
 - **前置条件**：当前账号具备按钮权限 `activityGiven.delete` 且目标行 `scope.row.pyId*1 < 0`。；需通过二次确认弹窗「您确定要删除吗？删除后关联数据会丢失且不可恢复，请谨慎操作！」。
-  1. 条件：用户在 `$confirm` 弹窗点击确认后 → 调用 `deleteCode` 传入 `codeId: row.codeId` 与 `shId: getShId()` 删除对应编码记录。（`callId`: activitySet__activityGiven__c006__deleteCode） → 结果：根据 `res.errno === 0` 展示成功或警告消息提示。 （`src/views/activity/activityList/sign/activityGiven.vue#L497-L505`）
+  1. 条件：用户在 `$confirm` 弹窗点击确认后 → 调用 `deleteCode` 传入 `codeId: row.codeId` 与 `shId: getShId()` 删除对应编码记录。（`callId`: activitySet__activityGiven__c008__deleteCode） → 结果：根据 `res.errno === 0` 展示成功或警告消息提示。 （`src/views/activity/activityList/sign/activityGiven.vue#L497-L505`）
   2. 条件：`deleteCode` 返回后无条件执行 → 调用 `requestList()` 重新加载主列表。（`callId`: activitySet__activityGiven__c002__givenList） → 结果：刷新表格数据，若当前页变空且非首页则自动回退上一页。 （`src/views/activity/activityList/sign/activityGiven.vue#L506`）
 
 ### 查看报名详情、查看个人答卷与提交报名审核（`view_fee_detail_and_audit_registration`）
 - **触发入口**：`报名详情 / 查看 / 审核 / 通 过 / 拒 绝` / `@click="feeDetail(scope.row)" / @click="userSignUpDetail(scope.row)" / @click="handleClickFee(1)" / @click="handleSignReview(1)" / @click="handleSignReview(0)"`（`src/views/activity/activityList/sign/activityGiven.vue#L103`, `src/views/activity/activityList/sign/activityGiven.vue#L157`, `src/views/activity/activityList/sign/activityGiven.vue#L166-L168`, `src/views/activity/activityList/sign/activityGiven.vue#L192-L193`）
 - **前置条件**：进入审核弹窗需满足 `regReviewObj.auditStatus === 0`（待审核）。；点击「拒 绝」时 `regReviewNote` 不可为空且需通过 `$confirm('是否拒绝该会员报名？')` 二次确认。
-  1. 条件：点击行操作「报名详情」或详情弹窗内翻页时 → 打开 `activityFeeDetailVis` 弹窗，按 `row.requestId` 是否存在动态选用 `signUpDetail`（`codeType='signUp'`）或 `getSignUpDetailByDisCodeId`（`codeType='distribution'`）拉取关联报名人分页列表，并同步赋值 `regReviewObj` 与 `regReviewNote`。 → 结果：在弹窗中展示企业码/分销码二维码、名额、已报名人数与报名人员明细表。 （`src/views/activity/activityList/sign/activityGiven.vue#L161-L163`, `src/views/activity/activityList/sign/activityGiven.vue#L469-L494`）
+  1. 条件：点击行操作「报名详情」或详情弹窗内翻页时 → 打开 `activityFeeDetailVis` 弹窗，按 `row.requestId` 是否存在动态选用 `signUpDetail`（`codeType='signUp'`）或 `getSignUpDetailByDisCodeId`（`codeType='distribution'`）拉取关联报名人分页列表，并同步赋值 `regReviewObj` 与 `regReviewNote`。（`callId`: activitySet__activityGiven__c006__getSignUpDetailByDisCodeId, activitySet__activityGiven__c007__signUpDetail） → 结果：在弹窗中展示企业码/分销码二维码、名额、已报名人数与报名人员明细表。 （`src/views/activity/activityList/sign/activityGiven.vue#L161-L163`, `src/views/activity/activityList/sign/activityGiven.vue#L469-L494`）
   2. 条件：在报名详情弹窗中点击某报名人行的「查看」时 → 调用共享组件实例方法 `this.$refs.answer.getList({userId: row.userId, formId, subjectType, recordId: row.id})`。 → 结果：打开个人报名表单答卷查看弹窗。 （`src/views/activity/activityList/sign/activityGiven.vue#L224`, `src/views/activity/activityList/sign/activityGiven.vue#L512-L515`）
-  3. 条件：详情弹窗点击「审核」（`handleClickFee(1)`）打开审核弹窗后，点击「通 过」或填好拒绝备注并确认「拒 绝」时 → 调用 `submitSignReview(auditStatus)`（通过传 `1`，拒绝传 `-1`），请求 `signUpAudit` 提交 `auditStatus`、`note: this.regReviewNote` 与 `requestId: this.regReviewObj.requestId`。（`callId`: activitySet__activityGiven__c007__signUpAudit） → 结果：弹出结果消息提示，重置 `regReviewObj` / `regReviewNote` 并关闭审核弹窗；成功时同步调用 `requestList()` 刷新主列表。 （`src/views/activity/activityList/sign/activityGiven.vue#L518-L557`）
+  3. 条件：详情弹窗点击「审核」（`handleClickFee(1)`）打开审核弹窗后，点击「通 过」或填好拒绝备注并确认「拒 绝」时 → 调用 `submitSignReview(auditStatus)`（通过传 `1`，拒绝传 `-1`），请求 `signUpAudit` 提交 `auditStatus`、`note: this.regReviewNote` 与 `requestId: this.regReviewObj.requestId`。（`callId`: activitySet__activityGiven__c009__signUpAudit） → 结果：弹出结果消息提示，重置 `regReviewObj` / `regReviewNote` 并关闭审核弹窗；成功时同步调用 `requestList()` 刷新主列表。 （`src/views/activity/activityList/sign/activityGiven.vue#L518-L557`）
   4. 条件：仅在 `signUpAudit` 返回 `res.errno === 0` 时 → 重新执行 `requestList()` 拉取最新企业码列表。（`callId`: activitySet__activityGiven__c002__givenList） → 结果：主表格刷新反映最新审核状态。 （`src/views/activity/activityList/sign/activityGiven.vue#L550`）
 
 ### 返回上一页并关闭当前标签页（`return_previous_page`）
@@ -102,9 +102,11 @@
 | `activitySet__activityGiven__c003__lastSignInfos` | getLastSignInfos | `GET /admin/signUp/lastSignInfos` | `eced35fe19882f2049d979f7af392ddcdf4d97f99bd976a8db63337e2bc0c150` | - | `src/views/activity/activityList/sign/activityGiven.vue#L403-L407` |
 | `activitySet__activityGiven__c004__cancelRequest` | cancel | `POST /admin/signUp/cancelRequest` | `a0e5ccac210cf6c53131a3813ab6ce93d6c934b36a23d332c1cf6630d74f16cd` | - | `src/views/activity/activityList/sign/activityGiven.vue#L438-L440` |
 | `activitySet__activityGiven__c005__deleteSignRequest` | del | `POST /admin/signUp/deleteSignRequest` | `d6fc882bd7c00b16793ab2e2308aedbaf75d1d6f07c10f4448578e019f2bbd19` | - | `src/views/activity/activityList/sign/activityGiven.vue#L457-L460` |
-| `activitySet__activityGiven__c006__deleteCode` | 删除 | `POST /admin/signUp/deleteCode` | `091cd2f08eb62f422f6829dab0a2d307654e4795ee2f6eeebbee5e4eff09b2c7` | - | `src/views/activity/activityList/sign/activityGiven.vue#L504` |
-| `activitySet__activityGiven__c007__signUpAudit` | submitSignReview | `POST /admin/signUp/auditRequest` | `12ca2ecdabd0a032d84563ce42368963549ef06b8bdc41e00aae1baa6a095edd` | - | `src/views/activity/activityList/sign/activityGiven.vue#L544-L548` |
-| `activitySet__activityGiven__c008__generateDisCode` | 确 定 | `POST /admin/signUp/generateDisCode` | `4cf665dfd5d95f4197d38ea2f47a20d01fe2de88d2954fc10c485b1fd55e2715` | if (!this.distribution.suId) return this.$message.warning("请先选择事项！") ; if (!this.disCompanyName) return this.$message.warning("请输入分销单位！") | `src/views/activity/activityList/sign/activityGiven.vue#L582-L586` |
+| `activitySet__activityGiven__c006__getSignUpDetailByDisCodeId` | 报名详情 | `GET /admin/signUp/getSignUpDetailByDisCodeId` | `1b32811d16c6a23b12b487f203bcc3d2aa711b67f13776bf6eda8d3441ef1849` | else of if (row.requestId) | `src/views/activity/activityList/sign/activityGiven.vue#L480` |
+| `activitySet__activityGiven__c007__signUpDetail` | 报名详情 | `GET /admin/signUp/signUpDetail` | `bf1108f97e7bc4956b60a13d0d14d86726bc5172404d6945673dd51f9f1d18f5` | if (row.requestId) | `src/views/activity/activityList/sign/activityGiven.vue#L480` |
+| `activitySet__activityGiven__c008__deleteCode` | 删除 | `POST /admin/signUp/deleteCode` | `091cd2f08eb62f422f6829dab0a2d307654e4795ee2f6eeebbee5e4eff09b2c7` | - | `src/views/activity/activityList/sign/activityGiven.vue#L504` |
+| `activitySet__activityGiven__c009__signUpAudit` | submitSignReview | `POST /admin/signUp/auditRequest` | `12ca2ecdabd0a032d84563ce42368963549ef06b8bdc41e00aae1baa6a095edd` | - | `src/views/activity/activityList/sign/activityGiven.vue#L544-L548` |
+| `activitySet__activityGiven__c010__generateDisCode` | 确 定 | `POST /admin/signUp/generateDisCode` | `4cf665dfd5d95f4197d38ea2f47a20d01fe2de88d2954fc10c485b1fd55e2715` | if (!this.distribution.suId) return this.$message.warning("请先选择事项！") ; if (!this.disCompanyName) return this.$message.warning("请输入分销单位！") | `src/views/activity/activityList/sign/activityGiven.vue#L582-L586` |
 
 ### 消费响应字段明细（`responseFieldsConsumed`）
 
@@ -113,6 +115,10 @@
 | `activitySet__activityGiven__c002__givenList` | `data.list` | `list` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L365` |
 | `activitySet__activityGiven__c002__givenList` | `data.total` | `total` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L379` |
 | `activitySet__activityGiven__c002__givenList` | `data.givenBuyNum` | `givenBuyNum` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L380` |
+| `activitySet__activityGiven__c006__getSignUpDetailByDisCodeId` | `data.codeType` | `codeType` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L483` |
+| `activitySet__activityGiven__c006__getSignUpDetailByDisCodeId` | `data.activityUsers` | `activityUsers` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L489` |
+| `activitySet__activityGiven__c007__signUpDetail` | `data.codeType` | `codeType` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L483` |
+| `activitySet__activityGiven__c007__signUpDetail` | `data.activityUsers` | `activityUsers` | 是 | - | `src/views/activity/activityList/sign/activityGiven.vue#L489` |
 
 ## 六、共享组件与跨页跳转
 

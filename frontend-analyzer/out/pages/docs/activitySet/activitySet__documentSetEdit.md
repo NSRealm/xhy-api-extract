@@ -30,8 +30,8 @@
 - 底部固定操作栏 `<fixed-bottom-btn>` 中的「保 存」按钮在提交期间通过 `:loading="loading"` 展示加载态。
 
 ### 2.4 后端接口鉴权关联（`backendAuthRef`）
-- 命中后端路由数：1 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
-- 说明：本页直接关联 1 条 xhy-api 后端接口契约，均需经 Spring Security AuthenticationFilter + TokenAuthenticationManager 校验 Bearer Token 身份；全局 Axios 封装自动注入 shId / branchId 及 MD5 请求签名。
+- 命中后端路由数：2 · 观测鉴权级别：`org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager`
+- 说明：本页 2 处前端调用点全部命中后端契约（共 2 条路由，属`xhy-api` 服务），均需经 `org.springframework.security.web.authentication.AuthenticationFilter + com.shy.common.auth.filter.TokenAuthenticationManager` 校验 Bearer Token 身份。前端发送层由全局 Axios 封装统一注入 `Authorization` 头，并对 `get`/`post`/`json` 自动补全 `shId`/`branchId` 与 MD5 请求签名（`sign` / `signTimeStamp`）。
 
 ## 三、首屏初始化序列
 
@@ -42,7 +42,7 @@
 ### 校验并保存活动文档动态表单（`save_activity_document_form`）
 - **触发入口**：`保 存` / `@click="save()"`（`src/views/pc/documentSet/documentSetEdit.vue#L13-L18`）
 - **前置条件**：动态表单 `<form-list ref="actFormListRef">` 校验需通过（`FormUtils.getFormValidationResult` 不返回 `-1` 或空值）。
-  1. 条件：点击底部固定栏「保 存」按钮时 → 开启按钮 `loading`，调用 `FormUtils.getFormValidationResult(this.$refs.actFormListRef, false)` 校验并收集答案；若返回 `-1` 则结束提交，否则序列化 `{ shId, recordId: actRowId, formId: actFormId, answers }` 调用 `saveFormAnswerList` 保存。 → 结果：弹出 `res.errmsg` 成功或警告提示；当 `res.errno === 0` 时调用混入方法 `returnBack()` 关闭页签并返回上一页，最后关闭 `loading`。 （`src/views/pc/documentSet/documentSetEdit.vue#L85-L108`, `src/common/mixin.js#L423-L426`）
+  1. 条件：点击底部固定栏「保 存」按钮时 → 开启按钮 `loading`，调用 `FormUtils.getFormValidationResult(this.$refs.actFormListRef, false)` 校验并收集答案；若返回 `-1` 则结束提交，否则序列化 `{ shId, recordId: actRowId, formId: actFormId, answers }` 调用 `saveFormAnswerList` 保存。（`callId`: activitySet__documentSetEdit__c002__saveFormAnswerList） → 结果：弹出 `res.errmsg` 成功或警告提示；当 `res.errno === 0` 时调用混入方法 `returnBack()` 关闭页签并返回上一页，最后关闭 `loading`。 （`src/views/pc/documentSet/documentSetEdit.vue#L85-L108`, `src/common/mixin.js#L423-L426`）
 
 ### 放弃编辑并返回上一页（`return_previous_page`）
 - **触发入口**：`返 回` / `@click="returnBack()"`（`src/views/pc/documentSet/documentSetEdit.vue#L16`）
@@ -55,6 +55,7 @@
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | `activitySet__documentSetEdit__c001__getFormConfig` | getFormConfigMixin | `GET /admin/chamberConfig/formConfig` | `2d634e51ae806676055857e8def08fa8e445f378df06f715ec30cc4e78ccc51d` | if (resData) return resData; | `src/common/mixins/requestDataMixins.js#L33` |
+| `activitySet__documentSetEdit__c002__saveFormAnswerList` | 保 存 | `POST /admin/form/saveAnswers` | `4875f6baa4c0c975acf7d3e84a0af720e250404eef4dafc4bafc054b691556ec` | - | `src/views/pc/documentSet/documentSetEdit.vue#L101` |
 
 ## 六、共享组件与跨页跳转
 
