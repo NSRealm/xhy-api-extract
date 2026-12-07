@@ -141,8 +141,8 @@ class Phase0ExitGateTests(unittest.TestCase):
                     assert_evidence_valid(self, span)
 
     def test_05_offline_jschon_schemas_compile(self):
-        sys.path.insert(0, str(WORKSPACE_ROOT / "contract-analyzer" / "scripts"))
-        from offline_schema import offline_validator, read_json
+        sys.path.insert(0, str(FRONTEND_ROOT / "scripts"))
+        from schema_validator import offline_validator, read_json
 
         with offline_validator() as compile_schema:
             for schema_path in sorted(DOCS_DIR.glob("*.schema.json")):

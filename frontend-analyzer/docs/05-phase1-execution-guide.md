@@ -1,7 +1,7 @@
 # Phase 1 全量确定性提取与后端 v1 锁定对账 — 模型分发执行指南
 
 > **适用对象**：接手实施 `frontend-analyzer` Phase 1 的外部大模型、编码 Agent 或多 Worker 并行团队。  
-> **工作区根目录**：`e:\CodeToSummary\frontend-analyzer`（PowerShell 5.1，Node `v26.14.0`，Python `3.14.5`）  
+> **项目目录**：`frontend-analyzer/`（PowerShell 5.1，Node `v26.14.0`，Python `3.14.5`）\
 > **前置基线（Phase 0 已通过 5/5 门禁）**：
 > - `out/ir/phase0-smoke.json`：847 `.vue`（含 1 个 `<script setup>`）+ 184 `.js`，`@vue/compiler-sfc@2.7.16` + `@babel/parser` 解析 **`parseErrors = 0`**
 > - `out/ir/router.json`：**458 条路由**（`page: 423`, `layout: 25`, `redirect: 10`, `unresolvedPageComponents: 0`, `warnings: 0`）
@@ -17,7 +17,7 @@
 
 ## 一、不可违背的铁律（Hard Guardrails）
 
-1. **严格只读边界**：**严禁修改** `../console-main/console/` 下任何文件，**严禁修改** `../contract-analyzer/` 下任何文件（包括 `latest.json` 与 `RELEASE-v1.json`）。所有新代码与产物必须落在 `e:\CodeToSummary\frontend-analyzer\` 内。
+1. **严格只读边界**：**严禁修改** `../console-main/console/` 下任何文件，**严禁修改** `../contract-analyzer/` 下任何文件（包括 `latest.json` 与 `RELEASE-v1.json`）。所有新代码与产物必须落在 `frontend-analyzer/` 内。
 2. **Phase 1 零 LLM 调用**：本阶段全部产物必须由确定性 AST 提取与 Python 对账脚本产出，保证同输入重复执行 100% 字节/结构可复现。
 3. **严格遵守 3 条防过度设计红线**：
    - **红线 1（响应字段）**：**不做**通用 JS 对象展开/重命名/多分支别名符号引擎。直连访问（`res.data.x` / `resFn` 解包后 `data.x`）自动提取并标 `traceableToRaw: true`；对已知 API 后处理转换（当前全仓仅 `flattenActivityDetailVo` 1 处）读 `rules/response-transform-mappings.json` 映射；其余未纳管转换标 `traceableToRaw: false` 并排除出接口响应覆盖统计。
@@ -149,7 +149,7 @@ Phase 1 按清晰的数据流切分为 **5 个独立工作包**，文件归属�
 **目标文件**：`scripts/reconcile_backend_v1.py`
 
 #### W3.1 后端快照锁定与校验（严禁直接信任 `latest.json`）
-已实查后端冻结目录结构（`e:\CodeToSummary\contract-analyzer\out\`）：
+已实查后端冻结目录结构（`../contract-analyzer/out/`）：
 1. 读取 `../contract-analyzer/out/RELEASE-v1.json` → 取 `publicHttpContract.snapshot`（当前为 `58a58908db71054092c56811f588a9467e19b57b5fae68db74dc34d9dffc7e02`）与 `release`（`v1.0.0`）。
 2. 定位快照目录 `../contract-analyzer/out/http-contracts/snapshots/<snapshot>/`：
    - 计算 `manifest.json` 原始字节的 SHA-256，必须严格等于 `<snapshot>`；
@@ -303,23 +303,23 @@ Phase 1 按清晰的数据流切分为 **5 个独立工作包**，文件归属�
 
 ## 四、Phase 1 验收门禁与一键复验命令
 
-全部工作包合并后，必须在 PowerShell 5.1 中依次执行以下命令且**全部退出码为 0**：
+全部工作包合并后，在 PowerShell 5.1 的 `frontend-analyzer/` 目录下依次执行以下命令，确认**全部退出码为 0**。
 
 ```powershell
 # 1) 一键跑通 Phase 0 + Phase 1 全量确定性提取、锁定后端 v1 对账与契约组装
-python e:\CodeToSummary\frontend-analyzer\scripts\run_phase1.py
+python scripts/run_phase1.py
 
 # 2) 复验 Phase 0 回归不退化
-python e:\CodeToSummary\frontend-analyzer\benchmark\tests\test_phase0.py
+python benchmark/tests/test_phase0.py
 
 # 3) 执行 Phase 1 全量门禁单测（含 jschon 100% 契约/组件/自动叙述强校验 + 核心样本断言）
-python e:\CodeToSummary\frontend-analyzer\benchmark\tests\test_phase1.py
+python benchmark/tests/test_phase1.py
 
 # 4) 执行 Golden-30 确定性真值三元组评测（须满足 Call-site Recall >= 95%, routeId Precision >= 98%, Recall >= 90%）
-python e:\CodeToSummary\frontend-analyzer\benchmark\evaluate_phase1_golden.py --strict
+python benchmark/evaluate_phase1_golden.py --strict
 
 # 5) 只读边界复核（确认 console-main 与 contract-analyzer 零新增修改）
-git -C e:\CodeToSummary status --short -- console-main contract-analyzer
+git -C .. status --short -- console-main contract-analyzer
 ```
 
 ### `test_phase1.py` 必含硬断言清单（缺一不可）

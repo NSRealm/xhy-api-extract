@@ -15,7 +15,7 @@
 | **技术范式** | **纯静态确定性 AST 提取 + 受控 LLM 行为说明**：独立 Node.js AST 引擎按 lockfile 基线采用 `@vue/compiler-sfc@2.7.16` + `@babel/parser` 解析 Vue SFC 与 JS 模块 + Python 归一化/对账/切片/严核验管线；动态不可判定项显式绑定 `callId`/`diagnosticId` 写入 `uncertainties` |
 | **提取深度** | **交互语义级**：提取路由/菜单、**四层分离权限**（菜单显隐 / 路由准入 / UI 控件门控 / 后端鉴权引用）、触发器文案与 `@` 事件、表单校验、API 最终有效请求与可溯源消费字段、子组件与跳转边、内联枚举字典；忽略纯 CSS 与排版样式 |
 | **质量门禁与节奏** | 对齐后端严门禁（Draft 2020-12 离线 `jschon` 校验 + 逐 `callId` 覆盖 + 源码行号存在性校验 + Golden-30 精确率/召回率评测）；先跑通「`activitySet` + `user` 试点域 + 10 页跨域 Canary」闭环验收，再分片扩全量 |
-| **工程落位** | 新建同级目录 `e:\CodeToSummary\frontend-analyzer\`，沿用 `docs/ + extractor/ + scripts/ + benchmark/ + out/` 布局，与 `contract-analyzer/` 零污染隔离 |
+| **工程落位** | 新建同级目录 `frontend-analyzer/`，沿用 `docs/ + extractor/ + scripts/ + benchmark/ + out/` 布局，与 `contract-analyzer/` 零污染隔离 |
 
 ---
 
@@ -39,10 +39,10 @@
 
 ---
 
-## 三、目录架构规划（`e:\CodeToSummary\frontend-analyzer\`）
+## 三、目录架构规划（`frontend-analyzer/`）
 
 ```text
-e:\CodeToSummary\frontend-analyzer\
+frontend-analyzer/
 ├─ docs/
 │  ├─ 00-architecture-and-alignment.md              # 本文档：总架构与前后端对齐设计
 │  ├─ 01-frontend-page-contract.schema.json         # 路由确定性契约 Schema (Draft 2020-12)
