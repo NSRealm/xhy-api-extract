@@ -7,11 +7,11 @@
 
 | 指标 | 数值 |
 | --- | ---: |
-| 命中后端路由数（去重 `routeId`） | **1735** / 4186 |
-| 后端 `/admin/*` 未被 console-main 调用数 | 302 / 2027 |
+| 命中后端路由数（去重 `routeId`） | **1737** / 4186 |
+| 后端 `/admin/*` 未被 console-main 调用数 | 300 / 2027 |
 | 死 API 封装数（`src/api/*.js` 零引用） | **88** |
-| 契约漂移告警数（方法/Content-Type/缺参/多候选） | **6** |
-| 前端悬空调用（`UNMATCHED_FRONTEND_ONLY`） | **64** |
+| 契约漂移告警数（方法/Content-Type/缺参/多候选） | **2** |
+| 前端悬空调用（`UNMATCHED_FRONTEND_ONLY`） | **62** |
 | 未解析动态 URL（`UNRESOLVED_DYNAMIC_URL`） | **3** |
 | 外部非受管调用（`EXTERNAL`） | 1 |
 
@@ -21,9 +21,9 @@
 | --- | ---: |
 | `EXTERNAL` | 1 |
 | `MATCHED_ENUM_EXPANDED` | 1 |
-| `MATCHED_EXACT` | 3140 |
+| `MATCHED_EXACT` | 3142 |
 | `MATCHED_TEMPLATE` | 96 |
-| `UNMATCHED_FRONTEND_ONLY` | 64 |
+| `UNMATCHED_FRONTEND_ONLY` | 62 |
 | `UNRESOLVED_DYNAMIC_URL` | 3 |
 
 ## 二、死 API 封装样本（前 20 条）

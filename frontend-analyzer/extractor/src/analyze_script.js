@@ -2,6 +2,7 @@ const path = require('path');
 const traverse = require('@babel/traverse').default;
 const { parseJs, makeEvidence, resolveImportPath } = require('./common');
 const { parseHttpCallFromNode } = require('./parse_api_modules');
+const { queryArguments } = require('./url_query');
 
 function getStaticKey(node) {
   if (!node) return null;
@@ -735,6 +736,7 @@ function analyzeScriptAst(code, absFile, relPath, consoleRoot, envProd, lineOffs
         const baseGuard = extractLocalInvocationGuard(p, fnPath, code);
         const reqFields = extractObjKeysInScope(node.arguments[0], p.scope, node.start);
         const respFields = collectResponseFieldAccesses(p, fnPath, relPath, lineOffset, unwrappedByResFn);
+        const urlQueryArgs = queryArguments(node.arguments, p.scope);
         for (const { apiInfo, cachedByDecorator, branchGuard } of resolvedApiList) {
           const locKey = `${apiInfo.apiExportRef}@${node.start}`;
           if (!seenCallLocs.has(locKey)) {
@@ -749,6 +751,7 @@ function analyzeScriptAst(code, absFile, relPath, consoleRoot, envProd, lineOffs
               unwrappedByResFn,
               cachedByDecorator,
               literalArgs,
+              ...(urlQueryArgs.length && { urlQueryArgs }),
               requestFieldsPassed: reqFields,
               responseFieldsAccessed: respFields,
               evidence: [ev],
@@ -765,7 +768,7 @@ function analyzeScriptAst(code, absFile, relPath, consoleRoot, envProd, lineOffs
 
       // 2) Direct HTTP call outside src/api (this.$http.*, http.*, axios(...))
       const rewritten = tryRewriteUrlHelper(node);
-      const directParsed = rewritten || parseHttpCallFromNode(node, {}, code, relPath, envProd, localStrings);
+      const directParsed = rewritten || parseHttpCallFromNode(node, {}, code, relPath, envProd, localStrings, p.scope);
       if (directParsed) {
         // Fix evidence lineOffset for .vue <script>
         directParsed.evidence = ev;

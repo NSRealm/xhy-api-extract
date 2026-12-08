@@ -253,21 +253,9 @@ function buildDependencyGraph(irDir = OUT_IR) {
   for (const r of routerIr.routes) {
     if ((r.routeKind !== 'page' && r.routeKind !== 'layout') || !r.componentFile || !sfcFiles[r.componentFile]) continue;
 
-    // Shared layout shells (e.g. Home.vue used by 23 layout routes) are recorded as shared layout component refs
-    if (r.routeKind === 'layout' && sharedLayoutShellFiles.has(r.componentFile)) {
-      recordCompRef(r.componentFile, r.pageId, {
-        viaGlobalMixin: false,
-        triggerHint: 'layout shell',
-        invocationChain: [r.pageId, makeComponentId(r.componentFile)],
-        impactCertainty: 'confirmed',
-        evidence: r.evidence,
-      });
-      continue;
-    }
-
     const bestVisitedRank = new Map([[r.componentFile, CERTAINTY_RANK.confirmed]]);
 
-    function dfs(curFile, chain, depth, ancestorCertainty) {
+    function dfs(curFile, chain, depth, ancestorCertainty, fromLayoutShell = false) {
       if (depth > 8) return;
       const f = sfcFiles[curFile];
       if (!f) return;
@@ -301,19 +289,38 @@ function buildDependencyGraph(irDir = OUT_IR) {
             : ch.tagName;
         }
         const effCertainty = minCertainty(ancestorCertainty, localCertainty);
-        recordCompRef(ch.filePath, r.pageId, {
-          viaGlobalMixin: false,
-          triggerHint,
-          invocationChain: [...chain, makeComponentId(ch.filePath)],
-          impactCertainty: effCertainty,
-          evidence: ch.evidence,
-        });
+        // When propagating through a shared layout shell (e.g. Home.vue), only record API-bearing
+        // or global-drawer descendants so private pure-UI layout chrome remains folded inside Home.vue.
+        if (!fromLayoutShell || fileHasHttpApi(ch.filePath) || GLOBAL_DRAWER_FILES.has(ch.filePath)) {
+          recordCompRef(ch.filePath, r.pageId, {
+            viaGlobalMixin: false,
+            triggerHint,
+            invocationChain: [...chain, makeComponentId(ch.filePath)],
+            impactCertainty: effCertainty,
+            evidence: ch.evidence,
+          });
+        }
         const prevRank = bestVisitedRank.has(ch.filePath) ? bestVisitedRank.get(ch.filePath) : -1;
         if (CERTAINTY_RANK[effCertainty] > prevRank) {
           bestVisitedRank.set(ch.filePath, CERTAINTY_RANK[effCertainty]);
-          dfs(ch.filePath, [...chain, ch.tagName], depth + 1, effCertainty);
+          dfs(ch.filePath, [...chain, ch.tagName], depth + 1, effCertainty, fromLayoutShell);
         }
       }
+    }
+
+    // Shared layout shells (e.g. Home.vue used by 23 layout routes): record both the layout shell
+    // and propagate references to its mounted API-bearing child components (e.g. messageCenter, SearchPopup).
+    if (r.routeKind === 'layout' && sharedLayoutShellFiles.has(r.componentFile)) {
+      const shellCompId = makeComponentId(r.componentFile);
+      recordCompRef(r.componentFile, r.pageId, {
+        viaGlobalMixin: false,
+        triggerHint: 'layout shell',
+        invocationChain: [r.pageId, shellCompId],
+        impactCertainty: 'confirmed',
+        evidence: r.evidence,
+      });
+      dfs(r.componentFile, [r.pageId, shellCompId], 1, 'confirmed', true);
+      continue;
     }
 
     dfs(r.componentFile, [r.pageId], 0, 'confirmed');
@@ -362,6 +369,27 @@ function buildDependencyGraph(irDir = OUT_IR) {
       return '初始化/加载';
     }
     return null;
+  }
+
+  function resolveQuerySuffix(callSite, request, parameters = []) {
+    const path = request.normalizedPath;
+    if (request.urlDynamicKind !== 'suffix_concat' || !path?.endsWith('{*}') || request.dynamicParts.length !== 1) {
+      return request;
+    }
+    const source = request.dynamicParts[0].replace(/\s+/g, '');
+    const parts = source.match(/^([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?$/);
+    if (!parts) return request;
+
+    const index = parameters.indexOf(parts[1]);
+    const argument = callSite.urlQueryArgs?.find((arg) => arg.index === index && arg.property === parts[2]);
+    if (!argument) return request;
+    return {
+      ...request,
+      effectiveRequest: { ...request.effectiveRequest, queryFields: argument.fields },
+      normalizedPath: path.slice(0, -3),
+      urlDynamicKind: 'static',
+      dynamicParts: [],
+    };
   }
 
   // Helper: expand suffix_concat variants for a callSite using caller file's methodCallArgs + literalArgs
@@ -420,12 +448,13 @@ function buildDependencyGraph(irDir = OUT_IR) {
         } else if (httpApiByRef[cs.apiExportRef]) {
           const exp = httpApiByRef[cs.apiExportRef];
           for (const hc of exp.httpCalls) {
-            const { expandedVariants, partial } = computeExpandedVariants(cs, hc, sourceSfc);
+            const apiCallDef = resolveQuerySuffix(cs, hc, exp.params);
+            const { expandedVariants, partial } = computeExpandedVariants(cs, apiCallDef, sourceSfc);
             rawCalls.push({
               ...cs,
               sourceFile,
               viaFoldedSubComponent,
-              apiCallDef: hc,
+              apiCallDef,
               triggerLabel: resolveTriggerLabel(cs.methodOrHook, sourceSfc || hostSfcForTrigger),
               expandedVariants,
               suffixPartial: partial,

@@ -111,15 +111,16 @@ def main():
         ))
 
     readme = [
-        "# `console-main` 一级菜单域索引总览（Phase 1）",
+        "# `console-main` 一级菜单域索引总览",
         "",
         f"共 **{len(readme_rows)}** 个菜单域（21 个 `asyncRouterMap` 一级域 + `constant`），总计 **{len(contracts)}** 条路由。",
         "",
-        "| 菜单域 | 路由总数 | 实体页 | 重定向 | 页面直接 API 调用 | 跳转边数 | 索引 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| 菜单域 | 路由总数 | 实体页 | 重定向 | 页面直接 API 调用 | 跳转边数 | 索引 | 跨页旅程 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |",
     ]
     for dom, tot, pgs, reds, apis, edg in readme_rows:
-        readme.append(f"| `{dom}` | {tot} | {pgs} | {reds} | {apis} | {edg} | [{dom}/INDEX.md]({dom}/INDEX.md) |")
+        j_link = f"[{dom}/JOURNEYS.md]({dom}/JOURNEYS.md)" if (DOMAINS_DIR / dom / "JOURNEYS.md").is_file() else "-"
+        readme.append(f"| `{dom}` | {tot} | {pgs} | {reds} | {apis} | {edg} | [{dom}/INDEX.md]({dom}/INDEX.md) | {j_link} |")
     (DOMAINS_DIR / "README.md").write_text("\n".join(readme) + "\n", encoding="utf-8")
     print(f"[W4b] Built nav graphs for {len(readme_rows)} domains ({len(contracts)} routes).")
 

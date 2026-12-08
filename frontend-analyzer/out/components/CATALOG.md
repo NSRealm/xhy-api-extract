@@ -1,278 +1,278 @@
-# 共享业务组件契约目录（Phase 1）
+# 共享业务组件契约目录
 
-共 **272** 个共享业务组件（全部通过 `02-frontend-shared-component-contract.schema.json` 离线 `jschon` 校验）。
+共 **272** 个共享业务组件（全部通过 `02-frontend-shared-component-contract.schema.json` 离线 `jschon` 校验；已补充核心组件行为摘要 **59** 个）。
 
-| `componentId` | 文件路径 | 类型 | 注册方式 | 被引用页数 | API 调用数 |
-| --- | --- | --- | --- | ---: | ---: |
-| `comp__components__cropperPic__cropperPic` | `src/components/cropperPic/cropperPic.vue` | `other` | `local_import` | 150 | 0 |
-| `comp__components__choosePic__index` | `src/components/choosePic/index.vue` | `selector` | `local_import` | 145 | 8 |
-| `comp__components__wEditor__wEditor` | `src/components/wEditor/wEditor.vue` | `form_widget` | `local_import` | 103 | 0 |
-| `comp__components__column__DraggedSvg` | `src/components/column/DraggedSvg.vue` | `other` | `local_import` | 89 | 0 |
-| `comp__components__xhyTable__xhyTable` | `src/components/xhyTable/xhyTable.vue` | `table_widget` | `local_import` | 72 | 0 |
-| `comp__components__xhyForm__fieldAnswer__htmlshow` | `src/components/xhyForm/fieldAnswer/htmlshow.vue` | `form_widget` | `local_import` | 70 | 0 |
-| `comp__components__signQr__signQrDialog` | `src/components/signQr/signQrDialog.vue` | `dialog` | `local_import` | 66 | 2 |
-| `comp__components__xhyForm__handSign` | `src/components/xhyForm/handSign.vue` | `form_widget` | `local_import` | 66 | 0 |
-| `comp__components__xhyForm__formList` | `src/components/xhyForm/formList.vue` | `table_widget` | `local_import` | 65 | 19 |
-| `comp__components__xhyForm__editFormAnswer__fields__xhy__templateSign` | `src/components/xhyForm/editFormAnswer/fields/xhy-templateSign.vue` | `form_widget` | `local_import` | 65 | 6 |
-| `comp__components__xhyForm__formField__xhySecondaryLinkage` | `src/components/xhyForm/formField/xhySecondaryLinkage.vue` | `form_widget` | `local_import` | 65 | 0 |
-| `comp__components__xhyForm__formListMult` | `src/components/xhyForm/formListMult.vue` | `table_widget` | `local_import` | 65 | 0 |
-| `comp__components__memberImport__memberImport` | `src/components/memberImport/memberImport.vue` | `other` | `local_import` | 64 | 12 |
-| `comp__components__util__internalJumpUrl` | `src/components/util/internalJumpUrl.vue` | `other` | `local_import` | 58 | 8 |
-| `comp__components__contentDetail__videoEdit` | `src/components/contentDetail/videoEdit.vue` | `form_widget` | `local_import` | 58 | 4 |
-| `comp__components__135Editor` | `src/components/135Editor.vue` | `form_widget` | `local_import` | 58 | 0 |
-| `comp__components__util__jumpCard` | `src/components/util/jumpCard.vue` | `other` | `local_import` | 58 | 0 |
-| `comp__components__xhyEditor__jumpVis` | `src/components/xhyEditor/jumpVis.vue` | `form_widget` | `local_import` | 58 | 0 |
-| `comp__components__xhyForm__editFormAnswer__editFieldVis` | `src/components/xhyForm/editFormAnswer/editFieldVis.vue` | `form_widget` | `local_import` | 56 | 7 |
-| `comp__components__xhyForm__editFormAnswer__editFormAnswer` | `src/components/xhyForm/editFormAnswer/editFormAnswer.vue` | `form_widget` | `local_import` | 56 | 7 |
-| `comp__components__util__choseMemberUser` | `src/components/util/choseMemberUser.vue` | `other` | `local_import` | 41 | 5 |
-| `comp__components__Segmented__segmented` | `src/components/Segmented/segmented.vue` | `other` | `local_import` | 36 | 0 |
-| `comp__components__xhyForm__xhyForm` | `src/components/xhyForm/xhyForm.vue` | `form_widget` | `local_import` | 35 | 31 |
-| `comp__components__memberField__addMemberField` | `src/components/memberField/addMemberField.vue` | `other` | `local_import` | 35 | 3 |
-| `comp__components__xhyForm__formSet__exportWordSet` | `src/components/xhyForm/formSet/exportWordSet.vue` | `form_widget` | `local_import` | 35 | 2 |
-| `comp__components__xhyForm__formSet__fields__field__biz__type` | `src/components/xhyForm/formSet/fields/field-biz-type.vue` | `form_widget` | `local_import` | 35 | 0 |
-| `comp__components__xhyForm__formSet__fields__field__score__config` | `src/components/xhyForm/formSet/fields/field-score-config.vue` | `form_widget` | `local_import` | 35 | 0 |
-| `comp__components__xhyForm__formSet__fields__field__select__limit` | `src/components/xhyForm/formSet/fields/field-select-limit.vue` | `selector` | `local_import` | 35 | 0 |
-| `comp__components__xhyForm__editFormAnswer__fields__xhy__subForm` | `src/components/xhyForm/editFormAnswer/fields/xhy-subForm.vue` | `form_widget` | `local_import` | 31 | 4 |
-| `comp__components__xhyTable__fieldTable` | `src/components/xhyTable/fieldTable.vue` | `table_widget` | `local_import` | 31 | 0 |
-| `comp__components__table__CustomTableColumn` | `src/components/table/CustomTableColumn.vue` | `table_widget` | `local_import` | 26 | 1 |
-| `comp__components__util__fixedBottomBtn` | `src/components/util/fixedBottomBtn.vue` | `other` | `local_import` | 26 | 0 |
-| `comp__components__xhyTable__fieldTableColumn` | `src/components/xhyTable/fieldTableColumn.vue` | `table_widget` | `local_import` | 25 | 0 |
-| `comp__components__xhyForm__xhyAnswer` | `src/components/xhyForm/xhyAnswer.vue` | `form_widget` | `local_import` | 24 | 0 |
-| `comp__views__Home` | `src/views/Home.vue` | `layout` | `local_import` | 23 | 5 |
-| `comp__components__vis__searchRulePanel` | `src/components/vis/searchRulePanel.vue` | `other` | `local_import` | 23 | 2 |
-| `comp__components__util__moreSearch` | `src/components/util/moreSearch.vue` | `other` | `local_import` | 20 | 8 |
-| `comp__components__util__setPointRule` | `src/components/util/setPointRule.vue` | `other` | `local_import` | 20 | 3 |
-| `comp__components__mallBook__subAccountTable` | `src/components/mallBook/subAccountTable.vue` | `table_widget` | `local_import` | 19 | 5 |
-| `comp__components__xhyPaySet__paySet` | `src/components/xhyPaySet/paySet.vue` | `other` | `local_import` | 19 | 4 |
-| `comp__components__declaration__processLog` | `src/components/declaration/processLog.vue` | `other` | `local_import` | 17 | 1 |
-| `comp__components__declaration__processLogVis` | `src/components/declaration/processLogVis.vue` | `other` | `local_import` | 17 | 1 |
-| `comp__components__tagComponents__Tag` | `src/components/tagComponents/Tag.vue` | `table_widget` | `local_import` | 16 | 3 |
-| `comp__views__cert__components__certClassificationQueryDialog` | `src/views/cert/components/certClassificationQueryDialog.vue` | `dialog` | `local_import` | 16 | 3 |
-| `comp__components__xhyDrawer__memberDrawer` | `src/components/xhyDrawer/memberDrawer.vue` | `drawer` | `global_mixin` | 14 | 4 |
-| `comp__components__declaration__nodeFormFiles` | `src/components/declaration/nodeFormFiles.vue` | `form_widget` | `local_import` | 14 | 2 |
-| `comp__components__xhyForm__answerVis` | `src/components/xhyForm/answerVis.vue` | `form_widget` | `local_import` | 14 | 2 |
-| `comp__components__declaration__processFormVis` | `src/components/declaration/processFormVis.vue` | `form_widget` | `local_import` | 14 | 1 |
-| `comp__components__xhyImagePreviewViewer__xhyImagePreviewViewer` | `src/components/xhyImagePreviewViewer/xhyImagePreviewViewer.vue` | `other` | `local_import` | 13 | 0 |
-| `comp__components__memberTags__memberTagBatchEdit` | `src/components/memberTags/memberTagBatchEdit.vue` | `form_widget` | `local_import` | 12 | 4 |
-| `comp__components__certTemp__index` | `src/components/certTemp/index.vue` | `other` | `local_import` | 12 | 1 |
-| `comp__components__customCertImg__index` | `src/components/customCertImg/index.vue` | `other` | `local_import` | 12 | 0 |
-| `comp__components__certComponents__addOrEditCert` | `src/components/certComponents/addOrEditCert.vue` | `form_widget` | `local_import` | 11 | 19 |
-| `comp__components__activity__activityTag` | `src/components/activity/activityTag.vue` | `other` | `local_import` | 11 | 6 |
-| `comp__components__aboutMember__memberSearch` | `src/components/aboutMember/memberSearch.vue` | `other` | `local_import` | 11 | 2 |
-| `comp__components__expert__expertSearch` | `src/components/expert/expertSearch.vue` | `table_widget` | `local_import` | 11 | 2 |
-| `comp__components__mapDialog__gdMap` | `src/components/mapDialog/gdMap.vue` | `dialog` | `local_import` | 11 | 2 |
-| `comp__components__certComponents__certFormList` | `src/components/certComponents/certFormList.vue` | `table_widget` | `local_import` | 11 | 1 |
-| `comp__components__mapDialog__mapSelect` | `src/components/mapDialog/mapSelect.vue` | `dialog` | `local_import` | 11 | 0 |
-| `comp__components__util__RichTextDrawer` | `src/components/util/RichTextDrawer.vue` | `drawer` | `local_import` | 11 | 0 |
-| `comp__components__contentDetail__imgLibLoad` | `src/components/contentDetail/imgLibLoad.vue` | `other` | `local_import` | 10 | 2 |
-| `comp__components__contentDetail__index` | `src/components/contentDetail/index.vue` | `other` | `local_import` | 10 | 2 |
-| `comp__components__contentDetail__styleTemp` | `src/components/contentDetail/styleTemp.vue` | `other` | `local_import` | 10 | 2 |
-| `comp__components__contentDetail__tempLoad` | `src/components/contentDetail/tempLoad.vue` | `other` | `local_import` | 10 | 2 |
-| `comp__components__channelSource__editChannelSource` | `src/components/channelSource/editChannelSource.vue` | `form_widget` | `local_import` | 10 | 1 |
-| `comp__views__activity__activityList__sign__signUpSet` | `src/views/activity/activityList/sign/signUpSet.vue` | `table_widget` | `local_import` | 9 | 5 |
-| `comp__components__xhyDrawer__orderDetail` | `src/components/xhyDrawer/orderDetail.vue` | `drawer` | `local_import` | 9 | 4 |
-| `comp__components__aboutMember__visitDialog` | `src/components/aboutMember/visitDialog.vue` | `dialog` | `local_import` | 9 | 3 |
-| `comp__components__util__sortOrderUpdate` | `src/components/util/sortOrderUpdate.vue` | `other` | `local_import` | 9 | 3 |
-| `comp__components__user__tagBox` | `src/components/user/tagBox.vue` | `dialog` | `local_import` | 9 | 2 |
-| `comp__components__xhySignUp__FeeSet` | `src/components/xhySignUp/FeeSet.vue` | `table_widget` | `local_import` | 8 | 6 |
-| `comp__components__activity__activityManage` | `src/components/activity/activityManage.vue` | `other` | `local_import` | 8 | 1 |
-| `comp__components__xhySignUp__signUpSet` | `src/components/xhySignUp/signUpSet.vue` | `other` | `local_import` | 8 | 1 |
-| `comp__components__xhySignUp__SignInfoSet` | `src/components/xhySignUp/SignInfoSet.vue` | `other` | `local_import` | 8 | 0 |
-| `comp__views__set__minaStyle__preview__PhoneFrame` | `src/views/set/minaStyle/preview/PhoneFrame.vue` | `other` | `local_import` | 8 | 0 |
-| `comp__components__activity__activityAgenda` | `src/components/activity/activityAgenda.vue` | `table_widget` | `local_import` | 7 | 10 |
-| `comp__components__activity__activityFee` | `src/components/activity/activityFee.vue` | `table_widget` | `local_import` | 7 | 8 |
-| `comp__components__activity__activitySet__activitySignSettings` | `src/components/activity/activitySet/activitySignSettings.vue` | `other` | `local_import` | 7 | 6 |
-| `comp__components__activity__activitySignUpExpert` | `src/components/activity/activitySignUpExpert.vue` | `table_widget` | `local_import` | 7 | 6 |
-| `comp__components__activity__activityGroups` | `src/components/activity/activityGroups.vue` | `table_widget` | `local_import` | 7 | 4 |
-| `comp__components__xhyForm__multForm__multForm` | `src/components/xhyForm/multForm/multForm.vue` | `form_widget` | `local_import` | 7 | 2 |
-| `comp__components__activity__activitySet__activityAttendSettings` | `src/components/activity/activitySet/activityAttendSettings.vue` | `other` | `local_import` | 7 | 1 |
-| `comp__components__activity__activitySet__activityBasicInfo` | `src/components/activity/activitySet/activityBasicInfo.vue` | `other` | `local_import` | 7 | 1 |
-| `comp__components__activity__activitySet__activityRegistrationTab` | `src/components/activity/activitySet/activityRegistrationTab.vue` | `other` | `local_import` | 7 | 1 |
-| `comp__views__activity__activityList__branchDetailAudit` | `src/views/activity/activityList/branchDetailAudit.vue` | `table_widget` | `local_import` | 7 | 1 |
-| `comp__components__insertVarBar__insertVarBar` | `src/components/insertVarBar/insertVarBar.vue` | `other` | `local_import` | 7 | 0 |
-| `comp__views__activity__activityList__components__ActivitySeniorPreview` | `src/views/activity/activityList/components/ActivitySeniorPreview.vue` | `table_widget` | `local_import` | 7 | 0 |
-| `comp__views__activity__activityList__chamberActivityEdit` | `src/views/activity/activityList/chamberActivityEdit.vue` | `table_widget` | `local_import` | 6 | 18 |
-| `comp__views__onlineTraining__exam__examScoreSetting` | `src/views/onlineTraining/exam/examScoreSetting.vue` | `other` | `local_import` | 6 | 2 |
-| `comp__components__orgCascader__orgCascader` | `src/components/orgCascader/orgCascader.vue` | `other` | `local_import` | 6 | 1 |
-| `comp__components__wxGzhMove__wxGzhMove` | `src/components/wxGzhMove/wxGzhMove.vue` | `other` | `local_import` | 6 | 1 |
-| `comp__components__vis__searchRuleVis` | `src/components/vis/searchRuleVis.vue` | `other` | `local_import` | 6 | 0 |
-| `comp__components__xhyForm__setListField` | `src/components/xhyForm/setListField.vue` | `table_widget` | `local_import` | 5 | 8 |
-| `comp__components__util__paymentRecordForm` | `src/components/util/paymentRecordForm.vue` | `form_widget` | `local_import` | 5 | 3 |
-| `comp__components__declaration__setResultDialog` | `src/components/declaration/setResultDialog.vue` | `dialog` | `local_import` | 5 | 2 |
-| `comp__components__waterImgSet__waterImgSet` | `src/components/waterImgSet/waterImgSet.vue` | `other` | `local_import` | 5 | 2 |
-| `comp__components__xhyDrawer__userDrawer` | `src/components/xhyDrawer/userDrawer.vue` | `drawer` | `global_mixin` | 5 | 2 |
-| `comp__components__noRule__noRule` | `src/components/noRule/noRule.vue` | `table_widget` | `local_import` | 4 | 13 |
-| `comp__components__xhySignUp__forSignUp` | `src/components/xhySignUp/forSignUp.vue` | `other` | `local_import` | 4 | 13 |
-| `comp__components__aboutMember__memberExport` | `src/components/aboutMember/memberExport.vue` | `other` | `local_import` | 4 | 4 |
-| `comp__components__mapDialog__serviceWindow` | `src/components/mapDialog/serviceWindow.vue` | `dialog` | `local_import` | 4 | 3 |
-| `comp__components__aboutMember__applyOfferBranchDialog` | `src/components/aboutMember/applyOfferBranchDialog.vue` | `dialog` | `local_import` | 4 | 2 |
-| `comp__components__xhyForm__syncApplyInfoFields` | `src/components/xhyForm/syncApplyInfoFields.vue` | `form_widget` | `local_import` | 4 | 2 |
-| `comp__components__util__sortOrder` | `src/components/util/sortOrder.vue` | `other` | `local_import` | 4 | 1 |
-| `comp__components__readList__index` | `src/components/readList/index.vue` | `table_widget` | `local_import` | 4 | 0 |
-| `comp__components__util__IconSelector` | `src/components/util/IconSelector.vue` | `selector` | `local_import` | 4 | 0 |
-| `comp__components__util__homeIconFont` | `src/components/util/homeIconFont.vue` | `other` | `local_import` | 4 | 0 |
-| `comp__components__xhyForm__CheckboxGroupField` | `src/components/xhyForm/CheckboxGroupField.vue` | `dialog` | `local_import` | 4 | 0 |
-| `comp__components__xhyForm__answerEditVis` | `src/components/xhyForm/answerEditVis.vue` | `form_widget` | `local_import` | 4 | 0 |
-| `comp__components__xhySignUp__signUpUserNames` | `src/components/xhySignUp/signUpUserNames.vue` | `other` | `local_import` | 4 | 0 |
-| `comp__views__onlineTraining__exam__examUpdate` | `src/views/onlineTraining/exam/examUpdate.vue` | `other` | `local_import` | 3 | 14 |
-| `comp__components__msgUserList__components__pickers__memberPicker` | `src/components/msgUserList/components/pickers/memberPicker.vue` | `selector` | `local_import` | 3 | 8 |
-| `comp__components__msgUserList__components__selectedPanel` | `src/components/msgUserList/components/selectedPanel.vue` | `selector` | `local_import` | 3 | 7 |
-| `comp__views__activity__question__questionList` | `src/views/activity/question/questionList.vue` | `table_widget` | `local_import` | 3 | 7 |
-| `comp__views__guest__practitioner__components__PractitionerDirectorySettingDialog` | `src/views/guest/practitioner/components/PractitionerDirectorySettingDialog.vue` | `dialog` | `local_import` | 3 | 5 |
-| `comp__views__cert__certTemplateSet` | `src/views/cert/certTemplateSet.vue` | `other` | `local_import` | 3 | 4 |
-| `comp__components__msgUserList__msgUserList` | `src/components/msgUserList/msgUserList.vue` | `table_widget` | `local_import` | 3 | 3 |
-| `comp__components__xhyForm__fieldHiddenSet` | `src/components/xhyForm/fieldHiddenSet.vue` | `form_widget` | `local_import` | 3 | 3 |
-| `comp__components__aboutMember__memberView__followRecord` | `src/components/aboutMember/memberView/followRecord.vue` | `other` | `local_import` | 3 | 2 |
-| `comp__components__aboutMember__migrateMemberVis` | `src/components/aboutMember/migrateMemberVis.vue` | `other` | `local_import` | 3 | 2 |
-| `comp__components__msgUserList__components__pickers__groupPicker` | `src/components/msgUserList/components/pickers/groupPicker.vue` | `selector` | `local_import` | 3 | 2 |
-| `comp__views__guest__practitioner__practitionerSearchConfig` | `src/views/guest/practitioner/practitionerSearchConfig.vue` | `other` | `local_import` | 3 | 2 |
-| `comp__components__aboutMember__companyBusiness` | `src/components/aboutMember/companyBusiness.vue` | `other` | `local_import` | 3 | 1 |
-| `comp__components__contentDetail__videoSelect` | `src/components/contentDetail/videoSelect.vue` | `selector` | `local_import` | 3 | 1 |
-| `comp__components__msgUserList__components__pickers__expertPicker` | `src/components/msgUserList/components/pickers/expertPicker.vue` | `selector` | `local_import` | 3 | 1 |
-| `comp__components__msgUserList__components__pickers__offerPicker` | `src/components/msgUserList/components/pickers/offerPicker.vue` | `selector` | `local_import` | 3 | 1 |
-| `comp__components__msgUserList__components__pickers__orgRecipientPicker` | `src/components/msgUserList/components/pickers/orgRecipientPicker.vue` | `selector` | `local_import` | 3 | 1 |
-| `comp__components__questionPreview__index` | `src/components/questionPreview/index.vue` | `other` | `local_import` | 3 | 1 |
-| `comp__components__util__userSearchTable` | `src/components/util/userSearchTable.vue` | `table_widget` | `local_import` | 3 | 1 |
-| `comp__components__declaration__ProjectElectionOptionsEditor` | `src/components/declaration/ProjectElectionOptionsEditor.vue` | `form_widget` | `local_import` | 3 | 0 |
-| `comp__components__msgUserList__components__allUserPanel` | `src/components/msgUserList/components/allUserPanel.vue` | `table_widget` | `local_import` | 3 | 0 |
-| `comp__components__msgUserList__components__keywordField` | `src/components/msgUserList/components/keywordField.vue` | `table_widget` | `local_import` | 3 | 0 |
-| `comp__components__msgUserList__components__listSearchInput` | `src/components/msgUserList/components/listSearchInput.vue` | `table_widget` | `local_import` | 3 | 0 |
-| `comp__components__msgUserList__components__listToolbar` | `src/components/msgUserList/components/listToolbar.vue` | `table_widget` | `local_import` | 3 | 0 |
-| `comp__components__msgUserList__components__msgUserItem` | `src/components/msgUserList/components/msgUserItem.vue` | `table_widget` | `local_import` | 3 | 0 |
-| `comp__components__msgUserList__components__orgRecipientPanel` | `src/components/msgUserList/components/orgRecipientPanel.vue` | `table_widget` | `local_import` | 3 | 0 |
-| `comp__components__msgUserList__components__pickers__userPicker` | `src/components/msgUserList/components/pickers/userPicker.vue` | `selector` | `local_import` | 3 | 0 |
-| `comp__components__smsPhone__smsPhone` | `src/components/smsPhone/smsPhone.vue` | `other` | `local_import` | 3 | 0 |
-| `comp__components__stageFlow__StageTimeline` | `src/components/stageFlow/StageTimeline.vue` | `other` | `local_import` | 3 | 0 |
-| `comp__components__util__searchCompany` | `src/components/util/searchCompany.vue` | `other` | `local_import` | 3 | 0 |
-| `comp__components__vote__VoteLaunchDialog` | `src/components/vote/VoteLaunchDialog.vue` | `dialog` | `local_import` | 3 | 0 |
-| `comp__views__set__homeIcon__homeIcon` | `src/views/set/homeIcon/homeIcon.vue` | `table_widget` | `local_import` | 2 | 41 |
-| `comp__components__process__processDetailList` | `src/components/process/processDetailList.vue` | `table_widget` | `local_import` | 2 | 21 |
-| `comp__components__finance__signUpOrderOperate` | `src/components/finance/signUpOrderOperate.vue` | `other` | `local_import` | 2 | 14 |
-| `comp__views__guest__practitioner__practitionerList` | `src/views/guest/practitioner/practitionerList.vue` | `table_widget` | `local_import` | 2 | 12 |
-| `comp__components__autoInvoice__autoInvoice` | `src/components/autoInvoice/autoInvoice.vue` | `other` | `local_import` | 2 | 9 |
-| `comp__views__guest__practitioner__practitionerType` | `src/views/guest/practitioner/practitionerType.vue` | `table_widget` | `local_import` | 2 | 9 |
-| `comp__views__project__declaration__expertView` | `src/views/project/declaration/expertView.vue` | `table_widget` | `local_import` | 2 | 9 |
-| `comp__components__declaration__VoteRosterDialog` | `src/components/declaration/VoteRosterDialog.vue` | `dialog` | `local_import` | 2 | 6 |
-| `comp__views__publish__supplydemand__supplyTag` | `src/views/publish/supplydemand/supplyTag.vue` | `table_widget` | `local_import` | 2 | 5 |
-| `comp__components__aboutMember__memberAnalysis` | `src/components/aboutMember/memberAnalysis.vue` | `other` | `local_import` | 2 | 4 |
-| `comp__components__aboutMember__memberView__memberCert` | `src/components/aboutMember/memberView/memberCert.vue` | `other` | `local_import` | 2 | 3 |
-| `comp__components__vis__corporateReviewVis` | `src/components/vis/corporateReviewVis.vue` | `other` | `local_import` | 2 | 3 |
-| `comp__components__aboutMember__accessOfferTypeDialog` | `src/components/aboutMember/accessOfferTypeDialog.vue` | `dialog` | `local_import` | 2 | 2 |
-| `comp__components__aboutMember__maxCommitteeOfferDialog` | `src/components/aboutMember/maxCommitteeOfferDialog.vue` | `dialog` | `local_import` | 2 | 2 |
-| `comp__components__aboutMember__offerPayedToLimitDialog` | `src/components/aboutMember/offerPayedToLimitDialog.vue` | `dialog` | `local_import` | 2 | 2 |
-| `comp__components__certComponents__CertAuditDialog` | `src/components/certComponents/CertAuditDialog.vue` | `dialog` | `local_import` | 2 | 2 |
-| `comp__components__declaration__commentResultDialog` | `src/components/declaration/commentResultDialog.vue` | `dialog` | `local_import` | 2 | 2 |
-| `comp__components__declaration__declarationFormTabsContainer` | `src/components/declaration/declarationFormTabsContainer.vue` | `form_widget` | `local_import` | 2 | 2 |
-| `comp__components__officialLetter__officialLetterSetting` | `src/components/officialLetter/officialLetterSetting.vue` | `other` | `local_import` | 2 | 2 |
-| `comp__components__vis__wxShortLink` | `src/components/vis/wxShortLink.vue` | `other` | `local_import` | 2 | 2 |
-| `comp__components__xhyDrawer__departDrawer` | `src/components/xhyDrawer/departDrawer.vue` | `drawer` | `global_mixin` | 2 | 2 |
-| `comp__components__declaration__VoteBallotDetailDialog` | `src/components/declaration/VoteBallotDetailDialog.vue` | `dialog` | `local_import` | 2 | 1 |
-| `comp__components__declaration__processDocuments` | `src/components/declaration/processDocuments.vue` | `table_widget` | `local_import` | 2 | 1 |
-| `comp__components__util__choseMatter` | `src/components/util/choseMatter.vue` | `other` | `local_import` | 2 | 1 |
-| `comp__components__util__searchUser` | `src/components/util/searchUser.vue` | `other` | `local_import` | 2 | 1 |
-| `comp__components__aboutMember__memberView__memberChangeApplyDetailContent` | `src/components/aboutMember/memberView/memberChangeApplyDetailContent.vue` | `table_widget` | `local_import` | 2 | 0 |
-| `comp__components__aboutMember__memberView__memberChangeContactList` | `src/components/aboutMember/memberView/memberChangeContactList.vue` | `table_widget` | `local_import` | 2 | 0 |
-| `comp__components__aboutMember__memberView__memberDepartApplyDetailContent` | `src/components/aboutMember/memberView/memberDepartApplyDetailContent.vue` | `other` | `local_import` | 2 | 0 |
-| `comp__components__autoInvoice__autoInvoiceTable` | `src/components/autoInvoice/autoInvoiceTable.vue` | `table_widget` | `local_import` | 2 | 0 |
-| `comp__components__certComponents__CertDisplayFieldList` | `src/components/certComponents/CertDisplayFieldList.vue` | `table_widget` | `local_import` | 2 | 0 |
-| `comp__components__certComponents__CertReadonlyViewDialog` | `src/components/certComponents/CertReadonlyViewDialog.vue` | `dialog` | `local_import` | 2 | 0 |
-| `comp__components__declaration__commentFormDetailDialog` | `src/components/declaration/commentFormDetailDialog.vue` | `dialog` | `local_import` | 2 | 0 |
-| `comp__components__expert__expertUserTable` | `src/components/expert/expertUserTable.vue` | `table_widget` | `local_import` | 2 | 0 |
-| `comp__components__invoiceFile__invoiceFile` | `src/components/invoiceFile/invoiceFile.vue` | `other` | `local_import` | 2 | 0 |
-| `comp__components__invoiceFile__invoiceInfo` | `src/components/invoiceFile/invoiceInfo.vue` | `other` | `local_import` | 2 | 0 |
-| `comp__components__process__ProcessFlowViewer` | `src/components/process/ProcessFlowViewer.vue` | `other` | `local_import` | 2 | 0 |
-| `comp__components__xhyDrawer__companyDrawer` | `src/components/xhyDrawer/companyDrawer.vue` | `drawer` | `local_import` | 2 | 0 |
-| `comp__components__xhyElement__xhy__el__input` | `src/components/xhyElement/xhy-el-input.vue` | `form_widget` | `local_import` | 2 | 0 |
-| `comp__components__xhyForm__formListTable` | `src/components/xhyForm/formListTable.vue` | `table_widget` | `local_import` | 2 | 0 |
-| `comp__views__onlineTraining__trainingUpdate` | `src/views/onlineTraining/trainingUpdate.vue` | `other` | `local_import` | 1 | 20 |
-| `comp__views__member__audit__joinReview` | `src/views/member/audit/joinReview.vue` | `table_widget` | `local_import` | 1 | 12 |
-| `comp__views__member__memberOffer__memberOfferList` | `src/views/member/memberOffer/memberOfferList.vue` | `table_widget` | `local_import` | 1 | 12 |
-| `comp__views__onlineTraining__exam__exam` | `src/views/onlineTraining/exam/exam.vue` | `table_widget` | `local_import` | 1 | 11 |
-| `comp__views__publish__supplydemand__supplyDemand` | `src/views/publish/supplydemand/supplyDemand.vue` | `table_widget` | `local_import` | 1 | 10 |
-| `comp__components__aboutMember__contactsList` | `src/components/aboutMember/contactsList.vue` | `table_widget` | `local_import` | 1 | 8 |
-| `comp__components__activity__activityLive` | `src/components/activity/activityLive.vue` | `other` | `local_import` | 1 | 7 |
-| `comp__components__column__memberServe__serveType` | `src/components/column/memberServe/serveType.vue` | `table_widget` | `local_import` | 1 | 7 |
-| `comp__components__column__memberServe__serveList` | `src/components/column/memberServe/serveList.vue` | `table_widget` | `local_import` | 1 | 6 |
-| `comp__components__xhySignUp__signGivenTicket` | `src/components/xhySignUp/signGivenTicket.vue` | `other` | `local_import` | 1 | 6 |
-| `comp__views__member__memberList__memberAdd` | `src/views/member/memberList/memberAdd.vue` | `table_widget` | `local_import` | 1 | 6 |
-| `comp__views__publish__supplydemand__supplyDemandEdit` | `src/views/publish/supplydemand/supplyDemandEdit.vue` | `form_widget` | `local_import` | 1 | 6 |
-| `comp__components__activity__prizeSet` | `src/components/activity/prizeSet.vue` | `table_widget` | `local_import` | 1 | 5 |
-| `comp__components__assess__assess` | `src/components/assess/assess.vue` | `other` | `local_import` | 1 | 5 |
-| `comp__components__declaration__docTemplateDialog` | `src/components/declaration/docTemplateDialog.vue` | `dialog` | `local_import` | 1 | 5 |
-| `comp__components__declaration__projectTypeDialog` | `src/components/declaration/projectTypeDialog.vue` | `dialog` | `local_import` | 1 | 5 |
-| `comp__components__stageFlow__StageConfigPanel` | `src/components/stageFlow/StageConfigPanel.vue` | `other` | `local_import` | 1 | 5 |
-| `comp__components__xhyCoupon__couponGiven` | `src/components/xhyCoupon/couponGiven.vue` | `other` | `local_import` | 1 | 5 |
-| `comp__views__member__memberList__classHour__classHourDetail` | `src/views/member/memberList/classHour/classHourDetail.vue` | `table_widget` | `local_import` | 1 | 5 |
-| `comp__components__aboutMember__memberView__memberArchives` | `src/components/aboutMember/memberView/memberArchives.vue` | `other` | `local_import` | 1 | 4 |
-| `comp__components__certComponents__certAutoImg` | `src/components/certComponents/certAutoImg.vue` | `other` | `local_import` | 1 | 4 |
-| `comp__components__certTemp__multiTemplateCert` | `src/components/certTemp/multiTemplateCert.vue` | `other` | `local_import` | 1 | 4 |
-| `comp__components__declaration__expertReviewTemplateDialog` | `src/components/declaration/expertReviewTemplateDialog.vue` | `dialog` | `local_import` | 1 | 4 |
-| `comp__components__declaration__linkDeclareDialog` | `src/components/declaration/linkDeclareDialog.vue` | `dialog` | `local_import` | 1 | 4 |
-| `comp__components__declaration__resultTypeDialog` | `src/components/declaration/resultTypeDialog.vue` | `dialog` | `local_import` | 1 | 4 |
-| `comp__components__roleMenuConfig__roleMenuConfig` | `src/components/roleMenuConfig/roleMenuConfig.vue` | `other` | `local_import` | 1 | 4 |
-| `comp__components__stageFlow__StageActionDialogs` | `src/components/stageFlow/StageActionDialogs.vue` | `dialog` | `local_import` | 1 | 4 |
-| `comp__components__tmpMsg__tmpMsg` | `src/components/tmpMsg/tmpMsg.vue` | `other` | `local_import` | 1 | 4 |
-| `comp__components__user__companyStaffList` | `src/components/user/companyStaffList.vue` | `table_widget` | `local_import` | 1 | 4 |
-| `comp__components__aboutMember__memberView__companyStaff` | `src/components/aboutMember/memberView/companyStaff.vue` | `other` | `local_import` | 1 | 3 |
-| `comp__components__activity__activityBoard` | `src/components/activity/activityBoard.vue` | `other` | `local_import` | 1 | 3 |
-| `comp__components__activity__prizeResult` | `src/components/activity/prizeResult.vue` | `table_widget` | `local_import` | 1 | 3 |
-| `comp__components__certComponents__certAutoProduceDouble` | `src/components/certComponents/certAutoProduceDouble.vue` | `other` | `local_import` | 1 | 3 |
-| `comp__components__column__partyCenter__partySurvey` | `src/components/column/partyCenter/partySurvey.vue` | `other` | `local_import` | 1 | 3 |
-| `comp__components__declaration__companySummaryTemplateDialog` | `src/components/declaration/companySummaryTemplateDialog.vue` | `dialog` | `local_import` | 1 | 3 |
-| `comp__components__xhySignUp__importFieldInfoDialog` | `src/components/xhySignUp/importFieldInfoDialog.vue` | `dialog` | `local_import` | 1 | 3 |
-| `comp__components__aboutMember__allocateAdminVis` | `src/components/aboutMember/allocateAdminVis.vue` | `other` | `local_import` | 1 | 2 |
-| `comp__components__aboutMember__currentReferee` | `src/components/aboutMember/currentReferee.vue` | `other` | `local_import` | 1 | 2 |
-| `comp__components__aboutMember__memberView__memberCertList` | `src/components/aboutMember/memberView/memberCertList.vue` | `table_widget` | `local_import` | 1 | 2 |
-| `comp__components__aboutMember__memberView__memberProcessDetail` | `src/components/aboutMember/memberView/memberProcessDetail.vue` | `other` | `local_import` | 1 | 2 |
-| `comp__components__aboutMember__memberView__updateRecord` | `src/components/aboutMember/memberView/updateRecord.vue` | `table_widget` | `local_import` | 1 | 2 |
-| `comp__components__activity__activityBoardPayOrderDialog` | `src/components/activity/activityBoardPayOrderDialog.vue` | `dialog` | `local_import` | 1 | 2 |
-| `comp__components__certTemp__certFee` | `src/components/certTemp/certFee.vue` | `other` | `local_import` | 1 | 2 |
-| `comp__components__column__partyCenter__partyMember` | `src/components/column/partyCenter/partyMember.vue` | `table_widget` | `local_import` | 1 | 2 |
-| `comp__components__declaration__DataAnalysisChart` | `src/components/declaration/DataAnalysisChart.vue` | `other` | `local_import` | 1 | 2 |
-| `comp__components__declaration__finishProcessDialog` | `src/components/declaration/finishProcessDialog.vue` | `dialog` | `local_import` | 1 | 2 |
-| `comp__components__laborInvoice__laborContractSetting` | `src/components/laborInvoice/laborContractSetting.vue` | `other` | `local_import` | 1 | 2 |
-| `comp__components__smsBatchDetail__smsBatchDetail` | `src/components/smsBatchDetail/smsBatchDetail.vue` | `other` | `local_import` | 1 | 2 |
-| `comp__components__smsDialog__smsDialog` | `src/components/smsDialog/smsDialog.vue` | `dialog` | `local_import` | 1 | 2 |
-| `comp__components__smsRecordTable__smsRecordTable` | `src/components/smsRecordTable/smsRecordTable.vue` | `table_widget` | `local_import` | 1 | 2 |
-| `comp__components__aboutMember__currentOfferUser` | `src/components/aboutMember/currentOfferUser.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__aboutMember__memberView__activeRecord` | `src/components/aboutMember/memberView/activeRecord.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__aboutMember__memberView__companyOffer` | `src/components/aboutMember/memberView/companyOffer.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__aboutMember__memberView__memberNews` | `src/components/aboutMember/memberView/memberNews.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__aboutMember__memberView__memberPayRecord` | `src/components/aboutMember/memberView/memberPayRecord.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__aboutMember__memberView__memberProcess` | `src/components/aboutMember/memberView/memberProcess.vue` | `table_widget` | `local_import` | 1 | 1 |
-| `comp__components__certComponents__certQRCode` | `src/components/certComponents/certQRCode.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__column__partyCenter__partyNews` | `src/components/column/partyCenter/partyNews.vue` | `table_widget` | `local_import` | 1 | 1 |
-| `comp__components__declaration__ActivityFeed` | `src/components/declaration/ActivityFeed.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__declaration__DeclarationOverview` | `src/components/declaration/DeclarationOverview.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__declaration__adjustScoreDialog` | `src/components/declaration/adjustScoreDialog.vue` | `dialog` | `local_import` | 1 | 1 |
-| `comp__components__declaration__declareDraftListDialog` | `src/components/declaration/declareDraftListDialog.vue` | `dialog` | `local_import` | 1 | 1 |
-| `comp__components__declaration__declareMyRecordDialog` | `src/components/declaration/declareMyRecordDialog.vue` | `dialog` | `local_import` | 1 | 1 |
-| `comp__components__documentRecordDialog` | `src/components/documentRecordDialog.vue` | `dialog` | `local_import` | 1 | 1 |
-| `comp__components__practitioner__ModifyRecordCard` | `src/components/practitioner/ModifyRecordCard.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__process__oaMyRecordDialog` | `src/components/process/oaMyRecordDialog.vue` | `dialog` | `local_import` | 1 | 1 |
-| `comp__components__recordPrintf__recordPrintf` | `src/components/recordPrintf/recordPrintf.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__components__xhyDrawer__activityDrawer` | `src/components/xhyDrawer/activityDrawer.vue` | `drawer` | `local_import` | 1 | 1 |
-| `comp__views__expert__expertField` | `src/views/expert/expertField.vue` | `other` | `local_import` | 1 | 1 |
-| `comp__views__form__setFormField` | `src/views/form/setFormField.vue` | `form_widget` | `local_import` | 1 | 1 |
-| `comp__views__guest__practitioner__practitionerFormTabs` | `src/views/guest/practitioner/practitionerFormTabs.vue` | `form_widget` | `local_import` | 1 | 1 |
-| `comp__views__member__memberList__memberField` | `src/views/member/memberList/memberField.vue` | `table_widget` | `local_import` | 1 | 1 |
-| `comp__components__xhyEditor__smsEditor` | `src/components/xhyEditor/smsEditor.vue` | `form_widget` | `local_import` | 1 | 0 |
-| `comp__components__xhyForm__formListTableEdit` | `src/components/xhyForm/formListTableEdit.vue` | `table_widget` | `local_import` | 1 | 0 |
-| `comp__components__xhyForm__editFormAnswer__fields__xhy__address` | `src/components/xhyForm/editFormAnswer/fields/xhy-address.vue` | `form_widget` | `local_import` | 0 | 6 |
-| `comp__components__xhyForm__editFormAnswer__fields__xhy__region` | `src/components/xhyForm/editFormAnswer/fields/xhy-region.vue` | `form_widget` | `local_import` | 0 | 6 |
-| `comp__components__xhyForm__editFormAnswer__fields__xhy__date` | `src/components/xhyForm/editFormAnswer/fields/xhy-date.vue` | `form_widget` | `local_import` | 0 | 4 |
-| `comp__components__xhyForm__formSet__fields__xhy__date` | `src/components/xhyForm/formSet/fields/xhy-date.vue` | `form_widget` | `local_import` | 0 | 4 |
-| `comp__components__messageCenter` | `src/components/messageCenter.vue` | `other` | `local_import` | 0 | 3 |
-| `comp__components__mapDialog__map` | `src/components/mapDialog/map.vue` | `dialog` | `local_import` | 0 | 2 |
-| `comp__components__SearchPopup` | `src/components/SearchPopup.vue` | `dialog` | `local_import` | 0 | 1 |
-| `comp__components__declaration__ExpertAcceptanceDialog` | `src/components/declaration/ExpertAcceptanceDialog.vue` | `dialog` | `local_import` | 0 | 1 |
-| `comp__components__util__choseCompany` | `src/components/util/choseCompany.vue` | `other` | `local_import` | 0 | 1 |
-| `comp__components__xhyForm__editFormAnswer__fields__xhy__selectWithDataSource` | `src/components/xhyForm/editFormAnswer/fields/xhy-selectWithDataSource.vue` | `selector` | `local_import` | 0 | 1 |
-| `comp__components__xhyForm__formSet__fields__field__option__editor` | `src/components/xhyForm/formSet/fields/field-option-editor.vue` | `form_widget` | `local_import` | 0 | 1 |
-| `comp__components__xhyForm__formSet__fields__xhy__templateSign` | `src/components/xhyForm/formSet/fields/xhy-templateSign.vue` | `form_widget` | `local_import` | 0 | 1 |
-| `comp__components__xhyForm__editFormAnswer__fields__xhy__fullInput` | `src/components/xhyForm/editFormAnswer/fields/xhy-fullInput.vue` | `form_widget` | `local_import` | 0 | 0 |
-| `comp__components__xhyForm__formSet__fields__xhy__inputMore` | `src/components/xhyForm/formSet/fields/xhy-inputMore.vue` | `form_widget` | `local_import` | 0 | 0 |
-| `comp__components__xhyForm__formSet__fields__xhy__radio` | `src/components/xhyForm/formSet/fields/xhy-radio.vue` | `form_widget` | `local_import` | 0 | 0 |
-| `comp__components__xhyForm__formSet__fields__xhy__select` | `src/components/xhyForm/formSet/fields/xhy-select.vue` | `selector` | `local_import` | 0 | 0 |
-| `comp__components__xhyForm__formSet__fields__xhy__selectMore` | `src/components/xhyForm/formSet/fields/xhy-selectMore.vue` | `selector` | `local_import` | 0 | 0 |
-| `comp__components__xhyForm__formSet__fields__xhy__selectMoreTile` | `src/components/xhyForm/formSet/fields/xhy-selectMoreTile.vue` | `selector` | `local_import` | 0 | 0 |
+| `componentId` | 文件路径 | 类型 | 注册方式 | 被引用页数 | API 调用数 | 行为摘要 |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| `comp__components__cropperPic__cropperPic` | `src/components/cropperPic/cropperPic.vue` | `other` | `local_import` | 150 | 0 | - |
+| `comp__components__choosePic__index` | `src/components/choosePic/index.vue` | `selector` | `local_import` | 145 | 8 | 图片选择弹窗（selector，145页复用），接收 chooseObj、type、needCropper、chooseType 等，发 chooseSuccess。查 GET /admin/album/all 与 /admin/CosInfo/getFileListByShId，校验 currentItem.id 调 POST /admin/CosInfo/updateRemark，按 commonlyUsed 分流 GET /admin/CosInfo/removeCommonlyUsedList 或 /admin/CosInfo/addCommonlyUsedList；存相册校验后 POST /admin/album_photo/add 与 /admin/album/addV2，含 COS 上传。 |
+| `comp__components__wEditor__wEditor` | `src/components/wEditor/wEditor.vue` | `form_widget` | `local_import` | 103 | 0 | - |
+| `comp__components__column__DraggedSvg` | `src/components/column/DraggedSvg.vue` | `other` | `local_import` | 89 | 0 | - |
+| `comp__components__xhyTable__xhyTable` | `src/components/xhyTable/xhyTable.vue` | `table_widget` | `local_import` | 72 | 0 | - |
+| `comp__components__xhyForm__fieldAnswer__htmlshow` | `src/components/xhyForm/fieldAnswer/htmlshow.vue` | `form_widget` | `local_import` | 70 | 0 | - |
+| `comp__components__signQr__signQrDialog` | `src/components/signQr/signQrDialog.vue` | `dialog` | `local_import` | 66 | 2 | - |
+| `comp__components__xhyForm__handSign` | `src/components/xhyForm/handSign.vue` | `form_widget` | `local_import` | 66 | 0 | - |
+| `comp__components__xhyForm__formList` | `src/components/xhyForm/formList.vue` | `table_widget` | `local_import` | 65 | 19 | 动态表单渲染填报组件（table_widget），被 65 页引入，由 formId、formListData、answersList 等驱动，暴露 ref 方法 getConfigList、getAnswer 并触发 input、changeConfigList 等。按字段调 /admin/region/regionList、/admin/dataSource/getDataList、/admin/chamber_branch/list（守卫 committees）及 /admin/form/previewStatFields，支持人员联想 /admin/user/getUserListByKeyword 与校验 /admin/user/showMemberInfo。含剪贴板与 COS 上传。 |
+| `comp__components__xhyForm__editFormAnswer__fields__xhy__templateSign` | `src/components/xhyForm/editFormAnswer/fields/xhy-templateSign.vue` | `form_widget` | `local_import` | 65 | 6 | 动态表单承诺书预览与手写签署组件（form_widget，65页复用），接收 fieldObj、recordId、disabled，签署后触发 save。点击查看/重签先校验 fieldObj.id 非空调 GET /admin/form/signTemplate 加载模板；确认签名且 dataUrl 非空时调 POST /admin/form/signCompose 合成文件；经 mixin 按条件调 GET /admin/dataSource/getDataList、/admin/classification/getList 等；支持 COS 上传（cos_upload）并经 window.open 查看 signedUrl。 |
+| `comp__components__xhyForm__formField__xhySecondaryLinkage` | `src/components/xhyForm/formField/xhySecondaryLinkage.vue` | `form_widget` | `local_import` | 65 | 0 | - |
+| `comp__components__xhyForm__formListMult` | `src/components/xhyForm/formListMult.vue` | `table_widget` | `local_import` | 65 | 0 | - |
+| `comp__components__memberImport__memberImport` | `src/components/memberImport/memberImport.vue` | `other` | `local_import` | 64 | 12 | 通用 Excel 导入弹窗组件（other），被 64 页引入，以 importType 及 courseId、examinationId、activityId 等 props 适配场景，父页经 ref 调 clickImport 打开并监听 clickImport、importSuccess。查 /admin/practitionerType/typeList 等，按类型校验 ID 后下载模板（/admin/expert/excelTemplate、/admin/practitioner/getImportTemplate 等），赛事成绩导入调 /admin/activity/importRaceResultsData。跳转 /org/JobSetting。 |
+| `comp__components__util__internalJumpUrl` | `src/components/util/internalJumpUrl.vue` | `other` | `local_import` | 58 | 8 | 小程序内部跳转链接配置组件（other，58页复用），接收 value、labelPosition、itemMargin，发 input、name 并暴露 ref 方法 updateData 回显。初始化调 GET /admin/homeIcon/activityList、POST /admin/infoApp/article/list、GET /admin/specialFile/list、/admin/album/list；搜索词非空时调 GET /admin/infoApp/article/getDistinctList 等检索；updateData 在 selectValue===2 时调 GET /admin/infoApp/article/{*}/detail 回显文章。 |
+| `comp__components__contentDetail__videoEdit` | `src/components/contentDetail/videoEdit.vue` | `form_widget` | `local_import` | 58 | 4 | - |
+| `comp__components__135Editor` | `src/components/135Editor.vue` | `form_widget` | `local_import` | 58 | 0 | - |
+| `comp__components__util__jumpCard` | `src/components/util/jumpCard.vue` | `other` | `local_import` | 58 | 0 | - |
+| `comp__components__xhyEditor__jumpVis` | `src/components/xhyEditor/jumpVis.vue` | `form_widget` | `local_import` | 58 | 0 | - |
+| `comp__components__xhyForm__editFormAnswer__editFieldVis` | `src/components/xhyForm/editFormAnswer/editFieldVis.vue` | `form_widget` | `local_import` | 56 | 7 | 动态表单单字段编辑弹窗（form_widget，56页复用），接收 editFieldApi、editVis、fieldItem、recordId、hasSubForm、formId、pageId、configList 等，发 update:editVis、saveEdit、updateItem。保存时 hasSubForm 直接发 saveEdit；无 answerId 调 POST /admin/form/savePageAnswers 创建答卷；有 answerId 按业务字段名单或 editFieldApi 分流 POST /admin/user/updateBizFieldAnswer 与 /admin/form/updateSingleFieldAns，mixin 辅助拉取数据源与统计预览。 |
+| `comp__components__xhyForm__editFormAnswer__editFormAnswer` | `src/components/xhyForm/editFormAnswer/editFormAnswer.vue` | `form_widget` | `local_import` | 56 | 7 | 动态表单答卷展示与编辑容器（form_widget，56页复用），接收 editFieldApi、formId、pageId、formListData、recordId、displayMemberInfo 等，发 changeConfigList、saveEdit、updateItem。displayMemberInfo 为真且手机或企业名非空调 GET /admin/user/showMemberInfo；经 mixin 按条件调 GET /admin/region/regionList、/admin/dataSource/getDataList、/admin/classification/getList 及 POST /admin/form/previewStatFields。 |
+| `comp__components__util__choseMemberUser` | `src/components/util/choseMemberUser.vue` | `other` | `local_import` | 41 | 5 | 高频远程检索选择器组件（other），被 41 个页面局部复用（非路由页），支持 `choseType`（`member`/`user`/`company`）、`selectedMemberId`、`selectedUserId`、`params`、`autoTriggerChange`、`disabled`、`placeholder`、`size` 等 props，暴露 `reset` ref 方法并在变更时 `emit('change')`。远程检索按 `choseType` 分支分别调用 `GET /admin/member_guide/getJobList`、`GET /admin/user/getUserListByKeyword` 或 `GET /admin/user/manage/getCompanyList`；回显预选项时调用 `GET /admin/user/memberCardInfo` 或 `GET /admin/user/userCard`。无路由跳转及 Vuex 写入。 |
+| `comp__components__Segmented__segmented` | `src/components/Segmented/segmented.vue` | `other` | `local_import` | 36 | 0 | - |
+| `comp__components__xhyForm__xhyForm` | `src/components/xhyForm/xhyForm.vue` | `form_widget` | `local_import` | 35 | 31 | 动态表单字段配置组件（form_widget），被 35 页引入，以 subjectType、formId、sourceType、declarationId 等配置，暴露 ref 方法 getConfigList 并触发 fields-updated。调 /admin/form/save、/admin/form/onShow、/admin/import_exl/import/form；分页按 sourceType==='declaration' 与 tabObj.id 分支调 /admin/declaration/form/addPage、/admin/form/addPage 等。含 COS 上传、Vuex PAGE_COMMON_STATE 及跳转 /form/fieldLayoutSort。 |
+| `comp__components__memberField__addMemberField` | `src/components/memberField/addMemberField.vue` | `other` | `local_import` | 35 | 3 | - |
+| `comp__components__xhyForm__formSet__exportWordSet` | `src/components/xhyForm/formSet/exportWordSet.vue` | `form_widget` | `local_import` | 35 | 2 | - |
+| `comp__components__xhyForm__formSet__fields__field__biz__type` | `src/components/xhyForm/formSet/fields/field-biz-type.vue` | `form_widget` | `local_import` | 35 | 0 | - |
+| `comp__components__xhyForm__formSet__fields__field__score__config` | `src/components/xhyForm/formSet/fields/field-score-config.vue` | `form_widget` | `local_import` | 35 | 0 | - |
+| `comp__components__xhyForm__formSet__fields__field__select__limit` | `src/components/xhyForm/formSet/fields/field-select-limit.vue` | `selector` | `local_import` | 35 | 0 | - |
+| `comp__components__xhyForm__editFormAnswer__fields__xhy__subForm` | `src/components/xhyForm/editFormAnswer/fields/xhy-subForm.vue` | `form_widget` | `local_import` | 31 | 4 | - |
+| `comp__components__xhyTable__fieldTable` | `src/components/xhyTable/fieldTable.vue` | `table_widget` | `local_import` | 31 | 0 | - |
+| `comp__components__table__CustomTableColumn` | `src/components/table/CustomTableColumn.vue` | `table_widget` | `local_import` | 26 | 1 | - |
+| `comp__components__util__fixedBottomBtn` | `src/components/util/fixedBottomBtn.vue` | `other` | `local_import` | 26 | 0 | - |
+| `comp__components__xhyTable__fieldTableColumn` | `src/components/xhyTable/fieldTableColumn.vue` | `table_widget` | `local_import` | 25 | 0 | - |
+| `comp__components__xhyForm__xhyAnswer` | `src/components/xhyForm/xhyAnswer.vue` | `form_widget` | `local_import` | 24 | 0 | - |
+| `comp__views__Home` | `src/views/Home.vue` | `layout` | `local_import` | 23 | 5 | 管理后台主布局组件（layout），作为 `/dashboard`、`/user`、`/activitySet` 等 23 个一级路由组的共享布局页复用，无 props、emits 与 ref 方法。接口覆盖商会小程序码（`GET /admin/chamber/get_wxacode`）、`branchId` 非空时获取入会码（`GET /admin/sms/getWxCode`）、安全退出（`POST /admin/chamber_admin/logout`）、非切换中且非当前身份时切换身份（`POST /admin/chamber_admin/switchIdentity`）及刷新密钥（`POST /admin/chamber_admin/refreshAppKey`）。副作用含跳转 `login`、`/dashboard/home` 及标签路径，Vuex 写入（`NAV_HIDDEN`、`RESET_SESSION_STATE`、`getWebsiteUrl`、`getRegionList`、`toggleTheme`）与 `clipboard` 复制。 |
+| `comp__components__messageCenter` | `src/components/messageCenter.vue` | `other` | `local_import` | 23 | 3 | - |
+| `comp__components__vis__searchRulePanel` | `src/components/vis/searchRulePanel.vue` | `other` | `local_import` | 23 | 2 | - |
+| `comp__components__SearchPopup` | `src/components/SearchPopup.vue` | `dialog` | `local_import` | 23 | 1 | - |
+| `comp__components__util__moreSearch` | `src/components/util/moreSearch.vue` | `other` | `local_import` | 20 | 8 | 列表多条件筛选弹窗（other，20页复用），接收 listType、subType、searchFieldList、searchFields 等，发 requestListBySearch 并暴露 ref 方法 getSearchValNum。未传 searchFieldList 调 POST /admin/listColumnConfig/searchAbleFields 与 GET /admin/classification/getList；借 mixin 调 GET /admin/region/regionList、/admin/dataSource/getDataList、/admin/chamber_branch/list 及 POST /admin/form/previewStatFields。 |
+| `comp__components__util__setPointRule` | `src/components/util/setPointRule.vue` | `other` | `local_import` | 20 | 3 | - |
+| `comp__components__mallBook__subAccountTable` | `src/components/mallBook/subAccountTable.vue` | `table_widget` | `local_import` | 19 | 5 | MallBook 分账比例与延迟分账配置表格组件（table_widget），被 19 个活动/模板编辑页引入（非路由页），接收 `paySetObj`、`suId`、`billingRatioConfig` props，无 emits 与 ref 方法。初始化调用 `GET /admin/chamber/getMBPayInfo` 拉取账户选项，有 `suId` 时再调 `GET /admin/signUp/getBillingRatios`；保存前校验 `totalRate <= 100`，有 `suId` 时按 `params.id` 分支调用 `POST /admin/signUp/updateBillingRatio` 或 `POST /admin/signUp/createBillingRatio`，删除在 `suId` 存在时调 `POST /admin/signUp/deleteBillingRatio`，无 `suId` 时均仅在本地维护列表。无路由跳转与 Vuex 写入。 |
+| `comp__components__xhyPaySet__paySet` | `src/components/xhyPaySet/paySet.vue` | `other` | `local_import` | 19 | 4 | - |
+| `comp__components__declaration__processLog` | `src/components/declaration/processLog.vue` | `other` | `local_import` | 17 | 1 | - |
+| `comp__components__declaration__processLogVis` | `src/components/declaration/processLogVis.vue` | `other` | `local_import` | 17 | 1 | - |
+| `comp__components__tagComponents__Tag` | `src/components/tagComponents/Tag.vue` | `table_widget` | `local_import` | 16 | 3 | - |
+| `comp__views__cert__components__certClassificationQueryDialog` | `src/views/cert/components/certClassificationQueryDialog.vue` | `dialog` | `local_import` | 16 | 3 | - |
+| `comp__components__xhyDrawer__memberDrawer` | `src/components/xhyDrawer/memberDrawer.vue` | `drawer` | `global_mixin` | 14 | 4 | - |
+| `comp__components__declaration__nodeFormFiles` | `src/components/declaration/nodeFormFiles.vue` | `form_widget` | `local_import` | 14 | 2 | - |
+| `comp__components__xhyForm__answerVis` | `src/components/xhyForm/answerVis.vue` | `form_widget` | `local_import` | 14 | 2 | - |
+| `comp__components__declaration__processFormVis` | `src/components/declaration/processFormVis.vue` | `form_widget` | `local_import` | 14 | 1 | - |
+| `comp__components__xhyImagePreviewViewer__xhyImagePreviewViewer` | `src/components/xhyImagePreviewViewer/xhyImagePreviewViewer.vue` | `other` | `local_import` | 13 | 0 | - |
+| `comp__components__memberTags__memberTagBatchEdit` | `src/components/memberTags/memberTagBatchEdit.vue` | `form_widget` | `local_import` | 12 | 4 | - |
+| `comp__components__certTemp__index` | `src/components/certTemp/index.vue` | `other` | `local_import` | 12 | 1 | - |
+| `comp__components__customCertImg__index` | `src/components/customCertImg/index.vue` | `other` | `local_import` | 12 | 0 | - |
+| `comp__components__certComponents__addOrEditCert` | `src/components/certComponents/addOrEditCert.vue` | `form_widget` | `local_import` | 11 | 19 | 证书颁发编辑弹窗组件（form_widget），被 11 页引入，接 allowCertOwnerSwitch，父页经 ref 调 addCertOpen、addCertByIdOpen、editCertOpen 并监听 afterSubmit。按 practitionerId、declareRecordId 分支查 /admin/practitioner/certFields、/admin/cert/permitListWithDeclareInfo 或 /admin/signUp/certFields；保存按 certForm.mcId 分支调 /admin/cert/updateMemberCert 或 /admin/cert/createMemberCert，跳转 /cert/certList。 |
+| `comp__components__activity__activityTag` | `src/components/activity/activityTag.vue` | `other` | `local_import` | 11 | 6 | 活动标签选择、拖拽排序与管理弹窗（other，11页复用），接收 obj、tagType、syncJobVis，保存后触发 saveActivityTags。打开拉取 GET /admin/activityTag/list，支持职务同步调 GET /admin/activityTag/syncJob；输入确认判重后按 editTagId 分流 POST /admin/activityTag/updateTagById 或 POST /admin/activityTag/addTag；移除标签调 POST /admin/activityTag/deleteTag，确定调 POST /admin/activityTag/saveTagSort 保存排序。 |
+| `comp__components__aboutMember__memberSearch` | `src/components/aboutMember/memberSearch.vue` | `other` | `local_import` | 11 | 2 | - |
+| `comp__components__expert__expertSearch` | `src/components/expert/expertSearch.vue` | `table_widget` | `local_import` | 11 | 2 | - |
+| `comp__components__mapDialog__gdMap` | `src/components/mapDialog/gdMap.vue` | `dialog` | `local_import` | 11 | 2 | - |
+| `comp__components__certComponents__certFormList` | `src/components/certComponents/certFormList.vue` | `table_widget` | `local_import` | 11 | 1 | - |
+| `comp__components__mapDialog__mapSelect` | `src/components/mapDialog/mapSelect.vue` | `dialog` | `local_import` | 11 | 0 | - |
+| `comp__components__util__RichTextDrawer` | `src/components/util/RichTextDrawer.vue` | `drawer` | `local_import` | 11 | 0 | - |
+| `comp__components__contentDetail__imgLibLoad` | `src/components/contentDetail/imgLibLoad.vue` | `other` | `local_import` | 10 | 2 | - |
+| `comp__components__contentDetail__index` | `src/components/contentDetail/index.vue` | `other` | `local_import` | 10 | 2 | - |
+| `comp__components__contentDetail__styleTemp` | `src/components/contentDetail/styleTemp.vue` | `other` | `local_import` | 10 | 2 | - |
+| `comp__components__contentDetail__tempLoad` | `src/components/contentDetail/tempLoad.vue` | `other` | `local_import` | 10 | 2 | - |
+| `comp__components__channelSource__editChannelSource` | `src/components/channelSource/editChannelSource.vue` | `form_widget` | `local_import` | 10 | 1 | - |
+| `comp__views__activity__activityList__sign__signUpSet` | `src/views/activity/activityList/sign/signUpSet.vue` | `table_widget` | `local_import` | 9 | 5 | 报名表单配置组件（table_widget），既被 9 个活动/培训编辑页复用，也作为路由页 `/activitySet/signUpSet` 挂载，通过 `activityId`、`activityName`、`subjectType`、`activityType`、`source` 配置，无 emits 与 ref 方法。在 `activityId` 非空时调用 `GET /admin/signUp/signInfo` 取得 `formId` 与 `suId` 并委托 `xhy-form` 设计字段；`suId` 非空时拉取 `GET /admin/signUp/passCardShowIds` 与 `GET /admin/signUp/passCardShowIdsStar`，并在 `subjectType === 1` 时经 `POST /admin/signUp/toPassCardShow`、`POST /admin/signUp/updatePassCardStar` 维护通行证展示与星标高亮。无路由跳转及 Vuex 写入。 |
+| `comp__components__xhyDrawer__orderDetail` | `src/components/xhyDrawer/orderDetail.vue` | `drawer` | `local_import` | 9 | 4 | - |
+| `comp__components__aboutMember__visitDialog` | `src/components/aboutMember/visitDialog.vue` | `dialog` | `local_import` | 9 | 3 | - |
+| `comp__components__util__sortOrderUpdate` | `src/components/util/sortOrderUpdate.vue` | `other` | `local_import` | 9 | 3 | - |
+| `comp__components__user__tagBox` | `src/components/user/tagBox.vue` | `dialog` | `local_import` | 9 | 2 | - |
+| `comp__components__xhySignUp__FeeSet` | `src/components/xhySignUp/FeeSet.vue` | `table_widget` | `local_import` | 8 | 6 | 竞赛/展会/培训/考试通用报名与补考费用表格（table_widget，8页复用），接收 openAddFee、signUpId、isResit。查 GET /admin/fee/feeTypes、/admin/fee/feeList，有 signUpId 时查 GET /admin/signUp/feeList；提交校验金额上限一千万，无 signUpId 走本地 webHandleFee，有 signUpId 时删调 POST /admin/signUp/updateFee、提交按 feeForm.id 三元切换 POST /admin/signUp/updateFee 或 /admin/signUp/createFee；可跳转 /finance/orderService。 |
+| `comp__components__activity__activityManage` | `src/components/activity/activityManage.vue` | `other` | `local_import` | 8 | 1 | - |
+| `comp__components__xhySignUp__signUpSet` | `src/components/xhySignUp/signUpSet.vue` | `other` | `local_import` | 8 | 1 | - |
+| `comp__components__xhySignUp__SignInfoSet` | `src/components/xhySignUp/SignInfoSet.vue` | `other` | `local_import` | 8 | 0 | - |
+| `comp__views__set__minaStyle__preview__PhoneFrame` | `src/views/set/minaStyle/preview/PhoneFrame.vue` | `other` | `local_import` | 8 | 0 | - |
+| `comp__components__activity__activityAgenda` | `src/components/activity/activityAgenda.vue` | `table_widget` | `local_import` | 7 | 10 | 活动日程与赛事项目表格组件（table_widget），被 7 页引入，接 activityType、agendaObj、agendaList，暴露 ref 方法 setActivityAgenda 并触发 change、changeAgendaCentralized。无 agendaObj.aId 本地维护，有则调远端：查 /admin/activity/agenda_list，保存按 itemObj.id 分支调 /admin/activity/agenda_update 或 /admin/activity/agenda_add，含删除、/admin/activity/agenda_move{*}。含 COS 上传、Vuex selectNewItem，跳转 /new/NewsEventsEdit。 |
+| `comp__components__activity__activityFee` | `src/components/activity/activityFee.vue` | `table_widget` | `local_import` | 7 | 8 | 活动票种与附加费表格（table_widget，7类活动编辑页用），接收 activityType、feeObj、activity、feeList 等，发 change。查 GET /admin/fee/feeTypes、/admin/fee/feeList，有 suId 查 /admin/signUp/feeList。无 feeObj.aId 走本地草稿，否则切必填调 GET /admin/signUp/updateAddFeeRequiredConfig，上下线调 POST /admin/signUp/updateFeeOnline，提交按 id 分流 /admin/signUp/updateFee 或 /admin/signUp/createFee，跳转 /finance/orderService。 |
+| `comp__components__activity__activitySet__activitySignSettings` | `src/components/activity/activitySet/activitySignSettings.vue` | `other` | `local_import` | 7 | 6 | 活动签到、收款码与通行证设置面板（other，7类活动编辑页复用），接收 activity、id、activityType、signType、disabled 等。查 GET /admin/activity_checkImg/getwxacode 与 /admin/activity_checkImg/getcollectcode，有 id 且非生成中调 /admin/activity_checkImg/getwxacode_preserve 与 /admin/activity_checkImg/getcollectcode_preserve。有 id 查 /admin/activity/{*}/detailV3 并 POST /admin/activity/updateSignUpCardConfig。 |
+| `comp__components__activity__activitySignUpExpert` | `src/components/activity/activitySignUpExpert.vue` | `table_widget` | `local_import` | 7 | 6 | 活动报名专家与劳务流程配置表格（table_widget，7类活动编辑页复用），接收 suId。仅 suId 存在时查 GET /admin/signUp/signUpExpertList 与 /admin/signUp/signUpInfoBySuId 加载名单与开关；切开关经 ensureFlowReady() 调 POST /admin/signUp/signUpExpertFlowConfigUpdate；提交按 taskForm.id 分流 POST /admin/signUp/signUpExpertUpdate 或 /admin/signUp/signUpExpertAdd，移除调 POST /admin/signUp/signUpExpertRemove。 |
+| `comp__components__activity__activityGroups` | `src/components/activity/activityGroups.vue` | `table_widget` | `local_import` | 7 | 4 | - |
+| `comp__components__xhyForm__multForm__multForm` | `src/components/xhyForm/multForm/multForm.vue` | `form_widget` | `local_import` | 7 | 2 | - |
+| `comp__components__activity__activitySet__activityAttendSettings` | `src/components/activity/activitySet/activityAttendSettings.vue` | `other` | `local_import` | 7 | 1 | - |
+| `comp__components__activity__activitySet__activityBasicInfo` | `src/components/activity/activitySet/activityBasicInfo.vue` | `other` | `local_import` | 7 | 1 | - |
+| `comp__components__activity__activitySet__activityRegistrationTab` | `src/components/activity/activitySet/activityRegistrationTab.vue` | `other` | `local_import` | 7 | 1 | - |
+| `comp__views__activity__activityList__branchDetailAudit` | `src/views/activity/activityList/branchDetailAudit.vue` | `table_widget` | `local_import` | 7 | 1 | - |
+| `comp__components__insertVarBar__insertVarBar` | `src/components/insertVarBar/insertVarBar.vue` | `other` | `local_import` | 7 | 0 | - |
+| `comp__views__activity__activityList__components__ActivitySeniorPreview` | `src/views/activity/activityList/components/ActivitySeniorPreview.vue` | `table_widget` | `local_import` | 7 | 0 | - |
+| `comp__views__activity__activityList__chamberActivityEdit` | `src/views/activity/activityList/chamberActivityEdit.vue` | `table_widget` | `local_import` | 6 | 18 | 多类型活动配置工作台（table_widget），复用为路由页 /activitySet/ChamberActivityEdit 并被 6 个专项活动页以 activityCategoryType 复用。加载 /admin/activity/{*}/detailV3、/admin/signUp/signInfo、模板 /admin/activitySettingTemplate/{*}（守卫 templateId）及字典，编辑态（!isAddMode && id）另查 /admin/homeIcon/list；提交调 /admin/activity/add_v3 或 /admin/activity/update，并存报名配置。跳转 /activitySet/activityIconList 等。 |
+| `comp__views__onlineTraining__exam__examScoreSetting` | `src/views/onlineTraining/exam/examScoreSetting.vue` | `other` | `local_import` | 6 | 2 | - |
+| `comp__components__orgCascader__orgCascader` | `src/components/orgCascader/orgCascader.vue` | `other` | `local_import` | 6 | 1 | - |
+| `comp__components__wxGzhMove__wxGzhMove` | `src/components/wxGzhMove/wxGzhMove.vue` | `other` | `local_import` | 6 | 1 | - |
+| `comp__components__vis__searchRuleVis` | `src/components/vis/searchRuleVis.vue` | `other` | `local_import` | 6 | 0 | - |
+| `comp__components__xhyForm__setListField` | `src/components/xhyForm/setListField.vue` | `table_widget` | `local_import` | 5 | 8 | 动态列表展示列配置表格（table_widget，5页复用），接收 formId、extraFormIds、allFields、subjectType、location。有 formId 调 POST /admin/dynamicFieldShow/selectedFields 与 /admin/dynamicFieldShow/virtualCandidates。拖拽调 POST /admin/dynamicFieldShow/sort，删列调 /admin/dynamicFieldShow/removeField，保存列宽调 /admin/dynamicFieldShow/updateColumnConfig，加列校验非空调 /admin/dynamicFieldShow/addField。 |
+| `comp__components__util__paymentRecordForm` | `src/components/util/paymentRecordForm.vue` | `form_widget` | `local_import` | 5 | 3 | - |
+| `comp__components__declaration__setResultDialog` | `src/components/declaration/setResultDialog.vue` | `dialog` | `local_import` | 5 | 2 | - |
+| `comp__components__waterImgSet__waterImgSet` | `src/components/waterImgSet/waterImgSet.vue` | `other` | `local_import` | 5 | 2 | - |
+| `comp__components__xhyDrawer__userDrawer` | `src/components/xhyDrawer/userDrawer.vue` | `drawer` | `global_mixin` | 5 | 2 | - |
+| `comp__components__noRule__noRule` | `src/components/noRule/noRule.vue` | `table_widget` | `local_import` | 4 | 13 | 通用编号规则分段表格组件（table_widget），被 4 个规则页引入，以 title、noRuleType、tagType、displayTypes、extendId 配置。查 /admin/noRule/getNoRules，按 displayTypes.includes(3) 查 /admin/noRule/varFields、按 tagType===14&&extendId 查 /admin/declaration/projectType/projectTypes；保存校验 fragName 后按 id 分支调 /admin/noRule/updateNoRule 或 /admin/noRule/addNoRule，删调 /admin/noRule/deleteNoRule，支持返回。 |
+| `comp__components__xhySignUp__forSignUp` | `src/components/xhySignUp/forSignUp.vue` | `other` | `local_import` | 4 | 13 | 后台代报名按钮与弹窗组件（other），被 4 个报名页引入，以 buttonSize、propSubjectId、propSubjectType 绑定事项并触发 addSignUpCallBack。具 propSubjectId && propSubjectType 时查 /admin/signUp/signInfo，并查 /admin/signUp/feeList（守卫 suId）等；经 /admin/signUp/getUserFee 算费后调 /admin/signUp/batchSignUpByAdmin 提交，支持 /admin/signUp/importSignUpInfo 导入。含 Vuex LoadAdminPayTicketMust 与 COS 上传。 |
+| `comp__components__aboutMember__memberExport` | `src/components/aboutMember/memberExport.vue` | `other` | `local_import` | 4 | 4 | - |
+| `comp__components__mapDialog__serviceWindow` | `src/components/mapDialog/serviceWindow.vue` | `dialog` | `local_import` | 4 | 3 | - |
+| `comp__components__aboutMember__applyOfferBranchDialog` | `src/components/aboutMember/applyOfferBranchDialog.vue` | `dialog` | `local_import` | 4 | 2 | - |
+| `comp__components__xhyForm__syncApplyInfoFields` | `src/components/xhyForm/syncApplyInfoFields.vue` | `form_widget` | `local_import` | 4 | 2 | - |
+| `comp__components__util__sortOrder` | `src/components/util/sortOrder.vue` | `other` | `local_import` | 4 | 1 | - |
+| `comp__components__readList__index` | `src/components/readList/index.vue` | `table_widget` | `local_import` | 4 | 0 | - |
+| `comp__components__util__IconSelector` | `src/components/util/IconSelector.vue` | `selector` | `local_import` | 4 | 0 | - |
+| `comp__components__util__homeIconFont` | `src/components/util/homeIconFont.vue` | `other` | `local_import` | 4 | 0 | - |
+| `comp__components__xhyForm__CheckboxGroupField` | `src/components/xhyForm/CheckboxGroupField.vue` | `dialog` | `local_import` | 4 | 0 | - |
+| `comp__components__xhyForm__answerEditVis` | `src/components/xhyForm/answerEditVis.vue` | `form_widget` | `local_import` | 4 | 0 | - |
+| `comp__components__xhySignUp__signUpUserNames` | `src/components/xhySignUp/signUpUserNames.vue` | `other` | `local_import` | 4 | 0 | - |
+| `comp__views__onlineTraining__exam__examUpdate` | `src/views/onlineTraining/exam/examUpdate.vue` | `other` | `local_import` | 3 | 14 | 多场景考试编辑表单组件（other），复用为路由页 /training/examUpdate，被竞赛等 3 页以 examType 复用。查 /admin/examination/detail、/admin/signUp/signInfo（守卫 id 与模式）及题库字典。保存按 hasRace、hasTraining、hasContinueEducation 与 params.id 分支调 /admin/knowledgeRace/createRaceExamination、/admin/training/createExamination 或 /admin/examination/create、/admin/examination/update 等。含 COS 上传，跳转 /cert/certList。 |
+| `comp__components__msgUserList__components__pickers__memberPicker` | `src/components/msgUserList/components/pickers/memberPicker.vue` | `selector` | `local_import` | 3 | 8 | 收件人选择器的会员筛选面板（selector，3页复用），接收 context、memberLabelOptions，发 add、drag-start、drag-end。加载标签调 GET /admin/classification/getList，下拉展开且缓存为空时调 GET /admin/chamber_admin/adminList；按会员等级或大会筛选时，结合 branchIdMixin、haveBranch、$independentBranch 及级联层级守卫懒加载 GET /admin/job/memberJobs 与 GET /admin/organization/list。 |
+| `comp__components__msgUserList__components__selectedPanel` | `src/components/msgUserList/components/selectedPanel.vue` | `selector` | `local_import` | 3 | 7 | 收件人选择器左侧名单面板（selector，3页复用），接收 sendUserList、type、handSelection、groupId、context，发 activity-user-list、add-list、remove 等。查 GET /admin/activityTag/list 与 /admin/activity/agenda_list；按 userIds 分流 POST /admin/receiptMessage/activityUsers 或 GET /admin/receiptMessage/getSendUserInfos；有资源ID查 /admin/receiptMessage/noticeUsers，加号 POST /admin/receiptMessage/userList。 |
+| `comp__views__activity__question__questionList` | `src/views/activity/question/questionList.vue` | `table_widget` | `local_import` | 3 | 7 | 问卷/信息收集/投稿/数据上报列表（table_widget），作路由 /activitySet/questionList 并凭 pageType 复用于其余三页。查 GET /admin/questionnaire/questionnaireList，校验 row.id 取 GET /admin/sms/getWxCode 与 /admin/sms/getShortLink。非投稿未截止调 POST /admin/questionnaire/publish，验权调 /admin/questionnaire/{*}/questionnaireDelete，支持复制 /admin/questionnaire/copyQuestionnaire 并跳转 /activitySet/question 等页。 |
+| `comp__views__guest__practitioner__components__PractitionerDirectorySettingDialog` | `src/views/guest/practitioner/components/PractitionerDirectorySettingDialog.vue` | `dialog` | `local_import` | 3 | 5 | 从业人员/机构名片详情与名录字段配置弹窗组件（dialog），由 `form__fieldIntegration`、`guest__practitionerType`、`guest__practiceCompanyType` 局部引入（非路由页），无 props 与 emits，通过 ref 暴露 `open` 方法打开并初始化双层 Tab。加载与刷新名片详情字段时在 `formId` 非空守卫下调用 `POST /admin/dynamicFieldShow/selectedFields`；勾选变更按 `checked` 分支分别调用 `POST /admin/dynamicFieldShow/addField` 或 `POST /admin/dynamicFieldShow/removeField`；切换脱敏遮盖标记时在 `record?.id` 有效守卫下调用 `POST /admin/dynamicFieldShow/markCover`。无路由跳转、Vuex 写入或上传导出副作用。 |
+| `comp__views__cert__certTemplateSet` | `src/views/cert/certTemplateSet.vue` | `other` | `local_import` | 3 | 4 | - |
+| `comp__components__msgUserList__msgUserList` | `src/components/msgUserList/msgUserList.vue` | `table_widget` | `local_import` | 3 | 3 | - |
+| `comp__components__xhyForm__fieldHiddenSet` | `src/components/xhyForm/fieldHiddenSet.vue` | `form_widget` | `local_import` | 3 | 3 | - |
+| `comp__components__aboutMember__memberView__followRecord` | `src/components/aboutMember/memberView/followRecord.vue` | `other` | `local_import` | 3 | 2 | - |
+| `comp__components__aboutMember__migrateMemberVis` | `src/components/aboutMember/migrateMemberVis.vue` | `other` | `local_import` | 3 | 2 | - |
+| `comp__components__msgUserList__components__pickers__groupPicker` | `src/components/msgUserList/components/pickers/groupPicker.vue` | `selector` | `local_import` | 3 | 2 | - |
+| `comp__views__guest__practitioner__practitionerSearchConfig` | `src/views/guest/practitioner/practitionerSearchConfig.vue` | `other` | `local_import` | 3 | 2 | - |
+| `comp__components__aboutMember__companyBusiness` | `src/components/aboutMember/companyBusiness.vue` | `other` | `local_import` | 3 | 1 | - |
+| `comp__components__contentDetail__videoSelect` | `src/components/contentDetail/videoSelect.vue` | `selector` | `local_import` | 3 | 1 | - |
+| `comp__components__msgUserList__components__pickers__expertPicker` | `src/components/msgUserList/components/pickers/expertPicker.vue` | `selector` | `local_import` | 3 | 1 | - |
+| `comp__components__msgUserList__components__pickers__offerPicker` | `src/components/msgUserList/components/pickers/offerPicker.vue` | `selector` | `local_import` | 3 | 1 | - |
+| `comp__components__msgUserList__components__pickers__orgRecipientPicker` | `src/components/msgUserList/components/pickers/orgRecipientPicker.vue` | `selector` | `local_import` | 3 | 1 | - |
+| `comp__components__questionPreview__index` | `src/components/questionPreview/index.vue` | `other` | `local_import` | 3 | 1 | - |
+| `comp__components__util__userSearchTable` | `src/components/util/userSearchTable.vue` | `table_widget` | `local_import` | 3 | 1 | - |
+| `comp__components__declaration__ProjectElectionOptionsEditor` | `src/components/declaration/ProjectElectionOptionsEditor.vue` | `form_widget` | `local_import` | 3 | 0 | - |
+| `comp__components__msgUserList__components__allUserPanel` | `src/components/msgUserList/components/allUserPanel.vue` | `table_widget` | `local_import` | 3 | 0 | - |
+| `comp__components__msgUserList__components__keywordField` | `src/components/msgUserList/components/keywordField.vue` | `table_widget` | `local_import` | 3 | 0 | - |
+| `comp__components__msgUserList__components__listSearchInput` | `src/components/msgUserList/components/listSearchInput.vue` | `table_widget` | `local_import` | 3 | 0 | - |
+| `comp__components__msgUserList__components__listToolbar` | `src/components/msgUserList/components/listToolbar.vue` | `table_widget` | `local_import` | 3 | 0 | - |
+| `comp__components__msgUserList__components__msgUserItem` | `src/components/msgUserList/components/msgUserItem.vue` | `table_widget` | `local_import` | 3 | 0 | - |
+| `comp__components__msgUserList__components__orgRecipientPanel` | `src/components/msgUserList/components/orgRecipientPanel.vue` | `table_widget` | `local_import` | 3 | 0 | - |
+| `comp__components__msgUserList__components__pickers__userPicker` | `src/components/msgUserList/components/pickers/userPicker.vue` | `selector` | `local_import` | 3 | 0 | - |
+| `comp__components__smsPhone__smsPhone` | `src/components/smsPhone/smsPhone.vue` | `other` | `local_import` | 3 | 0 | - |
+| `comp__components__stageFlow__StageTimeline` | `src/components/stageFlow/StageTimeline.vue` | `other` | `local_import` | 3 | 0 | - |
+| `comp__components__util__searchCompany` | `src/components/util/searchCompany.vue` | `other` | `local_import` | 3 | 0 | - |
+| `comp__components__vote__VoteLaunchDialog` | `src/components/vote/VoteLaunchDialog.vue` | `dialog` | `local_import` | 3 | 0 | - |
+| `comp__views__set__homeIcon__homeIcon` | `src/views/set/homeIcon/homeIcon.vue` | `table_widget` | `local_import` | 2 | 41 | 首页及活动工具栏配置表格组件（table_widget），复用为路由页 /set/homeIcon 并被 2 页引入，由 subjectId、pageTitle、toolbarLocation 配置主体与位置。查 /admin/homeIcon/list 与 /admin/homeIcon/storageList，保存按 form.id 分支调 /admin/homeIcon/update 或 /admin/homeIcon/create，另含 /admin/homeIcon/delete（守卫 row.id）、/admin/homeIcon/bindingCategorySn 及缓存目标选项查询。含 COS 上传，跳转 /set/minaBox、/new/ChamberAlbum。 |
+| `comp__components__process__processDetailList` | `src/components/process/processDetailList.vue` | `table_widget` | `local_import` | 2 | 21 | 审批流程节点配置表格组件（table_widget），被流程与申报 2 页引入，以 processObj、sourceType、declarationId 等配置并触发 update:nodeList。查 /admin/process/templateDetail；节点读写按 sourceType==='process-declaration' 与 params.id 分支调 /admin/declaration/process/getNodesByTemplateId、/admin/declaration/process/addProcessNode 或 /admin/declaration/process/updateProcessNode 等，含排序删除。跳转 formField、/process/userGroup。 |
+| `comp__components__finance__signUpOrderOperate` | `src/components/finance/signUpOrderOperate.vue` | `other` | `local_import` | 2 | 14 | 订单开票/发货/退款/红冲弹窗组件（other），被活动管理与报名缴费 2 页引入，无 props，由父页调 getInvoiceDetail、sendClick、refund、redPunch 等并触发 refresh。查票按 invoiceId 分支调 /admin/pay_notify/invoice/detail 或 /admin/pay_notify/invoice/getDetailByPayId，保存按 type==='onlySave'\|\|status!==undefined 分支调 /admin/pay_notify/invoice/save 或 /admin/pay_notify/invoice/update，另含退款与红冲 /admin/eleInvoice/redPunch。 |
+| `comp__views__guest__practitioner__practitionerList` | `src/views/guest/practitioner/practitionerList.vue` | `table_widget` | `local_import` | 2 | 12 | 从业人员与机构列表组件（table_widget），复用为路由页 /guest/practitionerList 并被 2 页以 subjectType、propCompanyId 复用。查 /admin/practitionerType/typeList，列表按 subjectType!==2 分支调 /admin/practitioner/userList 或 /admin/practitioner/companyList；支持审核 /admin/practitioner/auditPractitioner（拒绝守卫 rejectForm.reason）、移除、注销及导出 /admin/practitioner/exportUserList。按 subjectType 跳转类型/编辑页等。 |
+| `comp__components__autoInvoice__autoInvoice` | `src/components/autoInvoice/autoInvoice.vue` | `other` | `local_import` | 2 | 9 | 自动电子开票嵌入组件（other），被活动与缴费 2 页引入，接 buyerTaxNo、buyerTaxName、invoiceObj 等，触发 invoice-status-updated、invoice-img。查 /admin/eleInvoice/eleInvoiceInfo 与 /admin/pay_notify/autoInvoiceData，选设备调 /admin/eleInvoice/getInvoiceType；校验 maker 后调 /admin/eleInvoice/submitInvoice，经 /admin/eleInvoice/getInvoiceImage 预览并调 /admin/eleInvoice/invoiceConfirm 确认，支持 window.open。 |
+| `comp__views__guest__practitioner__practitionerType` | `src/views/guest/practitioner/practitionerType.vue` | `table_widget` | `local_import` | 2 | 9 | 从业人员/机构类型表格组件（table_widget），复用为路由页 /guest/practitionerType 并被 2 页以 subjectType、embedded、onlyRegistration 等复用，触发 changed。列表按 onlyRegistration 分支调 /admin/practitionerType/typeList 或 /admin/actorType/typeList；校验 typeName 后按 form.id 分支调 /admin/actorType/updateType 或 /admin/actorType/createType 及 /admin/practitionerType/saveConfig，支持删除并跳转 /form/fieldIntegration。 |
+| `comp__views__project__declaration__expertView` | `src/views/project/declaration/expertView.vue` | `table_widget` | `local_import` | 2 | 9 | 专家评审表格（table_widget），作路由 /project/expertView 并经 recordDetail 嵌入详情/审核页，发 updateInit。加载调 GET /admin/declaration/detail、按 recordId 查 /admin/declaration/expert/getRoundsByRecordId、有 processTemplateId 查 /admin/process/getNodesByTemplateId。支持 POST /admin/declaration/expert/finishExpertComment 结束轮次、校验 submissionId 退回修改并导出跳转 /dashboard/exportTaskList。 |
+| `comp__components__declaration__VoteRosterDialog` | `src/components/declaration/VoteRosterDialog.vue` | `dialog` | `local_import` | 2 | 6 | 申报评审投票名单查看、增删与催投弹窗（dialog，2页复用），接收 visible、shId、declareId、nodeId、voteType、scene、expertGroupId、voteId、voteTitle，发 refresh 与 update:visible。加载调 GET /admin/declaration/voteRoster/info；按 canNotifyRow、canNotifyAll 与选中行守卫调 POST /admin/task/noticeSingle 与 /admin/task/noticeAll 提醒；增删校验 userId/userIds 后调 POST /admin/declaration/voteRoster/adjust；内置定时器（timer）刷新倒计时。 |
+| `comp__views__publish__supplydemand__supplyTag` | `src/views/publish/supplydemand/supplyTag.vue` | `table_widget` | `local_import` | 2 | 5 | 供求/项目/产品二级分类树形表格组件（table_widget），通过 `pageType` 区分业务，无 emits 与 ref 方法；既被 `new__projectTags`、`new__productTags` 复用，也作为路由页 `/new/supplyTag` 挂载。首屏列表与树形子级懒加载均调用 `GET /admin/supplyTag/list`；弹窗提交先校验分类名称及一级分类图片非空，再依标题是否为新增分支调用 `POST /admin/supplyTag/add` 或 `POST /admin/supplyTag/update`，行删除调用 `POST /admin/supplyTag/delete`。副作用包含分类图片 `cos_upload` 上传与 `go(-1)` 返回上一页，无 Vuex 写入。 |
+| `comp__components__aboutMember__memberAnalysis` | `src/components/aboutMember/memberAnalysis.vue` | `other` | `local_import` | 2 | 4 | - |
+| `comp__components__aboutMember__memberView__memberCert` | `src/components/aboutMember/memberView/memberCert.vue` | `other` | `local_import` | 2 | 3 | - |
+| `comp__components__vis__corporateReviewVis` | `src/components/vis/corporateReviewVis.vue` | `other` | `local_import` | 2 | 3 | - |
+| `comp__components__aboutMember__accessOfferTypeDialog` | `src/components/aboutMember/accessOfferTypeDialog.vue` | `dialog` | `local_import` | 2 | 2 | - |
+| `comp__components__aboutMember__maxCommitteeOfferDialog` | `src/components/aboutMember/maxCommitteeOfferDialog.vue` | `dialog` | `local_import` | 2 | 2 | - |
+| `comp__components__aboutMember__offerPayedToLimitDialog` | `src/components/aboutMember/offerPayedToLimitDialog.vue` | `dialog` | `local_import` | 2 | 2 | - |
+| `comp__components__certComponents__CertAuditDialog` | `src/components/certComponents/CertAuditDialog.vue` | `dialog` | `local_import` | 2 | 2 | - |
+| `comp__components__declaration__commentResultDialog` | `src/components/declaration/commentResultDialog.vue` | `dialog` | `local_import` | 2 | 2 | - |
+| `comp__components__declaration__declarationFormTabsContainer` | `src/components/declaration/declarationFormTabsContainer.vue` | `form_widget` | `local_import` | 2 | 2 | - |
+| `comp__components__officialLetter__officialLetterSetting` | `src/components/officialLetter/officialLetterSetting.vue` | `other` | `local_import` | 2 | 2 | - |
+| `comp__components__vis__wxShortLink` | `src/components/vis/wxShortLink.vue` | `other` | `local_import` | 2 | 2 | - |
+| `comp__components__xhyDrawer__departDrawer` | `src/components/xhyDrawer/departDrawer.vue` | `drawer` | `global_mixin` | 2 | 2 | - |
+| `comp__components__declaration__VoteBallotDetailDialog` | `src/components/declaration/VoteBallotDetailDialog.vue` | `dialog` | `local_import` | 2 | 1 | - |
+| `comp__components__declaration__processDocuments` | `src/components/declaration/processDocuments.vue` | `table_widget` | `local_import` | 2 | 1 | - |
+| `comp__components__util__choseMatter` | `src/components/util/choseMatter.vue` | `other` | `local_import` | 2 | 1 | - |
+| `comp__components__util__searchUser` | `src/components/util/searchUser.vue` | `other` | `local_import` | 2 | 1 | - |
+| `comp__components__aboutMember__memberView__memberChangeApplyDetailContent` | `src/components/aboutMember/memberView/memberChangeApplyDetailContent.vue` | `table_widget` | `local_import` | 2 | 0 | - |
+| `comp__components__aboutMember__memberView__memberChangeContactList` | `src/components/aboutMember/memberView/memberChangeContactList.vue` | `table_widget` | `local_import` | 2 | 0 | - |
+| `comp__components__aboutMember__memberView__memberDepartApplyDetailContent` | `src/components/aboutMember/memberView/memberDepartApplyDetailContent.vue` | `other` | `local_import` | 2 | 0 | - |
+| `comp__components__autoInvoice__autoInvoiceTable` | `src/components/autoInvoice/autoInvoiceTable.vue` | `table_widget` | `local_import` | 2 | 0 | - |
+| `comp__components__certComponents__CertDisplayFieldList` | `src/components/certComponents/CertDisplayFieldList.vue` | `table_widget` | `local_import` | 2 | 0 | - |
+| `comp__components__certComponents__CertReadonlyViewDialog` | `src/components/certComponents/CertReadonlyViewDialog.vue` | `dialog` | `local_import` | 2 | 0 | - |
+| `comp__components__declaration__commentFormDetailDialog` | `src/components/declaration/commentFormDetailDialog.vue` | `dialog` | `local_import` | 2 | 0 | - |
+| `comp__components__expert__expertUserTable` | `src/components/expert/expertUserTable.vue` | `table_widget` | `local_import` | 2 | 0 | - |
+| `comp__components__invoiceFile__invoiceFile` | `src/components/invoiceFile/invoiceFile.vue` | `other` | `local_import` | 2 | 0 | - |
+| `comp__components__invoiceFile__invoiceInfo` | `src/components/invoiceFile/invoiceInfo.vue` | `other` | `local_import` | 2 | 0 | - |
+| `comp__components__process__ProcessFlowViewer` | `src/components/process/ProcessFlowViewer.vue` | `other` | `local_import` | 2 | 0 | - |
+| `comp__components__xhyDrawer__companyDrawer` | `src/components/xhyDrawer/companyDrawer.vue` | `drawer` | `local_import` | 2 | 0 | - |
+| `comp__components__xhyElement__xhy__el__input` | `src/components/xhyElement/xhy-el-input.vue` | `form_widget` | `local_import` | 2 | 0 | - |
+| `comp__components__xhyForm__formListTable` | `src/components/xhyForm/formListTable.vue` | `table_widget` | `local_import` | 2 | 0 | - |
+| `comp__views__onlineTraining__trainingUpdate` | `src/views/onlineTraining/trainingUpdate.vue` | `other` | `local_import` | 1 | 20 | 在线培训课程编辑表单组件（other），复用为路由页 /training/trainingUpdate 并被继续教育页以 isPackage 引入。查 /admin/training/courseDetail 及 !isPackage 时的 /admin/signUp/signInfo，含章节维护（守卫 courseId）与引用 /admin/training/course/reference；保存按 isPackage 与 params.id 分支调 /admin/continueEducation/createCourse、/admin/training/course/create 或 /admin/training/course/update。含 COS 上传，跳转 /cert/certList 等。 |
+| `comp__views__member__audit__joinReview` | `src/views/member/audit/joinReview.vue` | `table_widget` | `local_import` | 1 | 12 | 入会申请审核表格组件（table_widget），复用为路由页 /user/JoinReview 并被入驻申请页以 applyType 复用。查 /admin/apply_user/list 及流程节点；流程处理按 batchType 分支，单条调 /admin/process/finish（守卫 currentProcessId），批量按 batchType==='batchAudit' 调 /admin/process/batchAudit 或 /admin/process/batchFinish，另含代支付 /admin/apply_user/payByAdmin（守卫 payTicket）及导出。含 COS 上传，跳转 /user/AuditUser 等。 |
+| `comp__views__member__memberOffer__memberOfferList` | `src/views/member/memberOffer/memberOfferList.vue` | `table_widget` | `local_import` | 1 | 12 | 会员任职记录列表组件（table_widget），复用为 /org/memberOfferList 与 /user/memberOfferList，并被分支页以 embedBranchId 锁定分支复用。查 /admin/memberOffer/offerList；离任校验 departTime 后按 offerIds.length>0 分支调 /admin/memberOffer/batchOfferDepart 或 /admin/memberOffer/offerDepart，另含删除、制证 /admin/cert/batchCreateMemberCert 与导入 /admin/import_exl/offerImport。含 COS 上传，跳转 /user/memberOfferView 等。 |
+| `comp__views__onlineTraining__exam__exam` | `src/views/onlineTraining/exam/exam.vue` | `table_widget` | `local_import` | 1 | 11 | 在线考试与竞赛轮次列表组件（table_widget），复用为路由页 /training/exam 并被竞赛轮次页以 examType 复用。查 /admin/classification/getList，列表与删除按 hasRace 分支调 /admin/knowledgeRace/getRaceExamList、/admin/knowledgeRace/deleteRaceExamination 或 /admin/examination/list、/admin/examination/deleteExamination；另含上下线 /admin/examination/updatePublishStatus（过期先确认）、复制及短链。跳转 /training/examUpdate 等。 |
+| `comp__views__publish__supplydemand__supplyDemand` | `src/views/publish/supplydemand/supplyDemand.vue` | `table_widget` | `local_import` | 1 | 10 | 供求与项目信息运营表格组件（table_widget），复用为路由页 /new/supplyDemand 并被项目页以 pageType 复用。查 /admin/supplyDemand/list，分类按 isProject 分支调 /admin/supplyTag/list 或 /admin/supplyTag/tagTree；支持上下线 /admin/supplyDemand/online、置顶、删除 /admin/supplyDemand/delete、改浏览数（守卫值变化）、轮播 /admin/infoApp/homeSlide/add（守卫 slideImg）及发布设置。跳转 /new/supplyDemandEdit、/new/projectEdit 等。 |
+| `comp__components__aboutMember__contactsList` | `src/components/aboutMember/contactsList.vue` | `table_widget` | `local_import` | 1 | 8 | 会员联系人表格（table_widget，入驻会员页用），接收 memberId、canEdit、userList、isAdd、memberInfo，发 addContactUserList。有 memberId 查 GET /admin/user/memberUsers，手机非空调 /admin/user/checkMobile。!isAdd 时查 /admin/user/getUserMobile、删调 POST /admin/user/deleteMemberUser、隐私调 /admin/user/update_mobile_private；提交按 userId 分流 POST /admin/user/updateMemberUser 或 /admin/user/createMemberUser。 |
+| `comp__components__activity__activityLive` | `src/components/activity/activityLive.vue` | `other` | `local_import` | 1 | 7 | 活动现场背景图与表决配置（other），接收 id、voteClassification。查 GET /admin/activity/getLiveImg 与 /admin/vote/groupList，有 id 查 /admin/activity_checkImg/getwxacode_preserve。调 POST /admin/activity/freshVoteCode、GET /admin/activity/exportActivityVoteResult、POST /admin/activity/live/updateVoteGroup 与 /admin/activity/live/updatePhotoTime，含 COS 上传并跳 /activitySet/ChamberActivity。 |
+| `comp__components__column__memberServe__serveType` | `src/components/column/memberServe/serveType.vue` | `table_widget` | `local_import` | 1 | 7 | 会员服务分类表格（table_widget，会员服务页使用），无 props 与 ref 方法，返回发 back。查 GET /admin/member/service/type/list 与 /admin/infoApp/category/categoryList。上下线调 POST /admin/member/service/type/update、删调 /admin/member/service/type/delete、还原调 GET /admin/member/service/type/detail；提交校验名称后按 form.id 分流 /admin/member/service/type/update 或 /admin/member/service/type/create，含 COS 上传。 |
+| `comp__components__column__memberServe__serveList` | `src/components/column/memberServe/serveList.vue` | `table_widget` | `local_import` | 1 | 6 | 会员服务列表表格组件（table_widget），由 `column__memberServe` 局部引入（非路由页），无外部 props 与 ref 方法，通过模板事件 `go-category`、`back` 通知父页切换分类或返回。初始化拉取 `GET /admin/member/service/list` 与 `GET /admin/member/service/type/list`，支持删除（`POST /admin/member/service/delete`）、上下线（`POST /admin/member/service/online`）、在 `row?.id` 非空且非加载态且无 `qrCode` 时生成小程序码（`GET /admin/member/service/wxCode`），以及按日期范围导出表单答案（`GET /admin/member/service/exportFormAnswer`）。副作用包含跳转 `/column/commonProblem` 路由进行服务新增或编辑，无 Vuex 写入。 |
+| `comp__components__xhySignUp__signGivenTicket` | `src/components/xhySignUp/signGivenTicket.vue` | `other` | `local_import` | 1 | 6 | 报名赠票触发按钮与弹窗组件（other），由 `activitySet__activityGiven` 局部引入（非路由页），通过 `type`（`batch` 切换批量赠票或添加赠票）配置交互并在提交后 `emit('signUpTicketCallBack')` 刷新父页，无暴露 ref 方法。选定事项时调用 `GET /admin/signUp/lastSignInfos` 检索事项，并在 `suId` 非空时经 `GET /admin/signUp/feeList` 拉取票种；按职务级联时在 `level === 1` 或无分会（`!haveBranch`）分支调用 `GET /admin/job/memberJobs`。确认提交按模式分别调用 `POST /admin/signUp/givenTicket`（校验 `giveUserList` 非空）或 `POST /admin/signUp/batchGivenTicket`，无路由跳转及 Vuex 写入。 |
+| `comp__views__member__memberList__memberAdd` | `src/views/member/memberList/memberAdd.vue` | `table_widget` | `local_import` | 1 | 6 | 会员新增动态表单组件（table_widget），既被 `settled__settledMemberAdd` 局部复用，也作为路由页 `/user/MemberAdd` 独立挂载，无 props、emits 与 ref 方法。初始化按缓存/空态守卫调用 `GET /admin/chamberConfig/formConfig`、`GET /admin/classification/getList` 及 `GET /admin/job/listV2`、`GET /admin/job/applyJobs` 加载配置、标签与职务；提交时在 `name` 非空前提下调用 `GET /admin/user/showMemberInfo` 查重，再经 `POST /admin/user/createMember` 提交创建。支持跳转 `/user/industry`、`/user/memberView`、`/user/contactsTag` 及 `go(0)` 刷新，无 Vuex 写入。 |
+| `comp__views__publish__supplydemand__supplyDemandEdit` | `src/views/publish/supplydemand/supplyDemandEdit.vue` | `form_widget` | `local_import` | 1 | 6 | 供求信息与项目合作共用编辑表单组件（form_widget），以 `pageType` 区分业务模式，无 emits 与 ref 方法，既供 `new__projectEdit` 复用，也作为路由页 `/new/supplyDemandEdit` 挂载。标签加载按 `isProject` 分支调用 `GET /admin/supplyTag/list` 或 `GET /admin/supplyTag/tagTree`，详情由 `GET /admin/supplyDemand/detail/{*}` 回填；提交时依 `id` 存在性分支调用 `POST /admin/supplyDemand/update` 或 `POST /admin/supplyDemand/create`，在 `this.id && val` 时触发 `POST /admin/supplyDemand/audit`。支持跳转 `/new/supplyTag` 与 `/new/projectTags`，无 Vuex 写入。 |
+| `comp__components__activity__prizeSet` | `src/components/activity/prizeSet.vue` | `table_widget` | `local_import` | 1 | 5 | 活动现场奖项设置表格组件（table_widget），由 `activitySet__ChamberActivityLive` 局部引入（非路由页），通过 `id` prop 接收活动标识，无 emits 与暴露 ref 方法。组件拉取 `GET /admin/activity_prize/list` 展示奖项列表并经 `GET /admin/activity/agenda_list` 获取关联议程；支持删除奖项（`POST /admin/activity_prize/delete`），弹窗保存按 `query.id` 是否存在分支调用 `POST /admin/activity_prize/update` 或 `POST /admin/activity_prize/add`。副作用包含奖品图片 `cos_upload` 上传及点击返回跳转 `/activitySet/ChamberActivity`，无 Vuex 写入。 |
+| `comp__components__assess__assess` | `src/components/assess/assess.vue` | `other` | `local_import` | 1 | 5 | 会员诚信评审打分弹窗组件（other），由 `user__assessList` 局部引入（非路由页），通过 `assessObj` prop 控制显隐与评审上下文，关闭时 `emit('close')`，无暴露 ref 方法。组件依次调用 `GET /admin/honesty/assessUsers`、`GET /admin/honesty/indicators` 与 `GET /admin/honesty/userScore` 加载待评会员、指标及得分；提交评分先校验无空分项后调用 `POST /admin/honesty/submitAssess` 逐人推进，点击完成时调用 `POST /admin/honesty/finishAssess` 结束评审。副作用包含跳转 `/user/assessNorm` 与 `/user/joinList`，无 Vuex 写入。 |
+| `comp__components__declaration__docTemplateDialog` | `src/components/declaration/docTemplateDialog.vue` | `dialog` | `local_import` | 1 | 5 | 项目申报表模板管理弹窗组件（dialog），由 `project__declarationDetail` 局部引入（非路由页），接收 `visible`、`declarationId`、`docTemplates` props，通过 `update:visible`、`refresh`、`close` 通知父页，无 ref 方法。初始化调用 `GET /admin/declaration/detail` 并在 `declarationId` 非空时拉取 `GET /admin/declaration/projectType/projectTypes`；保存先校验已上传模板文件，再按 `isEdit` 分支调用 `POST /admin/declaration/docTemplate/update` 或 `POST /admin/declaration/docTemplate/add`；删除在 `template.id` 存在时调 `POST /admin/declaration/docTemplate/delete`。含 `cos_upload` 上传，无路由跳转与 Vuex 写入。 |
+| `comp__components__declaration__projectTypeDialog` | `src/components/declaration/projectTypeDialog.vue` | `dialog` | `local_import` | 1 | 5 | 项目申报类型管理组件（dialog），由 `project__declarationDetail` 局部引入（非路由页），通过 `declarationId` prop 绑定申报项目并在变更后 `emit('refresh')` 通知父页，无暴露 ref 方法。组件通过 `GET /admin/declaration/projectType/projectTypes` 加载类型表格；新增/编辑弹窗提交前校验 `form.name` 非空，再按 `isEdit` 分支调用 `POST /admin/declaration/projectType/update` 或 `POST /admin/declaration/projectType/addType`；行操作支持经 `POST /admin/declaration/projectType/update` 切换上下线及 `POST /admin/declaration/projectType/delete` 删除。无路由跳转、Vuex 写入或上传副作用。 |
+| `comp__components__stageFlow__StageConfigPanel` | `src/components/stageFlow/StageConfigPanel.vue` | `other` | `local_import` | 1 | 5 | 通用业务阶段与任务流程配置面板组件（other），由 `org__committeeStageConfig` 局部引入（非路由页），通过 `bizType` 与 `configOwnerId` props 定位配置归属，无 emits 与暴露 ref 方法。初始化调用 `GET /admin/stage/list` 与 `GET /admin/stage/inflightDiff` 加载阶段列表及在途差异提示；空态支持 `POST /admin/stage/init` 一键初始化默认阶段，删除阶段按 `stage.id` 是否为空分支本地移除或调用 `POST /admin/stage/delete`，保存配置在校验任务名称非空后调用 `POST /admin/stage/save`。副作用包含跳转 `/form/setFormField` 配置表单字段，无 Vuex 写入。 |
+| `comp__components__xhyCoupon__couponGiven` | `src/components/xhyCoupon/couponGiven.vue` | `other` | `local_import` | 1 | 5 | 代金券赠送按钮与弹窗组件（other），由 `finance__goldCoupons` 局部引入（非路由页），通过 `type`（`batch` 切换批量赠券或添加赠券）控制模式并在成功后 `emit('couponGivenCallBack')`，无暴露 ref 方法。弹窗通过 `GET /admin/signUp/lastSignInfos` 检索关联活动，批量按职务发放时在 `level === 1` 或无分会（`!haveBranch`）分支调用 `GET /admin/job/memberJobs` 懒加载职务；提交分别经 `POST /admin/voucher/givenToUser`（校验 `giveUserList` 非空及时间区间合法）与 `POST /admin/voucher/givenByJob`（校验时间区间合法）完成赠券。无路由跳转与 Vuex 写入。 |
+| `comp__views__member__memberList__classHour__classHourDetail` | `src/views/member/memberList/classHour/classHourDetail.vue` | `table_widget` | `local_import` | 1 | 5 | 会员与学员学时流水详情表格组件（table_widget），既可通过 `embedded`、`studentUserId`、`studentName`、`totalClassHours` props 嵌入 `training__studentDetail`，也可作为路由页 `/user/classHourDetail` 访问，变动时 `emit('class-hour-change')`，无暴露 ref 方法。组件通过 `GET /admin/classHour/detail` 查询学时流水，新增前校验 `classHours > 0` 与 `content` 非空后调 `POST /admin/classHour/add`，编辑校验 `content` 非空后调 `POST /admin/classHour/update`，单删在未被证书占用（`!isOccupied(row)`）守卫下与批量删除均调 `POST /admin/classHour/delete`。非嵌入态支持 `go(-1)` 返回，无 Vuex 写入。 |
+| `comp__components__aboutMember__memberView__memberArchives` | `src/components/aboutMember/memberView/memberArchives.vue` | `other` | `local_import` | 1 | 4 | - |
+| `comp__components__certComponents__certAutoImg` | `src/components/certComponents/certAutoImg.vue` | `other` | `local_import` | 1 | 4 | - |
+| `comp__components__certTemp__multiTemplateCert` | `src/components/certTemp/multiTemplateCert.vue` | `other` | `local_import` | 1 | 4 | - |
+| `comp__components__declaration__expertReviewTemplateDialog` | `src/components/declaration/expertReviewTemplateDialog.vue` | `dialog` | `local_import` | 1 | 4 | - |
+| `comp__components__declaration__linkDeclareDialog` | `src/components/declaration/linkDeclareDialog.vue` | `dialog` | `local_import` | 1 | 4 | - |
+| `comp__components__declaration__resultTypeDialog` | `src/components/declaration/resultTypeDialog.vue` | `dialog` | `local_import` | 1 | 4 | - |
+| `comp__components__roleMenuConfig__roleMenuConfig` | `src/components/roleMenuConfig/roleMenuConfig.vue` | `other` | `local_import` | 1 | 4 | - |
+| `comp__components__stageFlow__StageActionDialogs` | `src/components/stageFlow/StageActionDialogs.vue` | `dialog` | `local_import` | 1 | 4 | - |
+| `comp__components__tmpMsg__tmpMsg` | `src/components/tmpMsg/tmpMsg.vue` | `other` | `local_import` | 1 | 4 | - |
+| `comp__components__user__companyStaffList` | `src/components/user/companyStaffList.vue` | `table_widget` | `local_import` | 1 | 4 | - |
+| `comp__components__aboutMember__memberView__companyStaff` | `src/components/aboutMember/memberView/companyStaff.vue` | `other` | `local_import` | 1 | 3 | - |
+| `comp__components__activity__activityBoard` | `src/components/activity/activityBoard.vue` | `other` | `local_import` | 1 | 3 | - |
+| `comp__components__activity__prizeResult` | `src/components/activity/prizeResult.vue` | `table_widget` | `local_import` | 1 | 3 | - |
+| `comp__components__certComponents__certAutoProduceDouble` | `src/components/certComponents/certAutoProduceDouble.vue` | `other` | `local_import` | 1 | 3 | - |
+| `comp__components__column__partyCenter__partySurvey` | `src/components/column/partyCenter/partySurvey.vue` | `other` | `local_import` | 1 | 3 | - |
+| `comp__components__declaration__companySummaryTemplateDialog` | `src/components/declaration/companySummaryTemplateDialog.vue` | `dialog` | `local_import` | 1 | 3 | - |
+| `comp__components__xhySignUp__importFieldInfoDialog` | `src/components/xhySignUp/importFieldInfoDialog.vue` | `dialog` | `local_import` | 1 | 3 | - |
+| `comp__components__aboutMember__allocateAdminVis` | `src/components/aboutMember/allocateAdminVis.vue` | `other` | `local_import` | 1 | 2 | - |
+| `comp__components__aboutMember__currentReferee` | `src/components/aboutMember/currentReferee.vue` | `other` | `local_import` | 1 | 2 | - |
+| `comp__components__aboutMember__memberView__memberCertList` | `src/components/aboutMember/memberView/memberCertList.vue` | `table_widget` | `local_import` | 1 | 2 | - |
+| `comp__components__aboutMember__memberView__memberProcessDetail` | `src/components/aboutMember/memberView/memberProcessDetail.vue` | `other` | `local_import` | 1 | 2 | - |
+| `comp__components__aboutMember__memberView__updateRecord` | `src/components/aboutMember/memberView/updateRecord.vue` | `table_widget` | `local_import` | 1 | 2 | - |
+| `comp__components__activity__activityBoardPayOrderDialog` | `src/components/activity/activityBoardPayOrderDialog.vue` | `dialog` | `local_import` | 1 | 2 | - |
+| `comp__components__certTemp__certFee` | `src/components/certTemp/certFee.vue` | `other` | `local_import` | 1 | 2 | - |
+| `comp__components__column__partyCenter__partyMember` | `src/components/column/partyCenter/partyMember.vue` | `table_widget` | `local_import` | 1 | 2 | - |
+| `comp__components__declaration__DataAnalysisChart` | `src/components/declaration/DataAnalysisChart.vue` | `other` | `local_import` | 1 | 2 | - |
+| `comp__components__declaration__finishProcessDialog` | `src/components/declaration/finishProcessDialog.vue` | `dialog` | `local_import` | 1 | 2 | - |
+| `comp__components__laborInvoice__laborContractSetting` | `src/components/laborInvoice/laborContractSetting.vue` | `other` | `local_import` | 1 | 2 | - |
+| `comp__components__smsBatchDetail__smsBatchDetail` | `src/components/smsBatchDetail/smsBatchDetail.vue` | `other` | `local_import` | 1 | 2 | - |
+| `comp__components__smsDialog__smsDialog` | `src/components/smsDialog/smsDialog.vue` | `dialog` | `local_import` | 1 | 2 | - |
+| `comp__components__smsRecordTable__smsRecordTable` | `src/components/smsRecordTable/smsRecordTable.vue` | `table_widget` | `local_import` | 1 | 2 | - |
+| `comp__components__aboutMember__currentOfferUser` | `src/components/aboutMember/currentOfferUser.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__aboutMember__memberView__activeRecord` | `src/components/aboutMember/memberView/activeRecord.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__aboutMember__memberView__companyOffer` | `src/components/aboutMember/memberView/companyOffer.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__aboutMember__memberView__memberNews` | `src/components/aboutMember/memberView/memberNews.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__aboutMember__memberView__memberPayRecord` | `src/components/aboutMember/memberView/memberPayRecord.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__aboutMember__memberView__memberProcess` | `src/components/aboutMember/memberView/memberProcess.vue` | `table_widget` | `local_import` | 1 | 1 | - |
+| `comp__components__certComponents__certQRCode` | `src/components/certComponents/certQRCode.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__column__partyCenter__partyNews` | `src/components/column/partyCenter/partyNews.vue` | `table_widget` | `local_import` | 1 | 1 | - |
+| `comp__components__declaration__ActivityFeed` | `src/components/declaration/ActivityFeed.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__declaration__DeclarationOverview` | `src/components/declaration/DeclarationOverview.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__declaration__adjustScoreDialog` | `src/components/declaration/adjustScoreDialog.vue` | `dialog` | `local_import` | 1 | 1 | - |
+| `comp__components__declaration__declareDraftListDialog` | `src/components/declaration/declareDraftListDialog.vue` | `dialog` | `local_import` | 1 | 1 | - |
+| `comp__components__declaration__declareMyRecordDialog` | `src/components/declaration/declareMyRecordDialog.vue` | `dialog` | `local_import` | 1 | 1 | - |
+| `comp__components__documentRecordDialog` | `src/components/documentRecordDialog.vue` | `dialog` | `local_import` | 1 | 1 | - |
+| `comp__components__practitioner__ModifyRecordCard` | `src/components/practitioner/ModifyRecordCard.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__process__oaMyRecordDialog` | `src/components/process/oaMyRecordDialog.vue` | `dialog` | `local_import` | 1 | 1 | - |
+| `comp__components__recordPrintf__recordPrintf` | `src/components/recordPrintf/recordPrintf.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__components__xhyDrawer__activityDrawer` | `src/components/xhyDrawer/activityDrawer.vue` | `drawer` | `local_import` | 1 | 1 | - |
+| `comp__views__expert__expertField` | `src/views/expert/expertField.vue` | `other` | `local_import` | 1 | 1 | - |
+| `comp__views__form__setFormField` | `src/views/form/setFormField.vue` | `form_widget` | `local_import` | 1 | 1 | - |
+| `comp__views__guest__practitioner__practitionerFormTabs` | `src/views/guest/practitioner/practitionerFormTabs.vue` | `form_widget` | `local_import` | 1 | 1 | - |
+| `comp__views__member__memberList__memberField` | `src/views/member/memberList/memberField.vue` | `table_widget` | `local_import` | 1 | 1 | - |
+| `comp__components__xhyEditor__smsEditor` | `src/components/xhyEditor/smsEditor.vue` | `form_widget` | `local_import` | 1 | 0 | - |
+| `comp__components__xhyForm__formListTableEdit` | `src/components/xhyForm/formListTableEdit.vue` | `table_widget` | `local_import` | 1 | 0 | - |
+| `comp__components__xhyForm__editFormAnswer__fields__xhy__address` | `src/components/xhyForm/editFormAnswer/fields/xhy-address.vue` | `form_widget` | `local_import` | 0 | 6 | 动态表单答卷地址编辑字段组件（form_widget），接收 `fieldObj` prop，向父弹窗 `editFieldVis` 暴露 `getParams()` 供 `$refs.fieldRef.getParams()` 取值保存，无 emits 与路由复用。在 `$store.state.regionList` 为空时调 `GET /admin/region/regionList` 并经 `requestDataMixins` 执行 `commit('regionList', res.data)` 写入 Vuex；另混入 `GET /admin/region/allAreaMobileCode`、`GET /admin/dataSource/getDataList`、`GET /admin/classification/getList`、`GET /admin/chamber_branch/list` 与 `POST /admin/form/previewStatFields` 能力。 |
+| `comp__components__xhyForm__editFormAnswer__fields__xhy__region` | `src/components/xhyForm/editFormAnswer/fields/xhy-region.vue` | `form_widget` | `local_import` | 0 | 6 | 动态表单答卷地区选择字段组件（form_widget），接收 `fieldObj` prop，变更时 `emit('save')` 并向父弹窗 `editFieldVis` 暴露 `getParams()` 供 `$refs.fieldRef.getParams()` 取值保存，无路由复用。在 `$store.state.regionList` 为空时调 `GET /admin/region/regionList` 并经 `requestDataMixins` 执行 `commit('regionList', res.data)` 写入 Vuex；另混入 `GET /admin/region/allAreaMobileCode`、`GET /admin/dataSource/getDataList`、`GET /admin/classification/getList`、`GET /admin/chamber_branch/list` 与 `POST /admin/form/previewStatFields` 能力。 |
+| `comp__components__xhyForm__editFormAnswer__fields__xhy__date` | `src/components/xhyForm/editFormAnswer/fields/xhy-date.vue` | `form_widget` | `local_import` | 0 | 4 | - |
+| `comp__components__xhyForm__formSet__fields__xhy__date` | `src/components/xhyForm/formSet/fields/xhy-date.vue` | `form_widget` | `local_import` | 0 | 4 | - |
+| `comp__components__mapDialog__map` | `src/components/mapDialog/map.vue` | `dialog` | `local_import` | 0 | 2 | - |
+| `comp__components__declaration__ExpertAcceptanceDialog` | `src/components/declaration/ExpertAcceptanceDialog.vue` | `dialog` | `local_import` | 0 | 1 | - |
+| `comp__components__util__choseCompany` | `src/components/util/choseCompany.vue` | `other` | `local_import` | 0 | 1 | - |
+| `comp__components__xhyForm__editFormAnswer__fields__xhy__selectWithDataSource` | `src/components/xhyForm/editFormAnswer/fields/xhy-selectWithDataSource.vue` | `selector` | `local_import` | 0 | 1 | - |
+| `comp__components__xhyForm__formSet__fields__field__option__editor` | `src/components/xhyForm/formSet/fields/field-option-editor.vue` | `form_widget` | `local_import` | 0 | 1 | - |
+| `comp__components__xhyForm__formSet__fields__xhy__templateSign` | `src/components/xhyForm/formSet/fields/xhy-templateSign.vue` | `form_widget` | `local_import` | 0 | 1 | - |
+| `comp__components__xhyForm__editFormAnswer__fields__xhy__fullInput` | `src/components/xhyForm/editFormAnswer/fields/xhy-fullInput.vue` | `form_widget` | `local_import` | 0 | 0 | - |
+| `comp__components__xhyForm__formSet__fields__xhy__inputMore` | `src/components/xhyForm/formSet/fields/xhy-inputMore.vue` | `form_widget` | `local_import` | 0 | 0 | - |
+| `comp__components__xhyForm__formSet__fields__xhy__radio` | `src/components/xhyForm/formSet/fields/xhy-radio.vue` | `form_widget` | `local_import` | 0 | 0 | - |
+| `comp__components__xhyForm__formSet__fields__xhy__select` | `src/components/xhyForm/formSet/fields/xhy-select.vue` | `selector` | `local_import` | 0 | 0 | - |
+| `comp__components__xhyForm__formSet__fields__xhy__selectMore` | `src/components/xhyForm/formSet/fields/xhy-selectMore.vue` | `selector` | `local_import` | 0 | 0 | - |
+| `comp__components__xhyForm__formSet__fields__xhy__selectMoreTile` | `src/components/xhyForm/formSet/fields/xhy-selectMoreTile.vue` | `selector` | `local_import` | 0 | 0 | - |

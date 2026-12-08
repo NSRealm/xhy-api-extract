@@ -200,7 +200,7 @@ def check_contract_drift(matched_entries, effective_req, request_fields_passed, 
     drift_flags = set()
     content_type = effective_req["contentType"]
     has_static_req_fields = len(request_fields_passed) > 0
-    passed_set = set(request_fields_passed) | AUTO_INJECTED_PARAMS
+    passed_set = set(request_fields_passed) | set(effective_req.get("queryFields", [])) | AUTO_INJECTED_PARAMS
 
     auth_levels = set()
 

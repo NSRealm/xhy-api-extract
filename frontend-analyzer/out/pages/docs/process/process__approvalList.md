@@ -90,8 +90,8 @@
 | `callId` | 触发点 | 方法 & 路径 | 后端 `routeId` | 局部守卫 | 证据 |
 | --- | --- | --- | --- | --- | --- |
 | `process__approvalList__c001__getApprovalList` | 初始化/加载 | `GET /admin/process/form/list` | `19992e93f5815ad23cd852bd0f7655727da9f0a4b8bd45525f855793d7b5989b` | - | `src/views/process/approvalProcess/approvalList.vue#L129-L133` |
-| `process__approvalList__c002__updateExtendMemberField` | open | `POST /admin/member_field/updateExtendMemberField{*}` | `UNMATCHED_FRONTEND_ONLY` | if (row.isExpand) | `src/views/process/approvalProcess/approvalList.vue#L171` |
-| `process__approvalList__c003__updateMemberField` | open | `POST /admin/member_field/updateMemberField{*}` | `UNMATCHED_FRONTEND_ONLY` | else of if (row.isExpand) | `src/views/process/approvalProcess/approvalList.vue#L171` |
+| `process__approvalList__c002__updateExtendMemberField` | open | `POST /admin/member_field/updateExtendMemberField` | `UNMATCHED_FRONTEND_ONLY` | if (row.isExpand) | `src/views/process/approvalProcess/approvalList.vue#L171` |
+| `process__approvalList__c003__updateMemberField` | open | `POST /admin/member_field/updateMemberField` | `UNMATCHED_FRONTEND_ONLY` | else of if (row.isExpand) | `src/views/process/approvalProcess/approvalList.vue#L171` |
 | `process__approvalList__c004__updateApprovalOnline` | el-switch | `POST /admin/process/form/online` | `cf061d686c89570cba92a4ae4bf512b8d0ef1a3098044e3da062ccb31e195d5c` | if(!row.id) return; | `src/views/process/approvalProcess/approvalList.vue#L188-L192` |
 | `process__approvalList__c005__templateList` | getProcess | `GET /admin/process/template/list` | `27510a7da1ce8e8340992e0470f4ed642802187822d9a9aa5238369c7cfc3563` | - | `src/views/process/approvalProcess/approvalList.vue#L200-L204` |
 | `process__approvalList__c006__updateApproval` | 确 定 | `POST /admin/process/form/addOrUpdateProcessForm` | `3a73b696250847b9838c7e41b953f56baaf79cb4d18f76f109bee1ffe928e935` | - | `src/views/process/approvalProcess/approvalList.vue#L244` |
@@ -129,5 +129,5 @@
 ## 八、待核实项与不确定性
 
 - **[runtime_dependent]**（`refId=None`）：弹窗「申请权限」使用硬编码 applyRoleList（0 用户 / 1 会员 / 2 管理员）并原样作为 applyRole 提交，其与后端 /admin/process/form/addOrUpdateProcessForm 权限校验语义的映射关系不在本页前端切片内。（`src/views/process/approvalProcess/approvalList.vue#L107-L111`, `src/views/process/approvalProcess/approvalList.vue#L235-L244`）
-- **[dynamic_url_partial]**（`refId=process__approvalList__d001`）：死代码方法 open() 中 updateExtendMemberField 的第 2 个参数 urls 为运行时模板串（`?shId=...&memberType=...`）拼接在 `/member_field/updateExtendMemberField` 之后，故契约产生 DYNAMIC_URL_PARTIAL 诊断；该方法在模板中无绑定入口，运行时不可达。（`src/views/process/approvalProcess/approvalList.vue#L170-L171`）
-- **[dynamic_url_partial]**（`refId=process__approvalList__d002`）：死代码方法 open() 中 updateMemberField 的第 2 个参数 urls 为运行时模板串（`?shId=...`）拼接在 `/member_field/updateMemberField` 之后，故契约产生 DYNAMIC_URL_PARTIAL 诊断；该方法在模板中无绑定入口，运行时不可达。（`src/views/process/approvalProcess/approvalList.vue#L170-L171`）
+- **[runtime_dependent]**（`refId=process__approvalList__c002__updateExtendMemberField`）：open() 中 updateExtendMemberField 的第 2 个参数是拼接到请求路径后的查询串。归一化后的 POST /admin/member_field/updateExtendMemberField 尚未匹配锁定后端契约；模板中无 open() 的绑定入口。（`src/views/process/approvalProcess/approvalList.vue#L170-L171`）
+- **[runtime_dependent]**（`refId=process__approvalList__c003__updateMemberField`）：open() 中 updateMemberField 的第 2 个参数是拼接到请求路径后的查询串。归一化后的 POST /admin/member_field/updateMemberField 尚未匹配锁定后端契约；模板中无 open() 的绑定入口。（`src/views/process/approvalProcess/approvalList.vue#L170-L171`）

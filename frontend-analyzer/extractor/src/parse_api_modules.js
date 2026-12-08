@@ -9,6 +9,7 @@ const {
   walkFiles,
   readEnvFile,
 } = require('./common');
+const { queryKeys, staticQueryFields } = require('./url_query');
 
 function urlPrefixFromOriginUrl(urlStr) {
   if (!urlStr || typeof urlStr !== 'string') return '';
@@ -20,7 +21,7 @@ function urlPrefixFromOriginUrl(urlStr) {
   }
 }
 
-function analyzeUrlExpr(node, code, envProd, localStrings = {}) {
+function analyzeUrlExpr(node, code, envProd, localStrings = {}, scope) {
   const rawUrlExpr = code.slice(node.start, node.end);
 
   function flattenConcat(n, parts = []) {
@@ -48,9 +49,16 @@ function analyzeUrlExpr(node, code, envProd, localStrings = {}) {
       flattenConcat(n.right, parts);
       return parts;
     }
-    if (n.type === 'Identifier' && typeof localStrings[n.name] === 'string') {
-      parts.push({ kind: 'lit', value: localStrings[n.name] });
-      return parts;
+    if (n.type === 'Identifier') {
+      const fields = staticQueryFields(n, scope);
+      if (fields !== null) {
+        parts.push({ kind: 'query', fields });
+        return parts;
+      }
+      if (typeof localStrings[n.name] === 'string') {
+        parts.push({ kind: 'lit', value: localStrings[n.name] });
+        return parts;
+      }
     }
     const exprText = code.slice(n.start, n.end);
     parts.push({ kind: 'expr', text: exprText, node: n });
@@ -113,21 +121,26 @@ function analyzeUrlExpr(node, code, envProd, localStrings = {}) {
     }
   }
 
-  // Build path template from remainingParts
+  // Keep URL query expressions out of the path template.
   const dynamicParts = [];
-  let pathBody = '';
+  const queryFields = [];
+  let pathNoQuery = '';
+  let queryText = '';
   for (const p of remainingParts) {
-    if (p.kind === 'lit') {
-      pathBody += p.value;
+    if (p.kind === 'query') {
+      if (!queryText) queryFields.push(...p.fields);
+      queryText += '?';
+    } else if (queryText) {
+      queryText += p.kind === 'lit' ? p.value : '{*}';
+    } else if (p.kind === 'lit') {
+      const start = p.value.indexOf('?');
+      pathNoQuery += start < 0 ? p.value : p.value.slice(0, start);
+      if (start >= 0) queryText = p.value.slice(start);
     } else {
       dynamicParts.push(p.text);
-      pathBody += '{*}';
+      pathNoQuery += '{*}';
     }
   }
-
-  // Strip query string if present on static/template path
-  const qIdx = pathBody.indexOf('?');
-  const pathNoQuery = qIdx >= 0 ? pathBody.slice(0, qIdx) : pathBody;
 
   let urlDynamicKind = 'static';
   if (dynamicParts.length > 0) {
@@ -155,6 +168,7 @@ function analyzeUrlExpr(node, code, envProd, localStrings = {}) {
     normalizedPath,
     urlDynamicKind,
     dynamicParts,
+    queryFields: [...new Set([...queryFields, ...queryKeys(queryText)])],
   };
 }
 
@@ -193,7 +207,7 @@ function inspectRequestConfigArg(argNode, code, envProd) {
   return { overrides, overrideBaseUrlSource, overrideBasePrefix };
 }
 
-function parseHttpCallFromNode(callNode, parentChain, code, relPath, envProd, localStrings) {
+function parseHttpCallFromNode(callNode, parentChain, code, relPath, envProd, localStrings, scope) {
   if (!callNode || callNode.type !== 'CallExpression') return null;
   const callee = callNode.callee;
 
@@ -232,16 +246,16 @@ function parseHttpCallFromNode(callNode, parentChain, code, relPath, envProd, lo
         contentType = 'application/json';
         urlArg = callNode.arguments[0];
       } else if (propName === 'http' && callNode.arguments[0]?.type === 'ObjectExpression') {
-        return parseAxiosObjectCall(callNode, callNode.arguments[0], code, relPath, envProd, localStrings);
+        return parseAxiosObjectCall(callNode, callNode.arguments[0], code, relPath, envProd, localStrings, scope);
       }
     }
   } else if (callee.type === 'Identifier' && callee.name === 'axios' && callNode.arguments[0]?.type === 'ObjectExpression') {
-    return parseAxiosObjectCall(callNode, callNode.arguments[0], code, relPath, envProd, localStrings);
+    return parseAxiosObjectCall(callNode, callNode.arguments[0], code, relPath, envProd, localStrings, scope);
   }
 
   if (!method || !urlArg) return null;
 
-  const urlInfo = analyzeUrlExpr(urlArg, code, envProd, localStrings);
+  const urlInfo = analyzeUrlExpr(urlArg, code, envProd, localStrings, scope);
   const cfgInfo = inspectRequestConfigArg(reqCfgArg, code, envProd);
 
   let baseUrlSource = urlInfo.baseUrlSource;
@@ -275,6 +289,7 @@ function parseHttpCallFromNode(callNode, parentChain, code, relPath, envProd, lo
       baseUrlSource,
       resolvedBasePrefix,
       requestConfigOverrides: cfgInfo.overrides,
+      ...(urlInfo.queryFields?.length && { queryFields: urlInfo.queryFields }),
     },
     rawUrlExpr: urlInfo.rawUrlExpr,
     normalizedPath,
@@ -285,7 +300,7 @@ function parseHttpCallFromNode(callNode, parentChain, code, relPath, envProd, lo
   };
 }
 
-function parseAxiosObjectCall(callNode, objNode, code, relPath, envProd, localStrings) {
+function parseAxiosObjectCall(callNode, objNode, code, relPath, envProd, localStrings, scope) {
   let method = 'GET';
   let urlArg = null;
   let contentType = 'unknown';
@@ -308,7 +323,7 @@ function parseAxiosObjectCall(callNode, objNode, code, relPath, envProd, localSt
   }
   if (!urlArg) return null;
 
-  const urlInfo = analyzeUrlExpr(urlArg, code, envProd, localStrings);
+  const urlInfo = analyzeUrlExpr(urlArg, code, envProd, localStrings, scope);
   if (baseUrlOverrideNode) {
     const cfgInfo = inspectRequestConfigArg({ type: 'ObjectExpression', properties: [{ type: 'ObjectProperty', key: { type: 'Identifier', name: 'baseURL' }, value: baseUrlOverrideNode }] }, code, envProd);
     if (cfgInfo.overrideBaseUrlSource) {
@@ -324,6 +339,7 @@ function parseAxiosObjectCall(callNode, objNode, code, relPath, envProd, localSt
       baseUrlSource: urlInfo.baseUrlSource,
       resolvedBasePrefix: urlInfo.resolvedBasePrefix,
       requestConfigOverrides: overrides,
+      ...(urlInfo.queryFields?.length && { queryFields: urlInfo.queryFields }),
     },
     rawUrlExpr: urlInfo.rawUrlExpr,
     normalizedPath: urlInfo.normalizedPath,
@@ -377,7 +393,7 @@ function parseApiModules(consoleRoot = DEFAULT_CONSOLE_ROOT) {
           ) {
             thenNode = cp.parentPath.parentPath.node;
           }
-          const parsed = parseHttpCallFromNode(cp.node, { thenNode }, code, relPath, envProd, localStrings);
+          const parsed = parseHttpCallFromNode(cp.node, { thenNode }, code, relPath, envProd, localStrings, cp.scope);
           if (parsed) calls.push(parsed);
         },
       });

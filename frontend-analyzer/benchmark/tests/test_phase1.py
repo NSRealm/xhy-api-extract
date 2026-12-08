@@ -437,5 +437,31 @@ class Phase1ExitGateTests(unittest.TestCase):
             self.assertEqual(refs[0]["impactCertainty"], "candidate", f"Descendant lost candidate certainty: {refs}")
 
 
+    def test_20_proven_query_suffixes_reconcile_to_their_post_routes(self):
+        cases = (
+            (
+                "comp__views__cert__components__certClassificationQueryDialog",
+                "saveClassificationFields", "/admin/cert/classificationFields",
+                ["shId", "classificationId"], "a5b40e5b0c45668a",
+            ),
+            (
+                "comp__components__vis__searchRulePanel",
+                "saveConditions", "/admin/fieldSearch/save",
+                ["subjectId", "subjectType"], "0f9801633edb5d07",
+            ),
+        )
+        for component, export, path, query_fields, route_id in cases:
+            with self.subTest(export=export):
+                contract = load_json(OUT_DIR / "components" / f"{component}.json")
+                call = next(c for c in contract["apiCalls"] if c["apiExportRef"].endswith(f"#{export}"))
+                self.assertEqual(call["effectiveRequest"]["httpMethod"], "POST")
+                self.assertEqual(call["normalizedPath"], path)
+                self.assertEqual(call["effectiveRequest"]["queryFields"], query_fields)
+                self.assertEqual(call["backendMatch"]["status"], "MATCHED_EXACT")
+                self.assertEqual(call["backendMatch"]["driftFlags"], [])
+                self.assertEqual([rid[:16] for rid in call["backendMatch"]["routeIds"]], [route_id])
+                self.assertNotIn(call["callId"], {c["callId"] for c in self.recon["unmatchedFrontendCalls"]})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

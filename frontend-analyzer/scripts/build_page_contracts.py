@@ -473,7 +473,7 @@ def build_auto_narrative(contract: dict, shared_comps: dict) -> dict:
     }
 
 
-def build_shared_component_contract(comp: dict) -> dict:
+def build_shared_component_contract(comp: dict, preserved_summary: str | None = None) -> dict:
     return {
         "contractVersion": "frontend-component-contract/0.1",
         "componentId": comp["componentId"],
@@ -486,11 +486,28 @@ def build_shared_component_contract(comp: dict) -> dict:
         "stateAndStorage": comp["stateAndStorage"],
         "outboundNavigations": comp["outboundNavigations"],
         "uiSemantics": comp["uiSemantics"],
-        "behaviorSummary": None,
+        "behaviorSummary": preserved_summary,
         "status": compute_status(comp["apiCalls"], comp["diagnostics"]),
         "diagnostics": comp["diagnostics"],
         "evidence": comp["evidence"],
     }
+
+
+def load_existing_component_summaries(existing_comps_dir: Path) -> dict[str, str]:
+    """Preserve non-null verified behaviorSummary strings across deterministic contract rebuilds."""
+    out: dict[str, str] = {}
+    if not existing_comps_dir.is_dir():
+        return out
+    for p in existing_comps_dir.glob("*.json"):
+        try:
+            doc = read_json(p)
+        except Exception:
+            continue
+        cid = doc.get("componentId")
+        bs = doc.get("behaviorSummary")
+        if cid and isinstance(bs, str) and bs.strip():
+            out[cid] = bs
+    return out
 
 
 def main():
@@ -543,28 +560,34 @@ def main():
                     write_json(stage_narrs / f"{page_id}.json", narr)
                     auto_narr_count += 1
 
+            existing_comp_summaries = load_existing_component_summaries(components_dir)
             comp_count = 0
+            preserved_comp_summaries = 0
             comp_catalog_rows = []
             for comp_id, comp in sorted(shared_comps.items()):
-                cc = build_shared_component_contract(comp)
+                prev_bs = existing_comp_summaries.get(comp_id)
+                if prev_bs:
+                    preserved_comp_summaries += 1
+                cc = build_shared_component_contract(comp, preserved_summary=prev_bs)
                 res = v_comp(cc)
                 if not res.valid:
                     raise ValueError(f"Component contract schema validation failed for {comp_id}: {res.output('basic')}")
                 write_json(stage_comps / f"{comp_id}.json", cc)
                 comp_count += 1
-                comp_catalog_rows.append((comp_id, cc["filePath"], cc["kind"], cc["registrationScope"], len(cc["referencedByPages"]), len(cc["apiCalls"])))
+                comp_catalog_rows.append((comp_id, cc["filePath"], cc["kind"], cc["registrationScope"], len(cc["referencedByPages"]), len(cc["apiCalls"]), cc["behaviorSummary"]))
 
         comp_catalog_rows.sort(key=lambda x: (-x[4], -x[5], x[0]))
         md = [
-            "# 共享业务组件契约目录（Phase 1）",
+            "# 共享业务组件契约目录",
             "",
-            f"共 **{comp_count}** 个共享业务组件（全部通过 `02-frontend-shared-component-contract.schema.json` 离线 `jschon` 校验）。",
+            f"共 **{comp_count}** 个共享业务组件（全部通过 `02-frontend-shared-component-contract.schema.json` 离线 `jschon` 校验；已补充核心组件行为摘要 **{preserved_comp_summaries}** 个）。",
             "",
-            "| `componentId` | 文件路径 | 类型 | 注册方式 | 被引用页数 | API 调用数 |",
-            "| --- | --- | --- | --- | ---: | ---: |",
+            "| `componentId` | 文件路径 | 类型 | 注册方式 | 被引用页数 | API 调用数 | 行为摘要 |",
+            "| --- | --- | --- | --- | ---: | ---: | --- |",
         ]
-        for cid, fp, kind, scope, rcnt, acnt in comp_catalog_rows:
-            md.append(f"| `{cid}` | `{fp}` | `{kind}` | `{scope}` | {rcnt} | {acnt} |")
+        for cid, fp, kind, scope, rcnt, acnt, bs in comp_catalog_rows:
+            bs_cell = bs.replace("\r", " ").replace("\n", " ").replace("|", "\\|") if bs else "-"
+            md.append(f"| `{cid}` | `{fp}` | `{kind}` | `{scope}` | {rcnt} | {acnt} | {bs_cell} |")
         (stage_comps / "CATALOG.md").write_text("\n".join(md) + "\n", encoding="utf-8")
 
         # Preserve any existing non-auto LLM narratives inside stage_narrs BEFORE swapping!
